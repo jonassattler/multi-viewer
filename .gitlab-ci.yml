@@ -23,6 +23,10 @@ variables:
   # Debug info makes the test binaries hundreds of MB. Line tables keep the backtraces.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  # target/ is cached (keyed on Cargo.lock and the Rust version) for the jobs that build:
+  # its GBs are quicker to unpack than the dependencies are to compile.
+  FF_USE_FASTZIP: "true"
+  CACHE_COMPRESSION_LEVEL: fastest
 
 stages:
   - check
@@ -65,6 +69,20 @@ clippy:
 test:linux:
   extends: .linux
   stage: test
+  cache:
+    - key:
+        prefix: linux
+        files: [Cargo.lock]
+      paths:
+        - .cargo/registry/index/
+        - .cargo/registry/cache/
+        - .cargo/git/db/
+    - key:
+        prefix: linux-test-target-$RUST_VERSION
+        files: [Cargo.lock]
+      paths:
+        - target/
+      when: always
   script:
     - cargo test --workspace --locked --no-fail-fast
 
@@ -89,6 +107,12 @@ appimage:
         files: [packaging/appimage/build.sh]
       paths:
         - .appimage-tools/
+    - key:
+        prefix: appimage-target-$RUST_VERSION
+        files: [Cargo.lock]
+      paths:
+        - target/
+      when: always
   script:
     - bash packaging/appimage/build.sh dist
   artifacts:
@@ -116,22 +140,36 @@ appimage:run:
     - dist/multi-viewer-*-x86_64.AppImage --self-test testdata/generated
 
 # --- Windows ---------------------------------------------------------------
-# GitLab's hosted Windows runners: Windows Server 2022, Windows PowerShell 5.1, and the
-# Visual Studio 2022 Build Tools with the C++ workload. Rust is not installed, so each
+# GitLab's hosted Windows runners: Windows Server 2022 Core, Windows PowerShell 5.1, and
+# the Visual Studio 2022 Build Tools with the C++ workload. Rust is not installed, so the
 # job installs it with a pinned rustup-init.
+#
+# One job, because the runner has 2 vCPUs and the dependencies take half an hour to
+# build. The tests run in release mode, with the flags build.ps1 builds with, so they
+# share every dependency with the package. target/ is cached, keyed on Cargo.lock, so
+# that only the workspace's own crates are rebuilt while the dependencies stay put.
 
-.windows:
+windows:
+  stage: package
   tags: [saas-windows-medium-amd64]
   needs: []
   timeout: 2h
+  variables:
+    RUSTFLAGS: -C target-feature=+crt-static
   cache:
-    key:
-      prefix: windows
-      files: [Cargo.lock]
-    paths:
-      - .cargo/registry/index/
-      - .cargo/registry/cache/
-      - .cargo/git/db/
+    - key:
+        prefix: windows
+        files: [Cargo.lock]
+      paths:
+        - .cargo/registry/index/
+        - .cargo/registry/cache/
+        - .cargo/git/db/
+    - key:
+        prefix: windows-target-$RUST_VERSION
+        files: [Cargo.lock]
+      paths:
+        - target/
+      when: always
   before_script:
     - $ProgressPreference = 'SilentlyContinue'
     - Invoke-WebRequest -UseBasicParsing -OutFile "$env:TEMP\rustup-init.exe" -Uri https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-pc-windows-msvc/rustup-init.exe
@@ -139,17 +177,8 @@ appimage:run:
     - '& "$env:TEMP\rustup-init.exe" -y --no-modify-path --profile minimal --default-toolchain $env:RUST_VERSION'
     - $env:Path = "$env:CARGO_HOME\bin;$env:Path"
     - rustc --version
-
-test:windows:
-  extends: .windows
-  stage: test
   script:
-    - cargo test --workspace --locked --no-fail-fast
-
-windows:
-  extends: .windows
-  stage: package
-  script:
+    - cargo test --workspace --release --locked --no-fail-fast
     - '& ./packaging/windows/build.ps1 dist'
   artifacts:
     name: multi-viewer-windows-$CI_COMMIT_SHORT_SHA

@@ -4,7 +4,13 @@
 # +crt-static links the C runtime in too, and the cc crate reads the same flag and
 # compiles plotcore with /MT to match. The executable then needs only what Windows
 # itself provides (user32, opengl32 and the like), so nothing has to be deployed
-# beside it and no Visual C++ redistributable has to be installed.
+# beside it and no Visual C++ redistributable has to be installed. The import check
+# below holds it to that.
+#
+# opengl32.dll is delay-loaded: Windows loads it at the first GL call, not at start.
+# Every desktop Windows has it, but Windows Server Core (GitLab's Windows runners) does
+# not. Without delay-loading, the executable could not start there to run its headless
+# self-test, which never calls GL.
 #
 # Needs cargo and the MSVC build tools. Runs under Windows PowerShell 5.1 and pwsh.
 #
@@ -37,11 +43,59 @@ Write-Host "multi-viewer $version -> $OutDir"
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
 Push-Location $root
 try {
-    Invoke-Native 'cargo build' { cargo build --release --locked -p multi-viewer }
+    # cargo rustc: the extra linker arguments go to the executable alone, and the
+    # dependencies stay the ones `cargo build` and `cargo test --release` share.
+    Invoke-Native 'cargo rustc' {
+        cargo rustc --release --locked -p multi-viewer --bin multi-viewer -- `
+            -C link-arg=/DELAYLOAD:opengl32.dll -C link-arg=delayimp.lib
+    }
 } finally {
     Pop-Location
 }
 $exe = Join-Path $root 'target/release/multi-viewer.exe'
+
+# The DLLs it imports at start (the delay-loaded ones are listed apart and not here).
+# A Visual C++ runtime among them would be missing on a fresh Windows. A DLL missing
+# here would stop the self-test with nothing but exit code 0xC0000135.
+Write-Host '-- what it imports'
+$vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+$dumpbin = & $vswhere -latest -products * -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' |
+    Select-Object -First 1
+if (-not $dumpbin) {
+    throw 'there is no dumpbin.exe in the Visual Studio build tools'
+}
+$lines = @(& $dumpbin /nologo /dependents $exe)
+$start = [array]::IndexOf(($lines | ForEach-Object { $_.Trim() }), 'Image has the following dependencies:')
+if ($start -lt 0) {
+    throw "dumpbin printed no dependencies for $exe"
+}
+$imports = @()
+foreach ($line in $lines[($start + 1)..($lines.Count - 1)]) {
+    $name = $line.Trim()
+    if ($name -match '\.dll$') {
+        $imports += $name
+    } elseif ($imports.Count -gt 0) {
+        break
+    }
+}
+$problems = @()
+foreach ($dll in $imports) {
+    if ($dll -match '^(vcruntime|msvcp|concrt|vccorlib|ucrtbase)|^api-ms-win-crt-') {
+        $state = 'a C runtime DLL; +crt-static should have linked it in'
+        $problems += $dll
+    } elseif ($dll -match '^(api|ext)-ms-') {
+        $state = 'API set'
+    } elseif (Test-Path (Join-Path "$env:SystemRoot/System32" $dll)) {
+        $state = 'Windows'
+    } else {
+        $state = 'MISSING on this machine'
+        $problems += $dll
+    }
+    Write-Host ('  {0,-28} {1}' -f $dll, $state)
+}
+if ($problems.Count -gt 0) {
+    throw "the executable imports what it cannot load here: $($problems -join ', ')"
+}
 
 Write-Host '-- it runs its self-test'
 Invoke-Native 'the self-test' { & $exe --self-test (Join-Path $root 'testdata/generated') }
@@ -62,3 +116,4 @@ if (Test-Path $zip) {
 Compress-Archive -Path $stage -DestinationPath $zip
 Remove-Item -Recurse -Force $stage
 Write-Host ('wrote {0} ({1:N1} MB)' -f $zip, ((Get-Item $zip).Length / 1MB))
+exit 0
