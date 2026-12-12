@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = ["crates/tsmodel", "crates/rpc3", "crates/mdf", "crates/dbc", "crates/tsio", "crates/viewer"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+authors = ["Jonas Sattler"]
+
+[workspace.dependencies]
+tsmodel = { path = "crates/tsmodel" }
+rpc3 = { path = "crates/rpc3" }
+mdf = { path = "crates/mdf" }
+dbc = { path = "crates/dbc" }
+tsio = { path = "crates/tsio" }
+thiserror = "2"
+memmap2 = "0.9"
+flate2 = "1"
+encoding_rs = "0.8"
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+# Work on plotcore and this viewer at once: plotcore checked out beside this repository.
+# [patch."https://github.com/jonassattler/plotcore"]
+# plotcore = { path = "../plotcore/rust/plotcore" }
+# plotcore-egui = { path = "../plotcore/rust/plotcore-egui" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+# Decoding millions of samples at -O0 makes every test and debug run crawl.
+opt-level = 1
+
+[profile.test]
+opt-level = 1

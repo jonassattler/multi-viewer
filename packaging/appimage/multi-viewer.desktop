@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=multi-viewer
+GenericName=Time series viewer
+Comment=Plot the time series in MDF, RPC III and Parquet files
+Exec=multi-viewer %F
+Icon=multi-viewer
+Terminal=false
+Categories=Science;DataVisualization;
+Keywords=MDF;MF4;RPC;Parquet;CAN;DBC;time series;plot;
+StartupWMClass=multi-viewer
+StartupNotify=true

@@ -1,0 +1,90 @@
+//! multi-viewer: time series from MDF, RPC III and Parquet files, plotted together.
+//!
+//! ```text
+//! multi-viewer [FILE…]        open the files and show them
+//! multi-viewer --self-test    open the test files, plot, group, zoom and check, headless
+//! ```
+
+use std::path::PathBuf;
+
+use multi_viewer::{app, self_test, settings};
+
+const USAGE: &str = "\
+usage: multi-viewer [FILE…]
+       multi-viewer --self-test [TESTDATA-DIR]
+
+Opens MDF 3/4, RPC III and Parquet files and plots their time series.
+
+On Linux under Wayland it runs through XWayland when there is one, because only there
+can files be dropped onto its window. MULTI_VIEWER_BACKEND=wayland runs it natively
+(without drag and drop), MULTI_VIEWER_BACKEND=x11 always through X11.
+";
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    if args.first().is_some_and(|a| a == "--self-test") {
+        let dir = args.get(1).map(PathBuf::from).unwrap_or_else(self_test::default_dir);
+        std::process::exit(i32::from(self_test::run(&dir) != 0));
+    }
+    if let Some(bad) = args.iter().find(|a| a.starts_with("--")) {
+        eprintln!("multi-viewer: unknown option {bad}\n\n{USAGE}");
+        std::process::exit(2);
+    }
+    let paths: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1500.0, 900.0])
+            .with_min_inner_size([800.0, 500.0])
+            .with_title("multi-viewer")
+            .with_app_id("multi-viewer")
+            .with_drag_and_drop(true),
+        event_loop_builder: backend(),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "multi-viewer",
+        options,
+        Box::new(move |cc| {
+            let mut app = app::App::new();
+            if let Some(s) = cc.storage.and_then(|s| eframe::get_value(s, settings::KEY)) {
+                app.set_settings(s);
+            }
+            app.jobs.set_repaint(cc.egui_ctx.clone());
+            for p in paths {
+                app.open(p);
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+/// The windowing system to run on. winit 0.30 hands a dropped file on under X11 only, so
+/// under Wayland the window is an XWayland one when there is an X server to be had.
+#[cfg(target_os = "linux")]
+fn backend() -> Option<eframe::EventLoopBuilderHook> {
+    use winit::platform::wayland::EventLoopBuilderExtWayland;
+    use winit::platform::x11::EventLoopBuilderExtX11;
+    let wanted = std::env::var("MULTI_VIEWER_BACKEND").unwrap_or_default().to_lowercase();
+    let has = |var: &str| std::env::var_os(var).is_some_and(|v| !v.is_empty());
+    match wanted.as_str() {
+        "wayland" => Some(Box::new(|b| {
+            b.with_wayland();
+        })),
+        "x11" => Some(Box::new(|b| {
+            b.with_x11();
+        })),
+        _ if has("WAYLAND_DISPLAY") && has("DISPLAY") => Some(Box::new(|b| {
+            b.with_x11();
+        })),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn backend() -> Option<eframe::EventLoopBuilderHook> {
+    None
+}

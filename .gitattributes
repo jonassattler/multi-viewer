@@ -1,0 +1,4 @@
+# The fixtures are compared byte for byte, so Git for Windows (core.autocrlf) must not
+# turn their LF into CRLF.
+testdata/** -text
+*.sh text eol=lf

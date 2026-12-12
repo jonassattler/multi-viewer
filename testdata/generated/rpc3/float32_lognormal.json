@@ -1,0 +1,58 @@
+{
+ "file": "float32_lognormal.rsp",
+ "strip": true,
+ "params": {
+  "NUM_HEADER_BLOCKS": "9",
+  "NUM_PARAMS": "33",
+  "FORMAT": "BINARY",
+  "DATA_TYPE": "FLOATING_POINT",
+  "FILE_TYPE": "TIME_HISTORY",
+  "OPERATION": "Python rpc3 1.0.0rc6",
+  "CHANNELS": "2",
+  "TIME_TYPE": "RESPONSE",
+  "DELTA_T": "0.002",
+  "PTS_PER_FRAME": "2048",
+  "PTS_PER_GROUP": "2048",
+  "FRAMES": "4",
+  "SAMPLES": "7777",
+  "BYPASS_FILTER": "0",
+  "HALF_FRAMES": "0",
+  "INT_FULL_SCALE": "32752",
+  "REPEATS": "1",
+  "PART.CHAN_1": "1",
+  "PART.NCHAN_1": "2",
+  "PARTITIONS": "1",
+  "SCALE.CHAN_1": "1.0",
+  "DESC.CHAN_1": "Random äüöß",
+  "LOWER_LIMIT.CHAN_1": "75037468185586.52",
+  "UPPER_LIMIT.CHAN_1": "1131035520234854.5",
+  "MAP.CHAN_1": "1",
+  "UNITS.CHAN_1": "m/s²",
+  "SCALE.CHAN_2": "1.0",
+  "DESC.CHAN_2": "Tiny",
+  "LOWER_LIMIT.CHAN_2": "3.9894203028857344e-17",
+  "UPPER_LIMIT.CHAN_2": "3.60172982117004e-13",
+  "MAP.CHAN_2": "2",
+  "UNITS.CHAN_2": "mm"
+ },
+ "channels": [
+  {
+   "name": "Random äüöß",
+   "unit": "m/s²",
+   "dt": 0.002,
+   "len": 7777,
+   "resolution": 9.999999974752427e-07,
+   "min": 75037465903104.0,
+   "max": 1131035479769088.0
+  },
+  {
+   "name": "Tiny",
+   "unit": "mm",
+   "dt": 0.002,
+   "len": 7777,
+   "resolution": 9.999999974752427e-07,
+   "min": 3.989420295066083e-17,
+   "max": 3.6017299169174843e-13
+  }
+ ]
+}

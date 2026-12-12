@@ -1,0 +1,73 @@
+{
+ "file": "int16_sine_ramp.rsp",
+ "strip": true,
+ "params": {
+  "NUM_HEADER_BLOCKS": "10",
+  "NUM_PARAMS": "39",
+  "FORMAT": "BINARY",
+  "DATA_TYPE": "SHORT_INTEGER",
+  "FILE_TYPE": "TIME_HISTORY",
+  "OPERATION": "Python rpc3 1.0.0rc6",
+  "CHANNELS": "3",
+  "TIME_TYPE": "RESPONSE",
+  "DELTA_T": "0.002",
+  "PTS_PER_FRAME": "2048",
+  "PTS_PER_GROUP": "2048",
+  "FRAMES": "10",
+  "SAMPLES": "20000",
+  "BYPASS_FILTER": "0",
+  "HALF_FRAMES": "0",
+  "INT_FULL_SCALE": "32752",
+  "REPEATS": "1",
+  "PART.CHAN_1": "1",
+  "PART.NCHAN_1": "3",
+  "PARTITIONS": "1",
+  "SCALE.CHAN_1": "0.0001282364435605164",
+  "DESC.CHAN_1": "Sinus",
+  "LOWER_LIMIT.CHAN_1": "-1.799999995446303",
+  "UPPER_LIMIT.CHAN_1": "4.199999999494033",
+  "MAP.CHAN_1": "1",
+  "UNITS.CHAN_1": "m/s²",
+  "SCALE.CHAN_2": "0.3968917928676111",
+  "DESC.CHAN_2": "Ramp",
+  "LOWER_LIMIT.CHAN_2": "-7000.0",
+  "UPPER_LIMIT.CHAN_2": "12999.0",
+  "MAP.CHAN_2": "2",
+  "UNITS.CHAN_2": "N",
+  "SCALE.CHAN_3": "0.14950106418559045",
+  "DESC.CHAN_3": "Noise",
+  "LOWER_LIMIT.CHAN_3": "-3756.2320643080807",
+  "UPPER_LIMIT.CHAN_3": "4896.458854206458",
+  "MAP.CHAN_3": "3",
+  "UNITS.CHAN_3": "kN"
+ },
+ "channels": [
+  {
+   "name": "Sinus",
+   "unit": "m/s²",
+   "dt": 0.002,
+   "len": 20000,
+   "resolution": 0.0001282364435605164,
+   "min": -1.800054907798767,
+   "max": 4.199999809265137
+  },
+  {
+   "name": "Ramp",
+   "unit": "N",
+   "dt": 0.002,
+   "len": 20000,
+   "resolution": 0.3968917928676111,
+   "min": -6999.98046875,
+   "max": 12999.0
+  },
+  {
+   "name": "Noise",
+   "unit": "kN",
+   "dt": 0.002,
+   "len": 20000,
+   "resolution": 0.14950106418559045,
+   "min": -3756.21435546875,
+   "max": 4896.458984375
+  }
+ ]
+}

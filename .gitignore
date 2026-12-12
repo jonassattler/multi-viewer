@@ -1,0 +1,5 @@
+/target
+/tools/.venv
+/testdata/external/
+*.swp
+/dist

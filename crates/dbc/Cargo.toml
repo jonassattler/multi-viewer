@@ -1,0 +1,16 @@
+[package]
+name = "dbc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "CAN database (DBC) parser and CAN / CAN FD frame decoder"
+
+[dependencies]
+encoding_rs.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

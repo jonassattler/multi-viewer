@@ -1,0 +1,20 @@
+//! multi-viewer as a library: the egui app, for the binary and for tests that drive it.
+//!
+//! - [`app`]: state, actions and the frame;
+//! - [`tree`]: the left panel, [`pane`]: the plots, [`inspector`]: the right panel;
+//! - [`layout`]: the plot stack as a model, [`search`]: wildcards;
+//! - [`files`]: opened files and the jobs that read them;
+//! - [`settings`]: what the Options menu sets;
+//! - [`self_test`]: the headless walk behind `multi-viewer --self-test`.
+
+pub mod app;
+pub mod chrome;
+pub mod files;
+pub mod inspector;
+pub mod layout;
+pub mod pane;
+pub mod search;
+pub mod self_test;
+pub mod settings;
+pub mod text;
+pub mod tree;

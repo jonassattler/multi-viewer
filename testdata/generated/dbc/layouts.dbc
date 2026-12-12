@@ -1,0 +1,371 @@
+VERSION "layouts"
+
+NS_ :
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	SIG_VALTYPE_
+	SG_MUL_VAL_
+
+BS_:
+
+BU_: GW ECU
+
+BO_ 2550136832 Msg0: 20 ECU
+ SG_ Sel M : 74|3@1+ (1,0) [0|7] "" GW
+ SG_ S0_0 m2 : 105|12@0+ (0.1,100) [0|0] "rpm" GW
+ SG_ S0_1 m2 : 68|3@0+ (2,-40) [0|0] "km/h" GW
+ SG_ S0_2 : 6|64@0+ (0.1,0.5) [0|0] "km/h" GW
+ SG_ S0_3 : 145|12@1+ (0.5,-1000) [0|0] "" GW
+ SG_ S0_4 : 84|16@0- (0.001,0) [0|0] "" GW
+
+BO_ 257 Msg1: 12 ECU
+ SG_ S1_0 : 0|9@0- (0.5,-1000) [0|0] "µs" GW
+ SG_ S1_1 : 41|12@1+ (2,-1000) [0|0] "km/h" GW
+ SG_ S1_2 : 71|15@0- (1,0) [0|0] "µs" GW
+
+BO_ 258 Msg2: 12 ECU
+ SG_ S2_0 : 86|2@1- (2,-1000) [0|0] "km/h" GW
+ SG_ S2_1 : 5|32@0+ (0.1,100) [0|0] "%" GW
+ SG_ S2_2 : 71|9@1- (0.5,0) [0|0] "%" GW
+ SG_ S2_3 : 47|16@0- (2,0) [0|0] "°C" GW
+ SG_ S2_6 : 62|9@1- (1,0) [0|0] "°C" GW
+
+BO_ 259 Msg3: 3 ECU
+ SG_ S3_2 : 0|1@0+ (0.0625,0) [0|0] "km/h" GW
+
+BO_ 260 Msg4: 8 ECU
+ SG_ S4_0 : 10|32@1+ (0.001,0.5) [0|0] "rpm" GW
+
+BO_ 2550138117 Msg5: 20 ECU
+ SG_ Sel M : 98|3@1+ (1,0) [0|7] "" GW
+ SG_ S5_0 : 112|15@1- (0.001,0) [0|0] "" GW
+ SG_ S5_1 m0 : 4|64@0+ (0.0625,0.5) [0|0] "%" GW
+
+BO_ 2550138374 Msg6: 3 ECU
+ SG_ S6_1 : 5|12@0- (1,0) [0|0] "%" GW
+
+BO_ 2550138631 Msg7: 48 ECU
+ SG_ S7_0 : 122|3@1+ (0.5,0) [0|0] "km/h" GW
+ SG_ S7_1 : 193|24@1+ (0.1,-1000) [0|0] "rpm" GW
+ SG_ S7_2 : 224|32@0- (0.5,-1000) [0|0] "µs" GW
+ SG_ S7_3 : 8|9@0- (1,100) [0|0] "µs" GW
+ SG_ S7_4 : 85|33@1- (1,-40) [0|0] "%" GW
+ SG_ S7_5 : 334|3@1+ (1,0.5) [0|0] "%" GW
+ SG_ S7_6 : 55|3@0- (0.1,100) [0|0] "°C" GW
+
+BO_ 264 Msg8: 3 ECU
+ SG_ S8_0 : 13|7@0- (-1,0) [0|0] "%" GW
+ SG_ S8_7 : 5|3@1+ (0.1,0) [0|0] "°C" GW
+
+BO_ 2550139145 Msg9: 24 ECU
+ SG_ S9_0 : 157|8@1- (0.001,-40) [0|0] "rpm" GW
+ SG_ S9_1 : 8|63@1+ (0.001,100) [0|0] "µs" GW
+ SG_ S9_2 : 89|32@1+ (1,-40) [0|0] "km/h" GW
+ SG_ S9_3 : 121|33@1- (2,-1000) [0|0] "" GW
+ SG_ S9_4 : 71|16@1- (0.0625,-40) [0|0] "µs" GW
+ SG_ S9_5 : 191|8@0- (0.0625,0) [0|0] "rpm" GW
+
+BO_ 266 Msg10: 64 ECU
+ SG_ Sel M : 311|3@0+ (1,0) [0|7] "" GW
+ SG_ S10_0 : 20|8@1+ (-1,0) [0|0] "" GW
+
+BO_ 267 Msg11: 12 ECU
+ SG_ S11_0 : 88|2@1+ (0.5,0) [0|0] "%" GW
+ SG_ S11_1 : 7|32@1+ (1,-40) [0|0] "km/h" GW
+
+BO_ 268 Msg12: 12 ECU
+ SG_ S12_0 : 84|9@0- (0.0625,100) [0|0] "km/h" GW
+
+BO_ 2550140173 Msg13: 64 ECU
+ SG_ S13_0 : 25|15@0+ (2,-40) [0|0] "km/h" GW
+ SG_ S13_1 : 128|17@0- (0.1,0) [0|0] "µs" GW
+ SG_ S13_2 : 269|63@1- (2,-40) [0|0] "km/h" GW
+ SG_ S13_3 : 48|48@1- (0.5,100) [0|0] "°C" GW
+
+BO_ 270 Msg14: 8 ECU
+ SG_ S14_0 : 0|48@1+ (0.5,0) [0|0] "°C" GW
+ SG_ S14_1 : 50|1@1- (0.5,0.5) [0|0] "rpm" GW
+ SG_ S14_3 : 53|3@0- (0.1,0) [0|0] "km/h" GW
+
+BO_ 271 Msg15: 12 ECU
+ SG_ Sel M : 52|3@0+ (1,0) [0|7] "" GW
+ SG_ S15_0 m2 : 8|1@1+ (0.5,-40) [0|0] "rpm" GW
+ SG_ S15_1 m3 : 27|12@1+ (-1,0) [0|0] "rpm" GW
+ SG_ S15_2 : 63|32@0+ (0.5,-40) [0|0] "" GW
+ SG_ S15_3 m0 : 46|7@0+ (2,100) [0|0] "rpm" GW
+ SG_ S15_4 m3 : 2|8@0- (0.1,0) [0|0] "µs" GW
+ SG_ S15_5 : 4|3@1+ (0.001,0) [0|0] "µs" GW
+
+BO_ 272 Msg16: 12 ECU
+ SG_ S16_0 : 57|33@0+ (-1,0.5) [0|0] "rpm" GW
+
+BO_ 273 Msg17: 8 ECU
+ SG_ S17_0 : 14|48@1- (-1,0.5) [0|0] "km/h" GW
+ SG_ S17_5 : 1|7@1+ (0.0625,0) [0|0] "°C" GW
+
+BO_ 274 Msg18: 1 ECU
+ SG_ S18_0 : 1|7@1- (1,-40) [0|0] "km/h" GW
+ SG_ S18_2 : 0|1@1+ (2,0) [0|0] "" GW
+
+BO_ 275 Msg19: 32 ECU
+ SG_ S19_0 : 53|32@0+ (0.1,0) [0|0] "%" GW
+ SG_ S19_1 : 102|17@1+ (0.001,-40) [0|0] "°C" GW
+
+BO_ 276 Msg20: 12 ECU
+ SG_ Sel M : 86|3@0+ (1,0) [0|7] "" GW
+ SG_ S20_0 m3 : 52|17@0+ (1,100) [0|0] "%" GW
+ SG_ S20_1 m2 : 16|8@1+ (0.0625,-1000) [0|0] "°C" GW
+ SG_ S20_2 m3 : 89|1@1- (0.0625,-40) [0|0] "rpm" GW
+
+BO_ 277 Msg21: 48 ECU
+ SG_ S21_0 : 0|48@1+ (1,0.5) [0|0] "%" GW
+ SG_ S21_1 : 252|17@0+ (0.5,-40) [0|0] "°C" GW
+ SG_ S21_2 : 194|9@1+ (0.001,0) [0|0] "rpm" GW
+ SG_ S21_3 : 85|33@0- (0.001,-40) [0|0] "µs" GW
+ SG_ S21_4 : 52|7@1+ (1,0.5) [0|0] "" GW
+ SG_ S21_5 : 328|1@1+ (0.001,-1000) [0|0] "" GW
+ SG_ S21_6 : 216|15@1+ (-1,0) [0|0] "km/h" GW
+
+BO_ 278 Msg22: 1 ECU
+
+BO_ 279 Msg23: 64 ECU
+ SG_ S23_0 : 474|33@0- (0.001,100) [0|0] "%" GW
+ SG_ S23_1 : 251|31@1- (1,0.5) [0|0] "µs" GW
+ SG_ S23_2 : 99|15@0+ (-1,100) [0|0] "%" GW
+
+BO_ 280 Msg24: 1 ECU
+ SG_ S24_0 : 0|8@1- (0.5,-40) [0|0] "km/h" GW
+
+BO_ 281 Msg25: 16 ECU
+ SG_ Sel M : 67|3@1+ (1,0) [0|7] "" GW
+ SG_ S25_0 : 113|9@0- (1,-1000) [0|0] "°C" GW
+ SG_ S25_1 : 114|1@1+ (0.0625,0) [0|0] "rpm" GW
+ SG_ S25_2 m3 : 76|33@0- (1,0) [0|0] "km/h" GW
+ SG_ S25_3 m1 : 2|33@0- (0.5,0) [0|0] "%" GW
+ SG_ S25_4 : 44|16@0- (0.0625,0.5) [0|0] "%" GW
+
+BO_ 282 Msg26: 3 ECU
+
+BO_ 283 Msg27: 32 ECU
+ SG_ S27_0 : 59|63@1+ (2,-40) [0|0] "°C" GW
+ SG_ S27_1 : 204|33@1- (1,-1000) [0|0] "µs" GW
+ SG_ S27_2 : 128|64@0+ (1,0.5) [0|0] "rpm" GW
+ SG_ S27_3 : 252|3@0+ (0.1,-1000) [0|0] "" GW
+ SG_ S27_4 : 15|32@0- (-1,100) [0|0] "°C" GW
+ SG_ S27_5 : 43|15@1- (0.1,0) [0|0] "°C" GW
+
+BO_ 284 Msg28: 48 ECU
+ SG_ S28_0 : 298|64@1+ (0.001,-1000) [0|0] "µs" GW
+ SG_ S28_1 : 38|24@0+ (0.1,0) [0|0] "km/h" GW
+ SG_ S28_2 : 191|63@0+ (0.001,0.5) [0|0] "rpm" GW
+ SG_ S28_3 : 91|31@0+ (0.001,0.5) [0|0] "km/h" GW
+ SG_ S28_4 : 129|32@0+ (0.1,0.5) [0|0] "°C" GW
+
+BO_ 285 Msg29: 16 ECU
+ SG_ S29_0 : 89|32@0+ (0.5,0.5) [0|0] "rpm" GW
+ SG_ S29_1 : 31|64@0+ (1,0.5) [0|0] "°C" GW
+ SG_ S29_2 : 0|7@1- (0.0625,0) [0|0] "" GW
+
+BO_ 286 Msg30: 48 ECU
+ SG_ Sel M : 130|3@1+ (1,0) [0|7] "" GW
+ SG_ S30_0 : 88|12@1+ (1,100) [0|0] "km/h" GW
+ SG_ S30_1 m2 : 193|31@1- (1,0) [0|0] "km/h" GW
+ SG_ S30_2 m1 : 168|2@0+ (0.001,0) [0|0] "µs" GW
+ SG_ S30_3 : 144|7@1+ (2,0) [0|0] "km/h" GW
+ SG_ S30_4 m0 : 165|3@1- (0.5,0) [0|0] "km/h" GW
+ SG_ S30_5 m0 : 253|31@0+ (1,-40) [0|0] "km/h" GW
+ SG_ S30_6 m3 : 355|15@1- (2,-1000) [0|0] "km/h" GW
+ SG_ S30_7 m3 : 110|8@1+ (0.001,0) [0|0] "°C" GW
+
+BO_ 287 Msg31: 12 ECU
+ SG_ S31_0 : 2|32@0+ (0.0625,0) [0|0] "µs" GW
+ SG_ S31_1 : 44|33@1+ (0.001,0) [0|0] "%" GW
+ SG_ S31_2 : 78|16@1+ (1,-40) [0|0] "°C" GW
+ SG_ S31_3 : 41|1@0+ (1,0) [0|0] "" GW
+
+BO_ 288 Msg32: 16 ECU
+ SG_ S32_0 : 64|12@1- (0.1,-1000) [0|0] "°C" GW
+ SG_ S32_1 : 86|31@0- (0.1,-40) [0|0] "" GW
+ SG_ S32_2 : 7|63@0+ (-1,0) [0|0] "µs" GW
+ SG_ S32_4 : 113|7@1+ (2,100) [0|0] "" GW
+
+BO_ 289 Msg33: 24 ECU
+ SG_ S33_0 : 72|9@0+ (0.001,-40) [0|0] "" GW
+ SG_ S33_1 : 113|64@1+ (0.1,100) [0|0] "µs" GW
+ SG_ S33_2 : 96|16@1- (1,-1000) [0|0] "km/h" GW
+ SG_ S33_3 : 28|32@0+ (0.5,-40) [0|0] "rpm" GW
+
+BO_ 290 Msg34: 20 ECU
+ SG_ S34_0 : 75|32@0+ (0.0625,0) [0|0] "" GW
+
+BO_ 291 Msg35: 20 ECU
+ SG_ Sel M : 14|3@0+ (1,0) [0|7] "" GW
+ SG_ S35_0 : 59|32@0+ (1,-40) [0|0] "rpm" GW
+ SG_ S35_1 m1 : 88|64@0+ (0.001,-1000) [0|0] "%" GW
+ SG_ S35_2 m1 : 36|16@0+ (0.5,-1000) [0|0] "" GW
+ SG_ S35_3 m2 : 3|2@1+ (1,-1000) [0|0] "km/h" GW
+
+BO_ 292 Msg36: 64 ECU
+ SG_ S36_0 : 479|1@0+ (0.0625,0) [0|0] "km/h" GW
+ SG_ S36_1 : 259|32@0- (-1,0) [0|0] "rpm" GW
+ SG_ S36_2 : 382|15@1+ (-1,100) [0|0] "°C" GW
+ SG_ S36_3 : 438|32@1+ (0.5,100) [0|0] "µs" GW
+ SG_ S36_4 : 95|7@0+ (0.0625,100) [0|0] "" GW
+
+BO_ 293 Msg37: 64 ECU
+ SG_ S37_0 : 436|2@0+ (0.001,0.5) [0|0] "µs" GW
+ SG_ S37_1 : 35|32@0+ (2,0) [0|0] "%" GW
+ SG_ S37_2 : 108|33@1- (-1,-1000) [0|0] "%" GW
+ SG_ S37_3 : 291|32@0+ (0.1,100) [0|0] "°C" GW
+ SG_ S37_4 : 371|31@0+ (0.5,0) [0|0] "µs" GW
+ SG_ S37_5 : 210|48@1+ (2,-1000) [0|0] "°C" GW
+
+BO_ 294 Msg38: 8 ECU
+ SG_ S38_0 : 19|9@0+ (0.5,-1000) [0|0] "µs" GW
+ SG_ S38_3 : 6|8@1+ (1,100) [0|0] "" GW
+ SG_ S38_4 : 43|2@0+ (0.1,0) [0|0] "" GW
+ SG_ S38_5 : 4|7@0+ (1,-1000) [0|0] "" GW
+
+BO_ 295 Msg39: 8 ECU
+ SG_ S39_0 : 21|17@0+ (0.5,-1000) [0|0] "" GW
+ SG_ S39_1 : 34|24@0- (0.1,-1000) [0|0] "rpm" GW
+ SG_ S39_2 : 0|15@1- (1,0) [0|0] "km/h" GW
+
+BO_ 2149235934 ExtMux: 8 ECU
+ SG_ Sel M : 0|8@1+ (1,0) [0|255] "" GW
+ SG_ Sub m1M : 8|4@1+ (1,0) [0|15] "" GW
+ SG_ Low m2 : 16|8@1+ (1,0) [0|255] "" GW
+ SG_ High m3 : 31|12@0- (0.5,0) [0|0] "" GW
+ SG_ Always : 56|8@1+ (1,0) [0|255] "" GW
+
+BA_DEF_ BO_ "GenMsgCycleTime" INT 0 65535;
+BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","ExtendedCAN","reserved","reserved","reserved","reserved","reserved","reserved","reserved","reserved","reserved","reserved","reserved","reserved","StandardCAN_FD","ExtendedCAN_FD";
+BA_DEF_DEF_ "GenMsgCycleTime" 0;
+BA_DEF_DEF_ "VFrameFormat" "StandardCAN";
+SIG_VALTYPE_ 2550136832 S0_2 : 2;
+BA_ "GenMsgCycleTime" BO_ 2550136832 100;
+BA_ "VFrameFormat" BO_ 2550136832 15;
+CM_ BO_ 257 "Message Msg1";
+BA_ "GenMsgCycleTime" BO_ 257 1000;
+BA_ "VFrameFormat" BO_ 257 14;
+VAL_ 258 S2_0 0 "state 0 – ä" 1 "state 1 – ä" 2 "state 2 – ä" 3 "state 3 – ä" ;
+SIG_VALTYPE_ 258 S2_1 : 1;
+BA_ "GenMsgCycleTime" BO_ 258 20;
+BA_ "VFrameFormat" BO_ 258 14;
+BA_ "GenMsgCycleTime" BO_ 259 20;
+CM_ SG_ 260 S4_0 "Signal S4_0: Größe in rpm";
+BA_ "GenMsgCycleTime" BO_ 260 1000;
+CM_ BO_ 2550138117 "Message Msg5";
+BA_ "GenMsgCycleTime" BO_ 2550138117 20;
+BA_ "VFrameFormat" BO_ 2550138117 15;
+CM_ BO_ 2550138374 "Message Msg6";
+BA_ "GenMsgCycleTime" BO_ 2550138374 10;
+VAL_ 2550138631 S7_0 0 "state 0 – ä" 1 "state 1 – ä" 2 "state 2 – ä" 3 "state 3 – ä" 4 "state 4 – ä" 5 "state 5 – ä" 6 "state 6 – ä" 7 "state 7 – ä" ;
+VAL_ 2550138631 S7_5 0 "state 0 – ä" 1 "state 1 – ä" 2 "state 2 – ä" 3 "state 3 – ä" 4 "state 4 – ä" 5 "state 5 – ä" 6 "state 6 – ä" 7 "state 7 – ä" ;
+BA_ "GenMsgCycleTime" BO_ 2550138631 20;
+BA_ "VFrameFormat" BO_ 2550138631 15;
+BA_ "GenMsgCycleTime" BO_ 264 1000;
+SIG_VALTYPE_ 2550139145 S9_2 : 1;
+BA_ "GenMsgCycleTime" BO_ 2550139145 10;
+BA_ "VFrameFormat" BO_ 2550139145 15;
+BA_ "GenMsgCycleTime" BO_ 266 10;
+BA_ "VFrameFormat" BO_ 266 14;
+VAL_ 267 S11_0 0 "state 0 – ä" 1 "state 1 – ä" 2 "state 2 – ä" 3 "state 3 – ä" ;
+SIG_VALTYPE_ 267 S11_1 : 1;
+BA_ "GenMsgCycleTime" BO_ 267 1000;
+BA_ "VFrameFormat" BO_ 267 14;
+BA_ "GenMsgCycleTime" BO_ 268 100;
+BA_ "VFrameFormat" BO_ 268 14;
+CM_ SG_ 2550140173 S13_2 "Signal S13_2: Größe in km/h";
+BA_ "GenMsgCycleTime" BO_ 2550140173 1000;
+BA_ "VFrameFormat" BO_ 2550140173 15;
+CM_ SG_ 270 S14_0 "Signal S14_0: Größe in °C";
+VAL_ 270 S14_1 0 "state 0 – ä" 1 "state 1 – ä" ;
+VAL_ 270 S14_3 0 "state 0 – ä" 1 "state 1 – ä" 2 "state 2 – ä" 3 "state 3 – ä" 4 "state 4 – ä" 5 "state 5 – ä" 6 "state 6 – ä" 7 "state 7 – ä" ;
+CM_ SG_ 270 S14_3 "Signal S14_3: Größe in km/h";
+BA_ "GenMsgCycleTime" BO_ 270 20;
+CM_ SG_ 271 S15_0 "Signal S15_0: Größe in rpm";
+CM_ SG_ 271 S15_1 "Signal S15_1: Größe in rpm";
+SIG_VALTYPE_ 271 S15_2 : 1;
+CM_ BO_ 271 "Message Msg15";
+BA_ "GenMsgCycleTime" BO_ 271 1000;
+BA_ "VFrameFormat" BO_ 271 14;
+BA_ "GenMsgCycleTime" BO_ 272 10;
+BA_ "VFrameFormat" BO_ 272 14;
+BA_ "GenMsgCycleTime" BO_ 273 100;
+VAL_ 274 S18_2 0 "state 0 – ä" 1 "state 1 – ä" ;
+CM_ BO_ 274 "Message Msg18";
+BA_ "GenMsgCycleTime" BO_ 274 100;
+SIG_VALTYPE_ 275 S19_0 : 1;
+BA_ "GenMsgCycleTime" BO_ 275 20;
+BA_ "VFrameFormat" BO_ 275 14;
+VAL_ 276 S20_2 0 "state 0 – ä" 1 "state 1 – ä" ;
+BA_ "GenMsgCycleTime" BO_ 276 20;
+BA_ "VFrameFormat" BO_ 276 14;
+CM_ SG_ 277 S21_1 "Signal S21_1: Größe in °C";
+CM_ SG_ 277 S21_2 "Signal S21_2: Größe in rpm";
+BA_ "GenMsgCycleTime" BO_ 277 100;
+BA_ "VFrameFormat" BO_ 277 14;
+BA_ "GenMsgCycleTime" BO_ 278 20;
+CM_ SG_ 279 S23_2 "Signal S23_2: Größe in %";
+BA_ "GenMsgCycleTime" BO_ 279 10;
+BA_ "VFrameFormat" BO_ 279 14;
+BA_ "GenMsgCycleTime" BO_ 280 100;
+VAL_ 281 S25_1 0 "state 0 – ä" 1 "state 1 – ä" ;
+BA_ "GenMsgCycleTime" BO_ 281 1000;
+BA_ "VFrameFormat" BO_ 281 14;
+CM_ BO_ 282 "Message Msg26";
+BA_ "GenMsgCycleTime" BO_ 282 10;
+SIG_VALTYPE_ 283 S27_2 : 2;
+VAL_ 283 S27_3 0 "state 0 – ä" 1 "state 1 – ä" 2 "state 2 – ä" 3 "state 3 – ä" 4 "state 4 – ä" 5 "state 5 – ä" 6 "state 6 – ä" 7 "state 7 – ä" ;
+CM_ BO_ 283 "Message Msg27";
+BA_ "GenMsgCycleTime" BO_ 283 20;
+BA_ "VFrameFormat" BO_ 283 14;
+SIG_VALTYPE_ 284 S28_0 : 2;
+CM_ SG_ 284 S28_2 "Signal S28_2: Größe in rpm";
+SIG_VALTYPE_ 284 S28_4 : 1;
+CM_ BO_ 284 "Message Msg28";
+BA_ "GenMsgCycleTime" BO_ 284 1000;
+BA_ "VFrameFormat" BO_ 284 14;
+SIG_VALTYPE_ 285 S29_0 : 1;
+CM_ BO_ 285 "Message Msg29";
+BA_ "GenMsgCycleTime" BO_ 285 1000;
+BA_ "VFrameFormat" BO_ 285 14;
+CM_ SG_ 286 S30_2 "Signal S30_2: Größe in µs";
+BA_ "GenMsgCycleTime" BO_ 286 20;
+BA_ "VFrameFormat" BO_ 286 14;
+SIG_VALTYPE_ 287 S31_0 : 1;
+CM_ SG_ 287 S31_3 "Signal S31_3: Größe in ";
+BA_ "GenMsgCycleTime" BO_ 287 100;
+BA_ "VFrameFormat" BO_ 287 14;
+CM_ SG_ 288 S32_2 "Signal S32_2: Größe in µs";
+BA_ "GenMsgCycleTime" BO_ 288 1000;
+BA_ "VFrameFormat" BO_ 288 14;
+SIG_VALTYPE_ 289 S33_3 : 1;
+BA_ "GenMsgCycleTime" BO_ 289 1000;
+BA_ "VFrameFormat" BO_ 289 14;
+CM_ SG_ 290 S34_0 "Signal S34_0: Größe in ";
+BA_ "GenMsgCycleTime" BO_ 290 20;
+BA_ "VFrameFormat" BO_ 290 14;
+SIG_VALTYPE_ 291 S35_0 : 1;
+BA_ "GenMsgCycleTime" BO_ 291 20;
+BA_ "VFrameFormat" BO_ 291 14;
+CM_ SG_ 292 S36_1 "Signal S36_1: Größe in rpm";
+SIG_VALTYPE_ 292 S36_3 : 1;
+CM_ SG_ 292 S36_4 "Signal S36_4: Größe in ";
+BA_ "GenMsgCycleTime" BO_ 292 1000;
+BA_ "VFrameFormat" BO_ 292 14;
+SIG_VALTYPE_ 293 S37_1 : 1;
+SIG_VALTYPE_ 293 S37_3 : 1;
+BA_ "GenMsgCycleTime" BO_ 293 10;
+BA_ "VFrameFormat" BO_ 293 14;
+VAL_ 294 S38_4 0 "state 0 – ä" 1 "state 1 – ä" 2 "state 2 – ä" 3 "state 3 – ä" ;
+CM_ SG_ 294 S38_4 "Signal S38_4: Größe in ";
+CM_ BO_ 294 "Message Msg38";
+BA_ "GenMsgCycleTime" BO_ 294 100;
+BA_ "GenMsgCycleTime" BO_ 295 10;
+SG_MUL_VAL_ 2149235934 Sub Sel 1-1;
+SG_MUL_VAL_ 2149235934 Low Sub 2-3;
+SG_MUL_VAL_ 2149235934 High Sub 4-6, 9-9;

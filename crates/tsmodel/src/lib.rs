@@ -1,0 +1,28 @@
+//! The internal, format-agnostic model of time-series data.
+//!
+//! Every reader (MDF, RPC III, Parquet, …) turns its file into a [`Dataset`]: a list of
+//! [`SeriesInfo`] that each point at a shared [`TimeBase`], plus groups and metadata. The
+//! samples stay on disk until asked for through a [`Source`]; a [`DatasetHandle`] asks and
+//! keeps what it got.
+
+pub mod bitmap;
+pub mod dataset;
+pub mod error;
+pub mod handle;
+pub mod meta;
+pub mod source;
+pub mod timeguess;
+pub mod ucum;
+pub mod values;
+
+pub use bitmap::Bitmap;
+pub use dataset::{
+    Confidence, Dataset, Group, GroupId, GroupKind, Origin, Quantity, SeriesId, SeriesInfo,
+    TimeBase, TimeBaseId, TimeKind, ValueTable,
+};
+pub use error::{Error, Result};
+pub use handle::{parallel, reader_threads, DatasetHandle, TimeOverride};
+pub use meta::{MetaValue, Metadata};
+pub use source::{Context, Source, TimeData};
+pub use ucum::{UcumStatus, Unit};
+pub use values::{DType, Data, F64s, Stats, Values, VarArray};

@@ -1,0 +1,419 @@
+//! Opened files and the work done for them off the UI thread: opening, reading whole small
+//! files, reading series for plotting, applying DBC files.
+//!
+//! Every job runs on a thread of its own and reports back through one channel, which the UI
+//! drains at the start of each frame. A job counts as busy until its last message is sent,
+//! so "nothing busy and nothing queued" means everything asked for has arrived -- what the
+//! self-test waits for.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+use tsmodel::{Dataset, DatasetHandle, F64s, SeriesId, TimeData, TimeKind};
+
+pub type FileId = u32;
+
+/// One series of one opened file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SeriesKey {
+    pub file: FileId,
+    pub series: SeriesId,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Opening,
+    /// Open; its samples are being read whole (a small file).
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+pub struct DbcApplied {
+    pub name: String,
+    pub report: tsio::DbcReport,
+}
+
+pub struct OpenFile {
+    pub id: FileId,
+    pub path: PathBuf,
+    pub status: Status,
+    pub handle: Option<Arc<DatasetHandle>>,
+    /// The handle's dataset as last seen; replaced when a DBC or a time override changes it.
+    pub dataset: Option<Arc<Dataset>>,
+    pub load_errors: Vec<String>,
+    /// DBC files attached to the file itself (MDF attachments).
+    pub embedded_dbcs: Vec<(String, Arc<Vec<u8>>)>,
+    /// Whether it holds raw CAN frames a DBC can decode.
+    pub has_can: bool,
+    pub dbcs: Vec<DbcApplied>,
+    pub dbc_busy: bool,
+    pub options: tsio::OpenOptions,
+    /// How many of its series have a time that was guessed or is missing; counted when the
+    /// dataset changes rather than in every frame, as a file may hold thousands.
+    pub unclear: usize,
+}
+
+impl OpenFile {
+    pub fn new(id: FileId, path: PathBuf, options: tsio::OpenOptions) -> OpenFile {
+        OpenFile {
+            id,
+            path,
+            status: Status::Opening,
+            handle: None,
+            dataset: None,
+            load_errors: Vec::new(),
+            embedded_dbcs: Vec::new(),
+            has_can: false,
+            dbcs: Vec::new(),
+            dbc_busy: false,
+            options,
+            unclear: 0,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// Take the handle's dataset again; whether it changed.
+    pub fn refresh(&mut self) -> bool {
+        let Some(handle) = &self.handle else { return false };
+        let now = handle.dataset();
+        let changed = self.dataset.as_ref().is_none_or(|d| !Arc::ptr_eq(d, &now));
+        if changed {
+            self.unclear = now
+                .series
+                .iter()
+                .filter(|s| {
+                    now.time_base(s.time_base).is_some_and(|t| t.confidence.needs_attention())
+                })
+                .count();
+        }
+        self.dataset = Some(now);
+        changed
+    }
+
+    pub fn format(&self) -> Option<FileKind> {
+        self.dataset.as_ref().map(|d| FileKind::of(&d.origin.format))
+    }
+}
+
+/// The formats, for the badge in the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Mdf,
+    Rpc3,
+    Parquet,
+    Other,
+}
+
+impl FileKind {
+    pub fn of(format: &str) -> FileKind {
+        match format {
+            "MDF" => FileKind::Mdf,
+            "RPC III" => FileKind::Rpc3,
+            "Parquet" => FileKind::Parquet,
+            _ => FileKind::Other,
+        }
+    }
+}
+
+/// A series ready for plotting: its samples, as the file's cache holds them, and its x.
+/// plotcore takes f64s: [`Prepared::y`] gives them, the cached samples themselves when they
+/// are f64 already, else made for the moment the lines are made (about 1 ns a sample,
+/// beside plotcore's 7) -- so that no second copy of a series is kept for the plot.
+pub struct Prepared {
+    values: Arc<tsmodel::Values>,
+    pub time: TimeData,
+    /// The smallest and largest finite x.
+    pub x_range: Option<[f64; 2]>,
+}
+
+impl Prepared {
+    /// The samples as f64, NaN where invalid.
+    pub fn y(&self) -> F64s {
+        F64s::of(&self.values).unwrap_or_else(|| F64s::from(Vec::new()))
+    }
+
+    /// Whether [`Prepared::y`] is the cached samples themselves rather than made anew.
+    pub fn is_f64(&self) -> bool {
+        matches!(self.values.data, tsmodel::Data::F64(_)) && self.values.validity.is_none()
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.len() == 0
+    }
+
+    pub fn new(values: Arc<tsmodel::Values>, time: TimeData) -> Prepared {
+        let x_range = match &time {
+            TimeData::Uniform { start, step, len } if *len > 0 => {
+                let end = start + step * (*len - 1) as f64;
+                Some([start.min(end), start.max(end)])
+            }
+            TimeData::Uniform { .. } => None,
+            TimeData::Explicit(v) => {
+                let (lo, hi) = v
+                    .iter()
+                    .filter(|x| x.is_finite())
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
+                        (lo.min(x), hi.max(x))
+                    });
+                (lo <= hi).then_some([lo, hi])
+            }
+        };
+        Prepared { values, time, x_range }
+    }
+}
+
+pub struct Opened {
+    pub handle: Arc<DatasetHandle>,
+    pub embedded_dbcs: Vec<(String, Vec<u8>)>,
+    pub has_can: bool,
+}
+
+pub enum Msg {
+    Opened {
+        file: FileId,
+        result: Result<Opened, String>,
+    },
+    Loaded {
+        file: FileId,
+        errors: Vec<String>,
+    },
+    Series {
+        key: SeriesKey,
+        stamp: u64,
+        result: Result<Arc<Prepared>, String>,
+    },
+    Dbc {
+        file: FileId,
+        name: String,
+        result: Result<tsio::DbcReport, String>,
+    },
+    /// Files chosen in a dialog: to open, or (with a file) DBC files to apply to it.
+    Picked {
+        paths: Vec<PathBuf>,
+        dbc_for: Option<FileId>,
+    },
+}
+
+pub struct Jobs {
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    busy: Arc<AtomicUsize>,
+    repaint: Option<egui::Context>,
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Jobs { tx, rx, busy: Arc::new(AtomicUsize::new(0)), repaint: None }
+    }
+}
+
+impl Jobs {
+    /// Wake the UI when a job reports.
+    pub fn set_repaint(&mut self, ctx: egui::Context) {
+        self.repaint = Some(ctx);
+    }
+
+    /// Run `work` on a thread of its own; it sends what it finds through the sender.
+    pub fn spawn(&self, work: impl FnOnce(&(dyn Fn(Msg) + Sync)) + Send + 'static) {
+        let tx = self.tx.clone();
+        let busy = self.busy.clone();
+        let repaint = self.repaint.clone();
+        busy.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let send = |msg: Msg| {
+                let _ = tx.send(msg);
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
+            };
+            // A panic in a reader is a bug, but must not leave the job counted as busy.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&send)));
+            if outcome.is_err() {
+                eprintln!("multi-viewer: a background job panicked");
+            }
+            busy.fetch_sub(1, Ordering::SeqCst);
+            if let Some(ctx) = &repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Everything reported since the last call.
+    pub fn poll(&self) -> Vec<Msg> {
+        self.rx.try_iter().collect()
+    }
+
+    /// Jobs still running.
+    pub fn busy(&self) -> usize {
+        self.busy.load(Ordering::SeqCst)
+    }
+}
+
+/// Open a file and, when it is small, read it whole: two messages.
+pub fn open_job(jobs: &Jobs, file: FileId, path: PathBuf, options: tsio::OpenOptions) {
+    jobs.spawn(move |send| {
+        let handle = match tsio::open(&path, &options) {
+            Ok(h) => h,
+            Err(e) => {
+                send(Msg::Opened { file, result: Err(e.to_string()) });
+                return;
+            }
+        };
+        let ds = handle.dataset();
+        let has_can = !tsio::can_frames(&ds).is_empty();
+        let embedded_dbcs = if ds.origin.format == "MDF" {
+            tsio::embedded_dbcs(&path).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let small = tsio::is_small(&handle, &options);
+        send(Msg::Opened {
+            file,
+            result: Ok(Opened { handle: handle.clone(), embedded_dbcs, has_can }),
+        });
+        if small {
+            let errors = handle
+                .load_all()
+                .into_iter()
+                .map(|(id, e)| {
+                    let name =
+                        ds.series(id).map_or_else(|| format!("#{}", id.0), |s| s.name.clone());
+                    format!("{name}: {e}")
+                })
+                .collect();
+            send(Msg::Loaded { file, errors });
+        }
+    });
+}
+
+/// Read series of one file for plotting: in as few passes as the format allows, the passes
+/// in parallel, each series sent on as soon as it is ready -- so the first plots fill while
+/// the rest are read, and the UI takes them in over several frames.
+pub fn series_job(
+    jobs: &Jobs,
+    handle: Arc<DatasetHandle>,
+    file: FileId,
+    wanted: Vec<(SeriesId, u64)>,
+) {
+    jobs.spawn(move |send| {
+        let mut ids: Vec<SeriesId> = wanted.iter().map(|(id, _)| *id).collect();
+        // The series that are their x as well (an MDF master channel): read in the same
+        // pass as the series of their group.
+        let ds = handle.dataset();
+        for &(id, _) in &wanted {
+            let tb = ds.series(id).and_then(|s| ds.time_base(s.time_base));
+            if let Some(TimeKind::Series(x)) = tb.map(|t| &t.kind) {
+                if !ids.contains(x) {
+                    ids.push(*x);
+                }
+            }
+        }
+        // Batches of x alone first (a Parquet time column), so that the series after them
+        // do not each read it; what is cached already as batches of one, last.
+        let is_wanted = |id: &SeriesId| wanted.iter().any(|(w, _)| w == id);
+        let (x_only, mut batches): (Vec<_>, Vec<_>) =
+            handle.batches(&ids).into_iter().partition(|b| !b.iter().any(is_wanted));
+        tsmodel::parallel(&x_only, |batch| {
+            handle.load_many(batch);
+        });
+        batches.extend(ids.iter().filter(|&&id| handle.is_cached(id)).map(|&id| vec![id]));
+        tsmodel::parallel(&batches, |batch| {
+            let failed = handle.load_many(batch);
+            for &id in batch {
+                let Some(&(_, stamp)) = wanted.iter().find(|(w, _)| *w == id) else { continue };
+                let key = SeriesKey { file, series: id };
+                let result = match failed.iter().find(|(f, _)| *f == id) {
+                    Some((_, e)) => Err(e.to_string()),
+                    None => prepare(&handle, id),
+                };
+                send(Msg::Series { key, stamp, result });
+            }
+        });
+    });
+}
+
+fn prepare(handle: &DatasetHandle, id: SeriesId) -> Result<Arc<Prepared>, String> {
+    let values = handle.series(id).map_err(|e| e.to_string())?;
+    if !values.dtype().is_plottable() {
+        return Err(format!("{} values cannot be plotted", values.dtype()));
+    }
+    let time = handle.time_of(id).map_err(|e| e.to_string())?;
+    Ok(Arc::new(Prepared::new(values, time)))
+}
+
+/// Decode a file's CAN frames with a DBC file, given by path or by its bytes.
+pub fn dbc_job(
+    jobs: &Jobs,
+    handle: Arc<DatasetHandle>,
+    file: FileId,
+    name: String,
+    source: DbcSource,
+) {
+    jobs.spawn(move |send| {
+        let result = (|| {
+            let bytes = match source {
+                DbcSource::Path(p) => {
+                    std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?
+                }
+                DbcSource::Bytes(b) => b.as_ref().clone(),
+            };
+            let db = dbc::Database::from_bytes(&bytes).map_err(|e| e.to_string())?;
+            tsio::apply_dbc(&handle, Arc::new(db), &name, None).map_err(|e| e.to_string())
+        })();
+        send(Msg::Dbc { file, name, result });
+    });
+}
+
+pub enum DbcSource {
+    Path(PathBuf),
+    Bytes(Arc<Vec<u8>>),
+}
+
+/// Ask for files in the system dialog without stopping the UI where the platform allows.
+pub fn pick_job(jobs: &Jobs, dbc_for: Option<FileId>, start: Option<&Path>) {
+    let start = start.map(Path::to_path_buf);
+    let ask = move || {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = &start {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog = if dbc_for.is_some() {
+            dialog.set_title("Load DBC").add_filter("DBC files", &["dbc", "DBC"])
+        } else {
+            dialog.set_title("Open measurement files").add_filter(
+                "Measurement files",
+                &[
+                    "mf4", "MF4", "mdf", "MDF", "dat", "rsp", "tim", "drv", "rpc", "rpc3",
+                    "parquet", "pq",
+                ],
+            )
+        };
+        let dialog = dialog.add_filter("All files", &["*"]);
+        let paths = if dbc_for.is_some() {
+            dialog.pick_file().into_iter().collect()
+        } else {
+            dialog.pick_files().unwrap_or_default()
+        };
+        Msg::Picked { paths, dbc_for }
+    };
+    // macOS wants its dialogs on the main thread.
+    if cfg!(target_os = "macos") {
+        let msg = ask();
+        jobs.spawn(move |send| send(msg));
+    } else {
+        jobs.spawn(move |send| send(ask()));
+    }
+}

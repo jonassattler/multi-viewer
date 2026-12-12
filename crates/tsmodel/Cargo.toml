@@ -1,0 +1,15 @@
+[package]
+name = "tsmodel"
+description = "Format-agnostic internal model for time series: datasets, shared time bases, typed values, units (UCUM), caching."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

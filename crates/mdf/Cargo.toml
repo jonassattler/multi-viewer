@@ -1,0 +1,21 @@
+[package]
+name = "mdf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Reader for ASAM MDF 3.x and 4.x measurement files"
+
+[dependencies]
+thiserror.workspace = true
+memmap2.workspace = true
+flate2.workspace = true
+encoding_rs.workspace = true
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame", "safe-decode", "safe-encode"] }
+ruzstd = "0.8"
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

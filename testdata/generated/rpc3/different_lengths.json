@@ -1,0 +1,58 @@
+{
+ "file": "different_lengths.rsp",
+ "strip": true,
+ "params": {
+  "NUM_HEADER_BLOCKS": "9",
+  "NUM_PARAMS": "33",
+  "FORMAT": "BINARY",
+  "DATA_TYPE": "SHORT_INTEGER",
+  "FILE_TYPE": "TIME_HISTORY",
+  "OPERATION": "Python rpc3 1.0.0rc6",
+  "CHANNELS": "2",
+  "TIME_TYPE": "RESPONSE",
+  "DELTA_T": "0.002",
+  "PTS_PER_FRAME": "512",
+  "PTS_PER_GROUP": "512",
+  "FRAMES": "10",
+  "SAMPLES": "5000",
+  "BYPASS_FILTER": "0",
+  "HALF_FRAMES": "0",
+  "INT_FULL_SCALE": "32752",
+  "REPEATS": "1",
+  "PART.CHAN_1": "1",
+  "PART.NCHAN_1": "2",
+  "PARTITIONS": "1",
+  "SCALE.CHAN_1": "0.15263190034196386",
+  "DESC.CHAN_1": "long",
+  "LOWER_LIMIT.CHAN_1": "0.0",
+  "UPPER_LIMIT.CHAN_1": "4999.0",
+  "MAP.CHAN_1": "1",
+  "UNITS.CHAN_1": "V",
+  "SCALE.CHAN_2": "0.037646555935515386",
+  "DESC.CHAN_2": "short",
+  "LOWER_LIMIT.CHAN_2": "-1233.0",
+  "UPPER_LIMIT.CHAN_2": "-0.0",
+  "MAP.CHAN_2": "2",
+  "UNITS.CHAN_2": "V"
+ },
+ "channels": [
+  {
+   "name": "long",
+   "unit": "V",
+   "dt": 0.002,
+   "len": 5000,
+   "resolution": 0.15263190034196386,
+   "min": 0.0,
+   "max": 4999.0
+  },
+  {
+   "name": "short",
+   "unit": "V",
+   "dt": 0.002,
+   "len": 5000,
+   "resolution": 0.037646555935515386,
+   "min": -1233.0,
+   "max": 0.0
+  }
+ ]
+}

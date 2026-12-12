@@ -1,0 +1,42 @@
+{
+ "file": "strip_edge_1025.rsp",
+ "strip": true,
+ "params": {
+  "NUM_HEADER_BLOCKS": "7",
+  "NUM_PARAMS": "26",
+  "FORMAT": "BINARY",
+  "DATA_TYPE": "SHORT_INTEGER",
+  "FILE_TYPE": "TIME_HISTORY",
+  "OPERATION": "Python rpc3 1.0.0rc6",
+  "CHANNELS": "1",
+  "TIME_TYPE": "RESPONSE",
+  "DELTA_T": "0.01",
+  "PTS_PER_FRAME": "1024",
+  "PTS_PER_GROUP": "1024",
+  "FRAMES": "2",
+  "BYPASS_FILTER": "0",
+  "HALF_FRAMES": "0",
+  "INT_FULL_SCALE": "32752",
+  "REPEATS": "1",
+  "PART.CHAN_1": "1",
+  "PART.NCHAN_1": "1",
+  "PARTITIONS": "1",
+  "SCALE.CHAN_1": "0.03126526624328285",
+  "DESC.CHAN_1": "Count",
+  "LOWER_LIMIT.CHAN_1": "0.0",
+  "UPPER_LIMIT.CHAN_1": "1024.0",
+  "MAP.CHAN_1": "1",
+  "UNITS.CHAN_1": "1"
+ },
+ "channels": [
+  {
+   "name": "Count",
+   "unit": 1,
+   "dt": 0.01,
+   "len": 1026,
+   "resolution": 0.03126526624328285,
+   "min": 0.0,
+   "max": 1024.0
+  }
+ ]
+}

@@ -1,0 +1,53 @@
+VERSION ""
+
+
+NS_ :
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	SIG_VALTYPE_
+
+BS_:
+
+BU_: ECU BCM BMS
+
+BO_ 256 EngineData: 8 ECU
+ SG_ EngineSpeed : 0|16@1+ (0.25,0) [0|16383.75] "rpm" Vector__XXX
+ SG_ CoolantTemp : 16|8@1+ (1,-40) [-40|215] "degC" Vector__XXX
+ SG_ ThrottlePos : 24|10@1+ (0.1,0) [0|102.3] "%" Vector__XXX
+ SG_ GearMode : 34|2@1+ (1,0) [0|3] "" Vector__XXX
+
+BO_ 2566844672 BodyStatus: 8 BCM
+ SG_ Mux M : 0|4@1+ (1,0) [0|15] "" Vector__XXX
+ SG_ DoorOpen : 4|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ LightLevel m0 : 15|8@0+ (1,0) [0|255] "lx" Vector__XXX
+ SG_ WiperSpeed m1 : 23|4@0- (1,0) [-8|7] "" Vector__XXX
+
+BO_ 1024 BatteryFD: 64 BMS
+ SG_ Cell0 : 0|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell1 : 16|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell2 : 32|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell3 : 48|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell4 : 64|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell5 : 80|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell6 : 96|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell7 : 112|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell8 : 128|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell9 : 144|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell10 : 160|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell11 : 176|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ PackCurrent : 192|32@1- (1,0) [-1000|1000] "A" Vector__XXX
+
+CM_ BO_ 256 "Engine state, 100 Hz";
+CM_ SG_ 256 EngineSpeed "Crankshaft speed";
+
+BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","ExtendedCAN","reserved","reserved","reserved","reserved","reserved","reserved","reserved","reserved","reserved","reserved","reserved","reserved","StandardCAN_FD","ExtendedCAN_FD";
+BA_DEF_DEF_ "VFrameFormat" "StandardCAN";
+BA_ "VFrameFormat" BO_ 2566844672 1;
+BA_ "VFrameFormat" BO_ 1024 14;
+
+VAL_ 256 GearMode 0 "Park" 1 "Reverse" 2 "Neutral" 3 "Drive" ;
+VAL_ 2566844672 DoorOpen 0 "closed" 1 "open" ;
+
+SIG_VALTYPE_ 1024 PackCurrent : 1;

@@ -1,0 +1,27 @@
+{
+ "file": "empty.rsp",
+ "strip": true,
+ "params": {
+  "NUM_HEADER_BLOCKS": "6",
+  "NUM_PARAMS": "21",
+  "FORMAT": "BINARY",
+  "DATA_TYPE": "SHORT_INTEGER",
+  "FILE_TYPE": "TIME_HISTORY",
+  "OPERATION": "Python rpc3 1.0.0rc6",
+  "CHANNELS": "0",
+  "TIME_TYPE": "RESPONSE",
+  "DELTA_T": "1.0",
+  "PTS_PER_FRAME": "2048",
+  "PTS_PER_GROUP": "2048",
+  "FRAMES": "0",
+  "SAMPLES": "0",
+  "BYPASS_FILTER": "0",
+  "HALF_FRAMES": "0",
+  "INT_FULL_SCALE": "32752",
+  "REPEATS": "1",
+  "PART.CHAN_1": "1",
+  "PART.NCHAN_1": "0",
+  "PARTITIONS": "1"
+ },
+ "channels": []
+}

@@ -1,0 +1,245 @@
+//! The handle's contract, checked against a source that counts its reads.
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use tsmodel::*;
+
+/// Two series on a shared explicit time column and one on a uniform base.
+struct Mock {
+    reads: AtomicUsize,
+}
+
+const N: u64 = 5;
+
+fn dataset() -> Dataset {
+    let mut ds = Dataset::new(Origin {
+        path: "mock.bin".into(),
+        format: "mock".into(),
+        format_version: None,
+        size: 0,
+        modified: None,
+    });
+    let g = ds.add_group("g", GroupKind::Channels, None);
+    // Time base 0 is filled in after its series exists.
+    let tb = ds.add_time_base(TimeBase::index(TimeBaseId(0), "idx", N, "placeholder"));
+    let mut t = SeriesInfo::new(SeriesId(0), "time", DType::F64, N, tb);
+    t.group = Some(g);
+    t.is_master = true;
+    let t = ds.add_series(t);
+    ds.time_bases[0].kind = TimeKind::Series(t);
+    ds.time_bases[0].confidence = Confidence::Certain;
+    let mut a = SeriesInfo::new(SeriesId(0), "a", DType::I32, N, tb);
+    a.group = Some(g);
+    ds.add_series(a);
+    let tb2 = ds.add_time_base(TimeBase::index(TimeBaseId(0), "i", 3, "no time column"));
+    ds.add_series(SeriesInfo::new(SeriesId(0), "text", DType::Str, 3, tb2));
+    ds.validate().unwrap();
+    ds
+}
+
+impl Source for Mock {
+    fn read_series(
+        &self,
+        _ctx: &dyn Context,
+        id: SeriesId,
+        range: Option<Range<u64>>,
+    ) -> Result<Values> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let full: Values = match id.0 {
+            0 => Data::F64(vec![0.0, 0.5, 1.0, 2.0, 4.0]).into(),
+            1 => Values::new(
+                Data::I32(vec![10, 20, 30, 40, 50]),
+                Some(Bitmap::from_bools(&[true, true, false, true, true])),
+            ),
+            2 => Data::strings(["x", "y", "z"]).into(),
+            _ => return Err(Error::UnknownSeries(id.0)),
+        };
+        Ok(match range {
+            Some(r) => full.slice(r.start as usize, r.end as usize),
+            None => full,
+        })
+    }
+}
+
+fn handle() -> (Arc<DatasetHandle>, Arc<Mock>) {
+    let mock = Arc::new(Mock { reads: AtomicUsize::new(0) });
+    (DatasetHandle::new(dataset(), mock.clone()), mock)
+}
+
+#[test]
+fn reads_once_then_serves_from_cache() {
+    let (h, mock) = handle();
+    assert!(!h.is_cached(SeriesId(1)));
+    let a = h.series(SeriesId(1)).unwrap();
+    let b = h.series(SeriesId(1)).unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(mock.reads.load(Ordering::SeqCst), 1);
+    assert!(h.is_cached(SeriesId(1)));
+    let s = h.stats(SeriesId(1)).unwrap();
+    assert_eq!((s.valid, s.min, s.max), (4, 10.0, 50.0));
+    assert!(h.cache_bytes() >= 5 * 4);
+}
+
+#[test]
+fn range_reads_slice_the_cache_or_go_to_the_source_uncached() {
+    let (h, mock) = handle();
+    let r = h.series_range(SeriesId(0), 1..3).unwrap();
+    assert_eq!(r.data, Data::F64(vec![0.5, 1.0]));
+    assert!(!h.is_cached(SeriesId(0)), "a range read must not count as a load");
+    h.series(SeriesId(0)).unwrap();
+    let before = mock.reads.load(Ordering::SeqCst);
+    assert_eq!(h.series_range(SeriesId(0), 3..5).unwrap().data, Data::F64(vec![2.0, 4.0]));
+    assert_eq!(mock.reads.load(Ordering::SeqCst), before);
+    assert!(matches!(h.series_range(SeriesId(0), 3..9), Err(Error::Range { .. })));
+}
+
+#[test]
+fn batches_and_parallel_loads() {
+    let (h, mock) = handle();
+    // By default a series is a batch of its own: in the order asked for, once each.
+    let ids = [SeriesId(1), SeriesId(0), SeriesId(1), SeriesId(2)];
+    assert_eq!(h.batches(&ids), [[SeriesId(1)], [SeriesId(0)], [SeriesId(2)]]);
+    // Read on threads, each once.
+    assert!(h.load_many(&ids).is_empty());
+    assert_eq!(mock.reads.load(Ordering::SeqCst), 3);
+    assert!(h.batches(&ids).is_empty(), "nothing left to read");
+    assert!(h.load_many(&ids).is_empty());
+    assert_eq!(mock.reads.load(Ordering::SeqCst), 3);
+
+    let seen = AtomicUsize::new(0);
+    let items: Vec<usize> = (1..=100).collect();
+    parallel(&items, |&i| {
+        seen.fetch_add(i, Ordering::SeqCst);
+    });
+    assert_eq!(seen.into_inner(), 5050, "every item once");
+}
+
+#[test]
+fn f64_samples_are_shared_not_copied() {
+    let (h, _) = handle();
+    // f64 without gaps: the cached samples themselves, and the time base is them too.
+    let time = h.series(SeriesId(0)).unwrap();
+    let own = F64s::of(&time).unwrap();
+    assert!(own.is_shared());
+    let TimeData::Explicit(x) = h.time_of(SeriesId(1)).unwrap() else { panic!("explicit") };
+    assert!(F64s::same(&x, &own));
+    // Integers with an invalid sample: made, NaN where invalid.
+    let a = F64s::of(&h.series(SeriesId(1)).unwrap()).unwrap();
+    assert!(!a.is_shared());
+    assert_eq!((a[1], a[3]), (20.0, 40.0));
+    assert!(a[2].is_nan());
+    assert!(F64s::of(&h.series(SeriesId(2)).unwrap()).is_none(), "text is no number");
+}
+
+#[test]
+fn time_from_a_series_is_shared() {
+    let (h, _) = handle();
+    let t = h.time_of(SeriesId(1)).unwrap();
+    assert_eq!(t, TimeData::Explicit(vec![0.0, 0.5, 1.0, 2.0, 4.0].into()));
+    let t2 = h.time_of(SeriesId(0)).unwrap();
+    match (t, t2) {
+        (TimeData::Explicit(a), TimeData::Explicit(b)) => assert!(F64s::same(&a, &b)),
+        _ => panic!("explicit expected"),
+    }
+    assert_eq!(
+        h.time_of(SeriesId(2)).unwrap(),
+        TimeData::Uniform { start: 0.0, step: 1.0, len: 3 }
+    );
+}
+
+#[test]
+fn overriding_and_resetting_a_time_base() {
+    let (h, _) = handle();
+    let tb = TimeBaseId(1);
+    assert!(h.dataset().time_base(tb).unwrap().confidence.needs_attention());
+    h.set_time_override(tb, TimeOverride::Uniform { start: 10.0, step: 0.5 }).unwrap();
+    let ds = h.dataset();
+    let t = ds.time_base(tb).unwrap();
+    assert_eq!(t.confidence, Confidence::User);
+    assert_eq!(t.quantity, Quantity::Time);
+    assert_eq!(h.time(tb).unwrap().last(), Some(11.0));
+    // A second override keeps the file's original for the reset.
+    h.set_time_override(tb, TimeOverride::Uniform { start: 0.0, step: 2.0 }).unwrap();
+    h.set_time_override(tb, TimeOverride::Reset).unwrap();
+    let t = h.dataset().time_base(tb).unwrap().clone();
+    assert_eq!(t.confidence, Confidence::Unknown);
+    assert!(t.original.is_none());
+    assert!(h.set_time_override(tb, TimeOverride::Uniform { start: 0.0, step: 0.0 }).is_err());
+    // The wrong length, or a non-numeric series, cannot be time.
+    assert!(h.set_time_override(tb, TimeOverride::Series(SeriesId(0))).is_err());
+    assert!(h.set_time_override(tb, TimeOverride::Series(SeriesId(2))).is_err());
+}
+
+#[test]
+fn overriding_with_another_series_invalidates_the_cached_time() {
+    let (h, _) = handle();
+    let tb = TimeBaseId(0);
+    assert_eq!(h.time(tb).unwrap().last(), Some(4.0));
+    h.set_time_override(tb, TimeOverride::Series(SeriesId(1))).unwrap();
+    let t = h.time(tb).unwrap().to_vec();
+    assert_eq!(&t[..2], &[10.0, 20.0]);
+    assert!(t[2].is_nan(), "an invalid sample of the time series is NaN");
+}
+
+#[test]
+fn load_many_reports_failures_and_caches_the_rest() {
+    let (h, _) = handle();
+    let errors = h.load_all();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!((0..3).all(|i| h.is_cached(SeriesId(i))));
+}
+
+/// An overlay that derives a series from another one through the context.
+struct Doubler {
+    from: SeriesId,
+}
+
+impl Source for Doubler {
+    fn read_series(
+        &self,
+        ctx: &dyn Context,
+        _id: SeriesId,
+        _r: Option<Range<u64>>,
+    ) -> Result<Values> {
+        let base = ctx.series(self.from)?;
+        Ok(Data::F64(base.to_f64().unwrap().iter().map(|x| x * 2.0).collect()).into())
+    }
+}
+
+#[test]
+fn overlays_add_series_read_through_the_context() {
+    let (h, _) = handle();
+    let index = h
+        .add_overlay(|ds, index| {
+            let mut s = SeriesInfo::new(SeriesId(0), "a*2", DType::F64, N, TimeBaseId(0));
+            s.source = index;
+            ds.add_series(s);
+            Ok(Arc::new(Doubler { from: SeriesId(1) }))
+        })
+        .unwrap();
+    assert_eq!(index, 1);
+    let ds = h.dataset();
+    assert_eq!(ds.series.len(), 4);
+    ds.validate().unwrap();
+    let v = h.series(SeriesId(3)).unwrap().to_f64().unwrap();
+    assert_eq!(v[0], 20.0);
+    assert!(h.is_cached(SeriesId(1)), "the overlay's input is cached too");
+}
+
+/// A source that returns the wrong number of samples is an error, not a cached lie.
+struct Short;
+impl Source for Short {
+    fn read_series(&self, _: &dyn Context, _: SeriesId, _: Option<Range<u64>>) -> Result<Values> {
+        Ok(Data::F64(vec![1.0]).into())
+    }
+}
+
+#[test]
+fn length_mismatch_is_an_error() {
+    let h = DatasetHandle::new(dataset(), Arc::new(Short));
+    assert!(h.series(SeriesId(1)).is_err());
+    assert!(!h.is_cached(SeriesId(1)));
+    assert_eq!(h.load_all().len(), 3);
+}
