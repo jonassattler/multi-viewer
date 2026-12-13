@@ -3,7 +3,7 @@
 
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, Ui};
 
-use crate::app::{Action, App, Selection};
+use crate::app::{Action, App};
 use crate::files::{FileKind, Status};
 use crate::settings::{LineMode, Theme};
 use crate::text;
@@ -17,47 +17,7 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
         {
             app.act(Action::OpenDialog);
         }
-        let selected_file = match app.selection {
-            Selection::File(f) | Selection::Group(f, _) => Some(f),
-            Selection::Series(k) => Some(k.file),
-            Selection::None => None,
-        };
-        let can = selected_file.and_then(|f| app.file(f)).filter(|f| f.has_can).map(|f| f.id);
-        if ui
-            .add_enabled(can.is_some(), egui::Button::new("Load DBC…"))
-            .on_hover_text("Decode the CAN frames of the selected file with a DBC file")
-            .on_disabled_hover_text("Select a file that holds CAN frames")
-            .clicked()
-        {
-            if let Some(f) = can {
-                app.act(Action::DbcDialog(f));
-            }
-        }
         options_menu(ui, app);
-        ui.separator();
-        if ui
-            .add_enabled(app.pane.extent.is_some(), egui::Button::new("⛶ Fit all"))
-            .on_hover_text(
-                "Show the whole time range in every plot (a double click on a plot does too)",
-            )
-            .clicked()
-        {
-            app.act(Action::FitAll);
-        }
-        let starts = app
-            .files
-            .iter()
-            .filter(|f| f.dataset.as_ref().is_some_and(|d| d.start_time_ns.is_some()))
-            .count();
-        ui.add_enabled(
-            starts >= 2,
-            egui::Checkbox::new(&mut app.pane.align_starts, "Align files by recording start"),
-        )
-        .on_hover_text(
-            "Place each file's series at its recording's start time relative to the earliest \
-             file, rather than every file from 0",
-        )
-        .on_disabled_hover_text("Needs two or more files that know when they were recorded");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             theme_button(ui, app);
         });
@@ -80,6 +40,14 @@ fn theme_button(ui: &mut Ui, app: &mut App) {
 
 fn options_menu(ui: &mut Ui, app: &mut App) {
     let mut s = app.settings.clone();
+    let starts = app
+        .files
+        .iter()
+        .filter(|f| f.dataset.as_ref().is_some_and(|d| d.start_time_ns.is_some()))
+        .count();
+    let can = app.files.iter().filter(|f| f.has_can).count();
+    let mut load_dbc = false;
+    let align = &mut app.pane.align_starts;
     ui.menu_button("Options", |ui| {
         ui.label(egui::RichText::new("Theme").strong());
         ui.horizontal(|ui| {
@@ -88,7 +56,29 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
             }
         });
         ui.separator();
+        ui.add_enabled(starts >= 2, egui::Checkbox::new(align, "Align files by recording start"))
+            .on_hover_text(
+                "Place each file's series at its recording's start time relative to the \
+                 earliest file, rather than every file from 0",
+            )
+            .on_disabled_hover_text("Needs two or more files that know when they were recorded");
+        ui.separator();
+        load_dbc = ui
+            .add_enabled(can > 0, egui::Button::new("Load DBC for all files…"))
+            .on_hover_text(format!(
+                "Decode the CAN frames of every open file that holds them ({can}) with a DBC \
+                 file. The DBC button beside a file in the list loads one for that file alone."
+            ))
+            .on_disabled_hover_text("No open file holds CAN frames")
+            .clicked();
+        ui.separator();
         ui.menu_button("Plot settings", |ui| {
+            ui.checkbox(&mut s.auto_fit_other, "Auto Fit Other").on_hover_text(
+                "When a plot is zoomed or moved, the other plots fit their y axis to the time \
+                 they now show. Off, they keep their y axis. Their time follows either way, and \
+                 the plot under the pointer never refits.",
+            );
+            ui.separator();
             ui.label(egui::RichText::new("Lines").strong());
             for m in LineMode::ALL {
                 ui.radio_value(&mut s.line_mode, m, m.label()).on_hover_text(m.hint());
@@ -126,6 +116,9 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     });
     if s != app.settings {
         app.set_settings(s);
+    }
+    if load_dbc {
+        app.act(Action::DbcDialogAll);
     }
 }
 

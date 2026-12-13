@@ -15,11 +15,12 @@ use tsmodel::{Dataset, GroupId, SeriesInfo, TimeBaseId, TimeOverride};
 
 use crate::files::{
     dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId, Jobs, Msg, OpenFile,
-    Prepared, SeriesKey, Status,
+    Pick, Prepared, SeriesKey, Status,
 };
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
 use crate::pane::PaneState;
 use crate::settings::Settings;
+use crate::style::LineStyle;
 use crate::tree::TreeState;
 
 /// Shift, offset and scale of one series, as the right panel sets them: x' = t + shift,
@@ -68,13 +69,20 @@ pub enum Action {
     OpenDialog,
     Toggle(SeriesKey),
     Plot(SeriesKey),
+    /// Plot every one of these not plotted yet, each on its own (Select All).
+    PlotAll(Vec<SeriesKey>),
     Unplot(SeriesKey),
     PlotGroup(Vec<SeriesKey>, GroupMode),
     Select(Selection),
     RemoveAll,
     CloseFile(FileId),
+    /// Ask for a DBC file for one file's CAN frames.
     DbcDialog(FileId),
+    /// Ask for a DBC file for every open file's CAN frames.
+    DbcDialogAll,
     ApplyDbc(FileId, String, DbcSource),
+    /// Apply a DBC file to every open file that holds CAN frames and does not have it yet.
+    ApplyDbcAll(String, DbcSource),
     SetTime(FileId, TimeBaseId, TimeOverride),
     Reopen(FileId, tsio::ParquetLayout),
     Drop(Dragged, Target),
@@ -82,6 +90,8 @@ pub enum Action {
     Ungroup(ItemId),
     SetMode(ItemId, GroupMode),
     SetTransform(SeriesKey, Transform),
+    /// What a series' Plot Options set.
+    SetStyle(SeriesKey, LineStyle),
     FitAll,
 }
 
@@ -119,8 +129,12 @@ pub struct App {
     pub jobs: Jobs,
     pub tree: TreeState,
     pub pane: PaneState,
+    /// Where the right panel drew a series' parts last frame.
+    pub inspector: crate::inspector::Drawn,
     pub selection: Selection,
     pub transforms: HashMap<SeriesKey, Transform>,
+    /// Plot Options changed from a series' defaults.
+    pub styles: HashMap<SeriesKey, LineStyle>,
     pub data: HashMap<SeriesKey, SeriesData>,
     stamps: HashMap<SeriesKey, u64>,
     next_stamp: u64,
@@ -155,8 +169,10 @@ impl App {
             jobs: Jobs::default(),
             tree: TreeState::default(),
             pane: PaneState::default(),
+            inspector: crate::inspector::Drawn::default(),
             selection: Selection::None,
             transforms: HashMap::new(),
+            styles: HashMap::new(),
             data: HashMap::new(),
             stamps: HashMap::new(),
             next_stamp: 0,
@@ -206,6 +222,16 @@ impl App {
 
     pub fn transform(&self, key: SeriesKey) -> Transform {
         self.transforms.get(&key).copied().unwrap_or_default()
+    }
+
+    /// How a series is drawn: as its Plot Options set it, else as its type suggests.
+    pub fn style(&self, key: SeriesKey) -> LineStyle {
+        self.styles.get(&key).copied().unwrap_or_else(|| self.default_style(key))
+    }
+
+    fn default_style(&self, key: SeriesKey) -> LineStyle {
+        let dtype = self.info(key).map_or(tsmodel::DType::F64, |s| s.dtype);
+        LineStyle::default_for(dtype)
     }
 
     /// The colour a series is drawn in; given once and kept, so a series keeps its colour.
@@ -283,6 +309,7 @@ impl App {
         self.pane.model.remove_file(id);
         self.data.retain(|k, _| k.file != id);
         self.transforms.retain(|k, _| k.file != id);
+        self.styles.retain(|k, _| k.file != id);
         self.stamps.retain(|k, _| k.file != id);
         self.colours.retain(|k, _| k.file != id);
         if let Some(at) = self.files.iter().position(|f| f.id == id) {
@@ -380,22 +407,22 @@ impl App {
                 }
                 self.generation += 1;
             }
-            Msg::Picked { paths, dbc_for } => match dbc_for {
-                None => {
-                    for p in paths {
+            Msg::Picked { paths, purpose } => {
+                for p in paths {
+                    if purpose == Pick::Open {
                         self.open(p);
+                        continue;
                     }
+                    let name = p
+                        .file_name()
+                        .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into());
+                    let source = DbcSource::Path(p);
+                    self.act(match purpose {
+                        Pick::Dbc(file) => Action::ApplyDbc(file, name, source),
+                        _ => Action::ApplyDbcAll(name, source),
+                    });
                 }
-                Some(file) => {
-                    for p in paths {
-                        let name = p.file_name().map_or_else(
-                            || p.display().to_string(),
-                            |n| n.to_string_lossy().into(),
-                        );
-                        self.act(Action::ApplyDbc(file, name, DbcSource::Path(p)));
-                    }
-                }
-            },
+            }
         }
     }
 
@@ -477,7 +504,7 @@ impl App {
             }
             Action::OpenDialog => {
                 let start = self.files.last().and_then(|f| f.path.parent().map(PathBuf::from));
-                pick_job(&self.jobs, None, start.as_deref());
+                pick_job(&self.jobs, Pick::Open, start.as_deref());
             }
             Action::Toggle(key) => {
                 if self.pane.model.contains(key) {
@@ -489,6 +516,13 @@ impl App {
             Action::Plot(key) => {
                 if self.plottable(key) {
                     self.pane.reveal = Some(self.pane.model.add(key));
+                }
+            }
+            Action::PlotAll(keys) => {
+                for key in keys {
+                    if !self.pane.model.contains(key) && self.plottable(key) {
+                        self.pane.reveal = Some(self.pane.model.add(key));
+                    }
                 }
             }
             Action::Unplot(key) => {
@@ -509,7 +543,33 @@ impl App {
             Action::CloseFile(id) => self.close(id),
             Action::DbcDialog(file) => {
                 let start = self.file(file).and_then(|f| f.path.parent().map(PathBuf::from));
-                pick_job(&self.jobs, Some(file), start.as_deref());
+                pick_job(&self.jobs, Pick::Dbc(file), start.as_deref());
+            }
+            Action::DbcDialogAll => {
+                let start = self
+                    .files
+                    .iter()
+                    .find(|f| f.has_can)
+                    .and_then(|f| f.path.parent().map(PathBuf::from));
+                pick_job(&self.jobs, Pick::DbcAll, start.as_deref());
+            }
+            Action::ApplyDbcAll(name, source) => {
+                let files: Vec<FileId> = self
+                    .files
+                    .iter()
+                    .filter(|f| f.has_can && f.handle.is_some())
+                    .filter(|f| !f.dbcs.iter().any(|d| d.name == name))
+                    .map(|f| f.id)
+                    .collect();
+                if files.is_empty() {
+                    self.notify(
+                        format!("{name}: every file with CAN frames has it already"),
+                        false,
+                    );
+                }
+                for file in files {
+                    self.apply(Action::ApplyDbc(file, name.clone(), source.clone()));
+                }
             }
             Action::ApplyDbc(file, name, source) => {
                 let Some(f) = self.file_mut(file) else { return };
@@ -551,6 +611,7 @@ impl App {
                 *f = OpenFile::new(file, path.clone(), options.clone());
                 self.pane.model.remove_file(file);
                 self.transforms.retain(|k, _| k.file != file);
+                self.styles.retain(|k, _| k.file != file);
                 if matches!(self.selection, Selection::Series(k) if k.file == file)
                     || matches!(self.selection, Selection::Group(f, _) if f == file)
                 {
@@ -584,6 +645,13 @@ impl App {
                     self.transforms.remove(&key);
                 } else {
                     self.transforms.insert(key, t);
+                }
+            }
+            Action::SetStyle(key, style) => {
+                if style == self.default_style(key) {
+                    self.styles.remove(&key);
+                } else {
+                    self.styles.insert(key, style);
                 }
             }
             Action::FitAll => self.pane.fit_all(),

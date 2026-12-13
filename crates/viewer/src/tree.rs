@@ -1,5 +1,6 @@
 //! The left panel: every opened file and its series, a search over them, and the boxes
-//! that put a series into the plot.
+//! that put a series into the plot. A file with CAN frames has a DBC button beside its name,
+//! green once a DBC decodes them.
 //!
 //! The tree is flattened into rows, rebuilt only when what they depend on changes, and drawn
 //! with `show_rows`, so a file of tens of thousands of channels scrolls as fast as one of
@@ -26,6 +27,9 @@ type Hits = Vec<(SeriesId, Vec<Range<usize>>)>;
 
 /// Up to this many matches, a search opens every file to show them (UI.md).
 pub const AUTO_OPEN_BELOW: usize = 100;
+
+/// Select All asks first before it plots more than this many series.
+pub const SELECT_ALL_ASK: usize = 100;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Filters {
@@ -101,6 +105,10 @@ pub struct TreeState {
     pub rows: Vec<Row>,
     /// Series matching the search and filters.
     pub matches: usize,
+    /// Those of them Select All plots: every one that can be plotted and is not a time.
+    pub selectable: Vec<SeriesKey>,
+    /// Series Select All waits to plot until the user says yes.
+    pub confirm: Option<Vec<SeriesKey>>,
     pub units: Vec<(String, usize)>,
 }
 
@@ -174,6 +182,18 @@ impl TreeState {
             found.push((file.id, hits));
         }
         self.matches = found.iter().map(|(_, h)| h.len()).sum();
+        self.selectable = found
+            .iter()
+            .filter_map(|(id, hits)| {
+                let ds = files.iter().find(|x| x.id == *id)?.dataset.as_ref()?;
+                Some(hits.iter().filter_map(move |(sid, _)| {
+                    let s = ds.series(*sid)?;
+                    (s.dtype.is_plottable() && !s.is_master)
+                        .then_some(SeriesKey { file: *id, series: *sid })
+                }))
+            })
+            .flatten()
+            .collect();
         let auto_open = self.matches < AUTO_OPEN_BELOW;
 
         let mut rows = Vec::new();
@@ -365,6 +385,11 @@ pub fn show(ui: &mut Ui, app: &mut App) {
 
     egui::Panel::bottom("tree bottom").show(ui, |ui| {
         ui.add_space(4.0);
+        if app.tree.searching() {
+            let total: usize =
+                app.files.iter().filter_map(|f| f.dataset.as_ref()).map(|d| d.series.len()).sum();
+            ui.weak(format!("{} of {} series", app.tree.matches, total));
+        }
         ui.horizontal(|ui| {
             let any = !plotted.is_empty();
             if ui
@@ -374,18 +399,13 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             {
                 app.act(Action::RemoveAll);
             }
-            if app.tree.searching() {
-                let total: usize = app
-                    .files
-                    .iter()
-                    .filter_map(|f| f.dataset.as_ref())
-                    .map(|d| d.series.len())
-                    .sum();
-                ui.weak(format!("{} of {} series", app.tree.matches, total));
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                select_all_button(ui, app, &plotted);
+            });
         });
         ui.add_space(2.0);
     });
+    confirm_select_all(ui, app);
 
     if app.files.is_empty() {
         ui.add_space(24.0);
@@ -412,6 +432,57 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         },
     );
     app.tree.rows = rows;
+}
+
+/// What Select All would plot now: what the search and options show, less what is plotted.
+pub fn select_all(app: &App) -> Vec<SeriesKey> {
+    let plotted: std::collections::HashSet<SeriesKey> = app.pane.model.plotted().collect();
+    app.tree.selectable.iter().copied().filter(|k| !plotted.contains(k)).collect()
+}
+
+/// Select All: tick every series listed -- with a search, every one found.
+fn select_all_button(ui: &mut Ui, app: &mut App, plotted: &[SeriesKey]) {
+    let any = app.tree.selectable.iter().any(|k| !plotted.contains(k));
+    let what = if app.tree.searching() { "series found" } else { "series" };
+    let response = ui
+        .add_enabled(any, egui::Button::new("Select All"))
+        .on_hover_text(format!(
+            "Tick every one of the {what} that can be plotted: each gets a plot of its own"
+        ))
+        .on_disabled_hover_text(format!("Every one of the {what} that can be plotted is ticked"));
+    if response.clicked() {
+        let keys = select_all(app);
+        if keys.len() > SELECT_ALL_ASK {
+            app.tree.confirm = Some(keys);
+        } else {
+            app.act(Action::PlotAll(keys));
+        }
+    }
+}
+
+/// Before Select All plots many series: whether it should.
+fn confirm_select_all(ui: &mut Ui, app: &mut App) {
+    let Some(n) = app.tree.confirm.as_ref().map(Vec::len) else { return };
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::unique("select all")).show(ui.ctx(), |ui| {
+        ui.set_max_width(320.0);
+        ui.heading(format!("Plot {n} series?"));
+        ui.label("Each gets a plot of its own. Reading them all may take a while.");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button(format!("Plot all {n}")).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if answer.is_some() || modal.should_close() {
+        if let Some(keys) = app.tree.confirm.take().filter(|_| answer == Some(true)) {
+            app.act(Action::PlotAll(keys));
+        }
+    }
 }
 
 /// The search box, and 🗙 to clear it. The box takes the width the button leaves, and no
@@ -621,6 +692,19 @@ fn file_row(
         right -= 18.0;
     }
 
+    // Where a DBC can decode the file's CAN frames: its button, at the end of the name.
+    let dbc = file.has_can.then(|| {
+        let galley =
+            ui.painter().layout_no_wrap("DBC".to_owned(), FontId::proportional(10.5), weak);
+        let w = galley.size().x + 10.0;
+        let r = Rect::from_center_size(
+            egui::pos2(right - w / 2.0, rect.center().y),
+            Vec2::new(w, (h - 6.0).clamp(12.0, 16.0)),
+        );
+        right -= w + 6.0;
+        r
+    });
+
     // The name, cut in the middle to fit what is left.
     let name = file.name();
     let room = (right - x).max(10.0);
@@ -667,6 +751,12 @@ fn file_row(
         app.act(Action::CloseFile(id));
         return;
     }
+    if let Some(r) = dbc {
+        if dbc_button(ui, file, r).clicked() {
+            app.act(Action::DbcDialog(id));
+            return;
+        }
+    }
     if has_children && arrow(ui, arrow_rect, open, ui.scope_id().with(("file arrow", id))) {
         app.tree.toggle(Node::File(id), open);
         return;
@@ -678,6 +768,46 @@ fn file_row(
     }
     response.clone().on_hover_text(tooltip);
 }
+
+/// The DBC button of a file with CAN frames: green once a DBC decodes them; a click asks for
+/// a DBC file to decode them with.
+fn dbc_button(ui: &mut Ui, file: &OpenFile, rect: Rect) -> egui::Response {
+    let busy = file.dbc_busy;
+    let sense = if busy { Sense::hover() } else { Sense::click() };
+    let response = ui.interact(rect, ui.scope_id().with(("dbc", file.id)), sense);
+    let visuals = ui.visuals();
+    let loaded = !file.dbcs.is_empty();
+    let (fill, stroke, ink) = if loaded {
+        let green = DBC_GREEN;
+        let fill = if response.hovered() { green.gamma_multiply(0.85) } else { green };
+        (fill, Stroke::NONE, egui::Color32::WHITE)
+    } else {
+        let w =
+            if response.hovered() { &visuals.widgets.hovered } else { &visuals.widgets.inactive };
+        (w.weak_bg_fill, w.bg_stroke, w.fg_stroke.color)
+    };
+    ui.painter().rect(rect, 3.0, fill, stroke, egui::StrokeKind::Inside);
+    let text = if busy { "…" } else { "DBC" };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.5), ink);
+    let mut hint = if loaded {
+        let names: Vec<&str> = file.dbcs.iter().map(|d| d.name.as_str()).collect();
+        format!("Decoded with {}.\nClick to load another DBC file.", names.join(", "))
+    } else {
+        "The file holds CAN frames: click to load a DBC file that decodes them.".to_owned()
+    };
+    if busy {
+        hint = "Decoding the CAN frames…".to_owned();
+    } else if !loaded && !file.embedded_dbcs.is_empty() {
+        hint.push_str(match file.embedded_dbcs.len() {
+            1 => "\nA DBC file is attached to it: select the file to apply it.",
+            _ => "\nDBC files are attached to it: select the file to apply them.",
+        });
+    }
+    response.on_hover_text(hint)
+}
+
+/// The DBC button's colour once a DBC is loaded.
+const DBC_GREEN: egui::Color32 = egui::Color32::from_rgb(0x2e, 0x9e, 0x5b);
 
 #[allow(clippy::too_many_arguments)]
 fn group_row(

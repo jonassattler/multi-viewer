@@ -3,10 +3,13 @@
 //!
 //! It opens one file of each format, plots series whose time bases differ, and checks what
 //! UI.md asks of the plot pane: that every plot's time axis spans the same pixels and the
-//! overview lines up with them, that zooming one plot zooms all, that plots group and
-//! ungroup by dragging, that a group's modes are plotcore's, that the right panel's shift,
-//! offset and scale reach the plot, that an unclear time can be set, and that a DBC file
-//! decodes a CAN log into series that plot.
+//! overview lines up with them, that zooming one plot zooms all in time while the plot under
+//! the pointer keeps its y (and the others fit theirs as Auto Fit Other says), that plots
+//! group and ungroup by dragging, that a group's modes are plotcore's, that the right panel's
+//! shift, offset and scale reach the plot, that a plot's options mark its samples and draw it
+//! as a staircase, that an unclear time can be set, that Select All plots what a search found,
+//! that a DBC file for all files decodes a CAN log into series that plot, and that the right
+//! panel keeps a series' name in sight and scrolls its Information first when it is short.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,8 +20,9 @@ use tsmodel::{TimeKind, TimeOverride};
 use crate::app::{Action, App, Selection, SeriesData, Transform};
 use crate::files::{DbcSource, FileId, SeriesKey, Status};
 use crate::layout::{Dragged, GroupMode};
-use crate::pane::rows_of;
+use crate::pane::{held_len, rows_of};
 use crate::settings::{LineMode, Theme};
+use crate::style::{self, Interp, LineStyle, Marks};
 use crate::tree::Row;
 
 pub fn default_dir() -> PathBuf {
@@ -31,12 +35,14 @@ struct Walk {
     ctx: egui::Context,
     app: App,
     failed: usize,
+    /// The window's size.
+    size: Vec2,
 }
 
 impl Walk {
     fn frame(&mut self, events: Vec<Event>) {
         let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             events,
             ..RawInput::default()
         };
@@ -107,15 +113,49 @@ impl Walk {
         self.settle();
     }
 
+    fn click(&mut self, at: Pos2, button: PointerButton) {
+        let event =
+            |pressed| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
+        self.frame(vec![Event::PointerMoved(at)]);
+        self.frame(vec![event(true)]);
+        self.frame(vec![event(false)]);
+        self.settle();
+    }
+
     fn wheel(&mut self, at: Pos2, notches: f32) {
+        self.wheel_with(at, notches, Modifiers::NONE);
+    }
+
+    fn wheel_with(&mut self, at: Pos2, notches: f32, modifiers: Modifiers) {
         self.frame(vec![Event::PointerMoved(at)]);
         self.frame(vec![Event::MouseWheel {
             unit: MouseWheelUnit::Line,
             delta: Vec2::new(0.0, notches),
             phase: egui::TouchPhase::Move,
             source: egui::MouseWheelSource::Unknown,
-            modifiers: Modifiers::NONE,
+            modifiers,
         }]);
+        self.settle();
+    }
+
+    /// The y view of every figure shown.
+    fn ys(&self) -> Vec<[f64; 2]> {
+        self.app
+            .pane
+            .last
+            .rows()
+            .filter_map(|r| self.app.pane.figure(r.id))
+            .map(|f| {
+                let v = f.view();
+                [v[2], v[3]]
+            })
+            .collect()
+    }
+
+    fn set_auto_fit_other(&mut self, on: bool) {
+        let mut s = self.app.settings.clone();
+        s.auto_fit_other = on;
+        self.app.set_settings(s);
         self.settle();
     }
 
@@ -196,7 +236,7 @@ pub fn run(dir: &Path) -> usize {
     let ctx = egui::Context::default();
     // A character no font can draw would show as a box: fail on it instead.
     ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Panic);
-    let mut walk = Walk { ctx, app: App::new(), failed: 0 };
+    let mut walk = Walk { ctx, app: App::new(), failed: 0, size: SIZE };
     walk.frame(vec![]);
 
     // --- opening ----------------------------------------------------------------------
@@ -316,12 +356,73 @@ pub fn run(dir: &Path) -> usize {
 
     // --- one plot zooms all ---------------------------------------------------------------
     let pane0 = walk.app.pane.last.rows().next().and_then(|r| r.pane).unwrap();
+    let ys = walk.ys();
     walk.wheel(pane0.center(), 3.0);
     let x = walk.app.pane.x_view.unwrap();
     let w = whole.unwrap();
     walk.check(x[1] - x[0] < (w[1] - w[0]) * 0.9, "the wheel over a plot zooms time");
     walk.check(walk.views_agree(), "…and every other plot follows");
     walk.check(walk.aligned().is_ok(), "…and the time axes still line up");
+    let now = walk.ys();
+    walk.check(
+        now.len() == 3 && now[0] == ys[0],
+        &format!("…the plot zoomed keeps its y: {:?} -> {:?}", ys.first(), now.first()),
+    );
+    walk.check(
+        now.len() == 3 && now[1..] != ys[1..],
+        &format!("…and the others fit theirs (Auto Fit Other): {:?} -> {:?}", &ys[1..], &now[1..]),
+    );
+    // Its y zoomed first (Control and the wheel), then its time: the y it was zoomed to stays.
+    walk.wheel_with(pane0.center(), 1.0, Modifiers::CTRL);
+    let y0 = walk.ys()[0];
+    walk.wheel(pane0.center(), 1.0);
+    walk.check(
+        walk.ys()[0] == y0 && walk.views_agree(),
+        &format!(
+            "a plot zoomed in time keeps the y it was zoomed to: {y0:?} -> {:?}",
+            walk.ys()[0]
+        ),
+    );
+    walk.set_auto_fit_other(false);
+    let ys = walk.ys();
+    walk.wheel(pane0.center(), 1.0);
+    walk.check(
+        walk.views_agree() && walk.ys() == ys,
+        "with Auto Fit Other off, every plot follows in time and keeps its y",
+    );
+    walk.set_auto_fit_other(true);
+    let zoomed_in = walk.app.pane.x_view;
+    // The plot under the pointer keeps its y whatever moves the time: here the overview. Its
+    // y is zoomed first (Control and the wheel), so that a fit would show; it is the plot with
+    // samples all along, as plotcore leaves a y with nothing to fit to as it is.
+    let ys = walk.ys();
+    walk.wheel_with(pane0.center(), 2.0, Modifiers::CTRL);
+    let zoomed = walk.ys()[0];
+    walk.check(zoomed != ys[0], "Control and the wheel zoom a plot's y");
+    let span = w[1] - w[0];
+    walk.app.pane.x_view = Some([w[0] + span * 0.2, w[0] + span * 0.45]);
+    walk.app.pane.x_follow = false;
+    walk.settle();
+    let now = walk.ys();
+    walk.check(
+        walk.views_agree() && now[0] == zoomed && now.iter().zip(&ys).skip(1).any(|(a, b)| a != b),
+        &format!(
+            "the plot under the pointer keeps its y when the time moves elsewhere; the rest fit: \
+             {ys:?} -> {now:?}"
+        ),
+    );
+    // ...and when its lines are made again (as a staircase) under the pointer.
+    let key = walk.app.pane.model.items[0].members[0];
+    let style = walk.app.style(key);
+    walk.act(Action::SetStyle(key, LineStyle { line: Interp::Staircase, ..style }));
+    walk.check(
+        walk.ys()[0] == zoomed,
+        "…and keeps it when it is drawn again, as a staircase, under the pointer",
+    );
+    walk.act(Action::SetStyle(key, style));
+    walk.frame(vec![Event::PointerMoved(Pos2::new(SIZE.x / 2.0, 4.0))]);
+    walk.app.pane.x_view = zoomed_in;
+    walk.settle();
 
     // The overview: drag the window, double click for everything.
     let track = walk.app.pane.last.track;
@@ -505,6 +606,10 @@ pub fn run(dir: &Path) -> usize {
     walk.act(Action::SetTransform(a, Transform::default()));
     walk.act(Action::FitAll);
 
+    // --- Plot Options: marks and the line ------------------------------------------------
+    plot_options(&mut walk, a, &p);
+    walk.act(Action::FitAll);
+
     // --- an unclear time, set by hand --------------------------------------------------
     let unclear = walk.app.files.iter().find_map(|f| {
         let ds = f.dataset.as_ref()?;
@@ -555,11 +660,27 @@ pub fn run(dir: &Path) -> usize {
     let f = walk.app.file(can).unwrap();
     let embedded = f.embedded_dbcs.first().cloned();
     walk.check(f.has_can && embedded.is_some(), "the CAN log has frames and a DBC attached");
+    let can_files: Vec<FileId> =
+        walk.app.files.iter().filter(|f| f.has_can).map(|f| f.id).collect();
+    walk.check(can_files == [can], "only the CAN log has a DBC button");
     if let Some((dbc_name, bytes)) = embedded {
         let before = walk.app.dataset(can).unwrap().series.len();
-        walk.act(Action::ApplyDbc(can, dbc_name, DbcSource::Bytes(bytes)));
+        // Options › Load DBC for all files.
+        walk.act(Action::ApplyDbcAll(dbc_name.clone(), DbcSource::Bytes(bytes.clone())));
         let after = walk.app.dataset(can).unwrap().series.len();
-        walk.check(after > before, &format!("the DBC adds {} decoded series", after - before));
+        walk.check(
+            after > before && walk.app.file(can).is_some_and(|f| f.dbcs.len() == 1),
+            &format!(
+                "a DBC for all files adds {} decoded series to the CAN log; its button is green",
+                after - before
+            ),
+        );
+        walk.act(Action::ApplyDbcAll(dbc_name, DbcSource::Bytes(bytes)));
+        walk.check(
+            walk.app.dataset(can).unwrap().series.len() == after
+                && walk.app.file(can).is_some_and(|f| f.dbcs.len() == 1),
+            "…and the same DBC again for all files leaves it as it is",
+        );
         let decoded = walk
             .app
             .dataset(can)
@@ -582,6 +703,7 @@ pub fn run(dir: &Path) -> usize {
         walk.app.pane.model.is_empty() && walk.app.pane.last.items.is_empty(),
         "Remove All empties the pane",
     );
+    select_all(&mut walk, many);
     for n in 0..14 {
         if let Some(k) = walk.series(many, n) {
             walk.app.act(Action::Plot(k));
@@ -674,6 +796,11 @@ pub fn run(dir: &Path) -> usize {
     // the figure shown as it was meanwhile, and made again when the series changes.
     long_series(&mut walk);
 
+    // --- the right panel, in a window short and shorter -----------------------------------
+    if let Some(key) = walk.series(rpc, 0) {
+        right_panel(&mut walk, key);
+    }
+
     // --- closing ------------------------------------------------------------------------
     walk.act(Action::CloseFile(many));
     walk.check(
@@ -683,6 +810,172 @@ pub fn run(dir: &Path) -> usize {
 
     println!("{} failed", walk.failed);
     walk.failed
+}
+
+/// A series in the right panel as the window gets shorter: its name stays at the top; the
+/// Information gives up its room first, and Transform Data scrolls only once the Information
+/// is down to its least.
+fn right_panel(walk: &mut Walk, key: SeriesKey) {
+    walk.act(Action::Select(Selection::Series(key)));
+    let least = crate::inspector::INFO_LEAST;
+    for height in [900.0, 500.0, 300.0] {
+        walk.size = Vec2::new(SIZE.x, height);
+        walk.settle();
+        let d = walk.app.inspector;
+        let (Some(title), Some((t, t_content)), Some((i, i_content))) =
+            (d.title, d.transform, d.information)
+        else {
+            walk.check(false, &format!("{height} px: the right panel shows the series: {d:?}"));
+            continue;
+        };
+        let stacked = title.bottom() <= t.top() && t.bottom() <= i.top() && i.bottom() <= height;
+        walk.check(
+            stacked && title.top() >= 0.0,
+            &format!(
+                "{height} px: the name, Transform Data and Information are stacked in the \
+                 window: {:?} {:?} {:?}",
+                title.y_range(),
+                t.y_range(),
+                i.y_range()
+            ),
+        );
+        let t_whole = t.height() >= t_content - 0.5;
+        let i_whole = i.height() >= i_content - 0.5;
+        let ok = if height >= 500.0 {
+            // Transform Data whole; the Information scrolls once it does not fit.
+            t_whole && (i_whole || i.height() >= least - 0.5)
+        } else {
+            // Too short for both: the Information is down to its least, Transform Data scrolls.
+            !t_whole && !i_whole && (i.height() - least).abs() < 1.5
+        };
+        walk.check(
+            ok,
+            &format!(
+                "{height} px: Transform Data shows {:.0} of {t_content:.0} px, Information {:.0} \
+                 of {i_content:.0} px",
+                t.height(),
+                i.height()
+            ),
+        );
+    }
+    walk.size = SIZE;
+    walk.act(Action::Select(Selection::None));
+}
+
+/// A plot's options, as its ⚙, a right click and the actions set them: marks that appear when
+/// zoomed in, and a straight line or a staircase.
+fn plot_options(walk: &mut Walk, a: SeriesKey, p: &crate::files::Prepared) {
+    let length = |walk: &Walk, key: SeriesKey| {
+        let (row, line) = walk.app.pane.line_of(key)?;
+        let f = walk.app.pane.figure(row)?;
+        Some((f.line_length(line), f.line_extent(line).ok()?))
+    };
+    let n = p.len() as i64;
+    let straight = length(walk, a);
+    walk.check(
+        walk.app.style(a).line == Interp::Straight && straight.is_some_and(|(len, _)| len == n),
+        &format!("decimal numbers are drawn straight, a point a sample: {straight:?} of {n}"),
+    );
+    let style = walk.app.style(a);
+    walk.act(Action::SetStyle(a, LineStyle { line: Interp::Staircase, ..style }));
+    let stairs = length(walk, a);
+    walk.check(
+        stairs.is_some_and(|(len, ext)| {
+            len as usize == held_len(2 * n as usize - 1) && Some(ext) == straight.map(|s| s.1)
+        }),
+        &format!("…and as a staircase, two points a sample and the same values: {stairs:?}"),
+    );
+
+    // Marks: none zoomed out, every sample's zoomed in, as Auto would have it.
+    walk.check(walk.app.pane.marks_of(a).is_none(), "Auto marks nothing zoomed out");
+    let [x0, step] = [p.x_at(0), p.x_at(1) - p.x_at(0)];
+    walk.app.pane.x_view = Some([x0 + 10.5 * step, x0 + 30.5 * step]);
+    walk.app.pane.x_follow = false;
+    walk.settle();
+    let marks = walk.app.pane.marks_of(a);
+    walk.check(
+        marks == Some(20),
+        &format!(
+            "…and each of the 20 samples shown zoomed in, not a staircase's corners: {marks:?}"
+        ),
+    );
+    walk.act(Action::SetStyle(a, LineStyle { marks: Marks::Off, ..walk.app.style(a) }));
+    walk.check(walk.app.pane.marks_of(a).is_none(), "marks off: none");
+    // 1000 samples shown: too close together for Auto, not too many for On.
+    walk.app.pane.x_view = Some([x0 + 0.5 * step, x0 + 1000.5 * step]);
+    walk.settle();
+    walk.act(Action::SetStyle(a, LineStyle { marks: Marks::Auto, ..walk.app.style(a) }));
+    let auto = walk.app.pane.marks_of(a);
+    walk.act(Action::SetStyle(a, LineStyle { marks: Marks::On, ..walk.app.style(a) }));
+    let on = walk.app.pane.marks_of(a);
+    walk.check(
+        auto.is_none() && on == Some(1000),
+        &format!("1000 samples shown: Auto marks none ({auto:?}), On every one ({on:?})"),
+    );
+    walk.act(Action::FitAll);
+    let marks = walk.app.pane.marks_of(a);
+    walk.check(
+        n as usize <= style::MAX_MARKS || marks.is_none(),
+        &format!("…but not all {n} at once, too many to tell apart: {marks:?}"),
+    );
+    walk.act(Action::SetStyle(a, LineStyle::default_for(p.dtype())));
+    walk.check(walk.app.styles.is_empty(), "options set back to the defaults are forgotten");
+
+    // Integers are a staircase unless told otherwise.
+    let int = walk.app.files.iter().find_map(|f| {
+        f.dataset.as_ref()?.series.iter().find_map(|s| {
+            (s.dtype.is_integer() && s.len > 1 && !s.is_master)
+                .then_some((SeriesKey { file: f.id, series: s.id }, s.len as i64))
+        })
+    });
+    match int {
+        None => walk.check(false, "a test file has a series of integers"),
+        Some((key, len)) => {
+            walk.act(Action::Plot(key));
+            let made = length(walk, key);
+            walk.check(
+                made.is_some_and(|(l, _)| l as usize == held_len(2 * len as usize - 1)),
+                &format!("a series of integers is drawn as a staircase: {made:?} of {len}"),
+            );
+            walk.act(Action::Unplot(key));
+        }
+    }
+
+    // The ⚙ opens the Plot Options; a right click on a chip, the Plot Settings.
+    let Some(item) = walk.app.pane.last.items.first().cloned() else { return };
+    walk.click(item.options.center(), PointerButton::Primary);
+    walk.check(egui::Popup::is_any_open(&walk.ctx), "the ⚙ of a plot opens its Plot Options");
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+    walk.check(!egui::Popup::is_any_open(&walk.ctx), "…and Escape closes them");
+    walk.click(item.chips[0].1.center(), PointerButton::Secondary);
+    walk.check(egui::Popup::is_any_open(&walk.ctx), "a right click on a plot's chip opens a menu");
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+}
+
+fn key(key: egui::Key) -> Event {
+    Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+}
+
+/// Select All: every series found by a search, and nothing else, plotted.
+fn select_all(walk: &mut Walk, many: FileId) {
+    let Some(some) = walk.series(many, 0) else { return };
+    // All but its last character: the series named alike.
+    let mut name = walk.app.info(some).unwrap().name.clone();
+    name.pop();
+    walk.app.tree.search = name.clone();
+    walk.settle();
+    let found = crate::tree::select_all(&walk.app);
+    walk.act(Action::PlotAll(found.clone()));
+    let plotted: Vec<SeriesKey> = walk.app.pane.model.plotted().collect();
+    walk.check(
+        found.len() > 1 && found.contains(&some) && plotted == found,
+        &format!("Select All with a search for {name} plots the {} series found", found.len()),
+    );
+    walk.check(crate::tree::select_all(&walk.app).is_empty(), "…and then has nothing left to");
+    walk.app.tree.search.clear();
+    walk.act(Action::RemoveAll);
 }
 
 fn long_series(walk: &mut Walk) {

@@ -4,7 +4,7 @@
 //! - [`tree`]: the left panel, [`pane`]: the plots, [`inspector`]: the right panel;
 //! - [`layout`]: the plot stack as a model, [`search`]: wildcards;
 //! - [`files`]: opened files and the jobs that read them;
-//! - [`settings`]: what the Options menu sets;
+//! - [`settings`]: what the Options menu sets, [`style`]: what a plot's Plot Options set;
 //! - [`self_test`]: the headless walk behind `multi-viewer --self-test`.
 
 pub mod app;
@@ -16,5 +16,6 @@ pub mod pane;
 pub mod search;
 pub mod self_test;
 pub mod settings;
+pub mod style;
 pub mod text;
 pub mod tree;

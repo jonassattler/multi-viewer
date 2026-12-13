@@ -132,12 +132,59 @@ pub struct Prepared {
     pub time: TimeData,
     /// The smallest and largest finite x.
     pub x_range: Option<[f64; 2]>,
+    /// Whether x never falls: what finding the samples in a window by halving needs.
+    sorted: bool,
 }
 
 impl Prepared {
     /// The samples as f64, NaN where invalid.
     pub fn y(&self) -> F64s {
         F64s::of(&self.values).unwrap_or_else(|| F64s::from(Vec::new()))
+    }
+
+    /// Sample `i` as f64, NaN where invalid: one sample, where [`Prepared::y`] makes them all.
+    pub fn y_at(&self, i: usize) -> f64 {
+        if !self.values.is_valid(i) {
+            return f64::NAN;
+        }
+        self.values.data.get_f64(i).unwrap_or(f64::NAN)
+    }
+
+    /// The x of sample `i`.
+    pub fn x_at(&self, i: usize) -> f64 {
+        match &self.time {
+            TimeData::Uniform { start, step, .. } => start + step * i as f64,
+            TimeData::Explicit(v) => v[i],
+        }
+    }
+
+    /// The samples whose x lies in `lo..=hi`; None where x is not in order and they cannot
+    /// be found without walking every sample.
+    pub fn within(&self, lo: f64, hi: f64) -> Option<std::ops::Range<usize>> {
+        let n = self.len();
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return Some(0..0);
+        }
+        match &self.time {
+            TimeData::Uniform { start, step, .. } if *step > 0.0 => {
+                let index = |x: f64| ((x - start) / step).clamp(-1.0, n as f64 + 1.0);
+                let first = index(lo).ceil().max(0.0) as usize;
+                let end = (index(hi).floor() + 1.0).max(0.0) as usize;
+                Some(first.min(n)..end.clamp(first.min(n), n))
+            }
+            TimeData::Uniform { .. } => None,
+            TimeData::Explicit(_) if !self.sorted => None,
+            TimeData::Explicit(v) => {
+                let v = &v[..n.min(v.len())];
+                let first = v.partition_point(|&x| x < lo);
+                let end = v.partition_point(|&x| x <= hi);
+                Some(first..end.max(first))
+            }
+        }
+    }
+
+    pub fn dtype(&self) -> tsmodel::DType {
+        self.values.dtype()
     }
 
     /// Whether [`Prepared::y`] is the cached samples themselves rather than made anew.
@@ -170,7 +217,11 @@ impl Prepared {
                 (lo <= hi).then_some([lo, hi])
             }
         };
-        Prepared { values, time, x_range }
+        let sorted = match &time {
+            TimeData::Uniform { step, .. } => *step > 0.0,
+            TimeData::Explicit(v) => v.windows(2).all(|w| w[0] <= w[1]),
+        };
+        Prepared { values, time, x_range, sorted }
     }
 }
 
@@ -199,11 +250,28 @@ pub enum Msg {
         name: String,
         result: Result<tsio::DbcReport, String>,
     },
-    /// Files chosen in a dialog: to open, or (with a file) DBC files to apply to it.
+    /// Files chosen in a dialog, and what for.
     Picked {
         paths: Vec<PathBuf>,
-        dbc_for: Option<FileId>,
+        purpose: Pick,
     },
+}
+
+/// What files are picked in a dialog for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// Measurement files, to open.
+    Open,
+    /// A DBC file, to decode one file's CAN frames.
+    Dbc(FileId),
+    /// A DBC file, to decode the CAN frames of every open file that holds them.
+    DbcAll,
+}
+
+impl Pick {
+    fn is_dbc(self) -> bool {
+        self != Pick::Open
+    }
 }
 
 pub struct Jobs {
@@ -377,21 +445,23 @@ pub fn dbc_job(
     });
 }
 
+#[derive(Clone)]
 pub enum DbcSource {
     Path(PathBuf),
     Bytes(Arc<Vec<u8>>),
 }
 
 /// Ask for files in the system dialog without stopping the UI where the platform allows.
-pub fn pick_job(jobs: &Jobs, dbc_for: Option<FileId>, start: Option<&Path>) {
+pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
     let start = start.map(Path::to_path_buf);
     let ask = move || {
         let mut dialog = rfd::FileDialog::new();
         if let Some(dir) = &start {
             dialog = dialog.set_directory(dir);
         }
-        dialog = if dbc_for.is_some() {
-            dialog.set_title("Load DBC").add_filter("DBC files", &["dbc", "DBC"])
+        dialog = if purpose.is_dbc() {
+            let title = if purpose == Pick::DbcAll { "Load DBC for all files" } else { "Load DBC" };
+            dialog.set_title(title).add_filter("DBC files", &["dbc", "DBC"])
         } else {
             dialog.set_title("Open measurement files").add_filter(
                 "Measurement files",
@@ -402,12 +472,12 @@ pub fn pick_job(jobs: &Jobs, dbc_for: Option<FileId>, start: Option<&Path>) {
             )
         };
         let dialog = dialog.add_filter("All files", &["*"]);
-        let paths = if dbc_for.is_some() {
+        let paths = if purpose.is_dbc() {
             dialog.pick_file().into_iter().collect()
         } else {
             dialog.pick_files().unwrap_or_default()
         };
-        Msg::Picked { paths, dbc_for }
+        Msg::Picked { paths, purpose }
     };
     // macOS wants its dialogs on the main thread.
     if cfg!(target_os = "macos") {
@@ -415,5 +485,35 @@ pub fn pick_job(jobs: &Jobs, dbc_for: Option<FileId>, start: Option<&Path>) {
         jobs.spawn(move |send| send(msg));
     } else {
         jobs.spawn(move |send| send(ask()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prepared(time: TimeData, n: usize) -> Prepared {
+        let data = tsmodel::Data::I32((0..n as i32).collect());
+        Prepared::new(Arc::new(tsmodel::Values::from(data)), time)
+    }
+
+    #[test]
+    fn the_samples_in_a_window_are_found_by_their_x() {
+        let p = prepared(TimeData::Uniform { start: 1.0, step: 0.5, len: 10 }, 10);
+        // x: 1.0, 1.5, … 5.5
+        assert_eq!(p.within(1.5, 2.5), Some(1..4));
+        assert_eq!(p.within(1.6, 2.4), Some(2..3));
+        assert_eq!(p.within(-10.0, 100.0), Some(0..10));
+        assert_eq!(p.within(6.0, 7.0), Some(10..10));
+        assert_eq!(p.within(-3.0, 0.0), Some(0..0));
+        assert_eq!(p.x_at(3), 2.5);
+        assert_eq!(p.y_at(3), 3.0);
+
+        let x = vec![0.0, 0.1, 0.1, 0.4, 1.0];
+        let p = prepared(TimeData::Explicit(F64s::from(x)), 5);
+        assert_eq!(p.within(0.1, 0.5), Some(1..4));
+        assert_eq!(p.within(0.2, 0.3), Some(3..3));
+        let p = prepared(TimeData::Explicit(F64s::from(vec![0.0, 2.0, 1.0])), 3);
+        assert_eq!(p.within(0.0, 1.0), None, "x out of order cannot be halved");
     }
 }

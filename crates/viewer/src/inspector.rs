@@ -1,7 +1,13 @@
-//! The right panel: what is selected on the left, in detail. For a series, the transform of
-//! its plot ("Transform Data": shift, offset, scale) and everything known about it,
-//! including its time base, which can be set here when the file left it unclear. For a file,
-//! its header, its warnings, DBC decoding and the Parquet layout.
+//! The right panel: what is selected on the left, in detail. For a series, under its name:
+//! the transform of its plot ("Transform Data": shift, offset, scale), everything known about
+//! it ("Information"), and what is wrong with it ("Issues", only when something is: for now,
+//! a time the file left unclear, and the editor that sets it). For a file, its header, its
+//! warnings, DBC decoding and the Parquet layout.
+//!
+//! The name stays at the top whatever the panel's height; what is under it scrolls. A series'
+//! Transform Data and Information scroll apart: when they do not fit, the Information gives
+//! up its room first, and Transform Data scrolls only once the Information is down to
+//! [`INFO_LEAST`].
 
 use std::sync::Arc;
 
@@ -36,8 +42,21 @@ pub struct LayoutEdit {
     pub unit: String,
 }
 
+/// The least height the Information keeps before Transform Data scrolls too.
+pub const INFO_LEAST: f32 = 72.0;
+
+/// Where a series' parts were drawn last frame, for the tests: its name, and for Transform
+/// Data and Information what their scroll areas show and how tall what is in them is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Drawn {
+    pub title: Option<egui::Rect>,
+    pub transform: Option<(egui::Rect, f32)>,
+    pub information: Option<(egui::Rect, f32)>,
+}
+
 pub fn show(ui: &mut Ui, app: &mut App) {
-    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match app.selection {
+    app.inspector = Drawn::default();
+    match app.selection {
         Selection::None => {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
@@ -47,12 +66,44 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         Selection::Series(key) => series(ui, app, key),
         Selection::File(id) => file(ui, app, id),
         Selection::Group(id, g) => group(ui, app, id, g),
-    });
+    }
 }
 
-fn heading(ui: &mut Ui, text: &str) {
+fn heading(ui: &mut Ui, text: &str) -> egui::Response {
     ui.add_space(4.0);
-    ui.add(egui::Label::new(RichText::new(text).heading()).wrap());
+    ui.add(egui::Label::new(RichText::new(text).heading()).wrap())
+}
+
+/// What is under a heading, filling the rest of the panel and scrolling when it does not fit.
+fn below_heading(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    add: impl FnOnce(&mut Ui),
+) {
+    ui.add_space(2.0);
+    egui::ScrollArea::vertical().id_salt(id).auto_shrink(false).show(ui, add);
+}
+
+/// A section's header: a line, and its title under it.
+fn section_header(ui: &mut Ui, title: &str) -> egui::Response {
+    ui.add_space(2.0);
+    ui.separator();
+    let header = ui.label(RichText::new(title).strong().size(15.0));
+    ui.add_space(2.0);
+    header
+}
+
+/// A part of the panel under a header of its own, a line above it.
+fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) -> egui::Response {
+    let header = section_header(ui, title);
+    add(ui);
+    ui.add_space(4.0);
+    header
+}
+
+/// Set for a frame by the link to the Issues, which can be out of sight below.
+fn jump_to_issues() -> egui::Id {
+    egui::Id::unique("inspector: jump to the issues")
 }
 
 fn row(ui: &mut Ui, key: &str, value: impl Into<egui::WidgetText>) {
@@ -70,31 +121,75 @@ fn grid(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, add: impl FnOnc
 fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let Some(ds) = app.dataset(key.file).cloned() else { return };
     let Some(s) = ds.series(key.series) else { return };
-    heading(ui, &s.name);
-    let plotted = app.pane.model.contains(key);
-    ui.horizontal(|ui| {
-        if s.dtype.is_plottable() {
-            let text = if plotted { "Remove from plot" } else { "Plot" };
-            if ui.button(text).clicked() {
-                app.act(Action::Toggle(key));
-            }
-        } else {
-            ui.weak(format!("{} values cannot be plotted", s.dtype));
+    let title = heading(ui, &s.name);
+    app.inspector.title = Some(title.rect);
+    if s.dtype.is_plottable() {
+        // A right click on the name, as on its plot: its Plot Settings.
+        let title = title.interact(egui::Sense::click());
+        let style = app.style(key);
+        let mut changed = None;
+        egui::Popup::context_menu(&title)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.menu_button("Plot Settings", |ui| {
+                    changed = crate::style::options_menu(ui, style, Some(s.dtype));
+                });
+            });
+        if let Some(style) = changed {
+            app.act(Action::SetStyle(key, style));
         }
-        if let Some(f) = app.file(key.file) {
-            if ui.link(f.name()).on_hover_text("Show the file").clicked() {
-                app.act(Action::Select(Selection::File(key.file)));
-            }
-        }
-    });
-    ui.add_space(4.0);
+    }
 
-    egui::CollapsingHeader::new("Transform Data").default_open(true).show(ui, |ui| {
-        transform(ui, app, key, s);
-    });
-    egui::CollapsingHeader::new("Information").default_open(true).show(ui, |ui| {
+    // Transform Data as tall as it is, unless that leaves the Information less than its
+    // least: then it scrolls too. Each header stays above what scrolls under it.
+    let top = ui.cursor().min.y;
+    section_header(ui, "Transform Data");
+    let header_h = ui.cursor().min.y - top;
+    // Below it: a gap, the Information's header (as tall as this one) and its least.
+    let gap = ui.spacing().item_spacing.y + 4.0;
+    let room = ui.available_height() - gap - header_h - INFO_LEAST;
+    let top = ui.cursor().min.y;
+    let shown = egui::ScrollArea::vertical()
+        .id_salt(("transform", key))
+        .max_height(room.max(40.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| transform(ui, app, key, s));
+    // Its inner rectangle is what it may take; it shrinks to what it holds.
+    let bottom = ui.cursor().min.y - ui.spacing().item_spacing.y;
+    let taken = egui::Rect::from_x_y_ranges(shown.inner_rect.x_range(), top..=bottom);
+    app.inspector.transform = Some((taken, shown.content_size.y));
+    ui.add_space(4.0);
+    section_header(ui, "Information");
+    let scroll = egui::ScrollArea::vertical().id_salt(("information", key)).auto_shrink(false);
+    let shown = scroll.show(ui, |ui| {
         information(ui, app, &ds, key, s);
+        ui.add_space(4.0);
+        if let Some(tb) = ds.time_base(s.time_base).filter(|t| t.confidence.needs_attention()) {
+            let header = section(ui, &format!("Issues {}", chrome::WARN), |ui| {
+                time_issue(ui, app, &ds, key, tb)
+            });
+            if ui.ctx().data_mut(|d| d.remove_temp::<bool>(jump_to_issues())).unwrap_or(false) {
+                header.scroll_to_me(Some(egui::Align::Min));
+            }
+            ui.separator();
+        }
     });
+    app.inspector.information = Some((shown.inner_rect, shown.content_size.y));
+}
+
+/// The time of a series the file leaves unclear: what is known, and the editor that sets it.
+/// Once it is set, the issue is gone, and so is this.
+fn time_issue(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &TimeBase) {
+    ui.colored_label(
+        chrome::warn_colour(ui),
+        format!(
+            "The time could not be clearly identified: {}. Check it, and set it below if it \
+             is wrong.",
+            tb.note.as_deref().unwrap_or(confidence(tb.confidence))
+        ),
+    );
+    ui.add_space(4.0);
+    time_editor(ui, app, ds, key, tb);
 }
 
 fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
@@ -313,11 +408,12 @@ fn time_base(
         .default_open(true)
         .show(ui, |ui| {
             if unclear {
-                ui.colored_label(
-                    chrome::warn_colour(ui),
-                    "The file does not say clearly what the time of this series is. \
-                     Check it, and set it below if it is wrong.",
+                let link = ui.link(
+                    RichText::new("Unclear: see Issues below.").color(chrome::warn_colour(ui)),
                 );
+                if link.on_hover_text("Go to the Issues").clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp(jump_to_issues(), true));
+                }
             }
             let handle = app.file(key.file).and_then(|f| f.handle.clone());
             let times = handle.as_ref().and_then(|h| match &tb.kind {
@@ -368,12 +464,15 @@ fn time_base(
                     row(ui, "Recording start", format_utc_ns(start));
                 }
             });
-            ui.add_space(4.0);
-            let editor = egui::CollapsingHeader::new("Set the time")
-                .id_salt(("time edit", key))
-                .default_open(unclear)
-                .show(ui, |ui| time_editor(ui, app, ds, key, tb));
-            let _ = editor;
+            // Set by hand, it can be given back; the file's own is put back as it was.
+            if tb.original.is_some()
+                && ui
+                    .button("Back to the file's time")
+                    .on_hover_text("Undo the time set here")
+                    .clicked()
+            {
+                app.act(Action::SetTime(key.file, tb.id, TimeOverride::Reset));
+            }
         });
 }
 
@@ -458,11 +557,6 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
                 app.act(Action::SetTime(key.file, tb.id, change));
             }
         }
-        if tb.original.is_some()
-            && ui.button("Back to the file's").on_hover_text("Undo what was set here").clicked()
-        {
-            app.act(Action::SetTime(key.file, tb.id, TimeOverride::Reset));
-        }
     });
     ui.data_mut(|d| d.insert_temp(id, edit));
 }
@@ -501,6 +595,11 @@ fn short(v: &MetaValue) -> String {
 fn file(ui: &mut Ui, app: &mut App, id: FileId) {
     let Some(f) = app.file(id) else { return };
     heading(ui, &f.name());
+    below_heading(ui, ("file", id), |ui| file_details(ui, app, id));
+}
+
+fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
+    let Some(f) = app.file(id) else { return };
     let ds = f.dataset.clone();
     let status = f.status.clone();
     grid(ui, ("file", id), |ui| {
@@ -785,6 +884,11 @@ fn group(ui: &mut Ui, app: &mut App, file: FileId, gid: GroupId) {
     let Some(ds) = app.dataset(file).cloned() else { return };
     let Some(g) = ds.group(gid) else { return };
     heading(ui, &g.name);
+    below_heading(ui, ("group", file, gid.0), |ui| group_details(ui, app, &ds, file, gid));
+}
+
+fn group_details(ui: &mut Ui, app: &mut App, ds: &Dataset, file: FileId, gid: GroupId) {
+    let Some(g) = ds.group(gid) else { return };
     let members: Vec<SeriesKey> = ds
         .series
         .iter()
@@ -792,7 +896,7 @@ fn group(ui: &mut Ui, app: &mut App, file: FileId, gid: GroupId) {
         .map(|s| SeriesKey { file, series: s.id })
         .collect();
     grid(ui, ("group", file, gid.0), |ui| {
-        let path = group_path(&ds, g.parent);
+        let path = group_path(ds, g.parent);
         if !path.is_empty() {
             row(ui, "In", path);
         }

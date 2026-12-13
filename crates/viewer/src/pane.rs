@@ -4,13 +4,17 @@
 //! The stack is made of rows, each one figure: a plot of one series, a group drawn in one
 //! figure (one y axis, or a y axis for each series), or one plot of a group whose series are
 //! drawn apart. A header of chips names what each plot or group shows; a line between two
-//! rows can be dragged to give one of them room from the other.
+//! rows can be dragged to give one of them room from the other. Each plot or group has its
+//! Plot Options (⚙, or a right click on a plot or its chip): marks, and a straight line or a
+//! staircase, series by series (see [`crate::style`]).
 //!
 //! Three things hold the stack together:
 //!
 //! - **One x view.** Whatever moves the time axis of one figure -- a drag, the wheel, a band,
 //!   a double click, the overview -- becomes the view of every figure. A figure that is told
-//!   a new x fits its y to what is in it (plotcore's `set_x_view`).
+//!   a new x fits its y to what is in it (plotcore's `set_x_view`) when Auto Fit Other is on,
+//!   and keeps its y when it is off. The figure under the pointer never fits its y: a zoom
+//!   there changes only what the user asked it to.
 //! - **One pane width.** plotcore measures each figure's left gutter from its own y numbers,
 //!   so figures laid out in the same rectangle would not share an x pixel for a time. Each
 //!   frame, every figure is placed so that its pane starts at the widest left gutter and ends
@@ -37,6 +41,7 @@ use crate::chrome;
 use crate::files::{FileId, Prepared, SeriesKey};
 use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
 use crate::settings::LineMode;
+use crate::style::{self, Interp, Marks};
 use crate::text;
 
 /// The chips above a plot or a group.
@@ -118,6 +123,8 @@ pub struct ItemRects {
     /// All of it: its header, its figures and its handle.
     pub rect: Rect,
     pub header: Rect,
+    /// The ⚙ that opens its Plot Options.
+    pub options: Rect,
     pub handle: Rect,
     /// The chip of each series named in the header.
     pub chips: Vec<(SeriesKey, Rect)>,
@@ -145,13 +152,16 @@ struct Fig {
     drawing: Option<LineMode>,
     /// The colour each line was given.
     colours: Vec<Option<plotcore::Rgba>>,
+    /// The series whose samples were marked last frame, and how many marks each had.
+    marked: HashMap<SeriesKey, usize>,
 }
 
 /// What a figure's lines were made from; when it differs, the lines are made again. Their
 /// colours are not in it: a colour is set on a line as it is.
 #[derive(Clone, Debug, PartialEq)]
 struct Built {
-    members: Vec<(SeriesKey, usize, [u64; 3])>,
+    /// Each series, its samples, its transform and whether it is a staircase.
+    members: Vec<(SeriesKey, usize, [u64; 3], bool)>,
     /// Several series in one figure, and how.
     shared: Option<GroupMode>,
 }
@@ -204,6 +214,24 @@ impl PaneState {
     pub fn building(&self) -> bool {
         self.waiting > 0
     }
+}
+
+/// Show the time window `x` in a figure: its y fitted to what the window holds, or, with
+/// `keep_y`, left as it is.
+fn show_x(figure: &mut Figure, [a, b]: [f64; 2], keep_y: bool) {
+    if keep_y {
+        let v = figure.view();
+        let _ = figure.set_view(a, b, v[2], v[3]);
+    } else {
+        let _ = figure.set_x_view(a, b);
+    }
+}
+
+/// Whether a figure made again draws the series it drew before: then it can keep its y.
+fn same_series(before: &[(SeriesKey, i32)], now: &[(SeriesKey, i32)]) -> bool {
+    !before.is_empty()
+        && before.len() == now.len()
+        && before.iter().zip(now).all(|((a, _), (b, _))| a == b)
 }
 
 fn close(a: f64, b: f64, span: f64) -> bool {
@@ -333,6 +361,12 @@ impl PaneState {
         })
     }
 
+    /// How many of a plotted series' samples were marked in the last frame; None when they
+    /// were not.
+    pub fn marks_of(&self, key: SeriesKey) -> Option<usize> {
+        self.figs.values().find_map(|f| f.marked.get(&key).copied())
+    }
+
     pub fn scene(&self, row: RowId) -> Option<&plotcore::Scene> {
         self.figs.get(&row).and_then(|f| f.view.last_scene())
     }
@@ -382,7 +416,8 @@ fn signature(
             };
             let t = app.transform(key);
             let shift = t.shift + offsets.get(&key.file).copied().unwrap_or(0.0);
-            (key, data, [shift.to_bits(), t.offset.to_bits(), t.scale.to_bits()])
+            let stairs = app.style(key).line == Interp::Staircase;
+            (key, data, [shift.to_bits(), t.offset.to_bits(), t.scale.to_bits()], stairs)
         })
         .collect();
     Built { members, shared }
@@ -390,7 +425,8 @@ fn signature(
 
 /// About what making a figure's lines takes, in nanoseconds: plotcore folds a line into its
 /// pyramid at some 7 ns a sample and takes an explicit x at some 1.5 ns a sample (measured,
-/// release build); a transformed or shifted copy costs a little more.
+/// release build); a transformed or shifted copy costs a little more. A staircase is twice
+/// the points, its x read through a reader.
 fn build_cost(app: &App, members: &[SeriesKey]) -> u64 {
     members
         .iter()
@@ -399,6 +435,9 @@ fn build_cost(app: &App, members: &[SeriesKey]) -> u64 {
                 let n = p.len() as u64;
                 // Samples that are not f64 are made so first.
                 let convert = if p.is_f64() { 0 } else { n };
+                if app.style(*k).line == Interp::Staircase {
+                    return 16 * n + 6 * n + convert;
+                }
                 let x = if matches!(p.time, TimeData::Explicit(_)) { 2 * n } else { 0 };
                 let copy = if app.transform(*k).is_identity() { 0 } else { n };
                 8 * n + x + copy + convert
@@ -433,7 +472,48 @@ fn new_fig(label: &str) -> Fig {
         dark: None,
         drawing: None,
         colours: Vec::new(),
+        marked: HashMap::new(),
     }
+}
+
+/// plotcore (at the rev pinned) folds a line's whole-line summary at one bucket a pane column
+/// but makes a closer look only at two: a line against a time base of its own that is longer
+/// than its pane has columns, but not twice as long, is drawn from a summary of two samples a
+/// bucket however far it is zoomed in -- every other sample at its neighbour's x, the marks
+/// beside the line, a staircase's steps gone. A line held at least this long is past that
+/// in any pane of up to 8192 columns...
+pub const HELD_AT_LEAST: usize = 2 * 8192 + 1;
+/// ...and one this short is drawn sample for sample in any pane wider than it.
+const PAD_FROM: usize = 128;
+
+/// How long a line of `n` points against a time base of its own is held: padded with gaps
+/// past the reach of plotcore's fault when it is within it.
+pub fn held_len(n: usize) -> usize {
+    if n > PAD_FROM && n < HELD_AT_LEAST {
+        HELD_AT_LEAST
+    } else {
+        n
+    }
+}
+
+/// A straight line against its own time, padded with gaps after its last sample (at that
+/// sample's x) up to [`held_len`].
+fn add_padded(f: &mut Figure, r: &LineRecipe, x: &[f64]) -> plotcore::Result<i32> {
+    let n = x.len();
+    let held = held_len(n);
+    let t = r.transform;
+    let mut y: Vec<f64> = r.prepared.y().iter().map(|&v| t.y(v)).collect();
+    y.resize(held, f64::NAN);
+    let line = f.add_line(&y, &r.label)?;
+    drop(y);
+    let last = x.last().copied().unwrap_or(0.0);
+    let x: Vec<f64> =
+        x.iter().chain(std::iter::repeat_n(&last, held - n)).map(|v| v + r.shift).collect();
+    if let Err(e) = f.set_line_time(line, Some(&x)) {
+        let _ = f.remove_line(line);
+        return Err(e);
+    }
+    Ok(line)
 }
 
 fn set_time(f: &mut Figure, line: i32, time: &TimeData, shift: f64) {
@@ -470,6 +550,8 @@ struct LineRecipe {
     transform: Transform,
     /// Its shift and its file's place on the time axis.
     shift: f64,
+    /// Drawn as a staircase rather than straight.
+    stairs: bool,
 }
 
 fn recipe(
@@ -491,6 +573,7 @@ fn recipe(
                 prepared: p.clone(),
                 transform,
                 shift: transform.shift + offsets.get(&key.file).copied().unwrap_or(0.0),
+                stairs: app.style(key).line == Interp::Staircase,
             })
         })
         .collect();
@@ -503,17 +586,30 @@ fn make(f: &mut Figure, recipe: &Recipe) -> Vec<(SeriesKey, i32)> {
     let mut lines = Vec::new();
     let mut units: Vec<&str> = Vec::new();
     for r in &recipe.lines {
-        let y = r.prepared.y();
-        let t = r.transform;
-        let line = if t.offset == 0.0 && t.scale == 1.0 {
-            f.add_line(&y, &r.label)
-        } else {
-            let y: Vec<f64> = y.iter().map(|&v| t.y(v)).collect();
-            f.add_line(&y, &r.label)
+        let explicit = match &r.prepared.time {
+            TimeData::Explicit(x) if held_len(x.len()) > x.len() => Some(x),
+            _ => None,
         };
-        drop(y);
+        let line = if r.stairs && r.prepared.len() >= 2 {
+            add_stairs(f, r)
+        } else if let Some(x) = explicit.filter(|x| x.len() == r.prepared.len()) {
+            add_padded(f, r, &x[..])
+        } else {
+            let y = r.prepared.y();
+            let t = r.transform;
+            let line = if t.offset == 0.0 && t.scale == 1.0 {
+                f.add_line(&y, &r.label)
+            } else {
+                let y: Vec<f64> = y.iter().map(|&v| t.y(v)).collect();
+                f.add_line(&y, &r.label)
+            };
+            drop(y);
+            if let Ok(line) = line {
+                set_time(f, line, &r.prepared.time, r.shift);
+            }
+            line
+        };
         let Ok(line) = line else { continue };
-        set_time(f, line, &r.prepared.time, r.shift);
         if recipe.shared.is_some() {
             let _ = f.set_line_text(line, "axisLabel", &r.unit);
             let _ = f.set_line_bool(line, "ownAxis", recipe.shared == Some(GroupMode::Shared));
@@ -528,6 +624,67 @@ fn make(f: &mut Figure, recipe: &Recipe) -> Vec<(SeriesKey, i32)> {
     };
     let _ = f.set_text("yLabel", y_label);
     lines
+}
+
+/// What a staircase's y is appended in: it is made in pieces, never whole beside the samples.
+const STAIR_PIECE: usize = 1 << 16;
+
+/// A line of `r`'s samples as a staircase: each value held from its sample to the next
+/// sample's x, then a step to the next value -- 2n - 1 points, point k at the x of sample
+/// (k + 1) / 2 and the value of sample k / 2. An invalid sample leaves a gap until the next.
+/// Its x is read through a reader from the samples' own time, so no copy of it is made here;
+/// a short one is padded with gaps up to [`held_len`].
+fn add_stairs(f: &mut Figure, r: &LineRecipe) -> plotcore::Result<i32> {
+    let y = r.prepared.y();
+    let n = y.len();
+    let count = 2 * n - 1;
+    let held = held_len(count);
+    let line = f.begin_line(held, &r.label)?;
+    let mut fill = || -> plotcore::Result<()> {
+        let t = r.transform;
+        let mut piece = Vec::with_capacity(STAIR_PIECE.min(count) + 1);
+        for (i, &v) in y.iter().enumerate() {
+            let v = t.y(v);
+            piece.push(v);
+            if i + 1 < n {
+                piece.push(v);
+            }
+            if piece.len() >= STAIR_PIECE {
+                f.append_line(line, &piece)?;
+                piece.clear();
+            }
+        }
+        if !piece.is_empty() {
+            f.append_line(line, &piece)?;
+        }
+        if held > count {
+            f.append_line(line, &vec![f64::NAN; held - count])?;
+        }
+        f.finish_line(line)?;
+        let samples = r.prepared.clone();
+        let shift = r.shift;
+        let x = move |start: i64, out: &mut [f64]| {
+            let Ok(start) = usize::try_from(start) else { return false };
+            if start + out.len() > held {
+                return false;
+            }
+            for (j, x) in out.iter_mut().enumerate() {
+                // The padding after the last sample stays at its x.
+                *x = samples.x_at((start + j).min(count - 1).div_ceil(2)) + shift;
+            }
+            true
+        };
+        f.set_line_time_reader(line, held, Some(Box::new(x)))
+    };
+    let filled = fill();
+    drop(y);
+    match filled {
+        Ok(()) => Ok(line),
+        Err(e) => {
+            let _ = f.remove_line(line);
+            Err(e)
+        }
+    }
 }
 
 /// A figure made on another thread: its lines, and what they were made from.
@@ -656,11 +813,22 @@ impl PaneState {
             crate::app::let_go(gone);
         }
         self.weights.retain(|id, _| rows.iter().any(|(_, r)| r == id));
+        // The figure under the pointer, as laid out last frame: it never fits its y.
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let under = pointer.and_then(|p| self.last.rows().find(|r| r.figure.contains(p)));
+        let under = under.map(|r| r.id);
+        let auto_fit = app.settings.auto_fit_other;
+        // A figure made again of the series it drew keeps its y where it would not fit it to
+        // a new x; one that draws other series now is fitted to them.
+        let keeps_y = |row: RowId, before: &[(SeriesKey, i32)], now: &[(SeriesKey, i32)]| {
+            (under == Some(row) || !auto_fit) && same_series(before, now)
+        };
         // Figures made on other threads take the place of those shown. One whose series
         // changed meanwhile is shown all the same, and made again from there.
         while let Ok(made) = self.makers.rx.try_recv() {
             self.makers.running.remove(&made.row);
             let Some(fig) = self.figs.get_mut(&made.row) else { continue };
+            let kept = keeps_y(made.row, &fig.lines, &made.lines).then(|| fig.view.figure.view());
             // A view of its own: the old one's memory of what it painted is of the old figure.
             let old = std::mem::replace(&mut fig.view, PlotView::new(made.figure));
             crate::app::let_go(old);
@@ -671,7 +839,9 @@ impl PaneState {
             fig.dark = Some(made.look.dark);
             fig.drawing = Some(made.look.drawing);
             fig.fit = made.look.fit;
-            if let Some([a, b]) = self.x_view.filter(|&x| made.look.x_view != Some(x)) {
+            if let (Some([a, b]), Some(v)) = (self.x_view, kept) {
+                let _ = fig.view.figure.set_view(a, b, v[2], v[3]);
+            } else if let Some([a, b]) = self.x_view.filter(|&x| made.look.x_view != Some(x)) {
                 let _ = fig.view.figure.set_x_view(a, b);
             } else if self.x_view.is_none() && made.look.x_view.is_some() {
                 let _ = fig.view.figure.reset_view();
@@ -746,11 +916,17 @@ impl PaneState {
                     self.waiting += 1;
                 } else {
                     built_now += cost.max(1);
-                    fig.lines =
+                    let view = fig.view.figure.view();
+                    let lines =
                         make(&mut fig.view.figure, &recipe(app, &members, shared, &offsets));
+                    let keep = keeps_y(row, &fig.lines, &lines);
+                    fig.lines = lines;
                     fig.built = Some(sig);
                     fig.colours.clear();
                     match self.x_view {
+                        Some([a, b]) if keep => {
+                            let _ = fig.view.figure.set_view(a, b, view[2], view[3]);
+                        }
                         Some([a, b]) => {
                             let _ = fig.view.figure.set_x_view(a, b);
                         }
@@ -868,6 +1044,7 @@ impl PaneState {
                     Pos2::new(column.right(), y),
                 ),
                 header,
+                options: Rect::NOTHING,
                 handle,
                 chips: Vec::new(),
                 rows: rects,
@@ -912,10 +1089,8 @@ impl PaneState {
 
         // The items: their grounds and headers, then their figures.
         let ink = Ink::of(ui);
-        let mut moved: Option<(RowId, [f64; 2])> = None;
+        let mut moved: Option<[f64; 2]> = None;
         let mut regauged = false;
-        let wheel =
-            ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })));
         for it in &mut items {
             let Some(item) = self.model.item(it.id).cloned() else { continue };
             if item.is_group() {
@@ -925,10 +1100,12 @@ impl PaneState {
             self.handle(ui, app, &item, it);
             for row in &mut it.rows {
                 let Some(fig) = self.figs.get_mut(&row.id) else { continue };
-                if let Some([a, b]) = self.x_view {
+                if let Some(x) = self.x_view {
                     let v = fig.view.figure.view();
-                    if !same_window([v[0], v[1]], [a, b]) {
-                        let _ = fig.view.figure.set_x_view(a, b);
+                    if !same_window([v[0], v[1]], x) {
+                        // The one under the pointer is the one being looked at: its y stays.
+                        let pointed = pointer.is_some_and(|p| row.figure.contains(p));
+                        show_x(&mut fig.view.figure, x, pointed || !auto_fit);
                     }
                 }
                 // The figure's ground across the whole column: aligned figures start at
@@ -943,10 +1120,12 @@ impl PaneState {
                     row.id.member,
                 )));
                 let response = fig.view.show(&mut child);
+                let members = row_members(&item, row.id);
+                plot_menu(&response, app, &members, acts);
                 if fig.view.changed() {
                     let v = fig.view.figure.view();
                     if self.x_view.is_none_or(|x| !same_window([v[0], v[1]], x)) {
-                        moved = Some((row.id, [v[0], v[1]]));
+                        moved = Some([v[0], v[1]]);
                     }
                 }
                 // A click on a line selects its series.
@@ -976,7 +1155,11 @@ impl PaneState {
                         Vec2::new(a.width as f32, a.height as f32),
                     ));
                 }
-                overlay(ui, app, &row_members(&item, row.id), row);
+                match row.pane {
+                    Some(pane) => paint_marks(ui, app, fig, row.figure.min, pane, &offsets),
+                    None => fig.marked.clear(),
+                }
+                overlay(ui, app, &members, row);
             }
             if item.is_group() {
                 // A group's lines, top and bottom.
@@ -992,15 +1175,10 @@ impl PaneState {
         if regauged {
             ui.ctx().request_repaint();
         }
-        if let Some((source, x)) = moved {
+        if let Some(x) = moved {
+            // Every other figure follows next frame; the one moved keeps the y it was given.
             self.x_view = Some(x);
             self.x_follow = self.extent.is_some_and(|e| same_window(e, x));
-            // A wheel zooms time only; the figure turned fits its y as the others do.
-            if wheel {
-                if let Some(fig) = self.figs.get_mut(&source) {
-                    let _ = fig.view.figure.set_x_view(x[0], x[1]);
-                }
-            }
             ui.ctx().request_repaint();
         }
 
@@ -1127,7 +1305,10 @@ impl PaneState {
                 Action::Unplot(item.members[0])
             });
         }
-        let mut right = close.left() - 4.0;
+        let options = close.translate(Vec2::new(-close.width(), 0.0));
+        options_button(ui, app, item, options, acts);
+        it.options = options;
+        let mut right = options.left() - 4.0;
         if item.is_group() {
             // The way the group is drawn, at the right of its chips.
             let combo_w = 128.0;
@@ -1280,7 +1461,10 @@ impl PaneState {
                 galley.clone(),
                 visuals.text_color(),
             );
-            let mut hint = format!("{name}\nClick to transform it or see its details");
+            let mut hint = format!(
+                "{name}\nClick to transform it or see its details; right click for its Plot \
+                 Settings"
+            );
             if unclear {
                 let at = Pos2::new(chip.left() + 25.0 + galley.size().x + 8.0, cy);
                 ui.painter().text(
@@ -1331,6 +1515,7 @@ impl PaneState {
             } else {
                 "\nDrag it to move the plot, or onto another plot to group them"
             });
+            plot_menu(&response, app, &[key], acts);
             response.on_hover_cursor(CursorIcon::Grab).on_hover_text(hint);
             it.chips.push((key, chip));
         }
@@ -1755,6 +1940,148 @@ impl PaneState {
     }
 }
 
+/// The ⚙ left of an item's 🗙: its Plot Options. A plot's are its own; a group's list its
+/// plots, each with its own.
+fn options_button(ui: &mut Ui, app: &App, item: &Item, rect: Rect, acts: &mut Vec<Action>) {
+    let response = ui.interact(rect, Id::unique(("plot options", item.id)), Sense::click());
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let colour = if response.hovered() || open {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "⚙",
+        FontId::proportional(13.5),
+        colour,
+    );
+    let hint = if item.is_group() {
+        "Plot Options of the plots in this group: marks, and the line"
+    } else {
+        "Plot Options: marks, and the line"
+    };
+    let response = response.on_hover_text(hint);
+    egui::Popup::menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            if let [key] = item.members[..] {
+                plot_options(ui, app, key, acts);
+            } else {
+                group_options(ui, app, &item.members, acts);
+            }
+        });
+}
+
+/// One series' Plot Options.
+fn plot_options(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action>) {
+    let dtype = app.info(key).map(|s| s.dtype);
+    if let Some(s) = style::options_menu(ui, app.style(key), dtype) {
+        acts.push(Action::SetStyle(key, s));
+    }
+}
+
+/// The Plot Options of several series: a list of them, each opening its own.
+fn group_options(ui: &mut Ui, app: &App, members: &[SeriesKey], acts: &mut Vec<Action>) {
+    ui.label(egui::RichText::new("Plots in this group").weak());
+    for &key in members {
+        let name = app.info(key).map_or_else(String::new, |s| s.label());
+        let colour = app.colour_of(key).unwrap_or(ui.visuals().text_color());
+        ui.menu_button((egui::RichText::new("⏺").color(colour), name), |ui| {
+            plot_options(ui, app, key, acts);
+        });
+    }
+}
+
+/// The menu a right click on a plot or its chip opens: its Plot Settings.
+fn plot_menu(response: &egui::Response, app: &App, members: &[SeriesKey], acts: &mut Vec<Action>) {
+    egui::Popup::context_menu(response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.menu_button("Plot Settings", |ui| match members {
+                [key] => plot_options(ui, app, *key, acts),
+                _ => group_options(ui, app, members, acts),
+            });
+        });
+}
+
+/// The marks on a figure's samples, line by line as their Plot Options say, painted over it
+/// in its pane. Each line's own window maps its values to pixels, so the marks sit on the
+/// lines of a group whose plots have a y axis each. How many of each line were painted is
+/// kept: for Auto's memory of the frame before, and for the tests.
+fn paint_marks(
+    ui: &Ui,
+    app: &App,
+    fig: &mut Fig,
+    origin: Pos2,
+    pane: Rect,
+    offsets: &HashMap<FileId, f64>,
+) {
+    let was = std::mem::take(&mut fig.marked);
+    let [x0, x1, _, _] = fig.view.figure.view();
+    if !x0.is_finite() || !x1.is_finite() || x1 <= x0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
+    let lines = fig.lines.clone();
+    for (key, line) in lines {
+        let style = app.style(key);
+        if style.marks == Marks::Off {
+            continue;
+        }
+        let Some(SeriesData::Ready(p)) = app.data.get(&key) else { continue };
+        let t = app.transform(key);
+        let shift = t.shift + offsets.get(&key.file).copied().unwrap_or(0.0);
+        // The samples in the window; when x is out of order, all of them, if few.
+        let range = match p.within(x0 - shift, x1 - shift) {
+            Some(r) => r,
+            None if p.len() <= style::MAX_MARKS => 0..p.len(),
+            None => continue,
+        };
+        if !style::marked(style.marks, range.len(), pane.width(), was.contains_key(&key)) {
+            continue;
+        }
+        let ink = app.colour_of(key).unwrap_or(ui.visuals().text_color());
+        let at = mark_points(&mut fig.view.figure, line, p, t, shift, range);
+        for &v in &at {
+            style::paint_mark(&painter, origin + v, style.shape, style::MARK_RADIUS, ink);
+        }
+        fig.marked.insert(key, at.len());
+    }
+}
+
+/// Where the samples `range` of a figure's line are drawn, from the figure's corner: those in
+/// its x window with a value. The line's own window maps its values to pixels -- linearly, as
+/// no axis here is logarithmic, so two points of it are enough.
+fn mark_points(
+    figure: &mut Figure,
+    line: i32,
+    p: &Prepared,
+    t: Transform,
+    shift: f64,
+    range: std::ops::Range<usize>,
+) -> Vec<Vec2> {
+    let [x0, x1, _, _] = figure.view();
+    let (Some(a), Some(b)) =
+        (figure.pixel_at(x0, 0.0, Some(line)), figure.pixel_at(x1, 1.0, Some(line)))
+    else {
+        return Vec::new();
+    };
+    let (sx, sy) = ((b[0] - a[0]) / (x1 - x0), b[1] - a[1]);
+    if !sx.is_finite() || !sy.is_finite() {
+        return Vec::new();
+    }
+    range
+        .filter_map(|i| {
+            let x = p.x_at(i) + shift;
+            let y = t.y(p.y_at(i));
+            (x >= x0 && x <= x1 && y.is_finite())
+                .then(|| Vec2::new((a[0] + (x - x0) * sx) as f32, (a[1] + y * sy) as f32))
+        })
+        .collect()
+}
+
 /// Whether items `first..=last` fit in `height` at their least.
 fn fits(mins: &[f32], first: usize, last: usize, height: f32) -> bool {
     let need: f32 = mins[first..=last].iter().sum::<f32>() + SEP * (last - first) as f32;
@@ -1823,6 +2150,116 @@ mod tests {
         // Not even the least fit: everything shrinks alike, and still fits.
         let h = distribute(100.0, &[(100.0, 1.0), (100.0, 1.0)]);
         assert!((h.iter().sum::<f32>() - 100.0).abs() < 1e-3, "{h:?}");
+    }
+
+    /// A figure of one line of these samples, made as the pane makes it, laid out and drawn.
+    fn drawn(y: Vec<f64>, time: TimeData, stairs: bool) -> (Figure, Arc<Prepared>, i32) {
+        let n = y.len();
+        let values = Arc::new(tsmodel::Values::from(tsmodel::Data::F64(y)));
+        let prepared = Arc::new(Prepared::new(values, time));
+        let line = LineRecipe {
+            key: SeriesKey { file: 1, series: tsmodel::SeriesId(0) },
+            label: "s".into(),
+            unit: String::new(),
+            prepared: prepared.clone(),
+            transform: Transform::default(),
+            shift: 0.0,
+            stairs,
+        };
+        let mut f = base_figure();
+        let lines = make(&mut f, &Recipe { lines: vec![line], shared: None });
+        assert_eq!(lines.len(), 1);
+        let points = if stairs { 2 * n - 1 } else { n };
+        let held = if stairs || matches!(prepared.time, TimeData::Explicit(_)) {
+            held_len(points)
+        } else {
+            points
+        };
+        assert_eq!(f.line_length(lines[0].1), held as i64);
+        f.set_size(400.0, 200.0, 1.0).unwrap();
+        f.reset_view().unwrap();
+        (f, prepared, lines[0].1)
+    }
+
+    /// The points of the line as drawn, from the figure's corner, and in values.
+    fn runs(f: &mut Figure) -> (Vec<Vec2>, Vec<[f64; 2]>) {
+        let scene = f.scene().unwrap();
+        let l = &scene.lines[0];
+        let px = l.runs.iter().flatten().map(|p| Vec2::new(p[0] as f32, p[1] as f32)).collect();
+        (px, l.values.iter().flatten().copied().collect())
+    }
+
+    #[test]
+    fn a_staircase_holds_each_value_until_the_next_sample() {
+        let x = tsmodel::F64s::from(vec![0.0, 1.0, 3.0, 4.0]);
+        let (mut f, _, _) = drawn(vec![0.0, 2.0, 1.0, 3.0], TimeData::Explicit(x), true);
+        // The scene's values are its pixels read back: as good as a pixel, not exact.
+        let near = |got: &[[f64; 2]], want: &[[f64; 2]]| {
+            got.len() == want.len()
+                && got
+                    .iter()
+                    .zip(want)
+                    .all(|(g, w)| (g[0] - w[0]).abs() + (g[1] - w[1]).abs() < 1e-9)
+        };
+        let (_, values) = runs(&mut f);
+        let want =
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 2.0], [3.0, 2.0], [3.0, 1.0], [4.0, 1.0], [4.0, 3.0]];
+        assert!(near(&values, &want), "{values:?}");
+        // On an even time base too, an invalid sample a gap until the next.
+        let even = TimeData::Uniform { start: 10.0, step: 0.5, len: 4 };
+        let (mut f, _, _) = drawn(vec![1.0, f64::NAN, 2.0, 2.5], even, true);
+        let (_, values) = runs(&mut f);
+        let want = [[10.0, 1.0], [10.5, 1.0], [11.0, 2.0], [11.5, 2.0], [11.5, 2.5]];
+        assert!(near(&values, &want), "{values:?}");
+    }
+
+    #[test]
+    fn zoomed_in_every_sample_is_drawn_at_its_own_x() {
+        // Longer than the pane has columns, shorter than twice: what plotcore draws from its
+        // summary however far it is zoomed in, unless the line is padded past it.
+        let n = 500;
+        let x: Vec<f64> = (0..n).map(|i| i as f64 * 0.01).collect();
+        let y: Vec<f64> = (0..n).map(|i| ((i / 2) % 2) as f64).collect();
+        for stairs in [false, true] {
+            let time = TimeData::Explicit(tsmodel::F64s::from(x.clone()));
+            let (mut f, _, _) = drawn(y.clone(), time, stairs);
+            f.set_x_view(0.033, 0.283).unwrap();
+            let (_, values) = runs(&mut f);
+            let inside: Vec<[f64; 2]> =
+                values.into_iter().filter(|p| p[0] > 0.035 && p[0] < 0.28).collect();
+            // Every point of the line, then those in the window.
+            let want: Vec<[f64; 2]> = if stairs {
+                (0..2 * n - 1).map(|k: usize| [x[k.div_ceil(2)], y[k / 2]]).collect()
+            } else {
+                (0..n).map(|i| [x[i], y[i]]).collect()
+            };
+            let want: Vec<[f64; 2]> =
+                want.into_iter().filter(|p| p[0] > 0.035 && p[0] < 0.28).collect();
+            let ok = inside.len() == want.len()
+                && inside
+                    .iter()
+                    .zip(&want)
+                    .all(|(g, w)| (g[0] - w[0]).abs() < 1e-6 && (g[1] - w[1]).abs() < 1e-6);
+            assert!(ok, "stairs {stairs}:\n got {inside:?}\nwant {want:?}");
+        }
+    }
+
+    #[test]
+    fn marks_sit_on_the_samples_as_drawn() {
+        let y = vec![0.5, 2.0, -1.0, 1.5, 0.0, 3.0];
+        for stairs in [false, true] {
+            let time = TimeData::Uniform { start: 2.0, step: 0.25, len: y.len() as u64 };
+            let (mut f, p, line) = drawn(y.clone(), time, stairs);
+            let (drawn, _) = runs(&mut f);
+            let marks = mark_points(&mut f, line, &p, Transform::default(), 0.0, 0..p.len());
+            // A staircase's samples are every other point: the corners between are not.
+            let samples: Vec<Vec2> =
+                drawn.iter().step_by(1 + usize::from(stairs)).copied().collect();
+            assert_eq!(marks.len(), y.len());
+            for (m, d) in marks.iter().zip(&samples) {
+                assert!((*m - *d).length() < 0.01, "stairs {stairs}: mark {m:?}, line {d:?}");
+            }
+        }
     }
 
     #[test]

@@ -105,6 +105,10 @@ pub struct Settings {
     pub antialias: bool,
     /// The plotcore palette plotted series take their colours from.
     pub palette: String,
+    /// When one plot's time window moves, the others fit their y to what they now show;
+    /// off, they keep their y. Their time follows either way, and the plot under the
+    /// pointer never refits.
+    pub auto_fit_other: bool,
 }
 
 impl Default for Settings {
@@ -114,6 +118,7 @@ impl Default for Settings {
             line_mode: LineMode::default(),
             antialias: true,
             palette: DEFAULT_PALETTE.to_owned(),
+            auto_fit_other: true,
         }
     }
 }
@@ -148,6 +153,7 @@ mod tests {
         let old: Settings = ron::from_str("(antialias: false)").unwrap();
         assert_eq!(old.palette, DEFAULT_PALETTE);
         assert!(!old.antialias);
+        assert!(old.auto_fit_other, "Auto Fit Other is on unless turned off");
     }
 
     #[test]
