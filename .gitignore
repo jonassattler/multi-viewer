@@ -3,3 +3,5 @@
 /testdata/external/
 *.swp
 /dist
+/.appimage-tools/
+/.cargo-home/
