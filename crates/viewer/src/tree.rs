@@ -1,6 +1,6 @@
 //! The left panel: every opened file and its series, a search over them, and the boxes
-//! that put a series into the plot. A file with CAN frames has a DBC button beside its name,
-//! green once a DBC decodes them.
+//! that put a series into the plot. A file with CAN frames has a DBC tag beside its name,
+//! green once a DBC decodes them. Drawn as Carbon's tree view, extra small.
 //!
 //! The tree is flattened into rows, rebuilt only when what they depend on changes, and drawn
 //! with `show_rows`, so a file of tens of thousands of channels scrolls as fast as one of
@@ -12,10 +12,11 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Align2, FontId, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use tsmodel::{Dataset, GroupId, GroupKind, SeriesId, SeriesInfo, Unit};
 
 use crate::app::{Action, App, Selection};
+use crate::carbon::{self, Button, Icon, Size};
 use crate::chrome;
 use crate::files::{FileId, OpenFile, SeriesKey, Status};
 use crate::layout::Dragged;
@@ -372,66 +373,91 @@ fn matches(
 
 // --- drawing --------------------------------------------------------------------------------
 
+/// A row's height: Carbon's extra small tree node.
+const ROW_H: f32 = 24.0;
+/// What each level of the tree is indented by.
+const INDENT: f32 = 16.0;
+
 pub fn show(ui: &mut Ui, app: &mut App) {
-    ui.add_space(4.0);
     search_field(ui, app);
-    egui::CollapsingHeader::new("Additional options")
-        .id_salt("tree options")
-        .show(ui, |ui| options(ui, app));
-    ui.add_space(2.0);
+    ui.add_space(4.0);
+    carbon::accordion("Additional options").id_salt("tree options").show(ui, |ui| options(ui, app));
+    ui.add_space(4.0);
 
     let plotted: Vec<SeriesKey> = app.pane.model.plotted().collect();
     app.tree.refresh(&app.files, &plotted, app.generation);
 
-    egui::Panel::bottom("tree bottom").show(ui, |ui| {
-        ui.add_space(4.0);
-        if app.tree.searching() {
-            let total: usize =
-                app.files.iter().filter_map(|f| f.dataset.as_ref()).map(|d| d.series.len()).sum();
-            ui.weak(format!("{} of {} series", app.tree.matches, total));
-        }
-        ui.horizontal(|ui| {
-            let any = !plotted.is_empty();
-            if ui
-                .add_enabled(any, egui::Button::new("Remove All"))
-                .on_hover_text("Untick every time series: the plot pane is emptied")
-                .clicked()
-            {
-                app.act(Action::RemoveAll);
+    let t = carbon::of(ui);
+    egui::Panel::bottom("tree bottom")
+        .frame(
+            egui::Frame::new()
+                .fill(t.background)
+                .inner_margin(egui::Margin { top: 8, ..Default::default() }),
+        )
+        .show(ui, |ui| {
+            if app.tree.searching() {
+                let total: usize = app
+                    .files
+                    .iter()
+                    .filter_map(|f| f.dataset.as_ref())
+                    .map(|d| d.series.len())
+                    .sum();
+                let text = format!("{} of {} series", app.tree.matches, total);
+                ui.label(carbon::numbers_in(&text, carbon::LABEL, t.text_secondary));
+                ui.add_space(4.0);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                select_all_button(ui, app, &plotted);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 1.0;
+                let half = ((ui.available_width() - 1.0) / 2.0).floor();
+                let any = !plotted.is_empty();
+                if ui
+                    .add_enabled(any, Button::secondary("Remove All").width(half))
+                    .on_hover_text("Untick every time series: the plot pane is emptied")
+                    .clicked()
+                {
+                    app.act(Action::RemoveAll);
+                }
+                select_all_button(ui, app, &plotted, half);
             });
         });
-        ui.add_space(2.0);
-    });
     confirm_select_all(ui, app);
 
     if app.files.is_empty() {
-        ui.add_space(24.0);
-        ui.vertical_centered(|ui| {
-            ui.weak("No files open.");
-            if ui.link("Open files…").clicked() {
-                app.act(Action::OpenDialog);
-            }
-            ui.weak("or drop them onto the window");
-        });
+        empty(ui, app);
         return;
     }
 
-    let row_h = ui.spacing().interact_size.y.max(20.0);
     let rows = std::mem::take(&mut app.tree.rows);
     egui::ScrollArea::vertical().auto_shrink(false).id_salt("tree rows").show_rows(
         ui,
-        row_h,
+        ROW_H,
         rows.len(),
         |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for row in &rows[range] {
-                draw_row(ui, app, row, row_h);
+                draw_row(ui, app, row, ROW_H);
             }
         },
     );
     app.tree.rows = rows;
+}
+
+/// No files yet: Carbon's empty state, with the one thing to do.
+fn empty(ui: &mut Ui, app: &mut App) {
+    let t = carbon::of(ui);
+    ui.add_space(32.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.label(RichText::new("No files open").font(carbon::semibold(carbon::BODY)));
+        ui.label(
+            RichText::new("Open MDF, RPC III or Parquet files, or drop them onto the window.")
+                .color(t.text_secondary),
+        );
+        ui.add_space(8.0);
+        if ui.add(Button::primary("Open files").icon(Icon::FolderOpen)).clicked() {
+            app.act(Action::OpenDialog);
+        }
+    });
 }
 
 /// What Select All would plot now: what the search and options show, less what is plotted.
@@ -441,11 +467,11 @@ pub fn select_all(app: &App) -> Vec<SeriesKey> {
 }
 
 /// Select All: tick every series listed -- with a search, every one found.
-fn select_all_button(ui: &mut Ui, app: &mut App, plotted: &[SeriesKey]) {
+fn select_all_button(ui: &mut Ui, app: &mut App, plotted: &[SeriesKey], width: f32) {
     let any = app.tree.selectable.iter().any(|k| !plotted.contains(k));
     let what = if app.tree.searching() { "series found" } else { "series" };
     let response = ui
-        .add_enabled(any, egui::Button::new("Select All"))
+        .add_enabled(any, Button::primary("Select All").width(width))
         .on_hover_text(format!(
             "Tick every one of the {what} that can be plotted: each gets a plot of its own"
         ))
@@ -460,24 +486,38 @@ fn select_all_button(ui: &mut Ui, app: &mut App, plotted: &[SeriesKey]) {
     }
 }
 
-/// Before Select All plots many series: whether it should.
+/// Before Select All plots many series: whether it should. Carbon's modal: its title and
+/// text, the buttons across its foot.
 fn confirm_select_all(ui: &mut Ui, app: &mut App) {
     let Some(n) = app.tree.confirm.as_ref().map(Vec::len) else { return };
+    let t = carbon::of(ui);
     let mut answer = None;
-    let modal = egui::Modal::new(egui::Id::unique("select all")).show(ui.ctx(), |ui| {
-        ui.set_max_width(320.0);
-        ui.heading(format!("Plot {n} series?"));
-        ui.label("Each gets a plot of its own. Reading them all may take a while.");
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.button(format!("Plot all {n}")).clicked() {
-                answer = Some(true);
-            }
-            if ui.button("Cancel").clicked() {
-                answer = Some(false);
-            }
+    let modal = egui::Modal::new(egui::Id::unique("select all"))
+        .frame(egui::Frame::new().fill(t.layer_01).shadow(ui.visuals().window_shadow))
+        .backdrop_color(t.overlay)
+        .show(ui.ctx(), |ui| {
+            let width = 400.0;
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            egui::Frame::new()
+                .inner_margin(egui::Margin { left: 16, right: 16, top: 16, bottom: 48 })
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 12.0;
+                    ui.label(RichText::new(format!("Plot {n} series?")).size(carbon::HEADING));
+                    ui.label("Each gets a plot of its own. Reading them all may take a while.");
+                });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 1.0;
+                let half = ((width - 1.0) / 2.0).floor();
+                if ui.add(Button::secondary("Cancel").size(Size::Lg).width(half)).clicked() {
+                    answer = Some(false);
+                }
+                let plot = Button::primary(format!("Plot all {n}")).size(Size::Lg).width(half);
+                if ui.add(plot).clicked() {
+                    answer = Some(true);
+                }
+            });
         });
-    });
     if answer.is_some() || modal.should_close() {
         if let Some(keys) = app.tree.confirm.take().filter(|_| answer == Some(true)) {
             app.act(Action::PlotAll(keys));
@@ -485,114 +525,125 @@ fn confirm_select_all(ui: &mut Ui, app: &mut App) {
     }
 }
 
-/// The search box, and 🗙 to clear it. The box takes the width the button leaves, and no
-/// more: asked for more than the panel has, it widened the panel a little with every key
-/// typed, until the plots had no room left.
+/// The search: Carbon's search field, the width of the panel and no more -- asked for more
+/// than the panel has, it widened the panel a little with every key typed, until the plots
+/// had no room left.
 fn search_field(ui: &mut Ui, app: &mut App) {
-    let height = ui.spacing().interact_size.y;
-    let width = ui.available_width();
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            if !app.tree.search.is_empty()
-                && ui.small_button("🗙").on_hover_text("Clear the search").clicked()
-            {
-                app.tree.search.clear();
-            }
-            // An id of its own: the 🗙 put before it must not change it, or it loses focus.
-            let edit = egui::TextEdit::singleline(&mut app.tree.search)
-                .id_salt("tree search")
-                .hint_text("🔍 Search: eng*temp, speed …")
-                .desired_width(f32::INFINITY);
-            ui.add(edit).on_hover_text(
-                "Wildcards: * any text, ? any one character.\n\
-                 Several words: a series must match all of them.",
-            );
-        },
-    );
+    carbon::search(ui, &mut app.tree.search, "tree search", "Search: eng*temp, speed …", 32.0)
+        .on_hover_text(
+            "Wildcards: * any text, ? any one character.\n\
+             Several words: a series must match all of them.",
+        );
+}
+
+/// A Carbon dropdown with its label over it and its line under it.
+fn dropdown(
+    ui: &mut Ui,
+    label: &str,
+    id: &str,
+    selected: String,
+    width: f32,
+    list: impl FnOnce(&mut Ui),
+) {
+    ui.label(carbon::key(ui, label));
+    let shown = ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(16.0, 7.0);
+        carbon::combo(id).selected_text(selected).width(width).truncate().show_ui(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            list(ui);
+        })
+    });
+    carbon::underline(ui, shown.inner.response.rect);
+    ui.add_space(8.0);
 }
 
 fn options(ui: &mut Ui, app: &mut App) {
     let f = &mut app.tree.filters;
-    // Measured before the grid: inside it, the width left grows with what is put in it.
-    let combo_w = (ui.available_width() - 48.0).max(100.0);
-    egui::Grid::new("filter grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-        ui.label("Unit");
-        let label = match &f.unit {
-            None => "Any unit".to_owned(),
-            Some(u) if u.is_empty() => "(no unit)".to_owned(),
-            Some(u) => u.clone(),
-        };
-        egui::ComboBox::from_id_salt("unit filter")
-            .selected_text(label)
-            .width(combo_w)
-            .truncate()
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut f.unit, None, "Any unit");
-                for (u, n) in &app.tree.units {
-                    let text = if u.is_empty() { "(no unit)".to_owned() } else { u.clone() };
-                    ui.selectable_value(&mut f.unit, Some(u.clone()), format!("{text}  ({n})"));
-                }
-            });
-        ui.end_row();
-        ui.label("File");
-        let label = f
-            .file
-            .and_then(|id| app.files.iter().find(|x| x.id == id))
-            .map_or_else(|| "All files".to_owned(), OpenFile::name);
-        egui::ComboBox::from_id_salt("file filter")
-            .selected_text(label)
-            .width(combo_w)
-            .truncate()
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut f.file, None, "All files");
-                for file in &app.files {
-                    ui.selectable_value(&mut f.file, Some(file.id), file.name());
-                }
-            });
-        ui.end_row();
+    let width = ui.available_width();
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let label = match &f.unit {
+        None => "Any unit".to_owned(),
+        Some(u) if u.is_empty() => "(no unit)".to_owned(),
+        Some(u) => u.clone(),
+    };
+    let units = &app.tree.units;
+    dropdown(ui, "Unit", "unit filter", label, width, |ui| {
+        carbon::option(ui, &mut f.unit, None, "Any unit");
+        for (u, n) in units {
+            let text = if u.is_empty() { "(no unit)".to_owned() } else { u.clone() };
+            carbon::option(ui, &mut f.unit, Some(u.clone()), format!("{text}  ({n})"));
+        }
     });
-    ui.checkbox(&mut f.case_sensitive, "Match case");
-    ui.checkbox(&mut f.search_comments, "Search comments and units too");
-    ui.checkbox(&mut f.only_plotted, "Only plotted series");
-    ui.checkbox(&mut f.only_unclear, format!("Only series whose time is unclear {}", chrome::WARN));
-    ui.checkbox(&mut f.hide_unplottable, "Hide series that cannot be plotted (text, bytes)");
-    ui.checkbox(&mut f.hide_empty, "Hide empty series");
+    let label = f
+        .file
+        .and_then(|id| app.files.iter().find(|x| x.id == id))
+        .map_or_else(|| "All files".to_owned(), OpenFile::name);
+    let files = &app.files;
+    dropdown(ui, "File", "file filter", label, width, |ui| {
+        carbon::option(ui, &mut f.file, None, "All files");
+        for file in files {
+            carbon::option(ui, &mut f.file, Some(file.id), file.name());
+        }
+    });
+    carbon::checkbox(ui, &mut f.case_sensitive, "Match case");
+    carbon::checkbox(ui, &mut f.search_comments, "Search comments and units too");
+    carbon::checkbox(ui, &mut f.only_plotted, "Only plotted series");
+    carbon::checkbox(ui, &mut f.only_unclear, "Only series whose time is unclear");
+    carbon::checkbox(
+        ui,
+        &mut f.hide_unplottable,
+        "Hide series that cannot be plotted (text, bytes)",
+    );
+    carbon::checkbox(ui, &mut f.hide_empty, "Hide empty series");
     let mut groups = !f.flat;
-    ui.checkbox(&mut groups, "Show groups");
+    carbon::checkbox(ui, &mut groups, "Show groups");
     f.flat = !groups;
-    ui.checkbox(&mut f.sort_by_name, "Sort by name");
-    if ui.add_enabled(*f != Filters::default(), egui::Button::new("Reset options")).clicked() {
+    carbon::checkbox(ui, &mut f.sort_by_name, "Sort by name");
+    ui.add_space(4.0);
+    let reset = Button::ghost("Reset options").size(Size::Xs);
+    if ui.add_enabled(*f != Filters::default(), reset).clicked() {
         *f = Filters::default();
     }
 }
 
+/// A row's ground: Carbon's tree node -- `layer-hover` under the pointer, `layer-selected`
+/// and a bar of `interactive` at its left when it is the one selected.
 fn row_background(ui: &Ui, rect: Rect, selected: bool, hovered: bool) {
+    let t = carbon::of(ui);
+    let p = ui.painter();
     if selected {
-        ui.painter().rect_filled(rect, 2.0, ui.visuals().selection.bg_fill.gamma_multiply(0.6));
+        let fill = if hovered { t.layer_selected_hover_01 } else { t.layer_selected_01 };
+        p.rect_filled(rect, 0.0, fill);
+        p.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height())),
+            0.0,
+            t.interactive,
+        );
     } else if hovered {
-        ui.painter().rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        p.rect_filled(rect, 0.0, t.layer_hover_01);
     }
 }
 
-/// The ▶/▼ of a header; whether it was clicked.
+/// The caret of a node that opens; whether it was clicked.
 fn arrow(ui: &mut Ui, rect: Rect, open: bool, id: egui::Id) -> bool {
+    let t = carbon::of(ui);
     let response = ui.interact(rect, id, Sense::click());
-    let colour = if response.hovered() {
-        ui.visuals().strong_text_color()
-    } else {
-        ui.visuals().text_color()
-    };
-    let c = rect.center();
-    let s = 3.5;
-    let points = if open {
-        vec![c + Vec2::new(-s, -s * 0.6), c + Vec2::new(s, -s * 0.6), c + Vec2::new(0.0, s * 0.8)]
-    } else {
-        vec![c + Vec2::new(-s * 0.6, -s), c + Vec2::new(-s * 0.6, s), c + Vec2::new(s * 0.8, 0.0)]
-    };
-    ui.painter().add(egui::Shape::convex_polygon(points, colour, Stroke::NONE));
+    let colour = if response.hovered() { t.icon_primary } else { t.icon_secondary };
+    let icon = if open { Icon::CaretDown } else { Icon::CaretRight };
+    carbon::paint_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+        icon,
+        colour,
+    );
     response.clicked()
+}
+
+/// The warning beside what has a time that was guessed, at `right`; where it begins.
+fn warning(ui: &Ui, rect: Rect, right: f32) -> Rect {
+    let r = Rect::from_center_size(egui::pos2(right - 8.0, rect.center().y), Vec2::splat(16.0));
+    carbon::paint_warning(ui.painter(), r, carbon::of(ui));
+    r
 }
 
 fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, row_h: f32) {
@@ -615,11 +666,11 @@ fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, row_h: f32) {
                 "No time series in this file"
             };
             ui.painter().text(
-                egui::pos2(rect.left() + 2.0 + 14.0 + 18.0, rect.center().y),
+                egui::pos2(rect.left() + 8.0 + 16.0 + 4.0 + 16.0 + 8.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 text,
-                FontId::proportional(12.0),
-                ui.visuals().weak_text_color(),
+                carbon::sans(carbon::LABEL),
+                carbon::of(ui).text_helper,
             );
         }
     }
@@ -637,100 +688,82 @@ fn file_row(
     open: bool,
 ) {
     let Some(file) = app.file(id) else { return };
+    let t = carbon::of(ui);
     let selected = app.selection == Selection::File(id);
     row_background(ui, rect, selected, response.hovered());
     let h = rect.height();
-    let mut x = rect.left() + 2.0;
-    let arrow_rect = Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(16.0, h));
-    x += 18.0;
-    let badge_rect =
-        Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), Vec2::splat(15.0));
-    x += 21.0;
+    let mut x = rect.left() + 8.0;
+    let arrow_rect = Rect::from_min_size(egui::pos2(x - 4.0, rect.top()), Vec2::new(24.0, h));
+    x += 16.0 + 4.0;
+    let badge_rect = Rect::from_min_size(egui::pos2(x, rect.center().y - 8.0), Vec2::splat(16.0));
+    x += 16.0 + 8.0;
 
     // Right side, from the right edge in.
-    let mut right = rect.right() - 2.0;
+    let mut right = rect.right();
     let close_rect =
-        Rect::from_min_max(egui::pos2(right - 16.0, rect.top()), egui::pos2(right, rect.bottom()));
-    right -= 20.0;
-    let font = FontId::proportional(12.5);
-    let weak = ui.visuals().weak_text_color();
-    let status_text = match &file.status {
-        Status::Opening => Some(("opening…".to_owned(), weak)),
-        Status::Loading => Some(("reading…".to_owned(), weak)),
-        Status::Failed(_) => Some(("failed".to_owned(), ui.visuals().error_fg_color)),
-        Status::Ready => None,
+        Rect::from_min_max(egui::pos2(right - h, rect.top()), egui::pos2(right, rect.bottom()));
+    right -= h + 4.0;
+    let (tail, tail_colour) = match &file.status {
+        Status::Opening => ("opening…".to_owned(), t.text_secondary),
+        Status::Loading => ("reading…".to_owned(), t.text_secondary),
+        Status::Failed(_) => ("failed".to_owned(), t.text_error),
+        Status::Ready if app.tree.searching() => (format!("{shown}/{total}"), t.text_secondary),
+        Status::Ready => (total.to_string(), t.text_secondary),
     };
-    let count = if app.tree.searching() { format!("{shown}/{total}") } else { total.to_string() };
-    let tail = status_text.clone().unwrap_or((count, weak));
-    let tail_galley = ui.painter().layout_no_wrap(tail.0.clone(), font.clone(), tail.1);
+    let job = carbon::numbers_in(&tail, carbon::LABEL, tail_colour);
+    let tail_galley = ui.fonts_mut(|f| f.layout_job(job));
     right -= tail_galley.size().x;
     ui.painter().galley(
         egui::pos2(right, rect.center().y - tail_galley.size().y / 2.0),
         tail_galley,
-        tail.1,
+        tail_colour,
     );
-    right -= 6.0;
+    right -= 8.0;
     let unclear = file.unclear;
     if unclear > 0 {
-        let r = Rect::from_min_max(
-            egui::pos2(right - 14.0, rect.top()),
-            egui::pos2(right, rect.bottom()),
-        );
-        ui.painter().text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            chrome::WARN,
-            font.clone(),
-            chrome::warn_colour(ui),
-        );
+        let r = warning(ui, rect, right);
         ui.interact(r, ui.scope_id().with(("file warn", id)), Sense::hover()).on_hover_text(
             format!(
                 "{unclear} series have a time that was guessed or is missing.\n\
              Select one to check it or to set it."
             ),
         );
-        right -= 18.0;
+        right = r.left() - 8.0;
     }
 
-    // Where a DBC can decode the file's CAN frames: its button, at the end of the name.
+    // Where a DBC can decode the file's CAN frames: its tag, at the end of the name.
     let dbc = file.has_can.then(|| {
-        let galley =
-            ui.painter().layout_no_wrap("DBC".to_owned(), FontId::proportional(10.5), weak);
-        let w = galley.size().x + 10.0;
+        let galley = ui.painter().layout_no_wrap(
+            "DBC".to_owned(),
+            carbon::sans(carbon::LABEL),
+            t.text_primary,
+        );
+        let w = galley.size().x + 16.0;
         let r = Rect::from_center_size(
             egui::pos2(right - w / 2.0, rect.center().y),
-            Vec2::new(w, (h - 6.0).clamp(12.0, 16.0)),
+            Vec2::new(w, 18.0),
         );
-        right -= w + 6.0;
+        right -= w + 8.0;
         r
     });
 
     // The name, cut in the middle to fit what is left.
     let name = file.name();
     let room = (right - x).max(10.0);
+    let font = carbon::semibold(carbon::BODY);
     // While searching, a file with nothing found steps back.
-    let strong = if shown == 0 && app.tree.searching() {
-        ui.visuals().weak_text_color()
-    } else {
-        ui.visuals().strong_text_color()
-    };
+    let ink = if shown == 0 && app.tree.searching() { t.text_disabled } else { t.text_primary };
     let shown_name = ui.ctx().fonts_mut(|f| {
         text::ellipsize_middle(&name, room, |s| {
-            f.layout_no_wrap(s.to_owned(), font.clone(), strong).size().x
+            f.layout_no_wrap(s.to_owned(), font.clone(), ink).size().x
         })
     });
-    ui.painter().text(
-        egui::pos2(x, rect.center().y),
-        Align2::LEFT_CENTER,
-        shown_name,
-        font.clone(),
-        strong,
-    );
+    ui.painter().text(egui::pos2(x, rect.center().y), Align2::LEFT_CENTER, shown_name, font, ink);
 
     let kind = file.format();
     let version = file.dataset.as_ref().and_then(|d| d.origin.format_version.clone());
     chrome::paint_badge(ui, badge_rect, kind);
-    let (_, _, format_name) = chrome::badge_style(kind);
+    let (_, format_name) = chrome::badge(kind);
     let tooltip = {
         let mut t = format!("{}\n{}", file.path.display(), format_name);
         if let Some(v) = &version {
@@ -769,26 +802,28 @@ fn file_row(
     response.clone().on_hover_text(tooltip);
 }
 
-/// The DBC button of a file with CAN frames: green once a DBC decodes them; a click asks for
-/// a DBC file to decode them with.
+/// The DBC button of a file with CAN frames: a gray tag, green once a DBC decodes them; a
+/// click asks for a DBC file to decode them with.
 fn dbc_button(ui: &mut Ui, file: &OpenFile, rect: Rect) -> egui::Response {
+    let t = carbon::of(ui);
     let busy = file.dbc_busy;
     let sense = if busy { Sense::hover() } else { Sense::click() };
     let response = ui.interact(rect, ui.scope_id().with(("dbc", file.id)), sense);
-    let visuals = ui.visuals();
     let loaded = !file.dbcs.is_empty();
-    let (fill, stroke, ink) = if loaded {
-        let green = DBC_GREEN;
-        let fill = if response.hovered() { green.gamma_multiply(0.85) } else { green };
-        (fill, Stroke::NONE, egui::Color32::WHITE)
-    } else {
-        let w =
-            if response.hovered() { &visuals.widgets.hovered } else { &visuals.widgets.inactive };
-        (w.weak_bg_fill, w.bg_stroke, w.fg_stroke.color)
-    };
-    ui.painter().rect(rect, 3.0, fill, stroke, egui::StrokeKind::Inside);
+    let tag = if loaded { t.tag_green } else { t.tag_gray };
+    let fill = if response.hovered() && !busy { tag.hover } else { tag.background };
+    carbon::paint_tag(ui.painter(), rect, fill);
     let text = if busy { "…" } else { "DBC" };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.5), ink);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        carbon::sans(carbon::LABEL),
+        tag.text,
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, 9.0, Stroke::new(1.0, t.focus), egui::StrokeKind::Outside);
+    }
     let mut hint = if loaded {
         let names: Vec<&str> = file.dbcs.iter().map(|d| d.name.as_str()).collect();
         format!("Decoded with {}.\nClick to load another DBC file.", names.join(", "))
@@ -806,9 +841,6 @@ fn dbc_button(ui: &mut Ui, file: &OpenFile, rect: Rect) -> egui::Response {
     response.on_hover_text(hint)
 }
 
-/// The DBC button's colour once a DBC is loaded.
-const DBC_GREEN: egui::Color32 = egui::Color32::from_rgb(0x2e, 0x9e, 0x5b);
-
 #[allow(clippy::too_many_arguments)]
 fn group_row(
     ui: &mut Ui,
@@ -823,33 +855,40 @@ fn group_row(
 ) {
     let Some(ds) = app.dataset(file).cloned() else { return };
     let Some(g) = ds.group(group) else { return };
+    let t = carbon::of(ui);
     let selected = app.selection == Selection::Group(file, group);
     row_background(ui, rect, selected, response.hovered());
-    let x = rect.left() + 2.0 + depth as f32 * 14.0;
-    let arrow_rect = Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(16.0, rect.height()));
-    let font = FontId::proportional(12.5);
+    let mut x = rect.left() + 8.0 + depth as f32 * INDENT;
+    let arrow_rect =
+        Rect::from_min_size(egui::pos2(x - 4.0, rect.top()), Vec2::new(24.0, rect.height()));
+    x += 16.0 + 4.0;
     let icon = match g.kind {
-        GroupKind::Bus => "↔ ",
-        GroupKind::Message => "✉ ",
-        _ => "",
+        GroupKind::Bus => Some(Icon::ArrowsHorizontal),
+        GroupKind::Message => Some(Icon::Email),
+        _ => None,
     };
+    if let Some(icon) = icon {
+        let r = Rect::from_min_size(egui::pos2(x, rect.center().y - 8.0), Vec2::splat(16.0));
+        carbon::paint_icon(ui.painter(), r, icon, t.icon_secondary);
+        x += 16.0 + 8.0;
+    }
     let count = shown.to_string();
-    let weak = ui.visuals().weak_text_color();
-    let count_galley = ui.painter().layout_no_wrap(count, font.clone(), weak);
-    let right = rect.right() - 22.0 - count_galley.size().x;
+    let count_galley =
+        ui.painter().layout_no_wrap(count, carbon::mono(carbon::LABEL), t.text_secondary);
+    let right = rect.right() - 28.0 - count_galley.size().x;
     ui.painter().galley(
         egui::pos2(right, rect.center().y - count_galley.size().y / 2.0),
         count_galley,
-        weak,
+        t.text_secondary,
     );
     let mut job = LayoutJob::single_section(
-        format!("{icon}{}", g.name),
-        TextFormat::simple(font, ui.visuals().text_color()),
+        g.name.clone(),
+        TextFormat::simple(carbon::sans(carbon::BODY), t.text_primary),
     );
-    job.wrap = egui::text::TextWrapping::truncate_at_width((right - x - 24.0).max(10.0));
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - x - 8.0).max(10.0));
     let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let at = egui::pos2(x + 18.0, rect.center().y - galley.size().y / 2.0);
-    ui.painter().galley(at, galley, ui.visuals().text_color());
+    let at = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, t.text_primary);
     if arrow(ui, arrow_rect, open, ui.scope_id().with(("group arrow", file, group.0))) {
         app.tree.toggle(Node::Group(file, group), open);
         return;
@@ -875,33 +914,24 @@ fn series_row(
 ) {
     let Some(ds) = app.dataset(key.file).cloned() else { return };
     let Some(s) = ds.series(key.series) else { return };
+    let t = carbon::of(ui);
     let plotted = app.pane.model.contains(key);
     let plottable = s.dtype.is_plottable();
     let selected = app.selection == Selection::Series(key);
     row_background(ui, rect, selected, response.hovered());
-    let mut x = rect.left() + 2.0 + depth as f32 * 14.0;
+    let mut x = rect.left() + 8.0 + depth as f32 * INDENT;
 
-    // The tick box.
-    let box_rect = Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), Vec2::splat(13.0));
+    // The tick box: Carbon's checkbox.
+    let box_rect = Rect::from_min_size(egui::pos2(x, rect.center().y - 8.0), Vec2::splat(16.0));
     let tick = ui.interact(
-        box_rect.expand(3.0),
+        box_rect.expand(4.0),
         ui.scope_id().with(("tick", key.file, key.series.0)),
         if plottable { Sense::click() } else { Sense::hover() },
     );
-    let visuals = if plottable {
-        ui.style().interact_selectable(&tick, plotted)
-    } else {
-        ui.visuals().widgets.noninteractive
-    };
-    ui.painter().rect(box_rect, 2.0, visuals.bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
-    if plotted {
-        let c = box_rect.center();
-        let colour = visuals.fg_stroke.color;
-        ui.painter().line(
-            vec![c + Vec2::new(-3.5, 0.0), c + Vec2::new(-1.0, 3.0), c + Vec2::new(4.0, -3.5)],
-            Stroke::new(1.6, colour),
-        );
+    if tick.hovered() && plottable {
+        ui.painter().rect_filled(box_rect.expand(4.0), 0.0, t.background_hover);
     }
+    carbon::paint_checkbox(ui.painter(), t, box_rect, plotted, plottable);
     if tick.clicked() {
         app.act(Action::Toggle(key));
     }
@@ -911,41 +941,27 @@ fn series_row(
         tick.on_hover_text(format!("{} values cannot be plotted", s.dtype))
     };
     let _ = tick;
-    x += 20.0;
+    x += 16.0 + 8.0;
 
     // The colour it is drawn in, while it is.
     if plotted {
         if let Some(c) = app.colour_of(key) {
             ui.painter().circle_filled(egui::pos2(x + 4.0, rect.center().y), 4.0, c);
         }
-        x += 12.0;
+        x += 8.0 + 8.0;
     }
 
-    // ⚠ at the right when its time is a guess.
+    // The warning at the right when its time is a guess.
     let tb = ds.time_base(s.time_base);
     let unclear = tb.is_some_and(|t| t.confidence.needs_attention());
-    let mut right = rect.right() - 4.0;
-    let font = FontId::proportional(12.5);
+    let mut right = rect.right() - 8.0;
     if unclear {
-        let r = Rect::from_min_max(
-            egui::pos2(right - 14.0, rect.top()),
-            egui::pos2(right, rect.bottom()),
-        );
-        ui.painter().text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            chrome::WARN,
-            font.clone(),
-            chrome::warn_colour(ui),
-        );
-        right -= 18.0;
+        right = warning(ui, rect, right).left() - 8.0;
     }
 
     // The name with what the search matched highlighted, then the unit.
-    let text_colour =
-        if plottable { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
-    let strong = ui.visuals().strong_text_color();
-    let mark = ui.visuals().selection.bg_fill.gamma_multiply(0.9);
+    let font = carbon::sans(carbon::BODY);
+    let text_colour = if plottable { t.text_primary } else { t.text_disabled };
     let mut job = LayoutJob::default();
     let mut at = 0;
     for h in hits {
@@ -957,8 +973,8 @@ fn series_row(
             0.0,
             TextFormat {
                 font_id: font.clone(),
-                color: strong,
-                background: mark,
+                color: t.text_primary,
+                background: t.highlight,
                 ..Default::default()
             },
         );
@@ -969,11 +985,7 @@ fn series_row(
     }
     let unit = s.unit.label();
     if !unit.is_empty() {
-        job.append(
-            &format!("  {unit}"),
-            0.0,
-            TextFormat::simple(font.clone(), ui.visuals().weak_text_color()),
-        );
+        job.append(unit, 8.0, TextFormat::simple(carbon::sans(carbon::LABEL), t.text_secondary));
     }
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(10.0));
     let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -997,7 +1009,8 @@ fn series_row(
 }
 
 fn series_tooltip(ui: &mut Ui, ds: &Dataset, s: &SeriesInfo, unclear: bool) {
-    ui.strong(&s.name);
+    let t = carbon::of(ui);
+    ui.label(RichText::new(&s.name).font(carbon::semibold(carbon::BODY)));
     let mut path = Vec::new();
     let mut g = s.group;
     while let Some(id) = g {
@@ -1007,29 +1020,32 @@ fn series_tooltip(ui: &mut Ui, ds: &Dataset, s: &SeriesInfo, unclear: bool) {
     }
     path.reverse();
     if !path.is_empty() {
-        ui.weak(path.join(" › "));
+        ui.label(carbon::key(ui, path.join(" › ")));
     }
     let unit = s.unit.label();
-    ui.label(format!(
+    let facts = format!(
         "{} · {} samples{}",
         s.dtype,
         s.len,
         if unit.is_empty() { String::new() } else { format!(" · {unit}") }
-    ));
+    );
+    ui.label(carbon::numbers_in(&facts, carbon::BODY, t.text_primary));
     if let Some(c) = &s.comment {
         ui.label(c);
     }
     if unclear {
         if let Some(tb) = ds.time_base(s.time_base) {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!("{} {}", chrome::WARN, tb.note.as_deref().unwrap_or("The time is a guess")),
+            carbon::warning_label(
+                ui,
+                RichText::new(tb.note.as_deref().unwrap_or("The time is a guess"))
+                    .color(t.text_warning),
             );
         }
     }
-    if !s.dtype.is_plottable() {
-        ui.weak("Not plottable; select it to see its details.");
+    let hint = if !s.dtype.is_plottable() {
+        "Not plottable; select it to see its details."
     } else {
-        ui.weak("Tick or double-click to plot · drag into the plot pane");
-    }
+        "Tick or double-click to plot · drag into the plot pane"
+    };
+    ui.label(carbon::key(ui, hint));
 }

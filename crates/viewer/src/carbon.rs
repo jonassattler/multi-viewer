@@ -1,0 +1,1319 @@
+//! IBM's Carbon Design System, as far as this app needs it: the colour tokens of its White
+//! and Gray 90 themes, IBM Plex for text (Sans) and numbers (Mono), Carbon's icons, and the
+//! controls egui does not draw the Carbon way by itself -- buttons, checkboxes, radio buttons,
+//! tags, the header of the UI shell, inline notifications -- painted here.
+//!
+//! [`install`] sets the fonts and the egui style of both themes, once -- Plex as families
+//! of its own, so that the plots keep egui's fonts; what is drawn asks
+//! [`of`] for the tokens of the theme it is drawn in. The colours are Carbon's tokens as
+//! `@carbon/themes` 11.87 has them; the icons are the 32 px artboards of `@carbon/icons`
+//! 11.93, rasterised for the pixels they are shown at (see `assets/README.md`).
+//!
+//! The plots keep their fonts and plotcore's colours: only their ground is the ground behind
+//! them.
+
+use std::collections::HashMap;
+use std::f32::consts::PI;
+use std::sync::{Arc, Mutex};
+
+use egui::style::WidgetVisuals;
+use egui::{
+    vec2, Color32, ColorImage, Context, CornerRadius, FontData, FontDefinitions, FontFamily,
+    FontId, Id, Margin, Painter, Pos2, Rect, Response, RichText, Role, Sense, Shadow, Stroke,
+    StrokeKind, Style, TextStyle, TextWrapMode, TextureHandle, TextureId, TextureOptions, Theme,
+    Ui, Vec2, Visuals, Widget, WidgetInfo, WidgetText,
+};
+
+// --- colour --------------------------------------------------------------------------------
+
+/// One of Carbon's tag colours: its ground, its text, and its ground under the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tag {
+    pub background: Color32,
+    pub text: Color32,
+    pub hover: Color32,
+}
+
+/// A Carbon theme's colour tokens, by Carbon's names for them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tokens {
+    pub dark: bool,
+    pub background: Color32,
+    pub background_hover: Color32,
+    pub background_active: Color32,
+    pub background_inverse: Color32,
+    pub layer_01: Color32,
+    pub layer_hover_01: Color32,
+    pub layer_active_01: Color32,
+    pub layer_selected_01: Color32,
+    pub layer_selected_hover_01: Color32,
+    /// What is selected among tags: the inverse of the ground.
+    pub layer_selected_inverse: Color32,
+    pub layer_accent_01: Color32,
+    pub field_01: Color32,
+    pub field_hover_01: Color32,
+    pub border_subtle_00: Color32,
+    pub border_subtle_01: Color32,
+    pub border_strong_01: Color32,
+    pub border_interactive: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_helper: Color32,
+    pub text_placeholder: Color32,
+    pub text_on_color: Color32,
+    pub text_on_color_disabled: Color32,
+    pub text_disabled: Color32,
+    pub text_error: Color32,
+    pub text_inverse: Color32,
+    /// Not a Carbon token: warning text, which Carbon has none for. IBM's Yellow 60 on
+    /// white, where its Yellow 30 cannot be read; Yellow 30 on Gray 90.
+    pub text_warning: Color32,
+    pub link_primary: Color32,
+    pub link_primary_hover: Color32,
+    pub icon_primary: Color32,
+    pub icon_secondary: Color32,
+    pub icon_disabled: Color32,
+    pub icon_inverse: Color32,
+    pub interactive: Color32,
+    pub focus: Color32,
+    pub focus_inset: Color32,
+    pub highlight: Color32,
+    pub button_primary: Color32,
+    pub button_primary_hover: Color32,
+    pub button_primary_active: Color32,
+    pub button_secondary: Color32,
+    pub button_secondary_hover: Color32,
+    pub button_secondary_active: Color32,
+    pub button_danger: Color32,
+    pub button_danger_hover: Color32,
+    pub button_danger_active: Color32,
+    pub button_disabled: Color32,
+    pub support_error: Color32,
+    pub support_success: Color32,
+    pub support_warning: Color32,
+    pub support_info: Color32,
+    pub notification_error: Color32,
+    pub notification_warning: Color32,
+    pub notification_info: Color32,
+    pub notification_success: Color32,
+    pub tag_gray: Tag,
+    pub tag_green: Tag,
+    pub tag_blue: Tag,
+    pub tag_purple: Tag,
+    pub tag_teal: Tag,
+    pub tag_magenta: Tag,
+    pub shadow: Color32,
+    pub overlay: Color32,
+}
+
+const fn hex(rgb: u32) -> Color32 {
+    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+/// `rgb` at `alpha` of 255, premultiplied as egui wants it: Carbon's `rgba(…)` tokens.
+const fn alpha(rgb: u32, alpha: u8) -> Color32 {
+    const fn times(c: u32, a: u8) -> u8 {
+        (((c & 0xff) * a as u32 + 127) / 255) as u8
+    }
+    Color32::from_rgba_premultiplied(
+        times(rgb >> 16, alpha),
+        times(rgb >> 8, alpha),
+        times(rgb, alpha),
+        alpha,
+    )
+}
+
+const fn tag(background: u32, text: u32, hover: u32) -> Tag {
+    Tag { background: hex(background), text: hex(text), hover: hex(hover) }
+}
+
+/// Carbon's White theme: the light one, on a white ground.
+pub const WHITE: Tokens = Tokens {
+    dark: false,
+    background: hex(0xffffff),
+    background_hover: alpha(0x8d8d8d, 31),
+    background_active: alpha(0x8d8d8d, 128),
+    background_inverse: hex(0x393939),
+    layer_01: hex(0xf4f4f4),
+    layer_hover_01: hex(0xe8e8e8),
+    layer_active_01: hex(0xc6c6c6),
+    layer_selected_01: hex(0xe0e0e0),
+    layer_selected_hover_01: hex(0xd1d1d1),
+    layer_selected_inverse: hex(0x161616),
+    layer_accent_01: hex(0xe0e0e0),
+    field_01: hex(0xf4f4f4),
+    field_hover_01: hex(0xe8e8e8),
+    border_subtle_00: hex(0xe0e0e0),
+    border_subtle_01: hex(0xc6c6c6),
+    border_strong_01: hex(0x8d8d8d),
+    border_interactive: hex(0x0f62fe),
+    text_primary: hex(0x161616),
+    text_secondary: hex(0x525252),
+    text_helper: hex(0x6f6f6f),
+    text_placeholder: alpha(0x161616, 102),
+    text_on_color: hex(0xffffff),
+    text_on_color_disabled: hex(0x8d8d8d),
+    text_disabled: alpha(0x161616, 64),
+    text_error: hex(0xda1e28),
+    text_inverse: hex(0xffffff),
+    text_warning: hex(0x8e6a00),
+    link_primary: hex(0x0f62fe),
+    link_primary_hover: hex(0x0043ce),
+    icon_primary: hex(0x161616),
+    icon_secondary: hex(0x525252),
+    icon_disabled: alpha(0x161616, 64),
+    icon_inverse: hex(0xffffff),
+    interactive: hex(0x0f62fe),
+    focus: hex(0x0f62fe),
+    focus_inset: hex(0xffffff),
+    highlight: hex(0xd0e2ff),
+    button_primary: hex(0x0f62fe),
+    button_primary_hover: hex(0x0050e6),
+    button_primary_active: hex(0x002d9c),
+    button_secondary: hex(0x393939),
+    button_secondary_hover: hex(0x474747),
+    button_secondary_active: hex(0x6f6f6f),
+    button_danger: hex(0xda1e28),
+    button_danger_hover: hex(0xb81921),
+    button_danger_active: hex(0x750e13),
+    button_disabled: hex(0xc6c6c6),
+    support_error: hex(0xda1e28),
+    support_success: hex(0x24a148),
+    support_warning: hex(0xf1c21b),
+    support_info: hex(0x0043ce),
+    notification_error: hex(0xfff1f1),
+    notification_warning: hex(0xfcf4d6),
+    notification_info: hex(0xedf5ff),
+    notification_success: hex(0xdefbe6),
+    tag_gray: tag(0xe0e0e0, 0x161616, 0xd1d1d1),
+    tag_green: tag(0xa7f0ba, 0x0e6027, 0x74e792),
+    tag_blue: tag(0xd0e2ff, 0x0043ce, 0xb8d3ff),
+    tag_purple: tag(0xe8daff, 0x6929c4, 0xdcc7ff),
+    tag_teal: tag(0x9ef0f0, 0x005d5d, 0x57e5e5),
+    tag_magenta: tag(0xffd6e8, 0x9f1853, 0xffbdda),
+    shadow: alpha(0x000000, 77),
+    overlay: alpha(0x000000, 153),
+};
+
+/// Carbon's Gray 90 theme: the dark one, on a dark neutral gray.
+pub const G90: Tokens = Tokens {
+    dark: true,
+    background: hex(0x262626),
+    background_hover: alpha(0x8d8d8d, 41),
+    background_active: alpha(0x8d8d8d, 102),
+    background_inverse: hex(0xf4f4f4),
+    layer_01: hex(0x393939),
+    layer_hover_01: hex(0x474747),
+    layer_active_01: hex(0x6f6f6f),
+    layer_selected_01: hex(0x525252),
+    layer_selected_hover_01: hex(0x636363),
+    layer_selected_inverse: hex(0xf4f4f4),
+    layer_accent_01: hex(0x525252),
+    field_01: hex(0x393939),
+    field_hover_01: hex(0x474747),
+    border_subtle_00: hex(0x525252),
+    border_subtle_01: hex(0x6f6f6f),
+    border_strong_01: hex(0x8d8d8d),
+    border_interactive: hex(0x4589ff),
+    text_primary: hex(0xf4f4f4),
+    text_secondary: hex(0xc6c6c6),
+    text_helper: hex(0xc6c6c6),
+    text_placeholder: alpha(0xf4f4f4, 102),
+    text_on_color: hex(0xffffff),
+    text_on_color_disabled: alpha(0xffffff, 64),
+    text_disabled: alpha(0xf4f4f4, 64),
+    text_error: hex(0xffb3b8),
+    text_inverse: hex(0x161616),
+    text_warning: hex(0xf1c21b),
+    link_primary: hex(0x78a9ff),
+    link_primary_hover: hex(0xa6c8ff),
+    icon_primary: hex(0xf4f4f4),
+    icon_secondary: hex(0xc6c6c6),
+    icon_disabled: alpha(0xf4f4f4, 64),
+    icon_inverse: hex(0x161616),
+    interactive: hex(0x4589ff),
+    focus: hex(0xffffff),
+    focus_inset: hex(0x161616),
+    highlight: hex(0x002d9c),
+    button_primary: hex(0x0f62fe),
+    button_primary_hover: hex(0x0050e6),
+    button_primary_active: hex(0x002d9c),
+    button_secondary: hex(0x6f6f6f),
+    button_secondary_hover: hex(0x5e5e5e),
+    button_secondary_active: hex(0x393939),
+    button_danger: hex(0xda1e28),
+    button_danger_hover: hex(0xb81921),
+    button_danger_active: hex(0x750e13),
+    button_disabled: alpha(0x8d8d8d, 77),
+    support_error: hex(0xff8389),
+    support_success: hex(0x42be65),
+    support_warning: hex(0xf1c21b),
+    support_info: hex(0x4589ff),
+    notification_error: hex(0x393939),
+    notification_warning: hex(0x393939),
+    notification_info: hex(0x393939),
+    notification_success: hex(0x393939),
+    tag_gray: tag(0x525252, 0xf4f4f4, 0x636363),
+    tag_green: tag(0x0e6027, 0xa7f0ba, 0x11742f),
+    tag_blue: tag(0x0043ce, 0xd0e2ff, 0x0053ff),
+    tag_purple: tag(0x6929c4, 0xe8daff, 0x7c3dd6),
+    tag_teal: tag(0x005d5d, 0x9ef0f0, 0x007070),
+    tag_magenta: tag(0x9f1853, 0xffd6e8, 0xbf1d63),
+    shadow: alpha(0x000000, 204),
+    overlay: alpha(0x000000, 153),
+};
+
+/// The header of Carbon's UI shell, Gray 100 in either theme, as Carbon draws it.
+pub mod header {
+    use super::hex;
+    use egui::Color32;
+
+    pub const HEIGHT: f32 = 48.0;
+    pub const BACKGROUND: Color32 = hex(0x161616);
+    /// Gray 100's `background-hover` over its ground.
+    pub const HOVER: Color32 = hex(0x292929);
+    /// Its `layer-01`: an item whose menu is open.
+    pub const OPEN: Color32 = hex(0x262626);
+    pub const ACTIVE: Color32 = hex(0x393939);
+    pub const RULE: Color32 = hex(0x393939);
+    pub const TEXT: Color32 = hex(0xc6c6c6);
+    pub const TEXT_HOVER: Color32 = hex(0xf4f4f4);
+    pub const FOCUS: Color32 = hex(0xffffff);
+    pub const ACCENT: Color32 = hex(0x4589ff);
+}
+
+/// The tokens of a theme.
+pub fn tokens(dark: bool) -> &'static Tokens {
+    if dark {
+        &G90
+    } else {
+        &WHITE
+    }
+}
+
+/// The tokens of the theme `ui` is drawn in.
+pub fn of(ui: &Ui) -> &'static Tokens {
+    tokens(ui.visuals().dark_mode)
+}
+
+// --- type ----------------------------------------------------------------------------------
+
+/// `body-compact-01`: what most text is set in.
+pub const BODY: f32 = 14.0;
+/// `label-01` and `helper-text-01`: labels of fields, counts, helper text.
+pub const LABEL: f32 = 12.0;
+/// `heading-03`: the name at the top of the right panel.
+pub const HEADING: f32 = 20.0;
+/// Numbers, in Plex Mono: between `code-01` and `code-02`, to sit beside 14 px text.
+pub const CODE: f32 = 13.0;
+
+const SANS: &str = "IBM Plex Sans";
+const SEMIBOLD: &str = "IBM Plex Sans SemiBold";
+const MONO: &str = "IBM Plex Mono";
+
+/// IBM Plex Sans. Not egui's proportional family, which keeps egui's own fonts: the plots
+/// write in that, and keep their fonts.
+pub fn sans(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(SANS.into()))
+}
+
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
+}
+
+/// IBM Plex Mono; egui's monospace family keeps egui's own font, as the proportional one does.
+pub fn mono(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(MONO.into()))
+}
+
+/// A number, or something mostly made of them, as a label: in Plex Mono.
+pub fn num(text: impl Into<String>) -> RichText {
+    RichText::new(text).font(mono(CODE))
+}
+
+/// The key of a key and its value: `label-01` in the secondary text colour.
+pub fn key(ui: &Ui, text: impl Into<String>) -> RichText {
+    RichText::new(text).font(sans(LABEL)).color(of(ui).text_secondary)
+}
+
+/// IBM Plex, as families of its own, with egui's fonts behind it for the few characters it
+/// has not. egui's proportional and monospace families are left as they are: the plots
+/// (plotcore-egui) write in the proportional one, and their fonts are not changed.
+pub fn fonts() -> FontDefinitions {
+    let mut f = FontDefinitions::default();
+    let faces: [(&str, &'static [u8]); 3] = [
+        (SANS, include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf")),
+        (SEMIBOLD, include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf")),
+        (MONO, include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")),
+    ];
+    for (name, bytes) in faces {
+        f.font_data.insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+    }
+    let behind = |family: FontFamily| f.families.get(&family).cloned().unwrap_or_default();
+    let (proportional, monospace) =
+        (behind(FontFamily::Proportional), behind(FontFamily::Monospace));
+    let with = |first: &[&str], rest: &[String]| -> Vec<String> {
+        first.iter().map(|s| (*s).to_owned()).chain(rest.iter().cloned()).collect()
+    };
+    f.families.insert(FontFamily::Name(SANS.into()), with(&[SANS], &proportional));
+    f.families.insert(FontFamily::Name(SEMIBOLD.into()), with(&[SEMIBOLD, SANS], &proportional));
+    f.families.insert(FontFamily::Name(MONO.into()), with(&[MONO], &monospace));
+    f
+}
+
+// --- egui's style --------------------------------------------------------------------------
+
+/// egui's style in a Carbon theme: Plex, Carbon's sizes, square corners, fills rather than
+/// outlines, and the theme's colours.
+pub fn style(style: &mut Style, t: &Tokens) {
+    use TextStyle::{Body, Button, Heading, Monospace, Small};
+    style.text_styles = [
+        (Small, sans(LABEL)),
+        (Body, sans(BODY)),
+        (Button, sans(BODY)),
+        (Heading, sans(HEADING)),
+        (Monospace, mono(CODE)),
+    ]
+    .into();
+    style.drag_value_text_style = Monospace;
+
+    let s = &mut style.spacing;
+    s.item_spacing = vec2(8.0, 4.0);
+    s.button_padding = vec2(12.0, 3.0);
+    s.interact_size = vec2(40.0, 24.0);
+    s.indent = 16.0;
+    s.icon_width = 16.0;
+    s.icon_width_inner = 8.0;
+    s.icon_spacing = 8.0;
+    s.menu_margin = Margin::symmetric(4, 6);
+    s.window_margin = Margin::same(16);
+    s.tooltip_width = 288.0;
+    s.combo_height = 320.0;
+
+    let v = &mut style.visuals;
+    *v = if t.dark { Visuals::dark() } else { Visuals::light() };
+    let flat = |fill: Color32, ink: Color32| WidgetVisuals {
+        bg_fill: fill,
+        weak_bg_fill: fill,
+        bg_stroke: Stroke::NONE,
+        corner_radius: CornerRadius::ZERO,
+        fg_stroke: Stroke::new(1.0, ink),
+        expansion: 0.0,
+    };
+    v.widgets.noninteractive = WidgetVisuals {
+        // A separator, a panel's edge.
+        bg_stroke: Stroke::new(1.0, t.border_subtle_00),
+        ..flat(t.background, t.text_primary)
+    };
+    v.widgets.inactive = flat(t.field_01, t.text_primary);
+    v.widgets.hovered = flat(t.field_hover_01, t.text_primary);
+    v.widgets.active = flat(t.layer_active_01, t.text_primary);
+    v.widgets.open = flat(t.field_hover_01, t.text_primary);
+    // Selected text; and the outline of a focused text box, which is Carbon's focus.
+    v.selection.bg_fill = t.highlight;
+    v.selection.stroke = Stroke::new(2.0, t.focus);
+    v.weak_text_color = Some(t.text_secondary);
+    v.hyperlink_color = t.link_primary;
+    v.faint_bg_color = t.layer_01;
+    v.extreme_bg_color = t.field_01;
+    v.text_edit_bg_color = Some(t.field_01);
+    v.code_bg_color = t.layer_01;
+    v.warn_fg_color = t.text_warning;
+    v.error_fg_color = t.text_error;
+    let shadow = Shadow { offset: [0, 2], blur: 6, spread: 0, color: t.shadow };
+    v.window_corner_radius = CornerRadius::ZERO;
+    v.window_shadow = shadow;
+    v.window_fill = t.layer_01;
+    v.window_stroke = Stroke::NONE;
+    v.menu_corner_radius = CornerRadius::ZERO;
+    v.panel_fill = t.background;
+    v.popup_shadow = shadow;
+    v.button_frame = true;
+    v.collapsing_header_frame = false;
+    v.indent_has_left_vline = false;
+    v.striped = false;
+    v.text_cursor.stroke.color = t.text_primary;
+}
+
+/// Set IBM Plex and the Carbon style of both themes, once a context.
+pub fn install(ctx: &Context) {
+    let id = Id::unique("carbon installed");
+    if ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, true));
+    ctx.set_fonts(fonts());
+    ctx.style_mut_of(Theme::Light, |s| style(s, &WHITE));
+    ctx.style_mut_of(Theme::Dark, |s| style(s, &G90));
+}
+
+// --- icons ---------------------------------------------------------------------------------
+
+/// The Carbon icons the app shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Icon {
+    ArrowsHorizontal,
+    Asleep,
+    CaretDown,
+    CaretRight,
+    Checkmark,
+    CheckmarkFilled,
+    ChevronDown,
+    Close,
+    Draggable,
+    Email,
+    ErrorFilled,
+    FolderOpen,
+    InformationFilled,
+    Light,
+    Screen,
+    Search,
+    Settings,
+    WarningAltFilled,
+}
+
+macro_rules! icon {
+    ($name:literal) => {
+        include_bytes!(concat!("../assets/icons/", $name, ".svg"))
+    };
+}
+
+impl Icon {
+    fn svg(self) -> &'static [u8] {
+        match self {
+            Icon::ArrowsHorizontal => icon!("arrows--horizontal"),
+            Icon::Asleep => icon!("asleep"),
+            Icon::CaretDown => icon!("caret--down"),
+            Icon::CaretRight => icon!("caret--right"),
+            Icon::Checkmark => icon!("checkmark"),
+            Icon::CheckmarkFilled => icon!("checkmark--filled"),
+            Icon::ChevronDown => icon!("chevron--down"),
+            Icon::Close => icon!("close"),
+            Icon::Draggable => icon!("draggable"),
+            Icon::Email => icon!("email"),
+            Icon::ErrorFilled => icon!("error--filled"),
+            Icon::FolderOpen => icon!("folder--open"),
+            Icon::InformationFilled => icon!("information--filled"),
+            Icon::Light => icon!("light"),
+            Icon::Screen => icon!("screen"),
+            Icon::Search => icon!("search"),
+            Icon::Settings => icon!("settings"),
+            Icon::WarningAltFilled => icon!("warning--alt--filled"),
+        }
+    }
+
+    /// What a filled icon leaves open -- the `!` of a warning -- to be painted in a colour of
+    /// its own.
+    fn inner(self) -> Option<&'static [u8]> {
+        Some(match self {
+            Icon::CheckmarkFilled => icon!("checkmark--filled--inner"),
+            Icon::ErrorFilled => icon!("error--filled--inner"),
+            Icon::InformationFilled => icon!("information--filled--inner"),
+            Icon::WarningAltFilled => icon!("warning--alt--filled--inner"),
+            _ => return None,
+        })
+    }
+}
+
+/// The textures icons were rasterised into, by icon, layer and size in pixels; kept with the
+/// context, whose textures they are.
+/// An icon's texture: the icon, whether it is its inner part, its size in pixels.
+type TextureKey = (Icon, bool, u32);
+
+#[derive(Clone, Default)]
+struct Textures(Arc<Mutex<HashMap<TextureKey, TextureHandle>>>);
+
+/// An icon as coverage in white, `px` pixels square, for a tint to colour.
+fn rasterise(svg: &[u8], px: u32) -> Option<ColorImage> {
+    use resvg::{tiny_skia, usvg};
+    let options = usvg::Options::default();
+    let tree = usvg::Tree::from_data(svg, &options, &usvg::Resolvers::default()).ok()?;
+    let mut pixmap = tiny_skia::Pixmap::new(px, px)?;
+    let scale = px as f32 / tree.size().width();
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let pixels = pixmap
+        .pixels()
+        .iter()
+        .map(|p| {
+            let a = p.alpha();
+            Color32::from_rgba_premultiplied(a, a, a, a)
+        })
+        .collect();
+    Some(ColorImage::new([px as usize, px as usize], pixels))
+}
+
+fn texture(ctx: &Context, icon: Icon, inner: bool, px: u32) -> Option<TextureId> {
+    let cache = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Textures>(Id::unique("carbon icon textures")).clone()
+    });
+    let mut cache = cache.0.lock().ok()?;
+    if let Some(t) = cache.get(&(icon, inner, px)) {
+        return Some(t.id());
+    }
+    let svg = if inner { icon.inner()? } else { icon.svg() };
+    let image = rasterise(svg, px)?;
+    let name = format!("carbon {icon:?}{} {px} px", if inner { " inner" } else { "" });
+    let handle = ctx.load_texture(name, image, TextureOptions::LINEAR);
+    let id = handle.id();
+    cache.insert((icon, inner, px), handle);
+    Some(id)
+}
+
+fn paint_layer(painter: &Painter, rect: Rect, icon: Icon, inner: bool, tint: Color32) {
+    let ppp = painter.pixels_per_point();
+    let px = (rect.width().min(rect.height()) * ppp).round().max(1.0) as u32;
+    let Some(texture) = texture(painter.ctx(), icon, inner, px) else { return };
+    // On whole pixels, as it was rasterised: nothing is blurred by resampling.
+    let size = px as f32 / ppp;
+    let min = rect.center() - Vec2::splat(size / 2.0);
+    let min = Pos2::new((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    painter.image(texture, Rect::from_min_size(min, Vec2::splat(size)), uv, tint);
+}
+
+/// An icon in `rect` (square, its size the icon's), in one colour.
+pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, tint: Color32) {
+    paint_layer(painter, rect, icon, false, tint);
+}
+
+/// A filled icon in two colours: the shape, and what it leaves open (the `!` of a warning).
+pub fn paint_filled(painter: &Painter, rect: Rect, icon: Icon, shape: Color32, inner: Color32) {
+    paint_layer(painter, rect, icon, true, inner);
+    paint_layer(painter, rect, icon, false, shape);
+}
+
+/// The warning Carbon marks something with: a yellow triangle, its `!` dark.
+pub fn paint_warning(painter: &Painter, rect: Rect, t: &Tokens) {
+    paint_filled(painter, rect, Icon::WarningAltFilled, t.support_warning, Color32::BLACK);
+}
+
+/// A warning icon and a label after it.
+pub fn warning_label(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+        paint_warning(ui.painter(), rect, of(ui));
+        ui.label(text)
+    })
+    .inner
+}
+
+/// A chevron, pointing down at `turn` 0 and turned clockwise by `turn` radians.
+pub fn paint_chevron(painter: &Painter, centre: Pos2, turn: f32, colour: Color32) {
+    let (sin, cos) = turn.sin_cos();
+    let at = |x: f32, y: f32| centre + vec2(x * cos - y * sin, x * sin + y * cos);
+    painter.line(vec![at(-4.5, -2.25), at(0.0, 2.25), at(4.5, -2.25)], Stroke::new(1.5, colour));
+}
+
+// --- controls ------------------------------------------------------------------------------
+
+/// A painter for `ui` that paints in full colour where `ui` is disabled too: a Carbon control
+/// has colours of its own for that, which egui's fading would only wash out.
+fn painter(ui: &Ui) -> Painter {
+    let mut p = ui.painter().clone();
+    if !ui.is_enabled() {
+        p.set_opacity(1.0);
+    }
+    p
+}
+
+/// Carbon's focus: a 2 px line inside the control, and a 1 px one inside that.
+fn focus_ring(p: &Painter, t: &Tokens, rect: Rect, inset: bool) {
+    p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(2.0, t.focus), StrokeKind::Inside);
+    if inset {
+        let inner = rect.shrink(2.0);
+        p.rect_stroke(
+            inner,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, t.focus_inset),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+/// The kinds of Carbon button this app uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The one action a place is for: blue.
+    Primary,
+    /// An action beside the primary one: gray.
+    Secondary,
+    /// A lesser action, text only until the pointer is on it.
+    Ghost,
+    /// An action that removes something.
+    Danger,
+}
+
+/// A Carbon button's height: extra small, small, large.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    /// 24 px
+    Xs,
+    /// 32 px
+    Sm,
+    /// 48 px
+    Lg,
+}
+
+/// A Carbon button: a filled rectangle, square corners, no outline, its text at the left and
+/// an icon, if any, at the right.
+#[must_use = "add it with ui.add(…)"]
+pub struct Button {
+    text: String,
+    kind: Kind,
+    size: Size,
+    icon: Option<Icon>,
+    width: Option<f32>,
+}
+
+impl Button {
+    pub fn new(kind: Kind, text: impl Into<String>) -> Button {
+        Button { text: text.into(), kind, size: Size::Sm, icon: None, width: None }
+    }
+
+    pub fn primary(text: impl Into<String>) -> Button {
+        Button::new(Kind::Primary, text)
+    }
+
+    pub fn secondary(text: impl Into<String>) -> Button {
+        Button::new(Kind::Secondary, text)
+    }
+
+    pub fn ghost(text: impl Into<String>) -> Button {
+        Button::new(Kind::Ghost, text)
+    }
+
+    pub fn danger(text: impl Into<String>) -> Button {
+        Button::new(Kind::Danger, text)
+    }
+
+    pub fn size(mut self, size: Size) -> Button {
+        self.size = size;
+        self
+    }
+
+    pub fn icon(mut self, icon: Icon) -> Button {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// As wide as this, or as its text if that is wider.
+    pub fn width(mut self, width: f32) -> Button {
+        self.width = Some(width);
+        self
+    }
+}
+
+impl Widget for Button {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let t = of(ui);
+        let (height, pad) = match self.size {
+            Size::Xs => (24.0, 8.0),
+            Size::Sm => (32.0, 12.0),
+            Size::Lg => (48.0, 16.0),
+        };
+        let galley =
+            ui.painter().layout_no_wrap(self.text.clone(), sans(BODY), Color32::PLACEHOLDER);
+        let icon_w = if self.icon.is_some() { 16.0 + 8.0 } else { 0.0 };
+        let natural = galley.size().x + 2.0 * pad + icon_w;
+        let width = self.width.map_or(natural, |w| w.max(natural));
+        let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+        let enabled = ui.is_enabled();
+        if ui.is_rect_visible(rect) {
+            let down = response.is_pointer_button_down_on();
+            let hot = response.hovered();
+            let pick = |rest: Color32, hover: Color32, active: Color32| {
+                if down {
+                    active
+                } else if hot {
+                    hover
+                } else {
+                    rest
+                }
+            };
+            let (fill, ink) = match (self.kind, enabled) {
+                (Kind::Ghost, false) => (Color32::TRANSPARENT, t.text_disabled),
+                (_, false) => (t.button_disabled, t.text_on_color_disabled),
+                (Kind::Primary, true) => (
+                    pick(t.button_primary, t.button_primary_hover, t.button_primary_active),
+                    t.text_on_color,
+                ),
+                (Kind::Secondary, true) => (
+                    pick(t.button_secondary, t.button_secondary_hover, t.button_secondary_active),
+                    t.text_on_color,
+                ),
+                (Kind::Danger, true) => (
+                    pick(t.button_danger, t.button_danger_hover, t.button_danger_active),
+                    t.text_on_color,
+                ),
+                (Kind::Ghost, true) => (
+                    pick(Color32::TRANSPARENT, t.background_hover, t.background_active),
+                    if hot { t.link_primary_hover } else { t.link_primary },
+                ),
+            };
+            let p = painter(ui);
+            p.rect_filled(rect, CornerRadius::ZERO, fill);
+            let at = Pos2::new(rect.left() + pad, rect.center().y - galley.size().y / 2.0);
+            p.galley(at, galley, ink);
+            if let Some(icon) = self.icon {
+                let centre = Pos2::new(rect.right() - pad - 8.0, rect.center().y);
+                paint_icon(&p, Rect::from_center_size(centre, Vec2::splat(16.0)), icon, ink);
+            }
+            if response.has_focus() {
+                focus_ring(&p, t, rect, self.kind != Kind::Ghost);
+            }
+        }
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, &self.text));
+        response
+    }
+}
+
+/// An icon-only ghost button, `size` square, its icon 16 px.
+pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    paint_icon_button(ui, rect, &response, icon);
+    response
+}
+
+/// An icon-only ghost button at `rect`.
+pub fn icon_button_at(ui: &mut Ui, rect: Rect, id: Id, icon: Icon) -> Response {
+    let response = ui.interact(rect, id, Sense::click());
+    paint_icon_button(ui, rect, &response, icon);
+    response
+}
+
+/// The look of an icon-only ghost button at `rect`, for a response had elsewhere.
+pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: Icon) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let t = of(ui);
+    let p = ui.painter();
+    if response.is_pointer_button_down_on() {
+        p.rect_filled(rect, CornerRadius::ZERO, t.background_active);
+    } else if response.hovered() {
+        p.rect_filled(rect, CornerRadius::ZERO, t.background_hover);
+    }
+    let ink = if !ui.is_enabled() {
+        t.icon_disabled
+    } else if response.hovered() {
+        t.icon_primary
+    } else {
+        t.icon_secondary
+    };
+    paint_icon(p, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, ink);
+    if response.has_focus() {
+        focus_ring(p, t, rect, false);
+    }
+}
+
+/// A Carbon checkbox drawn at `rect` (16 px): a box outlined in the primary icon colour, or
+/// filled with it and ticked in the inverse.
+pub fn paint_checkbox(p: &Painter, t: &Tokens, rect: Rect, checked: bool, enabled: bool) {
+    let ink = if enabled { t.icon_primary } else { t.icon_disabled };
+    let corner = CornerRadius::same(2);
+    if checked {
+        p.rect_filled(rect, corner, ink);
+        let (c, s) = (rect.center(), rect.width() / 16.0);
+        let tick = vec![c + vec2(-4.0, 0.2) * s, c + vec2(-1.4, 2.8) * s, c + vec2(4.0, -2.8) * s];
+        p.line(tick, Stroke::new(1.6 * s, t.icon_inverse));
+    } else {
+        p.rect_stroke(rect, corner, Stroke::new(1.0, ink), StrokeKind::Inside);
+    }
+}
+
+/// A Carbon radio button drawn at `rect` (16 px): a ring, and a dot in it when it is the one.
+pub fn paint_radio(p: &Painter, t: &Tokens, rect: Rect, checked: bool, enabled: bool) {
+    let ink = if enabled { t.icon_primary } else { t.icon_disabled };
+    let c = rect.center();
+    p.circle_stroke(c, rect.width() / 2.0 - 0.5, Stroke::new(1.0, ink));
+    if checked {
+        p.circle_filled(c, rect.width() / 4.0, ink);
+    }
+}
+
+/// A box or a ring with its label: what a checkbox and a radio button share.
+fn choice(
+    ui: &mut Ui,
+    text: WidgetText,
+    checked: bool,
+    paint: fn(&Painter, &Tokens, Rect, bool, bool),
+) -> Response {
+    let t = of(ui);
+    let gap = 8.0;
+    let wrap = (ui.available_width() - 16.0 - gap).max(40.0);
+    let galley = text.into_galley(ui, Some(TextWrapMode::Wrap), wrap, TextStyle::Body);
+    let height = galley.size().y.max(ui.spacing().interact_size.y);
+    let size = vec2(16.0 + gap + galley.size().x, height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let p = painter(ui);
+        let first_line = galley.rows.first().map_or(height, |r| r.rect().height());
+        let text_top = rect.center().y - galley.size().y / 2.0;
+        let mark = Rect::from_center_size(
+            Pos2::new(rect.left() + 8.0, text_top + first_line / 2.0),
+            Vec2::splat(16.0),
+        );
+        paint(&p, t, mark, checked, enabled);
+        if response.has_focus() {
+            p.rect_stroke(
+                mark.expand(2.0),
+                CornerRadius::same(2),
+                Stroke::new(2.0, t.focus),
+                StrokeKind::Inside,
+            );
+        }
+        let ink = if enabled { t.text_primary } else { t.text_disabled };
+        p.galley(Pos2::new(mark.right() + gap, text_top), galley.clone(), ink);
+    }
+    response
+}
+
+/// A Carbon checkbox: `ui.add(Checkbox::new(&mut value, "text"))`, or `ui.add_enabled`.
+#[must_use = "add it with ui.add(…)"]
+pub struct Checkbox<'a> {
+    value: &'a mut bool,
+    text: WidgetText,
+}
+
+impl<'a> Checkbox<'a> {
+    pub fn new(value: &'a mut bool, text: impl Into<WidgetText>) -> Checkbox<'a> {
+        Checkbox { value, text: text.into() }
+    }
+}
+
+impl Widget for Checkbox<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let label = self.text.text().to_owned();
+        let mut response = choice(ui, self.text, *self.value, paint_checkbox);
+        if response.clicked() {
+            *self.value = !*self.value;
+            response.mark_changed();
+        }
+        let (enabled, value) = (ui.is_enabled(), *self.value);
+        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, value, &label));
+        response
+    }
+}
+
+/// A Carbon checkbox for `value`.
+pub fn checkbox(ui: &mut Ui, value: &mut bool, text: impl Into<WidgetText>) -> Response {
+    ui.add(Checkbox::new(value, text))
+}
+
+/// A Carbon radio button that sets `current` to `alternative`.
+pub fn radio_value<V: PartialEq>(
+    ui: &mut Ui,
+    current: &mut V,
+    alternative: V,
+    text: impl Into<WidgetText>,
+) -> Response {
+    let text = text.into();
+    let label = text.text().to_owned();
+    let checked = *current == alternative;
+    let mut response = choice(ui, text, checked, paint_radio);
+    if response.clicked() && !checked {
+        *current = alternative;
+        response.mark_changed();
+    }
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, checked, &label));
+    response
+}
+
+/// An item of a Carbon dropdown's list: secondary text that turns primary under the pointer,
+/// the selected one on `layer-selected` with a checkmark at the right.
+pub fn option<V: PartialEq>(
+    ui: &mut Ui,
+    current: &mut V,
+    value: V,
+    text: impl Into<WidgetText>,
+) -> Response {
+    let t = of(ui);
+    let selected = *current == value;
+    let text = text.into();
+    let label = text.text().to_owned();
+    let pad = 16.0;
+    let width = ui.available_width().max(120.0);
+    let wrap = width - 2.0 * pad - 24.0;
+    let galley = text.into_galley(ui, Some(TextWrapMode::Truncate), wrap, TextStyle::Body);
+    let size = vec2(width.max(galley.size().x + 2.0 * pad + 24.0), 32.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hot = response.hovered();
+        let fill = match (selected, hot) {
+            (true, true) => t.layer_selected_hover_01,
+            (true, false) => t.layer_selected_01,
+            (false, true) => t.layer_hover_01,
+            (false, false) => Color32::TRANSPARENT,
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::ZERO, fill);
+        let ink = if selected || hot { t.text_primary } else { t.text_secondary };
+        let at = Pos2::new(rect.left() + pad, rect.center().y - galley.size().y / 2.0);
+        p.galley(at, galley, ink);
+        if selected {
+            let c = Pos2::new(rect.right() - pad - 8.0, rect.center().y);
+            paint_icon(
+                p,
+                Rect::from_center_size(c, Vec2::splat(16.0)),
+                Icon::Checkmark,
+                t.icon_primary,
+            );
+        }
+        if response.has_focus() {
+            focus_ring(p, t, rect, false);
+        }
+    }
+    if response.clicked() && !selected {
+        *current = value;
+        response.mark_changed();
+    }
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, enabled, selected, &label));
+    response
+}
+
+/// Carbon's search field, `height` tall: a magnifier, the text, a close button to clear it
+/// while there is text; a line under it, or the focus around it. The text edit is given
+/// `id_salt`, so that what is around it cannot change its id and take its focus.
+pub fn search(ui: &mut Ui, text: &mut String, id_salt: &str, hint: &str, height: f32) -> Response {
+    let t = of(ui);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let hot = ui.rect_contains_pointer(rect);
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        if hot { t.field_hover_01 } else { t.field_01 },
+    );
+    let icon =
+        Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(16.0));
+    paint_icon(ui.painter(), icon, Icon::Search, t.icon_secondary);
+    let clear = height;
+    let mut text_rect = rect;
+    text_rect.min.x += 32.0;
+    text_rect.max.x -= clear;
+    let edit = egui::TextEdit::singleline(text)
+        .id_salt(id_salt)
+        .frame(egui::Frame::NONE)
+        .hint_text(RichText::new(hint).color(t.text_placeholder))
+        .align(egui::Align2::LEFT_CENTER)
+        .min_size(vec2(0.0, height))
+        .desired_width(text_rect.width());
+    let response = ui.put(text_rect, edit);
+    if !text.is_empty() {
+        let r = Rect::from_min_max(Pos2::new(rect.right() - clear, rect.top()), rect.max);
+        let id = ui.scope_id().with((id_salt, "clear"));
+        if icon_button_at(ui, r, id, Icon::Close).on_hover_text("Clear the search").clicked() {
+            text.clear();
+            response.request_focus();
+        }
+    }
+    if response.has_focus() {
+        focus_ring(ui.painter(), t, rect, false);
+    } else {
+        underline(ui, rect);
+    }
+    response
+}
+
+/// What is not a button in a menu -- a heading, radio buttons, a checkbox -- inset as far as
+/// a button's text is, as Carbon's menus have everything.
+pub fn in_menu<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let inset = (ui.spacing().button_padding.x as i8).max(0);
+    egui::Frame::new().inner_margin(Margin::symmetric(inset, 0)).show(ui, add).inner
+}
+
+/// A tag's ground: a pill.
+pub fn paint_tag(p: &Painter, rect: Rect, fill: Color32) {
+    let r = (rect.height() / 2.0).round().clamp(0.0, 255.0) as u8;
+    p.rect_filled(rect, CornerRadius::same(r), fill);
+}
+
+/// A Carbon accordion item: a chevron that points down when it is closed and up when open.
+pub fn accordion(text: impl Into<WidgetText>) -> egui::CollapsingHeader {
+    egui::CollapsingHeader::new(text).icon(|ui, openness, response| {
+        let t = of(ui);
+        let ink = if response.hovered() { t.icon_primary } else { t.icon_secondary };
+        paint_chevron(ui.painter(), response.rect.center(), openness * PI, ink);
+    })
+}
+
+/// A Carbon dropdown: egui's combo box with Carbon's chevron. Draw [`underline`] under it.
+pub fn combo(id_salt: impl egui::AsIdSalt) -> egui::ComboBox<'static> {
+    egui::ComboBox::from_id_salt(id_salt).icon(|ui, rect, _, open| {
+        let ink = of(ui).icon_primary;
+        paint_chevron(ui.painter(), rect.center(), if open { PI } else { 0.0 }, ink);
+    })
+}
+
+/// The line under a Carbon field -- a text box, a dropdown, a number -- at `rect`'s bottom.
+pub fn underline(ui: &Ui, rect: Rect) {
+    let stroke = Stroke::new(1.0, of(ui).border_strong_01);
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, stroke);
+}
+
+/// How bad what a notification says is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+    Success,
+}
+
+impl Severity {
+    /// Its colour, its icon, and the colour of what the icon leaves open.
+    pub fn look(self, t: &Tokens) -> (Color32, Icon, Color32) {
+        match self {
+            Severity::Error => (t.support_error, Icon::ErrorFilled, t.icon_inverse),
+            Severity::Warning => (t.support_warning, Icon::WarningAltFilled, Color32::BLACK),
+            Severity::Info => (t.support_info, Icon::InformationFilled, t.icon_inverse),
+            Severity::Success => (t.support_success, Icon::CheckmarkFilled, t.icon_inverse),
+        }
+    }
+}
+
+/// Carbon's inline notification, compact: a ground of its kind, a bar of its colour at the
+/// left, its icon, and `add`'s content.
+pub fn notification<R>(ui: &mut Ui, severity: Severity, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = of(ui);
+    let ground = match severity {
+        Severity::Error => t.notification_error,
+        Severity::Warning => t.notification_warning,
+        Severity::Info => t.notification_info,
+        Severity::Success => t.notification_success,
+    };
+    let (colour, icon, inner) = severity.look(t);
+    // Compact: a 16 px icon, 8 px around what it says.
+    let frame = egui::Frame::new().fill(ground).inner_margin(Margin {
+        left: 3 + 8 + 16 + 8,
+        right: 8,
+        top: 8,
+        bottom: 8,
+    });
+    let shown = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui)
+    });
+    let r = shown.response.rect;
+    ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, colour);
+    let icon_rect = Rect::from_min_size(r.min + vec2(3.0 + 8.0, 9.0), Vec2::splat(16.0));
+    paint_filled(ui.painter(), icon_rect, icon, colour, inner);
+    shown.inner
+}
+
+/// Carbon's loading indicator, small: egui's spinner in the interactive blue.
+pub fn spinner(ui: &Ui, size: f32) -> egui::Spinner {
+    egui::Spinner::new().size(size).color(of(ui).interactive)
+}
+
+// --- the header ----------------------------------------------------------------------------
+
+/// The product's name at the header's left.
+pub fn header_name(ui: &mut Ui, name: &str) {
+    let galley = ui.painter().layout_no_wrap(name.to_owned(), semibold(BODY), header::TEXT_HOVER);
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(16.0 + galley.size().x + 32.0, header::HEIGHT), Sense::hover());
+    let at = Pos2::new(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, header::TEXT_HOVER);
+    // The rule between the name and what follows.
+    let x = rect.right() - 0.5;
+    let half = 12.0;
+    ui.painter().vline(
+        x,
+        (rect.center().y - half)..=(rect.center().y + half),
+        Stroke::new(1.0, header::RULE),
+    );
+}
+
+/// An item of the header: its text, and a chevron if it opens a menu -- give that menu
+/// [`egui::Popup::menu`] of the response; the item shows it open while it is.
+pub fn header_item(ui: &mut Ui, text: &str, menu: bool) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), sans(BODY), Color32::PLACEHOLDER);
+    let chevron = if menu { 8.0 + 12.0 } else { 0.0 };
+    let size = vec2(16.0 + galley.size().x + chevron + 16.0, header::HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let open =
+        menu && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let hot = response.hovered() || open;
+    let fill = if open {
+        header::OPEN
+    } else if response.is_pointer_button_down_on() {
+        header::ACTIVE
+    } else if response.hovered() {
+        header::HOVER
+    } else {
+        header::BACKGROUND
+    };
+    let ink = if hot { header::TEXT_HOVER } else { header::TEXT };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::ZERO, fill);
+    let at = Pos2::new(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0);
+    p.galley(at, galley, ink);
+    if menu {
+        let centre = Pos2::new(rect.right() - 16.0 - 6.0, rect.center().y);
+        paint_chevron(p, centre, if open { PI } else { 0.0 }, ink);
+    }
+    if open {
+        p.rect_filled(
+            Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 3.0), rect.max),
+            CornerRadius::ZERO,
+            header::ACCENT,
+        );
+    }
+    if response.has_focus() {
+        p.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(2.0, header::FOCUS),
+            StrokeKind::Inside,
+        );
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
+    response
+}
+
+/// A global action at the header's right: an icon 20 px in a square as tall as the header.
+pub fn header_action(ui: &mut Ui, icon: Icon, label: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(header::HEIGHT), Sense::click());
+    let p = ui.painter();
+    if response.is_pointer_button_down_on() {
+        p.rect_filled(rect, CornerRadius::ZERO, header::ACTIVE);
+    } else if response.hovered() {
+        p.rect_filled(rect, CornerRadius::ZERO, header::HOVER);
+    }
+    paint_icon(
+        p,
+        Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
+        icon,
+        header::TEXT_HOVER,
+    );
+    if response.has_focus() {
+        p.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(2.0, header::FOCUS),
+            StrokeKind::Inside,
+        );
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    response
+}
+
+/// `text` in Plex Mono where it is numbers and in Plex Sans elsewhere: `12.5 s`,
+/// `3 files · 2 plotted`, `-2.5e-3`.
+pub fn numbers_in(text: &str, size: f32, colour: Color32) -> egui::text::LayoutJob {
+    let chars: Vec<char> = text.chars().collect();
+    let digit = |k: usize| chars.get(k).is_some_and(char::is_ascii_digit);
+    let numeric = |i: usize| match chars[i] {
+        '0'..='9' => true,
+        // Between digits: a decimal point, a thousands separator.
+        '.' | ',' => i > 0 && digit(i - 1) && digit(i + 1),
+        // An exponent: after a digit, before one or a signed one.
+        'e' | 'E' => {
+            i > 0
+                && digit(i - 1)
+                && (digit(i + 1) || matches!(chars.get(i + 1), Some('-' | '+')) && digit(i + 2))
+        }
+        // A sign: before a digit, not inside a word, unless after an exponent.
+        '-' | '+' | '\u{2212}' => {
+            digit(i + 1)
+                && (i == 0
+                    || !chars[i - 1].is_alphanumeric()
+                    || matches!(chars[i - 1], 'e' | 'E') && i >= 2 && digit(i - 2))
+        }
+        _ => false,
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let mut push = |part: &str, number: bool| {
+        let font = if number { mono(size) } else { sans(size) };
+        job.append(part, 0.0, egui::TextFormat::simple(font, colour));
+    };
+    let (mut start, mut byte, mut run) = (0, 0, None);
+    for (i, c) in chars.iter().enumerate() {
+        let n = numeric(i);
+        if let Some(m) = run.filter(|&m| m != n) {
+            push(&text[start..byte], m);
+            start = byte;
+        }
+        run = Some(n);
+        byte += c.len_utf8();
+    }
+    if let Some(m) = run {
+        push(&text[start..], m);
+    }
+    job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_rasterises() {
+        let all = [
+            Icon::ArrowsHorizontal,
+            Icon::Asleep,
+            Icon::CaretDown,
+            Icon::CaretRight,
+            Icon::Checkmark,
+            Icon::CheckmarkFilled,
+            Icon::ChevronDown,
+            Icon::Close,
+            Icon::Draggable,
+            Icon::Email,
+            Icon::ErrorFilled,
+            Icon::FolderOpen,
+            Icon::InformationFilled,
+            Icon::Light,
+            Icon::Screen,
+            Icon::Search,
+            Icon::Settings,
+            Icon::WarningAltFilled,
+        ];
+        for icon in all {
+            let image = rasterise(icon.svg(), 16).expect("an icon");
+            let ink = image.pixels.iter().filter(|p| p.a() > 0).count();
+            assert!(ink > 8 && ink < 256, "{icon:?}: {ink} pixels inked");
+            if let Some(inner) = icon.inner() {
+                assert!(rasterise(inner, 16).is_some_and(|i| i.pixels.iter().any(|p| p.a() > 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn premultiplied_tokens_are_what_carbon_says() {
+        // rgba(141, 141, 141, 0.12) over white: 141 * 0.12 + 255 * 0.88 = 241.3.
+        let c = WHITE.background_hover;
+        let over_white = u32::from(c.r()) + 255 - u32::from(c.a());
+        assert!(over_white.abs_diff(241) <= 1, "{c:?}");
+        assert_eq!(c.a(), 31);
+    }
+
+    #[test]
+    fn numbers_are_set_apart_from_words() {
+        let job = numbers_in("3 files · 1.5 MiB, from -2.5e-3 s", 12.0, Color32::WHITE);
+        let parts: Vec<(&str, bool)> = job
+            .sections
+            .iter()
+            .map(|s| {
+                let text = &job.text[s.byte_range.start.0..s.byte_range.end.0];
+                (text, s.format.font_id.family == mono(12.0).family)
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            vec![
+                ("3", true),
+                (" files · ", false),
+                ("1.5", true),
+                (" MiB, from ", false),
+                ("-2.5e-3", true),
+                (" s", false)
+            ]
+        );
+    }
+}

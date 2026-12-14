@@ -5,7 +5,7 @@
 //! figure (one y axis, or a y axis for each series), or one plot of a group whose series are
 //! drawn apart. A header of chips names what each plot or group shows; a line between two
 //! rows can be dragged to give one of them room from the other. Each plot or group has its
-//! Plot Options (⚙, or a right click on a plot or its chip): marks, and a straight line or a
+//! Plot Options (the settings icon, or a right click on a plot or its chip): marks, and a straight line or a
 //! staircase, series by series (see [`crate::style`]).
 //!
 //! Three things hold the stack together:
@@ -23,20 +23,25 @@
 //! - **Whole plots only.** A figure takes egui's pointer events wherever its rectangle is,
 //!   even where a scroll area hides it, so the stack never shows part of a plot: when the
 //!   plots do not fit, it pages through them, a plot (or a group) at a time.
+//!
+//! A plot keeps plotcore's colours but for its ground, which is the ground it is on: the
+//! panel's, or the tile of its group.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
+use egui::layers::ShapeIdx;
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, LayerId, Order, Pos2, Rect,
-    Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 use plotcore::Figure;
 use plotcore_egui::{PlotView, Strokes};
 use tsmodel::TimeData;
 
 use crate::app::{Action, App, Selection, SeriesData, Transform};
+use crate::carbon::{self, Icon};
 use crate::chrome;
 use crate::files::{FileId, Prepared, SeriesKey};
 use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
@@ -759,23 +764,53 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     }
 }
 
-/// The colours of the stack: a group's ground and its lines, the lines between plots.
+/// The colours of the stack, Carbon's: a plot alone on the panel's ground, a group a tile
+/// on `layer-01` with its plots on it, a subtle line between them.
 struct Ink {
+    ground: Color32,
     group: Color32,
-    group_edge: Color32,
     divider: Color32,
 }
 
 impl Ink {
     fn of(ui: &Ui) -> Ink {
-        let v = ui.visuals();
-        let (group, edge) = if v.dark_mode {
-            (v.panel_fill.lerp_to_gamma(Color32::BLACK, 0.55), Color32::from_gray(105))
-        } else {
-            (v.panel_fill.lerp_to_gamma(Color32::BLACK, 0.11), Color32::from_gray(150))
-        };
-        Ink { group, group_edge: edge, divider: v.widgets.noninteractive.bg_stroke.color }
+        let t = carbon::of(ui);
+        Ink { ground: t.background, group: t.layer_01, divider: t.border_subtle_00 }
     }
+}
+
+/// plotcore paints a figure's ground first, black or white, across the figure; painted over
+/// in `behind`, the figure sits on what it is on. Only that rectangle is changed: the lines,
+/// the grid and the text keep plotcore's colours.
+fn reground(
+    ui: &Ui,
+    layer: LayerId,
+    from: ShapeIdx,
+    figure: Rect,
+    ground: Color32,
+    behind: Color32,
+) {
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(layer);
+        let end = list.next_idx().0;
+        // The ground is the first shape; a few more are looked at, should anything ever come
+        // before it.
+        for i in from.0..end.min(from.0 + 4) {
+            let mut found = false;
+            list.mutate_shape(ShapeIdx(i), |c| {
+                if let egui::Shape::Rect(r) = &mut c.shape {
+                    let whole = (r.rect.size() - figure.size()).length() < 1.0;
+                    if r.fill == ground && whole {
+                        r.fill = behind;
+                        found = true;
+                    }
+                }
+            });
+            if found {
+                break;
+            }
+        }
+    });
 }
 
 impl PaneState {
@@ -1028,15 +1063,20 @@ impl PaneState {
                 }
                 let h = heights[k];
                 k += 1;
-                let col =
-                    Rect::from_min_max(Pos2::new(column.left(), y), Pos2::new(figure_right, y + h));
+                // The heights add up to the column, but in floats: what ends a hair past
+                // its bottom ends at it.
+                let bottom = (y + h).min(column.bottom());
+                let col = Rect::from_min_max(
+                    Pos2::new(column.left(), y),
+                    Pos2::new(figure_right, bottom),
+                );
                 rects.push(RowRects { id: r, column: col, figure: col, pane: None });
-                y += h;
+                y = bottom;
             }
             let rows_top = rects.first().map_or(y, |r| r.column.top());
             let handle =
                 Rect::from_min_max(Pos2::new(figure_right, rows_top), Pos2::new(column.right(), y));
-            y += edge;
+            y = (y + edge).min(column.bottom());
             items.push(ItemRects {
                 id: item.id,
                 rect: Rect::from_min_max(
@@ -1108,18 +1148,21 @@ impl PaneState {
                         show_x(&mut fig.view.figure, x, pointed || !auto_fit);
                     }
                 }
-                // The figure's ground across the whole column: aligned figures start at
-                // different x, and the stack should not show it.
-                if let Some(scene) = fig.view.last_scene() {
-                    let ground = plotcore_egui::colour(scene.ground);
-                    ui.painter().rect_filled(row.column, CornerRadius::ZERO, ground);
-                }
+                // The figure on the ground behind it, which runs across the whole column:
+                // aligned figures start at different x, and the stack should not show it.
+                let behind = if item.is_group() { ink.group } else { ink.ground };
                 let mut child = ui.new_child(UiBuilder::new().max_rect(row.figure).id_salt((
                     "figure",
                     row.id.item,
                     row.id.member,
                 )));
+                let layer = child.layer_id();
+                let first = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
                 let response = fig.view.show(&mut child);
+                if let Some(scene) = fig.view.last_scene() {
+                    let ground = plotcore_egui::colour(scene.ground);
+                    reground(ui, layer, first, row.figure, ground, behind);
+                }
                 let members = row_members(&item, row.id);
                 plot_menu(&response, app, &members, acts);
                 if fig.view.changed() {
@@ -1161,15 +1204,6 @@ impl PaneState {
                 }
                 overlay(ui, app, &members, row);
             }
-            if item.is_group() {
-                // A group's lines, top and bottom.
-                for y in [it.rect.top() + GROUP_EDGE / 2.0, it.rect.bottom() - GROUP_EDGE / 2.0] {
-                    ui.painter().line_segment(
-                        [Pos2::new(it.rect.left(), y), Pos2::new(it.rect.right(), y)],
-                        Stroke::new(GROUP_EDGE, ink.group_edge),
-                    );
-                }
-            }
         }
         self.dividers(ui, &items, &ink);
         if regauged {
@@ -1187,7 +1221,7 @@ impl PaneState {
         }
         if items.is_empty() {
             let hint = if app.files.is_empty() {
-                "Open files with 📂 Open… or drop them onto the window"
+                "Open files with Open… or drop them onto the window"
             } else {
                 "Tick a time series on the left to plot it, or drag it here"
             };
@@ -1195,8 +1229,8 @@ impl PaneState {
                 stack.center(),
                 Align2::CENTER_CENTER,
                 hint,
-                FontId::proportional(15.0),
-                ui.visuals().weak_text_color(),
+                carbon::sans(16.0),
+                carbon::of(ui).text_secondary,
             );
         }
 
@@ -1205,15 +1239,22 @@ impl PaneState {
         self.drag_and_drop(ui, acts);
 
         if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            let t = carbon::of(ui);
             let p =
                 ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::unique("file drop")));
-            p.rect_filled(full, 8.0, ui.visuals().selection.bg_fill.gamma_multiply(0.25));
+            p.rect(
+                full,
+                CornerRadius::ZERO,
+                t.interactive.gamma_multiply(0.12),
+                Stroke::new(2.0, t.interactive),
+                StrokeKind::Inside,
+            );
             p.text(
                 full.center(),
                 Align2::CENTER_CENTER,
                 "Drop to open",
-                FontId::proportional(22.0),
-                ui.visuals().strong_text_color(),
+                carbon::sans(carbon::HEADING),
+                t.text_primary,
             );
         }
     }
@@ -1254,7 +1295,7 @@ impl PaneState {
             if response.hovered() || response.dragged() {
                 ui.painter().line_segment(
                     [Pos2::new(a.column.left(), mid), Pos2::new(a.column.right(), mid)],
-                    Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                    Stroke::new(2.0, carbon::of(ui).interactive),
                 );
             }
             let dy = response.drag_delta().y;
@@ -1281,7 +1322,8 @@ impl PaneState {
         }
     }
 
-    /// An item's header: a chip for each series, a group's way of drawing them, and 🗙.
+    /// An item's header: a tag for each series, a group's way of drawing them, its Plot
+    /// Options and the button that removes it.
     fn header(
         &mut self,
         ui: &mut Ui,
@@ -1325,13 +1367,29 @@ impl PaneState {
                     .layout(egui::Layout::left_to_right(Align::Center))
                     .id_salt(("mode", item.id)),
             );
+            // Carbon's inline dropdown: text and a chevron, a ground only under the pointer.
+            let t = carbon::of(ui);
+            let w = &mut cui.visuals_mut().widgets;
+            for (v, fill) in [
+                (&mut w.inactive, Color32::TRANSPARENT),
+                (&mut w.hovered, t.background_hover),
+                (&mut w.active, t.background_active),
+                (&mut w.open, t.background_hover),
+            ] {
+                (v.bg_fill, v.weak_bg_fill) = (fill, fill);
+            }
+            cui.spacing_mut().button_padding = Vec2::new(8.0, 1.0);
+            cui.style_mut()
+                .text_styles
+                .insert(egui::TextStyle::Button, carbon::sans(carbon::LABEL));
             let mut mode = item.mode;
-            egui::ComboBox::from_id_salt(("mode", item.id))
+            carbon::combo(("mode", item.id))
                 .selected_text(mode.label())
                 .width(combo.width())
                 .show_ui(&mut cui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     for m in GroupMode::ALL {
-                        ui.selectable_value(&mut mode, m, m.label()).on_hover_text(m.hint());
+                        carbon::option(ui, &mut mode, m, m.label()).on_hover_text(m.hint());
                     }
                 })
                 .response
@@ -1350,7 +1408,7 @@ impl PaneState {
             }
             let room = right - end - 8.0;
             if room > 20.0 {
-                let font = FontId::proportional(12.0);
+                let font = carbon::sans(carbon::LABEL);
                 let shown = ui.ctx().fonts_mut(|f| {
                     text::ellipsize_middle(&rest, room, |s| {
                         f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE).size().x
@@ -1361,15 +1419,16 @@ impl PaneState {
                     Align2::LEFT_CENTER,
                     shown,
                     font,
-                    ui.visuals().weak_text_color(),
+                    carbon::of(ui).text_secondary,
                 );
             }
         }
     }
 
-    /// The chips of an item's series from the header's left, up to `right`: drag one to move
-    /// it (a plot alone, or out of its group), click it to select its series, 🗙 to remove a
-    /// group's. Where the last one ends.
+    /// The chips of an item's series from the header's left, up to `right`: Carbon's tags,
+    /// the selected one inverted. Drag one to move it (a plot alone, or out of its group),
+    /// click it to select its series, its close button to remove a group's. Where the last
+    /// one ends.
     #[allow(clippy::too_many_arguments)]
     fn chips(
         &mut self,
@@ -1381,15 +1440,16 @@ impl PaneState {
         with_x: bool,
         acts: &mut Vec<Action>,
     ) -> f32 {
-        let font = FontId::proportional(12.0);
+        let t = carbon::of(ui);
+        let font = carbon::sans(carbon::LABEL);
         let row = it.header;
-        let visuals = ui.visuals().clone();
         let mut x = row.left() + 4.0;
         let n = item.members.len();
         // Room for "+N" when not all fit.
         let more_w = if n > 1 { 30.0 } else { 0.0 };
         let max_w = ((right - x - more_w) / n as f32).clamp(90.0, 320.0);
-        let fixed = 26.0 + if with_x { 16.0 } else { 6.0 };
+        // The grip, the colour, and the end: the close button, or the tag's padding.
+        let fixed = 4.0 + 12.0 + 4.0 + 8.0 + 6.0 + if with_x { 4.0 + 16.0 + 1.0 } else { 8.0 };
         for (index, &key) in item.members.iter().enumerate() {
             let Some(info) = app.info(key) else { continue };
             let name = info.label();
@@ -1397,14 +1457,14 @@ impl PaneState {
                 .dataset(key.file)
                 .and_then(|d| d.time_base(info.time_base))
                 .is_some_and(|t| t.confidence.needs_attention());
-            let warn_w = if unclear { 14.0 } else { 0.0 };
+            let warn_w = if unclear { 4.0 + 12.0 } else { 0.0 };
             let room = (max_w - fixed - warn_w).max(24.0);
             let shown = ui.ctx().fonts_mut(|f| {
                 text::ellipsize_middle(&name, room, |s| {
                     f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE).size().x
                 })
             });
-            let galley = ui.painter().layout_no_wrap(shown, font.clone(), visuals.text_color());
+            let galley = ui.painter().layout_no_wrap(shown, font.clone(), Color32::PLACEHOLDER);
             let w = galley.size().x + fixed + warn_w;
             let last = index + 1 == n;
             if x + w > right - if last { 0.0 } else { more_w } {
@@ -1420,8 +1480,8 @@ impl PaneState {
                     r.left_center(),
                     Align2::LEFT_CENTER,
                     format!("+{}", hidden.len()),
-                    font.clone(),
-                    visuals.weak_text_color(),
+                    carbon::mono(carbon::LABEL),
+                    t.text_secondary,
                 );
                 ui.interact(r, Id::unique(("more chips", item.id)), Sense::hover())
                     .on_hover_text(hidden.join("\n"));
@@ -1435,65 +1495,50 @@ impl PaneState {
             let response =
                 ui.interact(chip, Id::unique(("chip", item.id, key)), Sense::click_and_drag());
             let selected = app.selection == Selection::Series(key);
-            let fill = if response.hovered() || response.dragged() {
-                visuals.widgets.hovered.weak_bg_fill
+            let hot = response.hovered() || response.dragged();
+            let (fill, ink) = if selected {
+                (t.layer_selected_inverse, t.text_inverse)
             } else {
-                visuals.widgets.inactive.weak_bg_fill
+                (if hot { t.tag_gray.hover } else { t.tag_gray.background }, t.tag_gray.text)
             };
-            let stroke = if selected { visuals.selection.stroke } else { Stroke::NONE };
-            ui.painter().rect(chip, CornerRadius::same(4), fill, stroke, StrokeKind::Inside);
-            // grip, colour, name, ⚠, 🗙
+            carbon::paint_tag(ui.painter(), chip, fill);
+            // grip, colour, name, warning, close
             let cy = chip.center().y;
-            for r in -1..=1 {
-                for c in [0.0f32, 3.0] {
-                    ui.painter().circle_filled(
-                        Pos2::new(chip.left() + 5.0 + c, cy + r as f32 * 3.5),
-                        0.9,
-                        visuals.weak_text_color(),
-                    );
-                }
-            }
+            let grip =
+                Rect::from_center_size(Pos2::new(chip.left() + 4.0 + 6.0, cy), Vec2::splat(12.0));
+            carbon::paint_icon(ui.painter(), grip, Icon::Draggable, ink.gamma_multiply(0.75));
             if let Some(c) = app.colour_of(key) {
-                ui.painter().circle_filled(Pos2::new(chip.left() + 17.0, cy), 4.0, c);
+                ui.painter().circle_filled(Pos2::new(grip.right() + 4.0 + 4.0, cy), 4.0, c);
             }
-            ui.painter().galley(
-                Pos2::new(chip.left() + 25.0, cy - galley.size().y / 2.0),
-                galley.clone(),
-                visuals.text_color(),
-            );
+            let text_x = grip.right() + 4.0 + 8.0 + 6.0;
+            ui.painter().galley(Pos2::new(text_x, cy - galley.size().y / 2.0), galley.clone(), ink);
             let mut hint = format!(
                 "{name}\nClick to transform it or see its details; right click for its Plot \
                  Settings"
             );
             if unclear {
-                let at = Pos2::new(chip.left() + 25.0 + galley.size().x + 8.0, cy);
-                ui.painter().text(
-                    at,
-                    Align2::CENTER_CENTER,
-                    chrome::WARN,
-                    font.clone(),
-                    chrome::warn_colour(ui),
+                let at = Pos2::new(text_x + galley.size().x + 4.0 + 6.0, cy);
+                carbon::paint_warning(
+                    ui.painter(),
+                    Rect::from_center_size(at, Vec2::splat(12.0)),
+                    t,
                 );
-                hint.push_str("\n⚠ Its time is unclear: select it to check or set it");
+                hint.push_str("\nIts time is unclear: select it to check or set it");
             }
             let mut removed = false;
             if with_x {
-                let x_rect =
-                    Rect::from_center_size(Pos2::new(chip.right() - 9.0, cy), Vec2::splat(14.0));
+                let x_rect = Rect::from_center_size(
+                    Pos2::new(chip.right() - 1.0 - 8.0, cy),
+                    Vec2::splat(16.0),
+                );
                 let remove =
                     ui.interact(x_rect, Id::unique(("chip x", item.id, key)), Sense::click());
-                let colour = if remove.hovered() {
-                    visuals.error_fg_color
-                } else {
-                    visuals.weak_text_color()
-                };
-                ui.painter().text(
-                    x_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "🗙",
-                    FontId::proportional(11.0),
-                    colour,
-                );
+                if remove.hovered() {
+                    let ground = if selected { ink.gamma_multiply(0.25) } else { t.tag_gray.hover };
+                    ui.painter().circle_filled(x_rect.center(), 8.0, ground);
+                }
+                let icon = Rect::from_center_size(x_rect.center(), Vec2::splat(12.0));
+                carbon::paint_icon(ui.painter(), icon, Icon::Close, ink);
                 removed = remove.on_hover_text("Remove this plot").clicked();
                 if removed {
                     acts.push(Action::Unplot(key));
@@ -1524,23 +1569,15 @@ impl PaneState {
 
     /// The grip right of an item's figures: drag the plot or the group by it.
     fn handle(&mut self, ui: &mut Ui, app: &App, item: &Item, it: &ItemRects) {
-        let visuals = ui.visuals().clone();
+        let t = carbon::of(ui);
         let handle = ui.interact(it.handle, Id::unique(("handle", item.id)), Sense::drag());
         let hot = handle.hovered() || handle.dragged();
         if hot {
-            ui.painter().rect_filled(
-                it.handle,
-                CornerRadius::same(3),
-                visuals.widgets.hovered.weak_bg_fill,
-            );
+            ui.painter().rect_filled(it.handle, CornerRadius::ZERO, t.background_hover);
         }
-        let dots = if hot { visuals.strong_text_color() } else { visuals.weak_text_color() };
-        let c = it.handle.center();
-        for row in -2..=2 {
-            for col in [-1.0f32, 1.0] {
-                ui.painter().circle_filled(c + Vec2::new(col * 2.0, row as f32 * 4.5), 1.1, dots);
-            }
-        }
+        let ink = if hot { t.icon_primary } else { t.icon_secondary };
+        let grip = Rect::from_center_size(it.handle.center(), Vec2::splat(12.0));
+        carbon::paint_icon(ui.painter(), grip, Icon::Draggable, ink);
         if handle.drag_started() {
             let label = if item.is_group() {
                 format!("{} plots", item.members.len())
@@ -1557,19 +1594,19 @@ impl PaneState {
 
     fn scrollbar(&mut self, ui: &mut Ui, stack: Rect, n: usize, shown: &[usize]) {
         let track = Rect::from_min_max(Pos2::new(stack.right() - SCROLL_W, stack.top()), stack.max);
-        let visuals = ui.visuals().clone();
-        ui.painter().rect_filled(track, CornerRadius::same(4), visuals.extreme_bg_color);
+        let t = carbon::of(ui);
+        ui.painter().rect_filled(track, CornerRadius::ZERO, t.layer_01);
         let (first, count) = (shown.first().copied().unwrap_or(0), shown.len().max(1));
         let top = track.top() + track.height() * first as f32 / n as f32;
         let h = (track.height() * count as f32 / n as f32).max(16.0);
         let thumb = Rect::from_min_size(Pos2::new(track.left(), top), Vec2::new(track.width(), h));
         let response = ui.interact(track, Id::unique("stack scroll"), Sense::click_and_drag());
         let fill = if response.hovered() || response.dragged() {
-            visuals.widgets.hovered.fg_stroke.color
+            t.icon_secondary
         } else {
-            visuals.widgets.inactive.fg_stroke.color
+            t.border_strong_01
         };
-        ui.painter().rect_filled(thumb, CornerRadius::same(4), fill.gamma_multiply(0.6));
+        ui.painter().rect_filled(thumb, CornerRadius::ZERO, fill);
         if let Some(p) =
             response.interact_pointer_pos().filter(|_| response.clicked() || response.dragged())
         {
@@ -1599,23 +1636,17 @@ impl PaneState {
     /// The overview: the whole time range across exactly the panes' width, the view in it,
     /// the first and last time beside it and the view's times on it.
     fn overview(&mut self, ui: &mut Ui, rect: Rect, [left, right]: [f32; 2], room: egui::Rangef) {
-        let visuals = ui.visuals().clone();
+        let t = carbon::of(ui);
         let right = right.max(left + 1.0);
         let track = Rect::from_min_max(
             Pos2::new(left, rect.top() + 3.0),
             Pos2::new(right, rect.bottom() - 3.0),
         );
         self.last.track = track;
-        ui.painter().rect(
-            track,
-            CornerRadius::same(3),
-            visuals.extreme_bg_color,
-            visuals.widgets.noninteractive.bg_stroke,
-            StrokeKind::Inside,
-        );
-        let font = FontId::proportional(11.0);
-        let weak = visuals.weak_text_color();
+        ui.painter().rect_filled(track, CornerRadius::ZERO, t.field_01);
+        let weak = t.text_secondary;
         let Some([e0, e1]) = self.extent else {
+            let font = carbon::sans(carbon::LABEL);
             ui.painter().text(track.center(), Align2::CENTER_CENTER, "time range", font, weak);
             return;
         };
@@ -1745,24 +1776,20 @@ impl PaneState {
              Drag the window to move it, its edges to resize it, the wheel to zoom; double click: everything",
         );
 
-        let accent = visuals.selection.stroke.color;
-        ui.painter().rect(
-            window,
-            CornerRadius::same(3),
-            visuals.selection.bg_fill.gamma_multiply(0.45),
-            Stroke::new(1.0, accent),
-            StrokeKind::Inside,
-        );
-        for x in [window.left() + 1.5, window.right() - 1.5] {
+        // The window: Carbon's highlight, its edges the handles in the interactive blue.
+        let accent = t.interactive;
+        ui.painter().rect_filled(window, CornerRadius::ZERO, t.highlight);
+        for x in [window.left() + 1.0, window.right() - 1.0] {
             ui.painter().line_segment(
-                [Pos2::new(x, window.top() + 3.0), Pos2::new(x, window.bottom() - 3.0)],
+                [Pos2::new(x, window.top()), Pos2::new(x, window.bottom())],
                 Stroke::new(2.0, accent),
             );
         }
 
         // The first and last time: beside the track where there is room, else at its ends.
-        let galley =
-            |s: String, colour: Color32| ui.painter().layout_no_wrap(s, font.clone(), colour);
+        let galley = |s: String, colour: Color32| {
+            ui.fonts_mut(|f| f.layout_job(carbon::numbers_in(&s, carbon::LABEL, colour)))
+        };
         let start = galley(format!("{} s", text::number(e0)), weak);
         let end = galley(format!("{} s", text::number(e1)), weak);
         let beside =
@@ -1793,7 +1820,7 @@ impl PaneState {
         }
         // The view's times: in the window when they fit, else beside it where there is room.
         if self.x_view.is_some() && !same_window([v0, v1], [e0, e1]) {
-            let ink = visuals.strong_text_color();
+            let ink = t.text_primary;
             let label = galley(format!("{} – {} s", text::number(v0), text::number(v1)), ink);
             let w = label.size().x;
             let x = if window.width() >= w + 10.0 {
@@ -1862,8 +1889,8 @@ impl PaneState {
         });
         let painter =
             ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::unique("plot drag")));
-        let visuals = ui.visuals().clone();
-        let accent = visuals.selection.stroke.color;
+        let t = carbon::of(ui);
+        let accent = t.interactive;
         match target {
             Some(Target::Insert(i)) => {
                 let items = &self.last.items;
@@ -1886,7 +1913,7 @@ impl PaneState {
                 if let Some(c) = self.last.items.iter().find(|c| c.id == id) {
                     painter.rect(
                         c.rect,
-                        CornerRadius::same(4),
+                        CornerRadius::ZERO,
                         accent.gamma_multiply(0.12),
                         Stroke::new(2.0, accent),
                         StrokeKind::Inside,
@@ -1900,35 +1927,29 @@ impl PaneState {
                         c.rect.center_top() + Vec2::new(0.0, 4.0),
                         Align2::CENTER_TOP,
                         text,
-                        FontId::proportional(13.0),
-                        visuals.strong_text_color(),
+                        carbon::semibold(carbon::BODY),
+                        t.text_primary,
                     );
                 }
             }
             None => {}
         }
         if let Some(p) = pointer {
-            let font = FontId::proportional(12.5);
-            let galley =
-                painter.layout_no_wrap(drag.label.clone(), font, visuals.strong_text_color());
+            // What is dragged, as a Carbon popover by the pointer.
+            let galley = painter.layout_no_wrap(
+                drag.label.clone(),
+                carbon::sans(carbon::BODY),
+                t.text_primary,
+            );
             let at = p + Vec2::new(14.0, 10.0);
-            let dot = if drag.colour.is_some() { 14.0 } else { 0.0 };
-            let r = Rect::from_min_size(at, galley.size() + Vec2::new(12.0 + dot, 6.0));
-            painter.rect(
-                r,
-                CornerRadius::same(4),
-                visuals.window_fill,
-                visuals.window_stroke,
-                StrokeKind::Inside,
-            );
+            let dot = if drag.colour.is_some() { 16.0 } else { 0.0 };
+            let r = Rect::from_min_size(at, galley.size() + Vec2::new(24.0 + dot, 12.0));
+            painter.add(ui.visuals().popup_shadow.as_shape(r, CornerRadius::ZERO));
+            painter.rect_filled(r, CornerRadius::ZERO, t.layer_01);
             if let Some(c) = drag.colour {
-                painter.circle_filled(Pos2::new(r.left() + 10.0, r.center().y), 4.0, c);
+                painter.circle_filled(Pos2::new(r.left() + 16.0, r.center().y), 4.0, c);
             }
-            painter.galley(
-                Pos2::new(r.left() + 6.0 + dot, r.top() + 3.0),
-                galley,
-                visuals.strong_text_color(),
-            );
+            painter.galley(Pos2::new(r.left() + 12.0 + dot, r.top() + 6.0), galley, t.text_primary);
         }
         if ui.input(|i| i.pointer.any_released()) {
             if let Some(t) = target {
@@ -1940,23 +1961,15 @@ impl PaneState {
     }
 }
 
-/// The ⚙ left of an item's 🗙: its Plot Options. A plot's are its own; a group's list its
-/// plots, each with its own.
+/// The settings icon left of an item's close button: its Plot Options. A plot's are its
+/// own; a group's list its plots, each with its own.
 fn options_button(ui: &mut Ui, app: &App, item: &Item, rect: Rect, acts: &mut Vec<Action>) {
     let response = ui.interact(rect, Id::unique(("plot options", item.id)), Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-    let colour = if response.hovered() || open {
-        ui.visuals().strong_text_color()
-    } else {
-        ui.visuals().weak_text_color()
-    };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "⚙",
-        FontId::proportional(13.5),
-        colour,
-    );
+    if open {
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, carbon::of(ui).layer_selected_01);
+    }
+    carbon::paint_icon_button(ui, rect, &response, Icon::Settings);
     let hint = if item.is_group() {
         "Plot Options of the plots in this group: marks, and the line"
     } else {
@@ -1984,7 +1997,8 @@ fn plot_options(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action>) 
 
 /// The Plot Options of several series: a list of them, each opening its own.
 fn group_options(ui: &mut Ui, app: &App, members: &[SeriesKey], acts: &mut Vec<Action>) {
-    ui.label(egui::RichText::new("Plots in this group").weak());
+    ui.spacing_mut().button_padding = Vec2::new(12.0, 4.0);
+    carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
     for &key in members {
         let name = app.info(key).map_or_else(String::new, |s| s.label());
         let colour = app.colour_of(key).unwrap_or(ui.visuals().text_color());
@@ -2103,15 +2117,15 @@ fn overlay(ui: &Ui, app: &App, members: &[SeriesKey], row: &RowRects) {
         .collect();
     if loading {
         let r = Rect::from_center_size(row.figure.center(), Vec2::splat(24.0));
-        egui::Spinner::new().paint_at(ui, r);
+        carbon::spinner(ui, 24.0).paint_at(ui, r);
     }
     if !failed.is_empty() {
         ui.painter().text(
             row.figure.left_top() + Vec2::new(8.0, 6.0),
             Align2::LEFT_TOP,
             failed.join("\n"),
-            FontId::proportional(12.0),
-            ui.visuals().error_fg_color,
+            carbon::sans(carbon::LABEL),
+            carbon::of(ui).text_error,
         );
     }
 }

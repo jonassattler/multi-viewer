@@ -5,9 +5,11 @@
 //! - [`layout`]: the plot stack as a model, [`search`]: wildcards;
 //! - [`files`]: opened files and the jobs that read them;
 //! - [`settings`]: what the Options menu sets, [`style`]: what a plot's Plot Options set;
+//! - [`carbon`]: IBM's Carbon Design System -- its colours, IBM Plex, its icons and controls;
 //! - [`self_test`]: the headless walk behind `multi-viewer --self-test`.
 
 pub mod app;
+pub mod carbon;
 pub mod chrome;
 pub mod files;
 pub mod inspector;

@@ -1,8 +1,10 @@
-//! Every character the UI writes has a glyph in the fonts it ships with. egui draws a box
+//! Every character the UI writes has a glyph in the fonts it ships with: IBM Plex, egui's own
+//! fonts behind it, and egui's own alone, which the plots write in. egui draws a box
 //! for one that has none -- easy to miss on screen, and egui 0.37 moved the symbol fonts
 //! behind a feature.
 
 use egui::FontId;
+use multi_viewer::carbon;
 
 /// The contents of the string literals in Rust source, roughly: enough to find the
 /// characters a UI writes.
@@ -56,8 +58,13 @@ fn literals(source: &str) -> Vec<String> {
 
 #[test]
 fn every_character_the_ui_writes_has_a_glyph() {
+    // In the fonts the app sets -- IBM Plex, egui's own behind it -- which a context has from
+    // the frame after they are set.
     let ctx = egui::Context::default();
-    ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
+    multi_viewer::carbon::install(&ctx);
+    for _ in 0..2 {
+        ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
+    }
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
     let mut missing = Vec::new();
     let mut checked = 0;
@@ -67,7 +74,15 @@ fn every_character_the_ui_writes_has_a_glyph() {
         for lit in literals(&source) {
             for c in lit.chars().filter(|c| !c.is_ascii()) {
                 checked += 1;
-                for font in [FontId::proportional(13.0), FontId::monospace(13.0)] {
+                // The app's (Plex), and egui's own, which the plots write in.
+                let fonts = [
+                    carbon::sans(13.0),
+                    carbon::semibold(13.0),
+                    carbon::mono(13.0),
+                    FontId::proportional(13.0),
+                    FontId::monospace(13.0),
+                ];
+                for font in fonts {
                     if !ctx.fonts_mut(|f| f.has_glyph(&font, c)) {
                         missing.push(format!(
                             "{} U+{:04X} in {:?} ({})",

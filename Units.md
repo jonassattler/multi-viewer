@@ -28,3 +28,4 @@ Frequency     | []           | 1 / [s]
 - Clicking reset disables the Auto Unit conversion.
 - For acceleration the dialog in the right panel should be the same as in the popover.
 - On the left Panel under Additional Options add another drop down filter, where the user can select which physical quantity the dataset should have. The first 6 entries should be the one in the popover menu, then below that list between them a seperator have a "Other" Option and a "Unknown" Option. After Another seprator come other physical quantities by alphabetic order. Come up with a reasonable list of quantities based on common Unit combinations.
+- Under Information if the time series contains no units, the User can assign unts themselves. Maybe it is best to first select a Quantity and then the User can select the Units for that quantity with similar menus as before. The menu for selecting a quantity should be similar to that for Searching.

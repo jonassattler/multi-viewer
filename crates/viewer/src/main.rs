@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use multi_viewer::{app, self_test, settings};
+use multi_viewer::{app, carbon, self_test, settings};
 
 const USAGE: &str = "\
 usage: multi-viewer [FILE…]
@@ -49,6 +49,8 @@ fn main() -> eframe::Result {
         "multi-viewer",
         options,
         Box::new(move |cc| {
+            // Before the first frame, so that it is set in IBM Plex already.
+            carbon::install(&cc.egui_ctx);
             let mut app = app::App::new();
             if let Some(s) = cc.storage.and_then(|s| eframe::get_value(s, settings::KEY)) {
                 app.set_settings(s);

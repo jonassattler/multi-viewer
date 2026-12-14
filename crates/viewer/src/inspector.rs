@@ -11,14 +11,15 @@
 
 use std::sync::Arc;
 
-use egui::{Grid, RichText, Ui};
+use egui::{RichText, Ui, WidgetText};
+
+use crate::carbon::{self, Button, Severity, Size};
 use tsmodel::{
     meta::format_utc_ns, Confidence, Dataset, GroupId, MetaValue, Metadata, Quantity, SeriesInfo,
     TimeBase, TimeKind, TimeOverride, UcumStatus, Values,
 };
 
 use crate::app::{Action, App, Selection, Transform};
-use crate::chrome;
 use crate::files::{DbcSource, FileId, OpenFile, SeriesKey, Status};
 use crate::layout::GroupMode;
 use crate::text;
@@ -45,6 +46,10 @@ pub struct LayoutEdit {
 /// The least height the Information keeps before Transform Data scrolls too.
 pub const INFO_LEAST: f32 = 72.0;
 
+/// The size of what the panel says: a size under Carbon's `body-compact-01`, for a panel
+/// that is read like a table.
+const VALUE: f32 = 13.0;
+
 /// Where a series' parts were drawn last frame, for the tests: its name, and for Transform
 /// Data and Information what their scroll areas show and how tall what is in them is.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -56,12 +61,28 @@ pub struct Drawn {
 
 pub fn show(ui: &mut Ui, app: &mut App) {
     app.inspector = Drawn::default();
+    // The panel is as wide as what is in it was last frame: what is in it takes the width.
+    ui.set_min_width(ui.available_width());
+    // Dense: rows close together, controls 20 to 24 px tall, text a size smaller.
+    let spacing = ui.spacing_mut();
+    spacing.item_spacing.y = 2.0;
+    spacing.interact_size.y = 20.0;
+    spacing.button_padding.y = 1.0;
+    spacing.indent = 12.0;
+    let styles = &mut ui.style_mut().text_styles;
+    styles.insert(egui::TextStyle::Body, carbon::sans(VALUE));
+    styles.insert(egui::TextStyle::Button, carbon::sans(VALUE));
     match app.selection {
         Selection::None => {
-            ui.add_space(24.0);
-            ui.vertical_centered(|ui| {
-                ui.weak("Select a file or a time series on the left to see its details here.");
-            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Nothing selected").font(carbon::semibold(VALUE)));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "Select a file or a time series on the left to see its details here.",
+                )
+                .color(carbon::of(ui).text_secondary),
+            );
         }
         Selection::Series(key) => series(ui, app, key),
         Selection::File(id) => file(ui, app, id),
@@ -69,9 +90,9 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     }
 }
 
+/// The name of what is selected: Carbon's `heading-02`.
 fn heading(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add_space(4.0);
-    ui.add(egui::Label::new(RichText::new(text).heading()).wrap())
+    ui.add(egui::Label::new(RichText::new(text).font(carbon::semibold(16.0))).wrap())
 }
 
 /// What is under a heading, filling the rest of the panel and scrolling when it does not fit.
@@ -84,12 +105,14 @@ fn below_heading(
     egui::ScrollArea::vertical().id_salt(id).auto_shrink(false).show(ui, add);
 }
 
-/// A section's header: a line, and its title under it.
+/// A section's header: a line, and its title under it, semibold. The line is drawn in the
+/// space above the title, which takes no more room than that.
 fn section_header(ui: &mut Ui, title: &str) -> egui::Response {
-    ui.add_space(2.0);
-    ui.separator();
-    let header = ui.label(RichText::new(title).strong().size(15.0));
-    ui.add_space(2.0);
+    let top = ui.cursor().min.y;
+    ui.add_space(6.0);
+    let header = ui.label(RichText::new(title).font(carbon::semibold(VALUE)));
+    let line = egui::Stroke::new(1.0, carbon::of(ui).border_subtle_00);
+    ui.painter().hline(ui.max_rect().x_range(), top + 2.5, line);
     header
 }
 
@@ -106,14 +129,91 @@ fn jump_to_issues() -> egui::Id {
     egui::Id::unique("inspector: jump to the issues")
 }
 
-fn row(ui: &mut Ui, key: &str, value: impl Into<egui::WidgetText>) {
-    ui.weak(key);
-    ui.add(egui::Label::new(value).wrap());
-    ui.end_row();
+/// The width of the keys' column: the keys of every section line up.
+const KEY_W: f32 = 88.0;
+/// How far a key beside a field is lowered, to its middle.
+const FIELD: f32 = 4.0;
+
+/// A row of the panel's tables: a key in its column, at the top, and what goes with it --
+/// unlike a grid's, which are centred on the row, the keys of values that take several
+/// lines stay by their first. `drop` lowers the key: by [`FIELD`] beside a field.
+fn cells<R>(
+    ui: &mut Ui,
+    key: impl Into<WidgetText>,
+    drop: f32,
+    value: impl FnOnce(&mut Ui) -> R,
+) -> (egui::Response, R) {
+    let top_down = egui::Layout::top_down(egui::Align::Min);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let key = ui
+            .allocate_ui_with_layout(egui::vec2(KEY_W, 0.0), top_down, |ui| {
+                ui.set_width(KEY_W);
+                ui.add_space(drop);
+                ui.add(egui::Label::new(key).wrap())
+            })
+            .inner;
+        let width = ui.available_width();
+        let value = ui
+            .allocate_ui_with_layout(egui::vec2(width, 0.0), top_down, |ui| {
+                ui.set_width(width);
+                value(ui)
+            })
+            .inner;
+        (key, value)
+    })
+    .inner
 }
 
-fn grid(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, add: impl FnOnce(&mut Ui)) {
-    Grid::new(id).num_columns(2).spacing([12.0, 4.0]).striped(true).show(ui, add);
+/// A key, in Carbon's `label-01`, and its value.
+fn row(ui: &mut Ui, key: &str, value: impl Into<WidgetText>) {
+    let key = carbon::key(ui, key);
+    cells(ui, key, 1.0, |ui| ui.add(egui::Label::new(value).wrap()));
+}
+
+/// A key and a value that is a number, or mostly numbers: they in Plex Mono.
+fn nrow(ui: &mut Ui, key: &str, value: &str) {
+    let job = carbon::numbers_in(value, VALUE, carbon::of(ui).text_primary);
+    row(ui, key, job);
+}
+
+/// Rows of keys and values, one under the other.
+fn table(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.vertical(add);
+}
+
+/// A number to set, as Carbon's number input, small: a field with a line under it.
+fn number(ui: &mut Ui, value: egui::DragValue<'_>) -> egui::Response {
+    let width = ui.available_width().clamp(96.0, 180.0);
+    let response = ui.add_sized([width, 24.0], value);
+    carbon::underline(ui, response.rect);
+    response
+}
+
+/// Text that helps with what is above it: Carbon's `helper-text-01`.
+fn helper(ui: &mut Ui, text: impl Into<String>) {
+    ui.label(RichText::new(text).size(carbon::LABEL).color(carbon::of(ui).text_helper));
+}
+
+/// A Carbon dropdown for a value out of `values`, `width` wide.
+fn dropdown<V: PartialEq + Clone>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    current: &mut V,
+    selected: String,
+    values: impl IntoIterator<Item = (V, String)>,
+    width: f32,
+) {
+    let shown = ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(12.0, 3.0);
+        carbon::combo(id).selected_text(selected).width(width).truncate().show_ui(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (v, text) in values {
+                carbon::option(ui, current, v, text);
+            }
+        })
+    });
+    carbon::underline(ui, shown.inner.response.rect);
 }
 
 // --- a series ----------------------------------------------------------------------------
@@ -152,6 +252,7 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let shown = egui::ScrollArea::vertical()
         .id_salt(("transform", key))
         .max_height(room.max(40.0))
+        .min_scrolled_height(40.0)
         .auto_shrink([false, true])
         .show(ui, |ui| transform(ui, app, key, s));
     // Its inner rectangle is what it may take; it shrinks to what it holds.
@@ -165,9 +266,7 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         information(ui, app, &ds, key, s);
         ui.add_space(4.0);
         if let Some(tb) = ds.time_base(s.time_base).filter(|t| t.confidence.needs_attention()) {
-            let header = section(ui, &format!("Issues {}", chrome::WARN), |ui| {
-                time_issue(ui, app, &ds, key, tb)
-            });
+            let header = section(ui, "Issues", |ui| time_issue(ui, app, &ds, key, tb));
             if ui.ctx().data_mut(|d| d.remove_temp::<bool>(jump_to_issues())).unwrap_or(false) {
                 header.scroll_to_me(Some(egui::Align::Min));
             }
@@ -180,14 +279,14 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
 /// The time of a series the file leaves unclear: what is known, and the editor that sets it.
 /// Once it is set, the issue is gone, and so is this.
 fn time_issue(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &TimeBase) {
-    ui.colored_label(
-        chrome::warn_colour(ui),
-        format!(
+    carbon::notification(ui, Severity::Warning, |ui| {
+        ui.label(RichText::new("Unclear time").font(carbon::semibold(VALUE)));
+        ui.label(format!(
             "The time could not be clearly identified: {}. Check it, and set it below if it \
              is wrong.",
             tb.note.as_deref().unwrap_or(confidence(tb.confidence))
-        ),
-    );
+        ));
+    });
     ui.add_space(4.0);
     time_editor(ui, app, ds, key, tb);
 }
@@ -196,26 +295,28 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
     let mut t = app.transform(key);
     let before = t;
     let unit = s.unit.label().to_owned();
-    grid(ui, ("transform", key), |ui| {
-        ui.label("Shift").on_hover_text("Moves the series along the time axis: t' = t + shift");
-        ui.add(egui::DragValue::new(&mut t.shift).speed(0.01).suffix(" s").max_decimals(9));
-        ui.end_row();
-        ui.label("Offset").on_hover_text(
+    table(ui, |ui| {
+        let shift = egui::DragValue::new(&mut t.shift).speed(0.01).suffix(" s").max_decimals(9);
+        cells(ui, carbon::key(ui, "Shift"), FIELD, |ui| number(ui, shift))
+            .0
+            .on_hover_text("Moves the series along the time axis: t' = t + shift");
+        let suffix = if unit.is_empty() { String::new() } else { format!(" {unit}") };
+        let offset = egui::DragValue::new(&mut t.offset).speed(0.01).suffix(suffix).max_decimals(9);
+        cells(ui, carbon::key(ui, "Offset"), FIELD, |ui| number(ui, offset)).0.on_hover_text(
             "Moves the series up and down, before scaling: y' = (y + offset) · scale",
         );
-        let suffix = if unit.is_empty() { String::new() } else { format!(" {unit}") };
-        ui.add(egui::DragValue::new(&mut t.offset).speed(0.01).suffix(suffix).max_decimals(9));
-        ui.end_row();
-        ui.label("Scale")
+        let scale = egui::DragValue::new(&mut t.scale).speed(0.001).max_decimals(9);
+        cells(ui, carbon::key(ui, "Scale"), FIELD, |ui| number(ui, scale))
+            .0
             .on_hover_text("Multiplies the values, after the offset: y' = (y + offset) · scale");
-        ui.add(egui::DragValue::new(&mut t.scale).speed(0.001).max_decimals(9));
-        ui.end_row();
     });
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
-        if ui.add_enabled(!t.is_identity(), egui::Button::new("Reset")).clicked() {
+        let reset = Button::ghost("Reset").size(Size::Xs);
+        if ui.add_enabled(!t.is_identity(), reset).clicked() {
             t = Transform::default();
         }
-        ui.weak("Applied in order: shift, offset, scale.");
+        helper(ui, "Applied in order: shift, offset, scale.");
     });
     if !t.shift.is_finite() || !t.offset.is_finite() || !t.scale.is_finite() {
         t = before;
@@ -224,7 +325,7 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
         app.act(Action::SetTransform(key, t));
     }
     if !app.pane.model.contains(key) {
-        ui.weak("Takes effect when the series is plotted.");
+        helper(ui, "Takes effect when the series is plotted.");
     }
 }
 
@@ -253,7 +354,7 @@ fn ucum_text(status: UcumStatus) -> &'static str {
 fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesInfo) {
     let handle = app.file(key.file).and_then(|f| f.handle.clone());
     let stats = handle.as_ref().and_then(|h| h.stats(key.series));
-    grid(ui, ("info", key), |ui| {
+    table(ui, |ui| {
         row(ui, "Name", s.name.as_str());
         if let Some(f) = app.file(key.file) {
             row(ui, "File", f.name());
@@ -271,22 +372,22 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
             );
         }
         row(ui, "Type", s.dtype.name());
-        row(ui, "Samples", s.len.to_string());
+        nrow(ui, "Samples", &s.len.to_string());
         if let Some(st) = stats {
-            row(ui, "Minimum", text::number(st.min));
-            row(ui, "Maximum", text::number(st.max));
-            row(ui, "Mean", text::number(st.mean));
+            nrow(ui, "Minimum", &text::number(st.min));
+            nrow(ui, "Maximum", &text::number(st.max));
+            nrow(ui, "Mean", &text::number(st.mean));
             if st.valid != st.count {
-                row(ui, "Valid", format!("{} of {}", st.valid, st.count));
+                nrow(ui, "Valid", &format!("{} of {}", st.valid, st.count));
             }
         } else if s.dtype.is_plottable() {
-            row(ui, "Statistics", RichText::new("when read").weak());
+            row(ui, "Statistics", RichText::new("when read").color(carbon::of(ui).text_helper));
         }
         if s.has_invalidation {
             row(ui, "Invalid samples", "may occur (drawn as gaps)");
         }
         if let Some(c) = &s.conversion {
-            row(ui, "Conversion", c.as_str());
+            nrow(ui, "Conversion", c.as_str());
         }
         if let Some(c) = &s.comment {
             row(ui, "Comment", c.as_str());
@@ -309,34 +410,36 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
         }
     }
 
-    ui.add_space(6.0);
+    ui.add_space(2.0);
     if let Some(tb) = ds.time_base(s.time_base) {
         time_base(ui, app, ds, key, s, tb);
     }
-    if let Some(table) = &s.value_table {
-        egui::CollapsingHeader::new(format!("Value table ({})", table.entries.len()))
+    if let Some(values) = &s.value_table {
+        carbon::accordion(format!("Value table ({})", values.entries.len()))
             .id_salt(("values", key))
             .show(ui, |ui| {
-                grid(ui, ("value table", key), |ui| {
-                    for (lo, hi, t) in table.entries.iter().take(500) {
+                table(ui, |ui| {
+                    for (lo, hi, t) in values.entries.iter().take(500) {
                         let k = if lo == hi {
                             text::number(*lo)
                         } else {
                             format!("{} … {}", text::number(*lo), text::number(*hi))
                         };
-                        row(ui, &k, t.as_str());
+                        cells(ui, carbon::num(k), 0.0, |ui| {
+                            ui.add(egui::Label::new(t.as_str()).wrap())
+                        });
                     }
-                    if let Some(d) = &table.default {
+                    if let Some(d) = &values.default {
                         row(ui, "otherwise", d.as_str());
                     }
                 });
             });
     }
     if !s.metadata.is_empty() {
-        egui::CollapsingHeader::new(format!("Metadata ({})", s.metadata.len()))
+        carbon::accordion(format!("Metadata ({})", s.metadata.len()))
             .id_salt(("meta", key))
             .default_open(true)
-            .show(ui, |ui| metadata(ui, ("series meta", key), &s.metadata));
+            .show(ui, |ui| metadata(ui, &s.metadata));
     }
 }
 
@@ -346,7 +449,7 @@ fn preview(ui: &mut Ui, handle: &tsmodel::DatasetHandle, key: SeriesKey, s: &Ser
     if n == 0 {
         return;
     }
-    egui::CollapsingHeader::new("First samples").id_salt(("preview", key)).show(ui, |ui| {
+    carbon::accordion("First samples").id_salt(("preview", key)).show(ui, |ui| {
         // Read once, not every frame: a range of a compressed column is a page decoded.
         let id = egui::Id::unique(("preview samples", key));
         let read = ui.data(|d| d.get_temp::<Arc<tsmodel::Result<Values>>>(id));
@@ -356,7 +459,7 @@ fn preview(ui: &mut Ui, handle: &tsmodel::DatasetHandle, key: SeriesKey, s: &Ser
             read
         });
         match read.as_ref() {
-            Ok(v) => grid(ui, ("preview grid", key), |ui| {
+            Ok(v) => table(ui, |ui| {
                 for i in 0..v.len() {
                     let mut t = v.format(i);
                     if t.len() > 200 {
@@ -364,11 +467,12 @@ fn preview(ui: &mut Ui, handle: &tsmodel::DatasetHandle, key: SeriesKey, s: &Ser
                         t.truncate(cut);
                         t.push('…');
                     }
-                    row(ui, &i.to_string(), RichText::new(t).monospace());
+                    let index = carbon::num(i.to_string()).color(carbon::of(ui).text_secondary);
+                    cells(ui, index, 0.0, |ui| ui.add(egui::Label::new(carbon::num(t)).wrap()));
                 }
             }),
             Err(e) => {
-                ui.colored_label(ui.visuals().error_fg_color, e.to_string());
+                ui.colored_label(carbon::of(ui).text_error, e.to_string());
             }
         }
     });
@@ -402,18 +506,24 @@ fn time_base(
     tb: &TimeBase,
 ) {
     let unclear = tb.confidence.needs_attention();
-    let title = if unclear { format!("Time {}", chrome::WARN) } else { "Time".to_owned() };
-    egui::CollapsingHeader::new(RichText::new(title).strong())
+    carbon::accordion(RichText::new("Time").font(carbon::semibold(VALUE)))
         .id_salt(("time", key))
         .default_open(true)
         .show(ui, |ui| {
             if unclear {
-                let link = ui.link(
-                    RichText::new("Unclear: see Issues below.").color(chrome::warn_colour(ui)),
-                );
+                let link = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+                        carbon::paint_warning(ui.painter(), r, carbon::of(ui));
+                        ui.link("Unclear: see Issues below")
+                    })
+                    .inner;
                 if link.on_hover_text("Go to the Issues").clicked() {
                     ui.ctx().data_mut(|d| d.insert_temp(jump_to_issues(), true));
                 }
+                ui.add_space(4.0);
             }
             let handle = app.file(key.file).and_then(|f| f.handle.clone());
             let times = handle.as_ref().and_then(|h| match &tb.kind {
@@ -422,22 +532,23 @@ fn time_base(
                 _ if h.is_cached(s.id) => h.time(tb.id).ok(),
                 _ => None,
             });
-            grid(ui, ("time grid", key), |ui| {
+            table(ui, |ui| {
                 row(ui, "Name", tb.name.as_str());
-                let kind = match &tb.kind {
+                match &tb.kind {
                     TimeKind::Uniform { start, step } => {
-                        format!(
+                        let text = format!(
                             "evenly spaced: from {} every {}",
                             text::number(*start),
                             text::number(*step)
-                        )
+                        );
+                        nrow(ui, "From", &text);
                     }
                     TimeKind::Series(id) => {
-                        format!("the values of {}", ds.series(*id).map_or("?", |s| s.name.as_str()))
+                        let name = ds.series(*id).map_or("?", |s| s.name.as_str());
+                        row(ui, "From", format!("the values of {name}"));
                     }
-                    TimeKind::Source => "time stamps read with the series".to_owned(),
-                };
-                row(ui, "From", kind);
+                    TimeKind::Source => row(ui, "From", "time stamps read with the series"),
+                }
                 row(ui, "Measures", quantity(tb.quantity));
                 let unit = tb.unit.label();
                 if !unit.is_empty() {
@@ -447,27 +558,27 @@ fn time_base(
                 if let Some(n) = &tb.note {
                     row(ui, "Note", n.as_str());
                 }
-                row(ui, "Samples", tb.len.to_string());
+                nrow(ui, "Samples", &tb.len.to_string());
                 if let Some(t) = &times {
                     if let (Some(a), Some(b)) = (t.first(), t.last()) {
-                        row(ui, "Range", format!("{} … {}", text::number(a), text::number(b)));
+                        nrow(ui, "Range", &format!("{} … {}", text::number(a), text::number(b)));
                         if tb.len > 1 {
-                            row(ui, "Mean step", text::number((b - a) / (tb.len - 1) as f64));
+                            nrow(ui, "Mean step", &text::number((b - a) / (tb.len - 1) as f64));
                         }
                     }
                 }
                 let users = ds.users_of(tb.id);
                 if users > 1 {
-                    row(ui, "Shared by", format!("{users} series"));
+                    nrow(ui, "Shared by", &format!("{users} series"));
                 }
                 if let Some(start) = ds.start_time_ns {
-                    row(ui, "Recording start", format_utc_ns(start));
+                    nrow(ui, "Recording start", &format_utc_ns(start));
                 }
             });
             // Set by hand, it can be given back; the file's own is put back as it was.
             if tb.original.is_some()
                 && ui
-                    .button("Back to the file's time")
+                    .add(Button::ghost("Back to the file's time").size(Size::Xs))
                     .on_hover_text("Undo the time set here")
                     .clicked()
             {
@@ -496,54 +607,40 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
             series: candidates.first().map(|c| c.id),
         }
     });
-    ui.weak(format!("Applies to all {} series that share this time.", ds.users_of(tb.id)));
-    ui.radio_value(&mut edit.uniform, true, "Evenly spaced");
+    helper(ui, format!("Applies to all {} series that share this time.", ds.users_of(tb.id)));
+    carbon::radio_value(ui, &mut edit.uniform, true, "Evenly spaced");
     ui.add_enabled_ui(edit.uniform, |ui| {
-        grid(ui, ("uniform", key), |ui| {
-            ui.label("Start");
-            ui.add(egui::DragValue::new(&mut edit.start).speed(0.01).suffix(" s").max_decimals(9));
-            ui.end_row();
-            ui.label("Step Δt");
-            ui.add(
-                egui::DragValue::new(&mut edit.step)
-                    .speed(0.0001)
-                    .range(1e-12..=1e9)
-                    .suffix(" s")
-                    .max_decimals(12),
-            );
-            ui.end_row();
-            ui.label("Rate");
+        table(ui, |ui| {
+            let start =
+                egui::DragValue::new(&mut edit.start).speed(0.01).suffix(" s").max_decimals(9);
+            cells(ui, carbon::key(ui, "Start"), FIELD, |ui| number(ui, start));
+            let step = egui::DragValue::new(&mut edit.step)
+                .speed(0.0001)
+                .range(1e-12..=1e9)
+                .suffix(" s")
+                .max_decimals(12);
+            cells(ui, carbon::key(ui, "Step Δt"), FIELD, |ui| number(ui, step));
             let mut rate = 1.0 / edit.step;
-            if ui
-                .add(
-                    egui::DragValue::new(&mut rate)
-                        .speed(1.0)
-                        .range(1e-9..=1e12)
-                        .suffix(" Hz")
-                        .max_decimals(6),
-                )
-                .changed()
-                && rate > 0.0
-            {
+            let rate_value = egui::DragValue::new(&mut rate)
+                .speed(1.0)
+                .range(1e-9..=1e12)
+                .suffix(" Hz")
+                .max_decimals(6);
+            let (_, set) = cells(ui, carbon::key(ui, "Rate"), FIELD, |ui| number(ui, rate_value));
+            if set.changed() && rate > 0.0 {
                 edit.step = 1.0 / rate;
             }
-            ui.end_row();
         });
     });
     ui.add_enabled_ui(!candidates.is_empty(), |ui| {
-        ui.radio_value(&mut edit.uniform, false, "The values of another series")
+        carbon::radio_value(ui, &mut edit.uniform, false, "The values of another series")
             .on_disabled_hover_text("No numeric series of the same length shares this time");
     });
     if !edit.uniform {
         let label = edit.series.and_then(|id| ds.series(id)).map_or("—", |s| s.name.as_str());
-        egui::ComboBox::from_id_salt(("time series", key))
-            .selected_text(label)
-            .width(ui.available_width().min(260.0))
-            .show_ui(ui, |ui| {
-                for c in &candidates {
-                    ui.selectable_value(&mut edit.series, Some(c.id), c.label());
-                }
-            });
+        let values = candidates.iter().map(|c| (Some(c.id), c.label()));
+        let width = ui.available_width().min(260.0);
+        dropdown(ui, ("time series", key), &mut edit.series, label.to_owned(), values, width);
     }
     ui.horizontal(|ui| {
         let change = if edit.uniform {
@@ -552,7 +649,7 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
         } else {
             edit.series.map(TimeOverride::Series)
         };
-        if ui.add_enabled(change.is_some(), egui::Button::new("Apply")).clicked() {
+        if ui.add_enabled(change.is_some(), Button::primary("Apply").size(Size::Xs)).clicked() {
             if let Some(change) = change {
                 app.act(Action::SetTime(key.file, tb.id, change));
             }
@@ -561,18 +658,16 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
     ui.data_mut(|d| d.insert_temp(id, edit));
 }
 
-fn metadata(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, meta: &Metadata) {
-    grid(ui, id, |ui| {
+fn metadata(ui: &mut Ui, meta: &Metadata) {
+    table(ui, |ui| {
         for (k, v) in meta {
             match v {
                 MetaValue::Map(m) => {
-                    ui.weak(k);
-                    ui.vertical(|ui| {
+                    cells(ui, carbon::key(ui, k), 1.0, |ui| {
                         for (k2, v2) in m {
-                            ui.label(format!("{k2}: {}", short(v2)));
+                            ui.add(egui::Label::new(format!("{k2}: {}", short(v2))).wrap());
                         }
                     });
-                    ui.end_row();
                 }
                 v => row(ui, k, short(v)),
             }
@@ -602,7 +697,7 @@ fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
     let Some(f) = app.file(id) else { return };
     let ds = f.dataset.clone();
     let status = f.status.clone();
-    grid(ui, ("file", id), |ui| {
+    table(ui, |ui| {
         row(ui, "Path", f.path.display().to_string());
         if let Some(ds) = &ds {
             let mut format = ds.origin.format.clone();
@@ -611,27 +706,24 @@ fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
                 format.push_str(v);
             }
             row(ui, "Format", format);
-            row(ui, "Size", text::bytes(ds.origin.size));
+            nrow(ui, "Size", &text::bytes(ds.origin.size));
             if let Some(start) = ds.start_time_ns {
-                row(ui, "Recorded", format_utc_ns(start));
+                nrow(ui, "Recorded", &format_utc_ns(start));
             }
-            row(ui, "Series", ds.series.len().to_string());
+            nrow(ui, "Series", &ds.series.len().to_string());
             if !ds.groups.is_empty() {
-                row(ui, "Groups", ds.groups.len().to_string());
+                nrow(ui, "Groups", &ds.groups.len().to_string());
             }
-            row(ui, "Time bases", ds.time_bases.len().to_string());
+            nrow(ui, "Time bases", &ds.time_bases.len().to_string());
             let unclear = ds.time_bases.iter().filter(|t| t.confidence.needs_attention()).count();
             if unclear > 0 {
-                row(
-                    ui,
-                    "Unclear times",
-                    RichText::new(format!("{unclear} {}", chrome::WARN))
-                        .color(chrome::warn_colour(ui)),
-                );
+                cells(ui, carbon::key(ui, "Unclear times"), 1.0, |ui| {
+                    carbon::warning_label(ui, carbon::num(unclear.to_string()))
+                });
             }
         }
         if let Some(h) = &f.handle {
-            row(ui, "In memory", text::bytes(h.cache_bytes() as u64));
+            nrow(ui, "In memory", &text::bytes(h.cache_bytes() as u64));
         }
         let state = match &status {
             Status::Opening => "opening…".to_owned(),
@@ -641,11 +733,11 @@ fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
         };
         row(ui, "State", state);
     });
-    ui.horizontal(|ui| {
-        if ui.button("Close file").clicked() {
-            app.act(Action::CloseFile(id));
-        }
-    });
+    ui.add_space(4.0);
+    if ui.add(Button::secondary("Close file").size(Size::Xs)).clicked() {
+        app.act(Action::CloseFile(id));
+    }
+    ui.add_space(4.0);
 
     let Some(f) = app.file(id) else { return };
     if f.has_can {
@@ -658,28 +750,29 @@ fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
     let Some(f) = app.file(id) else { return };
     if !f.load_errors.is_empty() {
         let errors = f.load_errors.clone();
-        egui::CollapsingHeader::new(format!("Series that could not be read ({})", errors.len()))
-            .show(ui, |ui| {
-                for e in errors.iter().take(200) {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                }
-            });
+        carbon::accordion(format!("Series that could not be read ({})", errors.len())).show(
+            ui,
+            |ui| {
+                carbon::notification(ui, Severity::Error, |ui| {
+                    for e in errors.iter().take(200) {
+                        ui.label(e);
+                    }
+                });
+            },
+        );
     }
     if let Some(ds) = &ds {
         if !ds.warnings.is_empty() {
-            egui::CollapsingHeader::new(format!("Warnings ({})", ds.warnings.len())).show(
-                ui,
-                |ui| {
-                    for w in ds.warnings.iter().take(500) {
-                        ui.label(w);
-                    }
-                },
-            );
+            carbon::accordion(format!("Warnings ({})", ds.warnings.len())).show(ui, |ui| {
+                for w in ds.warnings.iter().take(500) {
+                    ui.label(w);
+                }
+            });
         }
         if !ds.metadata.is_empty() {
-            egui::CollapsingHeader::new(format!("Metadata ({})", ds.metadata.len()))
+            carbon::accordion(format!("Metadata ({})", ds.metadata.len()))
                 .default_open(true)
-                .show(ui, |ui| metadata(ui, ("file meta", id), &ds.metadata));
+                .show(ui, |ui| metadata(ui, &ds.metadata));
         }
     }
 }
@@ -689,30 +782,28 @@ fn can_section(ui: &mut Ui, app: &mut App, id: FileId) {
     let busy = f.dbc_busy;
     let embedded: Vec<(String, std::sync::Arc<Vec<u8>>)> = f.embedded_dbcs.clone();
     let applied: Vec<String> = f.dbcs.iter().map(|d| d.name.clone()).collect();
-    egui::CollapsingHeader::new("CAN bus").default_open(true).show(ui, |ui| {
+    carbon::accordion("CAN bus").default_open(true).show(ui, |ui| {
         ui.label("The file holds raw CAN frames. A DBC file turns them into signals.");
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.add_enabled(!busy, egui::Button::new("Load DBC…")).clicked() {
+            if ui.add_enabled(!busy, Button::primary("Load DBC…").size(Size::Xs)).clicked() {
                 app.act(Action::DbcDialog(id));
             }
             if busy {
-                ui.add(egui::Spinner::new());
-                ui.weak("decoding…");
+                ui.add(carbon::spinner(ui, 16.0));
+                helper(ui, "decoding…");
             }
         });
         if !embedded.is_empty() {
-            ui.label("DBC files attached to the file:");
+            ui.add_space(4.0);
+            ui.label(carbon::key(ui, "DBC files attached to the file"));
             for (name, bytes) in &embedded {
                 ui.horizontal(|ui| {
-                    ui.monospace(name);
+                    ui.label(name);
                     let done = applied.contains(name);
-                    if ui
-                        .add_enabled(
-                            !busy && !done,
-                            egui::Button::new(if done { "applied" } else { "Apply" }),
-                        )
-                        .clicked()
-                    {
+                    let apply =
+                        Button::ghost(if done { "Applied" } else { "Apply" }).size(Size::Xs);
+                    if ui.add_enabled(!busy && !done, apply).clicked() {
                         app.act(Action::ApplyDbc(
                             id,
                             name.clone(),
@@ -725,34 +816,37 @@ fn can_section(ui: &mut Ui, app: &mut App, id: FileId) {
         let Some(f) = app.file(id) else { return };
         for d in &f.dbcs {
             ui.separator();
-            ui.strong(&d.name);
-            grid(ui, ("dbc", id, &d.name), |ui| {
-                row(ui, "Messages", d.report.messages.to_string());
-                row(ui, "Signals", d.report.signals.to_string());
-                row(ui, "Frames decoded", d.report.frames_decoded.to_string());
+            ui.label(RichText::new(&d.name).font(carbon::semibold(VALUE)));
+            table(ui, |ui| {
+                nrow(ui, "Messages", &d.report.messages.to_string());
+                nrow(ui, "Signals", &d.report.signals.to_string());
+                nrow(ui, "Frames decoded", &d.report.frames_decoded.to_string());
                 if d.report.never_present > 0 {
-                    row(
+                    nrow(
                         ui,
                         "Never present",
-                        format!("{} signals (multiplexed out)", d.report.never_present),
+                        &format!("{} signals (multiplexed out)", d.report.never_present),
                     );
                 }
             });
             if !d.report.unknown.is_empty() {
-                egui::CollapsingHeader::new(format!(
+                carbon::accordion(format!(
                     "Identifiers the DBC does not know ({})",
                     d.report.unknown.len()
                 ))
                 .id_salt(("unknown", id, &d.name))
                 .show(ui, |ui| {
-                    grid(ui, ("unknown grid", id, &d.name), |ui| {
+                    table(ui, |ui| {
                         for (ident, extended, count) in d.report.unknown.iter().take(100) {
                             let k = if *extended {
                                 format!("0x{ident:08X} (ext)")
                             } else {
                                 format!("0x{ident:03X}")
                             };
-                            row(ui, &k, format!("{count} frames"));
+                            let frames = format!("{count} frames");
+                            let job =
+                                carbon::numbers_in(&frames, VALUE, carbon::of(ui).text_primary);
+                            cells(ui, carbon::num(k), 0.0, |ui| ui.label(job));
                         }
                     });
                 });
@@ -775,32 +869,28 @@ fn parquet_section(ui: &mut Ui, app: &mut App, id: FileId) {
     let mut edit = ui
         .data_mut(|d| d.get_temp::<LayoutEdit>(key))
         .unwrap_or_else(|| initial_layout(f, &columns));
-    egui::CollapsingHeader::new("Parquet layout").default_open(false).show(ui, |ui| {
+    carbon::accordion("Parquet layout").default_open(false).show(ui, |ui| {
         ui.label(format!("Read as: {detected}"));
-        ui.weak(
+        helper(
+            ui,
             "Wide: one column per series, one time column for all. \
              Long: one row per sample, with a column naming the series.",
         );
         ui.horizontal(|ui| {
-            ui.radio_value(&mut edit.long, false, "Wide");
-            ui.radio_value(&mut edit.long, true, "Long");
+            ui.spacing_mut().item_spacing.x = 16.0;
+            carbon::radio_value(ui, &mut edit.long, false, "Wide");
+            carbon::radio_value(ui, &mut edit.long, true, "Long");
         });
         let pick = |ui: &mut Ui, label: &str, value: &mut String, optional: bool| {
-            ui.label(label);
-            egui::ComboBox::from_id_salt((label, id))
-                .selected_text(if value.is_empty() { "—".to_owned() } else { value.clone() })
-                .width(180.0)
-                .show_ui(ui, |ui| {
-                    if optional {
-                        ui.selectable_value(value, String::new(), "—");
-                    }
-                    for c in &columns {
-                        ui.selectable_value(value, c.clone(), c);
-                    }
-                });
-            ui.end_row();
+            let selected = if value.is_empty() { "—".to_owned() } else { value.clone() };
+            let none = optional.then(|| (String::new(), "—".to_owned()));
+            let values = none.into_iter().chain(columns.iter().map(|c| (c.clone(), c.clone())));
+            cells(ui, carbon::key(ui, label), FIELD, |ui| {
+                let width = ui.available_width().min(180.0);
+                dropdown(ui, (label, id), value, selected, values, width);
+            });
         };
-        grid(ui, ("parquet grid", id), |ui| {
+        table(ui, |ui| {
             if edit.long {
                 pick(ui, "Name column", &mut edit.name, false);
                 pick(ui, "Time column", &mut edit.time, false);
@@ -824,9 +914,10 @@ fn parquet_section(ui: &mut Ui, app: &mut App, id: FileId) {
                 time: (!edit.time.is_empty()).then(|| edit.time.clone()),
             })
         };
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(layout.is_some(), egui::Button::new("Read again"))
+                .add_enabled(layout.is_some(), Button::primary("Read again").size(Size::Xs))
                 .on_hover_text("Open the file again with this layout; its plots are removed")
                 .clicked()
             {
@@ -835,7 +926,7 @@ fn parquet_section(ui: &mut Ui, app: &mut App, id: FileId) {
                 }
             }
             if ui
-                .button("Detect")
+                .add(Button::secondary("Detect").size(Size::Xs))
                 .on_hover_text("Open the file again and let the layout be detected")
                 .clicked()
             {
@@ -895,21 +986,25 @@ fn group_details(ui: &mut Ui, app: &mut App, ds: &Dataset, file: FileId, gid: Gr
         .filter(|s| s.group == Some(gid) && s.dtype.is_plottable() && !s.is_master)
         .map(|s| SeriesKey { file, series: s.id })
         .collect();
-    grid(ui, ("group", file, gid.0), |ui| {
+    table(ui, |ui| {
         let path = group_path(ds, g.parent);
         if !path.is_empty() {
             row(ui, "In", path);
         }
         row(ui, "Kind", format!("{:?}", g.kind).to_lowercase());
-        row(ui, "Series", ds.series.iter().filter(|s| s.group == Some(gid)).count().to_string());
+        nrow(ui, "Series", &ds.series.iter().filter(|s| s.group == Some(gid)).count().to_string());
         if let Some(c) = &g.comment {
             row(ui, "Comment", c.as_str());
         }
     });
     if !members.is_empty() {
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button(format!("Plot all {} as a group", members.len()))
+                .add(
+                    Button::primary(format!("Plot all {} as a group", members.len()))
+                        .size(Size::Xs),
+                )
                 .on_hover_text(
                     "One plot of all its plottable series, each against a y axis of its own",
                 )
@@ -917,7 +1012,8 @@ fn group_details(ui: &mut Ui, app: &mut App, ds: &Dataset, file: FileId, gid: Gr
             {
                 app.act(Action::PlotGroup(members.clone(), GroupMode::Shared));
             }
-            if ui.button("Plot each").on_hover_text("A plot for every plottable series").clicked() {
+            let each = ui.add(Button::secondary("Plot each").size(Size::Xs));
+            if each.on_hover_text("A plot for every plottable series").clicked() {
                 for k in &members {
                     app.act(Action::Plot(*k));
                 }
@@ -925,8 +1021,8 @@ fn group_details(ui: &mut Ui, app: &mut App, ds: &Dataset, file: FileId, gid: Gr
         });
     }
     if !g.metadata.is_empty() {
-        egui::CollapsingHeader::new(format!("Metadata ({})", g.metadata.len()))
+        carbon::accordion(format!("Metadata ({})", g.metadata.len()))
             .default_open(true)
-            .show(ui, |ui| metadata(ui, ("group meta", file, gid.0), &g.metadata));
+            .show(ui, |ui| metadata(ui, &g.metadata));
     }
 }

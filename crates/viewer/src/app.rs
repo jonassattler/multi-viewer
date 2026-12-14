@@ -662,6 +662,7 @@ impl App {
 
     /// One frame: take what the jobs found, draw, then apply what the user did.
     pub fn draw(&mut self, ui: &mut Ui) {
+        crate::carbon::install(ui.ctx());
         let theme = self.settings.theme.preference();
         if ui.ctx().options(|o| o.theme_preference) != theme {
             ui.ctx().set_theme(theme);
@@ -683,18 +684,32 @@ impl App {
             self.act(Action::OpenDialog);
         }
 
-        egui::Panel::top("toolbar").show(ui, |ui| crate::chrome::top_bar(ui, self));
-        egui::Panel::bottom("status").show(ui, |ui| crate::chrome::status_bar(ui, self));
+        // Carbon's header, then the panels on the theme's ground, a subtle line between them.
+        let t = crate::carbon::of(ui);
+        let frame = |x: i8, y: i8| {
+            egui::Frame::new().fill(t.background).inner_margin(egui::Margin::symmetric(x, y))
+        };
+        egui::Panel::top("toolbar")
+            .frame(egui::Frame::new().fill(crate::carbon::header::BACKGROUND))
+            .exact_size(crate::carbon::header::HEIGHT)
+            .show_separator_line(false)
+            .show(ui, |ui| crate::chrome::top_bar(ui, self));
+        egui::Panel::bottom("status")
+            .frame(frame(16, 0))
+            .exact_size(24.0)
+            .show(ui, |ui| crate::chrome::status_bar(ui, self));
         // Neither side panel may take the plots' room: the plots keep a third of the width.
         let width = ui.available_rect_before_wrap().width();
         let side_max = (width / 3.0).max(200.0);
         egui::Panel::left("files")
+            .frame(frame(8, 8))
             .resizable(true)
             .default_size(320.0)
             .min_size(200.0)
             .max_size(side_max)
             .show(ui, |ui| crate::tree::show(ui, self));
         egui::Panel::right("info")
+            .frame(frame(12, 8))
             .resizable(true)
             .default_size(340.0)
             .min_size(220.0)

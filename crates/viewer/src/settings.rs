@@ -31,11 +31,13 @@ impl Theme {
         }
     }
 
-    pub fn icon(self) -> &'static str {
+    /// Carbon's icon for it: a screen for the system's, the sun, the moon asleep.
+    pub fn icon(self) -> crate::carbon::Icon {
+        use crate::carbon::Icon;
         match self {
-            Theme::System => "💻",
-            Theme::Light => "☀",
-            Theme::Dark => "🌙",
+            Theme::System => Icon::Screen,
+            Theme::Light => Icon::Light,
+            Theme::Dark => Icon::Asleep,
         }
     }
 

@@ -1,17 +1,21 @@
-//! What is around the three panels: the bar at the top, the status line at the bottom, and
-//! the small badges that tell file formats apart.
+//! What is around the three panels: the header at the top -- Carbon's UI shell header, Gray
+//! 100 in either theme -- the status line at the bottom, and the badges that tell file
+//! formats apart.
 
-use egui::{Align2, Color32, CornerRadius, FontId, Rect, Ui};
+use egui::{Align2, CornerRadius, Rect, RichText, Sense, Ui, Vec2};
 
 use crate::app::{Action, App};
+use crate::carbon::{self, Checkbox, Icon, Severity, Tag, Tokens};
 use crate::files::{FileKind, Status};
 use crate::settings::{LineMode, Theme};
 use crate::text;
 
+/// The header: the product's name, Open… and Options at the left, the theme at the right.
 pub fn top_bar(ui: &mut Ui, app: &mut App) {
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
     ui.horizontal(|ui| {
-        if ui
-            .button("📂 Open…")
+        carbon::header_name(ui, "multi-viewer");
+        if carbon::header_item(ui, "Open…", false)
             .on_hover_text("Open MDF, RPC III or Parquet files (Ctrl+O)")
             .clicked()
         {
@@ -28,14 +32,19 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
 fn theme_button(ui: &mut Ui, app: &mut App) {
     let theme = app.settings.theme;
     let next = theme.next();
-    let response = ui
-        .add(egui::Button::new(format!("{} {}", theme.icon(), theme.label())).frame(false))
+    let response = carbon::header_action(ui, theme.icon(), &format!("Theme: {}", theme.label()))
         .on_hover_text(format!("Theme: {}. Click for {}.", theme.label(), next.label()));
     if response.clicked() {
         let mut s = app.settings.clone();
         s.theme = next;
         app.set_settings(s);
     }
+}
+
+/// A heading inside a menu: `label-01`, secondary.
+fn menu_heading(ui: &mut Ui, text: &str) {
+    ui.add_space(2.0);
+    carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, text)));
 }
 
 fn options_menu(ui: &mut Ui, app: &mut App) {
@@ -47,73 +56,105 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         .count();
     let can = app.files.iter().filter(|f| f.has_can).count();
     let mut load_dbc = false;
+    let dark = app.dark;
     let align = &mut app.pane.align_starts;
-    ui.menu_button("Options", |ui| {
-        ui.label(egui::RichText::new("Theme").strong());
-        ui.horizontal(|ui| {
-            for t in Theme::ALL {
-                ui.radio_value(&mut s.theme, t, format!("{} {}", t.icon(), t.label()));
-            }
-        });
-        ui.separator();
-        ui.add_enabled(starts >= 2, egui::Checkbox::new(align, "Align files by recording start"))
-            .on_hover_text(
-                "Place each file's series at its recording's start time relative to the \
-                 earliest file, rather than every file from 0",
-            )
-            .on_disabled_hover_text("Needs two or more files that know when they were recorded");
-        ui.separator();
-        load_dbc = ui
-            .add_enabled(can > 0, egui::Button::new("Load DBC for all files…"))
-            .on_hover_text(format!(
-                "Decode the CAN frames of every open file that holds them ({can}) with a DBC \
-                 file. The DBC button beside a file in the list loads one for that file alone."
-            ))
-            .on_disabled_hover_text("No open file holds CAN frames")
-            .clicked();
-        ui.separator();
-        ui.menu_button("Plot settings", |ui| {
-            ui.checkbox(&mut s.auto_fit_other, "Auto Fit Other").on_hover_text(
-                "When a plot is zoomed or moved, the other plots fit their y axis to the time \
-                 they now show. Off, they keep their y axis. Their time follows either way, and \
-                 the plot under the pointer never refits.",
-            );
-            ui.separator();
-            ui.label(egui::RichText::new("Lines").strong());
-            for m in LineMode::ALL {
-                ui.radio_value(&mut s.line_mode, m, m.label()).on_hover_text(m.hint());
-            }
-            ui.separator();
-            ui.checkbox(&mut s.antialias, "Antialiasing").on_hover_text(
-                "Smooth edges, which egui feathers; off, plotcore's own triangles, sharper and \
-                 a little cheaper with very many lines",
-            );
-            ui.separator();
-            ui.label(egui::RichText::new("Colours").strong());
-            let dark = ui.visuals().dark_mode;
-            for name in plotcore::palette_names() {
-                let colours = crate::app::palette(&name, dark);
+    let response = carbon::header_item(ui, "Options", true);
+    egui::Popup::menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(260.0);
+            ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
+            menu_heading(ui, "Theme");
+            carbon::in_menu(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut s.palette, name.clone(), palette_label(&name));
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(10.0 * colours.len().min(10) as f32, 12.0),
-                        egui::Sense::hover(),
-                    );
-                    for (i, c) in colours.iter().take(10).enumerate() {
-                        let r = Rect::from_min_size(
-                            rect.min + egui::vec2(10.0 * i as f32, 1.0),
-                            egui::vec2(9.0, 10.0),
-                        );
-                        ui.painter().rect_filled(
-                            r,
-                            CornerRadius::same(2),
-                            plotcore_egui::colour(*c),
-                        );
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    for t in Theme::ALL {
+                        carbon::radio_value(ui, &mut s.theme, t, t.label());
                     }
                 });
+            });
+            ui.separator();
+            carbon::in_menu(ui, |ui| {
+                ui.add_enabled(starts >= 2, Checkbox::new(align, "Align files by recording start"))
+                    .on_hover_text(
+                        "Place each file's series at its recording's start time relative to \
+                         the earliest file, rather than every file from 0",
+                    )
+                    .on_disabled_hover_text(
+                        "Needs two or more files that know when they were recorded",
+                    );
+            });
+            ui.separator();
+            load_dbc = ui
+                .add_enabled(can > 0, egui::Button::new("Load DBC for all files…"))
+                .on_hover_text(format!(
+                    "Decode the CAN frames of every open file that holds them ({can}) with a \
+                     DBC file. The DBC button beside a file in the list loads one for that \
+                     file alone."
+                ))
+                .on_disabled_hover_text("No open file holds CAN frames")
+                .clicked();
+            if load_dbc {
+                ui.close();
             }
+            ui.separator();
+            ui.menu_button("Plot settings", |ui| {
+                ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
+                carbon::in_menu(ui, |ui| {
+                    carbon::checkbox(ui, &mut s.auto_fit_other, "Auto Fit Other").on_hover_text(
+                        "When a plot is zoomed or moved, the other plots fit their y axis to the \
+                         time they now show. Off, they keep their y axis. Their time follows \
+                         either way, and the plot under the pointer never refits.",
+                    )
+                });
+                ui.separator();
+                menu_heading(ui, "Lines");
+                carbon::in_menu(ui, |ui| {
+                    for m in LineMode::ALL {
+                        carbon::radio_value(ui, &mut s.line_mode, m, m.label())
+                            .on_hover_text(m.hint());
+                    }
+                });
+                ui.separator();
+                carbon::in_menu(ui, |ui| {
+                    carbon::checkbox(ui, &mut s.antialias, "Antialiasing").on_hover_text(
+                        "Smooth edges, which egui feathers; off, plotcore's own triangles, \
+                         sharper and a little cheaper with very many lines",
+                    )
+                });
+                ui.separator();
+                menu_heading(ui, "Colours");
+                for name in plotcore::palette_names() {
+                    let colours = crate::app::palette(&name, dark);
+                    carbon::in_menu(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            carbon::radio_value(
+                                ui,
+                                &mut s.palette,
+                                name.clone(),
+                                palette_label(&name),
+                            );
+                            let n = colours.len().min(10);
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(12.0 * n as f32, 12.0),
+                                Sense::hover(),
+                            );
+                            for (i, c) in colours.iter().take(n).enumerate() {
+                                let r = Rect::from_min_size(
+                                    rect.min + egui::vec2(12.0 * i as f32, 0.0),
+                                    egui::vec2(12.0, 12.0),
+                                );
+                                ui.painter().rect_filled(
+                                    r,
+                                    CornerRadius::ZERO,
+                                    plotcore_egui::colour(*c),
+                                );
+                            }
+                        })
+                    });
+                }
+            });
         });
-    });
     if s != app.settings {
         app.set_settings(s);
     }
@@ -135,26 +176,26 @@ fn palette_label(name: &str) -> String {
     }
 }
 
-/// The 🗙 that closes or removes something: weak, red under the pointer, as in the file list.
+/// The × that closes or removes something: Carbon's close icon as a ghost button.
 pub fn close_button(ui: &mut Ui, rect: Rect, id: egui::Id, hint: &str) -> egui::Response {
-    let response = ui.interact(rect, id, egui::Sense::click());
-    let colour = if response.hovered() {
-        ui.visuals().error_fg_color
-    } else {
-        ui.visuals().weak_text_color()
-    };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "🗙",
-        FontId::proportional(12.5),
-        colour,
-    );
-    response.on_hover_text(hint)
+    carbon::icon_button_at(ui, rect, id, Icon::Close).on_hover_text(hint)
+}
+
+/// A notice's icon and text, in a line.
+fn notice(ui: &mut Ui, text: &str, error: bool, t: &Tokens) {
+    let severity = if error { Severity::Error } else { Severity::Info };
+    let (colour, icon, inner) = severity.look(t);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+        carbon::paint_filled(ui.painter(), r, icon, colour, inner);
+        ui.label(RichText::new(text).size(carbon::LABEL).color(t.text_primary));
+    });
 }
 
 pub fn status_bar(ui: &mut Ui, app: &mut App) {
-    ui.horizontal(|ui| {
+    let t = carbon::of(ui);
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
         let busy = app.jobs.busy();
         let opening: Vec<String> = app
             .files
@@ -163,73 +204,71 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
             .map(|f| f.name())
             .collect();
         if busy > 0 {
-            ui.add(egui::Spinner::new().size(12.0));
-            if opening.is_empty() {
-                ui.label("Reading…");
+            ui.add(carbon::spinner(ui, 12.0));
+            let text = if opening.is_empty() {
+                "Reading…".to_owned()
             } else {
-                ui.label(format!("Reading {}…", opening.join(", ")));
-            }
-            ui.separator();
+                format!("Reading {}…", opening.join(", "))
+            };
+            ui.label(RichText::new(text).size(carbon::LABEL).color(t.text_secondary));
+            ui.add_space(12.0);
         }
         if let Some(last) = app.notices.last().cloned() {
-            let colour =
-                if last.error { ui.visuals().error_fg_color } else { ui.visuals().text_color() };
-            let label = ui.label(egui::RichText::new(&last.text).color(colour)).on_hover_ui(|ui| {
+            ui.scope(|ui| notice(ui, &last.text, last.error, t)).response.on_hover_ui(|ui| {
                 for n in app.notices.iter().rev().take(20) {
-                    let c = if n.error {
-                        ui.visuals().error_fg_color
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    ui.label(egui::RichText::new(&n.text).color(c));
+                    notice(ui, &n.text, n.error, t);
                 }
             });
-            let _ = label;
-            if ui.small_button("🗙").on_hover_text("Dismiss").clicked() {
+            if carbon::icon_button(ui, Icon::Close, 20.0).on_hover_text("Dismiss").clicked() {
                 app.notices.clear();
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let cached: usize =
                 app.files.iter().filter_map(|f| f.handle.as_ref()).map(|h| h.cache_bytes()).sum();
-            ui.label(format!(
+            let counts = format!(
                 "{} files · {} plotted · {} cached",
                 app.files.len(),
                 app.pane.model.count(),
                 text::bytes(cached as u64)
-            ))
-            .on_hover_text("Samples read stay in memory until their file is closed");
+            );
+            ui.label(carbon::numbers_in(&counts, carbon::LABEL, t.text_secondary))
+                .on_hover_text("Samples read stay in memory until their file is closed");
         });
     });
 }
 
-/// The colour and letters of a format's badge.
-pub fn badge_style(kind: Option<FileKind>) -> (Color32, &'static str, &'static str) {
+/// The letter of a format's badge and the format's name.
+pub fn badge(kind: Option<FileKind>) -> (&'static str, &'static str) {
     match kind {
-        Some(FileKind::Mdf) => (Color32::from_rgb(0x2f, 0x6f, 0xd6), "M", "MDF"),
-        Some(FileKind::Rpc3) => (Color32::from_rgb(0xd9, 0x77, 0x06), "R", "RPC III"),
-        Some(FileKind::Parquet) => (Color32::from_rgb(0x2e, 0x9e, 0x5b), "P", "Parquet"),
-        Some(FileKind::Other) => (Color32::from_rgb(0x8a, 0x5c, 0xd6), "?", "other"),
-        None => (Color32::from_gray(120), "…", "not open yet"),
+        Some(FileKind::Mdf) => ("M", "MDF"),
+        Some(FileKind::Rpc3) => ("R", "RPC III"),
+        Some(FileKind::Parquet) => ("P", "Parquet"),
+        Some(FileKind::Other) => ("?", "other"),
+        None => ("…", "not open yet"),
+    }
+}
+
+/// The Carbon tag colour of a format's badge: each format its own.
+pub fn badge_tag(t: &Tokens, kind: Option<FileKind>) -> Tag {
+    match kind {
+        Some(FileKind::Mdf) => t.tag_blue,
+        Some(FileKind::Rpc3) => t.tag_purple,
+        Some(FileKind::Parquet) => t.tag_teal,
+        Some(FileKind::Other) => t.tag_magenta,
+        None => t.tag_gray,
     }
 }
 
 pub fn paint_badge(ui: &Ui, rect: Rect, kind: Option<FileKind>) {
-    let (colour, letter, _) = badge_style(kind);
-    let rect = rect.shrink(1.0);
-    ui.painter().rect_filled(rect, CornerRadius::same(3), colour);
+    let tag = badge_tag(carbon::of(ui), kind);
+    let (letter, _) = badge(kind);
+    ui.painter().rect_filled(rect, CornerRadius::same(2), tag.background);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         letter,
-        FontId::proportional(rect.height() * 0.72),
-        Color32::WHITE,
+        carbon::semibold(rect.height() * 0.7),
+        tag.text,
     );
-}
-
-/// The ⚠ beside a series or file whose time is a guess.
-pub const WARN: &str = "⚠";
-
-pub fn warn_colour(ui: &Ui) -> Color32 {
-    ui.visuals().warn_fg_color
 }

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 256 256">
+  <defs>
+    <style>
+      .cls-1{fill:#262626}
+      .cls-2{fill:none;stroke:#ff5c00;stroke-width:6;stroke-miterlimit:10}
+      .cls-3{fill:none;stroke:#57bb49;stroke-width:6;stroke-miterlimit:10}
+      .cls-4{fill:#ffffff}
+    </style>
+  </defs>
+  <title>multi-viewer.svg</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <path d="M48 8 L208 8 C230.091 8 248 25.909 248 48 L248 208 C248 230.091 230.091 248 208 248 L48 248 C25.909 248 8 230.091 8 208 L8 48 C8 25.909 25.909 8 48 8 Z" class="cls-1"/>
+    <polyline points="45,180 99,144 144,171 216,108" class="cls-2"/>
+    <polyline points="45,90 99,126 144,99 216,90" class="cls-3"/>
+    <g>
+      <g>
+        <path d="M47 36 L47 207 L45 207 L45 205 L216 205 L216 209 L45 209 L43 209 L43 207 L43 36 Z" class="cls-4"/>
+        <path d="M45 30.4 L53 46.4 L45 41.6 L37 46.4 Z" class="cls-4"/>
+        <path d="M221.6 207 L205.6 215 L210.4 207 L205.6 199 Z" class="cls-4"/>
+      </g>
+    </g>
+  </g>
+</svg>

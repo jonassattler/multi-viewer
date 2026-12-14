@@ -207,43 +207,55 @@ pub fn paint_mark(painter: &Painter, centre: Pos2, shape: MarkShape, r: f32, ink
 /// The style changed, if it was.
 pub fn options_menu(ui: &mut Ui, style: LineStyle, dtype: Option<DType>) -> Option<LineStyle> {
     let mut s = style;
-    egui::Grid::new(ui.next_auto_id()).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        ui.label("Mark");
-        ui.horizontal(|ui| {
-            for m in Marks::ALL {
-                ui.radio_value(&mut s.marks, m, m.label()).on_hover_text(m.hint());
-            }
-        });
-        ui.end_row();
+    ui.spacing_mut().button_padding = Vec2::new(12.0, 4.0);
+    let grid_id = ui.next_auto_id();
+    crate::carbon::in_menu(ui, |ui| {
+        egui::Grid::new(grid_id).num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+            ui.label(crate::carbon::key(ui, "Mark"));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for m in Marks::ALL {
+                    crate::carbon::radio_value(ui, &mut s.marks, m, m.label())
+                        .on_hover_text(m.hint());
+                }
+            });
+            ui.end_row();
+        })
     });
     ui.menu_button(format!("Mark type: {}", s.shape.label()), |ui| {
         for shape in MarkShape::ALL {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
-                let ink = ui.visuals().text_color();
-                paint_mark(ui.painter(), rect.center(), shape, 4.0, ink);
-                ui.radio_value(&mut s.shape, shape, shape.label());
+            crate::carbon::in_menu(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                    let ink = ui.visuals().text_color();
+                    paint_mark(ui.painter(), rect.center(), shape, 4.0, ink);
+                    crate::carbon::radio_value(ui, &mut s.shape, shape, shape.label());
+                })
             });
         }
     });
     ui.separator();
-    egui::Grid::new(ui.next_auto_id()).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        let usual = dtype.map(Interp::default_for);
-        ui.label("Line").on_hover_text(
-            "Decimal numbers are drawn straight by default, integers and booleans as a \
+    let grid_id = ui.next_auto_id();
+    crate::carbon::in_menu(ui, |ui| {
+        egui::Grid::new(grid_id).num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+            let usual = dtype.map(Interp::default_for);
+            ui.label(crate::carbon::key(ui, "Line")).on_hover_text(
+                "Decimal numbers are drawn straight by default, integers and booleans as a \
              staircase",
-        );
-        ui.horizontal(|ui| {
-            for l in Interp::ALL {
-                let text = if usual == Some(l) {
-                    format!("{} (default)", l.label())
-                } else {
-                    l.label().to_owned()
-                };
-                ui.radio_value(&mut s.line, l, text).on_hover_text(l.hint());
-            }
-        });
-        ui.end_row();
+            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for l in Interp::ALL {
+                    let text = if usual == Some(l) {
+                        format!("{} (default)", l.label())
+                    } else {
+                        l.label().to_owned()
+                    };
+                    crate::carbon::radio_value(ui, &mut s.line, l, text).on_hover_text(l.hint());
+                }
+            });
+            ui.end_row();
+        })
     });
     (s != style).then_some(s)
 }

@@ -29,6 +29,7 @@ plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "7dc966c" }
 plotcore-egui = { git = "https://github.com/jonassattler/plotcore", rev = "7dc966c" }
 rfd = "0.15"
 serde.workspace = true
+resvg = { version = "0.51", default-features = false }
 
 # To start under XWayland, where winit 0.30 hands files dropped onto the window on.
 [target.'cfg(target_os = "linux")'.dependencies]
