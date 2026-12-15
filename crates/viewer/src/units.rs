@@ -199,7 +199,7 @@ fn atom_dim(sym: &str) -> Option<Dim> {
         "C" => [0, 0, 1, 0, 1, 0], // coulomb
         "Ohm" => [2, 1, -3, 0, -2, 0],
         "K" | "Cel" | "[degF]" => TH,
-        "%" | "[ppth]" | "[ppm]" | "[ppb]" | "[pptr]" | "1" | "dB" => ZERO,
+        "%" | "[ppth]" | "[ppm]" | "[ppb]" | "[pptr]" | "1" => ZERO,
         _ => return None,
     };
     Some(d)
@@ -551,7 +551,7 @@ fn atom_factor(sym: &str) -> Option<f64> {
         "Ohm" => 1.0,
         "K" | "Cel" => 1.0,
         "[degF]" => 5.0 / 9.0,
-        "%" | "[ppth]" | "[ppm]" | "[ppb]" | "[pptr]" | "1" | "dB" => 1.0,
+        "%" | "[ppth]" | "[ppm]" | "[ppb]" | "[pptr]" | "1" => 1.0,
         _ => return None,
     };
     Some(f)

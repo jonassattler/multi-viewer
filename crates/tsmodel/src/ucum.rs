@@ -961,11 +961,14 @@ impl<'a> Analyser<'a> {
         if self.peek().is_some_and(|c| c.is_ascii_digit()) {
             let mut e = 0i32;
             while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                e = e * 10 + i32::from(self.s[self.i] - b'0');
+                // Saturation, not `e * 10 + digit`: the text is valid UCUM however long the run
+                // of digits, and the loop would overflow -- panic in a debug build, a silently
+                // wrong sign in a release one -- long before the clamp below could catch it.
+                e = e.saturating_mul(10).saturating_add(i32::from(self.s[self.i] - b'0'));
                 self.i += 1;
             }
             if e > 127 {
-                return 127; // the exponents that matter are small; clamp rather than wrap
+                e = 127; // the exponents that matter are small; clamp rather than wrap
             }
             return if neg { -e } else { e };
         }
@@ -1187,5 +1190,22 @@ mod tests {
         for u in ["", "m/", "((m)", "Nm", "xyz"] {
             assert_eq!(got(u), None, "{u}");
         }
+    }
+
+    /// `is_valid` accepts a run of digits of any length as an exponent, so analyse must clamp
+    /// a huge one, not overflow on it: `e * 10 + digit` panicked in a debug build at the very
+    /// text the validator lets through, and a clamp that returns before the sign is applied
+    /// turned "s-200" into a positive one.
+    #[test]
+    fn analyse_clamps_huge_exponents_of_either_sign() {
+        assert_eq!(got("m200"), Some(vec![atom("m", None, 127)]));
+        assert_eq!(got("s-200"), Some(vec![atom("s", None, -127)]));
+        assert_eq!(
+            got("m/s99999999999999"),
+            Some(vec![atom("m", None, 1), atom("s", None, -127)])
+        );
+        assert_eq!(got("m2147483648"), Some(vec![atom("m", None, 127)]));
+        assert_eq!(got("m-2147483648"), Some(vec![atom("m", None, -127)]));
+        assert!(is_valid("m/s99999999999999"), "the validator lets it in, so analyse must survive it");
     }
 }
