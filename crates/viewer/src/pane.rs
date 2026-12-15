@@ -2090,8 +2090,13 @@ fn paint_marks(
 
 /// Where the samples `range` of a figure's line are drawn, from the figure's corner: those in
 /// its x window with a value. The line's own window maps its values to pixels -- linearly, as
-/// no axis here is logarithmic, so two points of it are enough. `fac` is the unit conversion
-/// the line is drawn with: the marks sit on the line, so they are multiplied the same way.
+/// no axis here is logarithmic, so two points of it are enough. Those two are taken across the
+/// line's own values, and not at y of 0 and 1: a series far from zero puts both probes far off
+/// the view, where a pixel is counted in hundreds, and two that close together round to the
+/// same f32 -- their difference, the y scale, was nothing but rounding noise, and the marks
+/// came out beside the line, tens of points away for values at 1e14. `fac` is the unit
+/// conversion the line is drawn with: the marks sit on the line, so they are multiplied the
+/// same way.
 fn mark_points(
     figure: &mut Figure,
     line: i32,
@@ -2102,12 +2107,24 @@ fn mark_points(
     range: std::ops::Range<usize>,
 ) -> Vec<Vec2> {
     let [x0, x1, _, _] = figure.view();
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for i in range.clone() {
+        let v = t.y(p.y_at(i)) * fac;
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return Vec::new();
+    }
     let (Some(a), Some(b)) =
-        (figure.pixel_at(x0, 0.0, Some(line)), figure.pixel_at(x1, 1.0, Some(line)))
+        (figure.pixel_at(x0, lo, Some(line)), figure.pixel_at(x1, hi, Some(line)))
     else {
         return Vec::new();
     };
-    let (sx, sy) = ((b[0] - a[0]) / (x1 - x0), b[1] - a[1]);
+    let (sx, sy) =
+        ((b[0] - a[0]) / (x1 - x0), if hi > lo { (b[1] - a[1]) / (hi - lo) } else { 0.0 });
     if !sx.is_finite() || !sy.is_finite() {
         return Vec::new();
     }
@@ -2116,7 +2133,7 @@ fn mark_points(
             let x = p.x_at(i) + shift;
             let y = t.y(p.y_at(i)) * fac;
             (x >= x0 && x <= x1 && y.is_finite())
-                .then(|| Vec2::new((a[0] + (x - x0) * sx) as f32, (a[1] + y * sy) as f32))
+                .then(|| Vec2::new((a[0] + (x - x0) * sx) as f32, (a[1] + (y - lo) * sy) as f32))
         })
         .collect()
 }
@@ -2327,6 +2344,49 @@ mod tests {
             for (m, d) in marks.iter().zip(&samples) {
                 assert!((*m - *d).length() < 0.01, "stairs {stairs}: mark {m:?}, line {d:?}");
             }
+        }
+    }
+
+    /// The distance from `p` to the segment `a`..`b`, in points.
+    fn off_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+        let ab = b - a;
+        let l2 = ab.length_sq();
+        let t = if l2 == 0.0 { 0.0 } else { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) };
+        (p - (a + ab * t)).length()
+    }
+
+    /// Marks of a series whose values are huge -- float32 samples at 1e14, as an rpc3
+    /// lognormal file keeps them -- must lie on the line at every zoom. Probes at y of 0 and
+    /// 1 sat far off that view, where a pixel is counted in hundreds: they rounded to the
+    /// same f32, their difference was rounding noise, and the marks came out beside the
+    /// line, up to tens of points away.
+    #[test]
+    fn marks_of_huge_values_sit_on_the_line_at_every_zoom() {
+        let mut s: u64 = 0x2545F4914F6CDD1D;
+        let y: Vec<f64> = (0..7777)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((s >> 11) as f64) / ((1u64 << 53) as f64);
+                (3e14 + 1e14 * u) as f32 as f64 // as the file's float32 storage holds it
+            })
+            .collect();
+        let time = TimeData::Uniform { start: 0.0, step: 0.002, len: y.len() as u64 };
+        let (mut f, p, line) = drawn(y.clone(), time, false);
+        // A zoom where the fold draws every sample (100 in 400 px) and marks are shown: the
+        // marks must land on the line, not beside it. At denser views the fold is a min/max
+        // envelope a mark may legitimately fall between -- and `Marks::Auto` hides marks there.
+        let (a, b) = (2.0, 2.2);
+        f.set_x_view(a, b).unwrap();
+        let _ = runs(&mut f); // the y the new x fits to, before anything is mapped.
+        let (drawn, _) = runs(&mut f);
+        let [x0, x1, _, _] = f.view();
+        let range = p.within(x0, x1).unwrap();
+        let marks = mark_points(&mut f, line, &p, Transform::default(), 1.0, 0.0, range);
+        assert!(!marks.is_empty(), "view [{a}, {b}]: nothing marked");
+        for m in &marks {
+            let near =
+                drawn.windows(2).map(|w| off_segment(*m, w[0], w[1])).fold(f32::MAX, f32::min);
+            assert!(near < 0.5, "view [{a}, {b}]: mark {m:?} is {near:.1} px from the line");
         }
     }
 
