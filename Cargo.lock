@@ -882,7 +882,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "dbc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "proptest",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "mdf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -2165,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "multi-viewer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dbc",
  "eframe",
@@ -3171,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "rpc3"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "memmap2",
  "proptest",
@@ -3779,7 +3779,7 @@ dependencies = [
 
 [[package]]
 name = "tsio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -3797,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "tsmodel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
