@@ -16,7 +16,7 @@ use egui::{Align2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use tsmodel::{Dataset, GroupId, GroupKind, SeriesId, SeriesInfo, Unit};
 
 use crate::app::{Action, App, Selection};
-use crate::carbon::{self, Button, Icon, Size};
+use crate::carbon::{self, Button, Hint, Icon, Size};
 use crate::chrome;
 use crate::files::{FileId, OpenFile, SeriesKey, Status};
 use crate::layout::Dragged;
@@ -423,7 +423,7 @@ const INDENT: f32 = 16.0;
 
 pub fn show(ui: &mut Ui, app: &mut App) {
     search_field(ui, app);
-    ui.add_space(4.0);
+    ui.add_space(8.0);
     carbon::accordion("Additional options").id_salt("tree options").show(ui, |ui| options(ui, app));
     ui.add_space(4.0);
 
@@ -455,7 +455,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 let any = !plotted.is_empty();
                 if ui
                     .add_enabled(any, Button::secondary("Remove All").width(half))
-                    .on_hover_text("Untick every time series: the plot pane is emptied")
+                    .hint("Untick every time series: the plot pane is emptied")
                     .clicked()
                 {
                     app.act(Action::RemoveAll);
@@ -471,6 +471,9 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     }
 
     let rows = std::mem::take(&mut app.tree.rows);
+    // Set out here too: the scroll area takes each row to be as tall as a row and this gap,
+    // and laid out closer than that the last rows of a long list were out of its reach.
+    ui.spacing_mut().item_spacing.y = 0.0;
     egui::ScrollArea::vertical().auto_shrink(false).id_salt("tree rows").show_rows(
         ui,
         ROW_H,
@@ -515,10 +518,10 @@ fn select_all_button(ui: &mut Ui, app: &mut App, plotted: &[SeriesKey], width: f
     let what = if app.tree.searching() { "series found" } else { "series" };
     let response = ui
         .add_enabled(any, Button::primary("Select All").width(width))
-        .on_hover_text(format!(
+        .hint(format!(
             "Tick every one of the {what} that can be plotted: each gets a plot of its own"
         ))
-        .on_disabled_hover_text(format!("Every one of the {what} that can be plotted is ticked"));
+        .hint_disabled(format!("Every one of the {what} that can be plotted is ticked"));
     if response.clicked() {
         let keys = select_all(app);
         if keys.len() > SELECT_ALL_ASK {
@@ -533,34 +536,21 @@ fn select_all_button(ui: &mut Ui, app: &mut App, plotted: &[SeriesKey], width: f
 /// text, the buttons across its foot.
 fn confirm_select_all(ui: &mut Ui, app: &mut App) {
     let Some(n) = app.tree.confirm.as_ref().map(Vec::len) else { return };
-    let t = carbon::of(ui);
     let mut answer = None;
-    let modal = egui::Modal::new(egui::Id::unique("select all"))
-        .frame(egui::Frame::new().fill(t.layer_01).shadow(ui.visuals().window_shadow))
-        .backdrop_color(t.overlay)
-        .show(ui.ctx(), |ui| {
-            let width = 400.0;
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            egui::Frame::new()
-                .inner_margin(egui::Margin { left: 16, right: 16, top: 16, bottom: 48 })
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 12.0;
-                    ui.label(RichText::new(format!("Plot {n} series?")).size(carbon::HEADING));
-                    ui.label("Each gets a plot of its own. Reading them all may take a while.");
-                });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 1.0;
-                let half = ((width - 1.0) / 2.0).floor();
-                if ui.add(Button::secondary("Cancel").size(Size::Lg).width(half)).clicked() {
-                    answer = Some(false);
-                }
-                let plot = Button::primary(format!("Plot all {n}")).size(Size::Lg).width(half);
-                if ui.add(plot).clicked() {
-                    answer = Some(true);
-                }
-            });
+    let width = 400.0;
+    let modal = carbon::modal(ui.ctx(), "select all", width, |ui| {
+        carbon::modal_body(ui, &format!("Plot {n} series?"), |ui| {
+            ui.label("Each gets a plot of its own. Reading them all may take a while.");
+            ui.add_space(8.0);
         });
+        let [cancel, plot] = carbon::modal_buttons(ui, width, "Cancel", &format!("Plot all {n}"));
+        if cancel.clicked() {
+            answer = Some(false);
+        }
+        if plot.clicked() {
+            answer = Some(true);
+        }
+    });
     if answer.is_some() || modal.should_close() {
         if let Some(keys) = app.tree.confirm.take().filter(|_| answer == Some(true)) {
             app.act(Action::PlotAll(keys));
@@ -573,13 +563,13 @@ fn confirm_select_all(ui: &mut Ui, app: &mut App) {
 /// had no room left.
 fn search_field(ui: &mut Ui, app: &mut App) {
     carbon::search(ui, &mut app.tree.search, "tree search", "Search: eng*temp, speed …", 32.0)
-        .on_hover_text(
+        .hint(
             "Wildcards: * any text, ? any one character.\n\
              Several words: a series must match all of them.",
         );
 }
 
-/// A Carbon dropdown with its label over it and its line under it.
+/// A Carbon dropdown with its label over it.
 fn dropdown(
     ui: &mut Ui,
     label: &str,
@@ -589,14 +579,7 @@ fn dropdown(
     list: impl FnOnce(&mut Ui),
 ) {
     ui.label(carbon::key(ui, label));
-    let shown = ui.scope(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(16.0, 7.0);
-        carbon::combo(id).selected_text(selected).width(width).truncate().show_ui(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            list(ui);
-        })
-    });
-    carbon::underline(ui, shown.inner.response.rect);
+    carbon::Dropdown::new(id, selected).width(width).height(32.0).pad(16.0).show(ui, list);
     ui.add_space(8.0);
 }
 
@@ -772,12 +755,10 @@ fn file_row(
     let unclear = file.unclear;
     if unclear > 0 {
         let r = warning(ui, rect, right);
-        ui.interact(r, ui.scope_id().with(("file warn", id)), Sense::hover()).on_hover_text(
-            format!(
-                "{unclear} series have a time that was guessed or is missing.\n\
+        ui.interact(r, ui.scope_id().with(("file warn", id)), Sense::hover()).hint(format!(
+            "{unclear} series have a time that was guessed or is missing.\n\
              Select one to check it or to set it."
-            ),
-        );
+        ));
         right = r.left() - 8.0;
     }
 
@@ -849,7 +830,7 @@ fn file_row(
     } else if response.clicked() {
         app.act(Action::Select(Selection::File(id)));
     }
-    response.clone().on_hover_text(tooltip);
+    response.clone().hint(tooltip);
 }
 
 /// The DBC button of a file with CAN frames: a gray tag, green once a DBC decodes them; a
@@ -888,7 +869,7 @@ fn dbc_button(ui: &mut Ui, file: &OpenFile, rect: Rect) -> egui::Response {
             _ => "\nDBC files are attached to it: select the file to apply them.",
         });
     }
-    response.on_hover_text(hint)
+    response.hint(hint)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -949,7 +930,7 @@ fn group_row(
         app.act(Action::Select(Selection::Group(file, group)));
     }
     if let Some(c) = &g.comment {
-        response.clone().on_hover_text(c);
+        response.clone().hint(c);
     }
 }
 
@@ -986,9 +967,9 @@ fn series_row(
         app.act(Action::Toggle(key));
     }
     let tick = if plottable {
-        tick.on_hover_text(if plotted { "Remove from the plot" } else { "Plot" })
+        tick.hint(if plotted { "Remove from the plot" } else { "Plot" })
     } else {
-        tick.on_hover_text(format!("{} values cannot be plotted", s.dtype))
+        tick.hint(format!("{} values cannot be plotted", s.dtype))
     };
     let _ = tick;
     x += 16.0 + 8.0;
@@ -1057,7 +1038,7 @@ fn series_row(
     }
     if !response.dragged() {
         let unit = app.unit_of(key).label().to_owned();
-        response.clone().on_hover_ui(|ui| series_tooltip(ui, &ds, s, unclear, &unit));
+        response.clone().hint_ui(|ui| series_tooltip(ui, &ds, s, unclear, &unit));
     }
 }
 

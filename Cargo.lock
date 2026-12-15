@@ -2800,7 +2800,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plotcore"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=7dc966c#7dc966c9d896da557aaff3bb95b565cd32e6fb7f"
+source = "git+https://github.com/jonassattler/plotcore?rev=792d0f0#792d0f081ccce599f00431d3974757fe14a4335e"
 dependencies = [
  "plotcore-sys",
 ]
@@ -2808,7 +2808,7 @@ dependencies = [
 [[package]]
 name = "plotcore-egui"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=7dc966c#7dc966c9d896da557aaff3bb95b565cd32e6fb7f"
+source = "git+https://github.com/jonassattler/plotcore?rev=792d0f0#792d0f081ccce599f00431d3974757fe14a4335e"
 dependencies = [
  "egui",
  "plotcore",
@@ -2817,7 +2817,7 @@ dependencies = [
 [[package]]
 name = "plotcore-sys"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=7dc966c#7dc966c9d896da557aaff3bb95b565cd32e6fb7f"
+source = "git+https://github.com/jonassattler/plotcore?rev=792d0f0#792d0f081ccce599f00431d3974757fe14a4335e"
 dependencies = [
  "cc",
 ]

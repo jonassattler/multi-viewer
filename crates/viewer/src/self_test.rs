@@ -22,7 +22,7 @@ use tsmodel::{TimeKind, TimeOverride};
 use crate::app::{Action, App, Selection, SeriesData, Transform};
 use crate::files::{DbcSource, FileId, SeriesKey, Status};
 use crate::layout::{Dragged, GroupMode};
-use crate::pane::{held_len, rows_of};
+use crate::pane::rows_of;
 use crate::settings::{LineMode, Theme};
 use crate::style::{self, Interp, LineStyle, Marks};
 use crate::tree::Row;
@@ -40,6 +40,8 @@ struct Walk {
     failed: usize,
     /// The window's size.
     size: Vec2,
+    /// The pointer's look after the last frame.
+    cursor: egui::CursorIcon,
 }
 
 impl Walk {
@@ -49,10 +51,10 @@ impl Walk {
             events,
             ..RawInput::default()
         };
-        let pointer = self.ctx.input(|i| i.pointer.latest_pos());
-        self.app.wheel_zooms_time(&mut input, pointer);
+        self.app.wheel_zooms_time(&self.ctx, &mut input);
         let app = &mut self.app;
         let output = self.ctx.run_ui(input, |ui| app.draw(ui));
+        self.cursor = output.platform_output.cursor_icon;
         output.drop_without_applying_deltas();
     }
 
@@ -239,7 +241,7 @@ pub fn run(dir: &Path) -> usize {
     let ctx = egui::Context::default();
     // A character no font can draw would show as a box: fail on it instead.
     ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Panic);
-    let mut walk = Walk { ctx, app: App::new(), failed: 0, size: SIZE };
+    let mut walk = Walk { ctx, app: App::new(), failed: 0, size: SIZE, cursor: Default::default() };
     walk.frame(vec![]);
 
     // --- opening ----------------------------------------------------------------------
@@ -487,6 +489,29 @@ pub fn run(dir: &Path) -> usize {
         "Fit all shows everything",
     );
 
+    // Zoomed in near an end and out again, step by step: the window never hangs over an end
+    // it did not hang over before, and ends as everything, however the plots' files differ.
+    let near_end = Pos2::new(pane0.right() - 12.0, pane0.center().y);
+    walk.wheel(near_end, 8.0);
+    let mut inside = walk.app.pane.x_view.is_some_and(|v| v[1] - v[0] < (w[1] - w[0]) * 0.6);
+    for _ in 0..14 {
+        walk.wheel(Pos2::new(pane0.left() + 12.0, pane0.center().y), -1.0);
+        let v = walk.app.pane.x_view.unwrap();
+        let slack = (w[1] - w[0]) * 1e-9;
+        inside &= v[0] >= w[0] - slack && v[1] <= w[1] + slack && walk.views_agree();
+    }
+    walk.check(
+        inside && walk.app.pane.x_view == walk.app.pane.extent,
+        &format!(
+            "zooming out ends at the whole time range in every plot: {:?} of {:?}",
+            walk.app.pane.x_view, walk.app.pane.extent
+        ),
+    );
+    walk.act(Action::FitAll);
+
+    // --- the overview's steps and times ----------------------------------------------------
+    timeline(&mut walk);
+
     // --- resizing: the line between two plots ----------------------------------------------
     let heights = |walk: &Walk| -> Vec<f32> {
         walk.app.pane.last.rows().map(|r| r.column.height()).collect()
@@ -549,6 +574,47 @@ pub fn run(dir: &Path) -> usize {
         walk.check(ok, &format!("{}: {} figure(s), {shown} shown", mode.label(), rows.len()));
         walk.check(walk.aligned().is_ok(), "…and its time axes line up with the plots'");
     }
+    // Minimised, the group is its header; opened again, it is as it was.
+    let ids = |walk: &Walk| -> Vec<u64> { walk.app.pane.last.items.iter().map(|i| i.id).collect() };
+    let order = ids(&walk);
+    let before = walk.app.pane.last.items[0].clone();
+    walk.click(before.collapse.center(), PointerButton::Primary);
+    let g = walk.app.pane.last.items[0].clone();
+    walk.check(
+        walk.app.pane.model.items[0].collapsed
+            && g.rows.is_empty()
+            && g.chips.len() == 2
+            && g.rect.height() < 40.0
+            && ids(&walk) == order,
+        &format!("minimised, a group is its header alone, {:.0} px of it", g.rect.height()),
+    );
+    walk.check(walk.aligned().is_ok(), "…and the plots left still line up");
+    walk.click(g.collapse.center(), PointerButton::Primary);
+    let g = walk.app.pane.last.items[0].clone();
+    walk.check(
+        g.rows.len() == before.rows.len() && (g.rect.height() - before.rect.height()).abs() < 1.0,
+        "…and the same click opens it again, as high as it was",
+    );
+    // Detached by the icon at the end of its chip, and grouped again.
+    let (key, icon) = g.detach[1];
+    walk.frame(vec![Event::PointerMoved(icon.center())]);
+    walk.frame(vec![]);
+    let cursor = walk.cursor;
+    walk.frame(vec![Event::PointerMoved(Pos2::new(g.chips[1].1.left() + 30.0, icon.center().y))]);
+    walk.frame(vec![]);
+    let beside = walk.cursor;
+    walk.check(
+        cursor == egui::CursorIcon::PointingHand && beside == egui::CursorIcon::Grab,
+        &format!("over the detach icon the pointer is {cursor:?}, over its chip {beside:?}"),
+    );
+    walk.click(icon.center(), PointerButton::Primary);
+    let shape: Vec<usize> = walk.app.pane.model.items.iter().map(|i| i.members.len()).collect();
+    walk.check(
+        shape == [1, 1, 1] && walk.app.pane.model.items[1].members == vec![key],
+        "the detach icon gives a plot of a group a place of its own, right below it",
+    );
+    let items = walk.app.pane.last.items.clone();
+    walk.drag(items[1].handle.center(), items[0].rect.center());
     // Drag the first chip out, below everything.
     let chip = walk.app.pane.last.items[0].chips[0].1;
     let last = walk.app.pane.last.items.last().unwrap().rect;
@@ -798,7 +864,7 @@ pub fn run(dir: &Path) -> usize {
         g.items.iter().any(|c| Some(c.id) == newest),
         "the plot added last is paged into view",
     );
-    let header = g.items[0].header.right_center() - Vec2::new(60.0, 0.0);
+    let header = g.items[0].options.left_center() - Vec2::new(12.0, 0.0);
     let first = walk.app.pane.first;
     walk.wheel(header, 1.0);
     walk.check(walk.app.pane.first + 1 == first, "the wheel over a header pages up a plot");
@@ -958,7 +1024,7 @@ fn units_menu(walk: &mut Walk) {
     walk.click(item.center(), PointerButton::Primary);
     walk.settle();
     walk.check(
-        walk.app.units_window && !egui::Popup::is_any_open(&walk.ctx),
+        walk.app.units_draft.is_some() && !egui::Popup::is_any_open(&walk.ctx),
         "the item puts the Units window over the plots and closes the menu",
     );
     let geom = walk.app.chrome.units.clone().unwrap_or_default();
@@ -1011,13 +1077,18 @@ fn units_menu(walk: &mut Walk) {
         walk.check(false, "the Displacement row is there");
         return;
     };
+    let draft = |walk: &Walk| walk.app.units_draft.clone().unwrap_or_default();
     walk.click(disp.check.center(), PointerButton::Primary);
     walk.check(
-        walk.app.settings.units.displacement.auto && !walk.app.settings.units.speed.auto,
+        draft(walk).displacement.auto && !draft(walk).speed.auto,
         "a tick turns Auto Convert on for its row alone",
     );
+    walk.check(
+        !walk.app.settings.units.displacement.auto,
+        "…in the dialog, which converts nothing before it is applied",
+    );
     walk.click(disp.check.center(), PointerButton::Primary);
-    walk.check(!walk.app.settings.units.displacement.auto, "…and off again");
+    walk.check(!draft(walk).displacement.auto, "…and off again");
 
     // Speed: tick it on, open the time dropdown, and pick the minutes.
     let Some(speed) = row(walk, units::Measure::Speed) else {
@@ -1041,7 +1112,7 @@ fn units_menu(walk: &mut Walk) {
     );
     if let Some((_, r)) = items.iter().find(|(t, _)| t == "min") {
         walk.click(r.center(), PointerButton::Primary);
-        let picked = walk.app.settings.units.speed.pick.clone();
+        let picked = draft(walk).speed.pick.clone();
         walk.check(
             picked == units::UnitPick::Speed(units::LengthUnit::M, units::TimeUnit::Min),
             &format!("clicking min makes the menu's speed unit {picked:?}"),
@@ -1050,9 +1121,28 @@ fn units_menu(walk: &mut Walk) {
         walk.check(false, "the time dropdown offers minutes");
     }
     walk.check(!egui::Popup::is_any_open(&walk.ctx), "picking a unit closes its dropdown");
+    let chosen = draft(walk);
     walk.frame(vec![key(egui::Key::Escape)]);
     walk.settle();
-    walk.check(!walk.app.units_window, "…and Escape closes the Units window");
+    walk.check(
+        walk.app.units_draft.is_none() && !walk.app.settings.units.speed.auto,
+        "…and Escape closes the Units window and discards what was chosen in it",
+    );
+    // Again, to the same choice, and this time applied. Nothing but the dialog answers
+    // meanwhile: a press on Options does not open its menu.
+    walk.app.units_draft = Some(chosen.clone());
+    walk.settle();
+    walk.click(options.center(), PointerButton::Primary);
+    walk.check(
+        !egui::Popup::is_any_open(&walk.ctx) && walk.app.units_draft.is_some(),
+        "while the Units window is open, nothing behind it can be clicked",
+    );
+    let Some(apply) = walk.app.chrome.units.as_ref().map(|g| g.apply) else { return };
+    walk.click(apply.center(), PointerButton::Primary);
+    walk.check(
+        walk.app.units_draft.is_none() && walk.app.settings.units == chosen,
+        "Apply closes it and takes what was chosen over",
+    );
 
     // A test file's own speed unit: with the menu on it converts of its own accord, and
     // what is plotted spans that much more.
@@ -1137,6 +1227,12 @@ fn units_menu(walk: &mut Walk) {
     walk.settle();
 }
 
+/// Whether a series' line holds each value until the next sample.
+fn steps_of(walk: &Walk, key: SeriesKey) -> Option<bool> {
+    let (row, line) = walk.app.pane.line_of(key)?;
+    walk.app.pane.figure(row)?.line_bool(line, "steps").ok()
+}
+
 /// A plot's options, as its ⚙, a right click and the actions set them: marks that appear when
 /// zoomed in, and a straight line or a staircase.
 fn plot_options(walk: &mut Walk, a: SeriesKey, p: &crate::files::Prepared) {
@@ -1156,9 +1252,9 @@ fn plot_options(walk: &mut Walk, a: SeriesKey, p: &crate::files::Prepared) {
     let stairs = length(walk, a);
     walk.check(
         stairs.is_some_and(|(len, ext)| {
-            len as usize == held_len(2 * n as usize - 1) && Some(ext) == straight.map(|s| s.1)
+            len == n && Some(ext) == straight.map(|s| s.1) && steps_of(walk, a) == Some(true)
         }),
-        &format!("…and as a staircase, two points a sample and the same values: {stairs:?}"),
+        &format!("…and as a staircase, its points the samples still: {stairs:?}"),
     );
 
     // Marks: none zoomed out, every sample's zoomed in, as Auto would have it.
@@ -1209,7 +1305,7 @@ fn plot_options(walk: &mut Walk, a: SeriesKey, p: &crate::files::Prepared) {
             walk.act(Action::Plot(key));
             let made = length(walk, key);
             walk.check(
-                made.is_some_and(|(l, _)| l as usize == held_len(2 * len as usize - 1)),
+                made.is_some_and(|(l, _)| l == len) && steps_of(walk, key) == Some(true),
                 &format!("a series of integers is drawn as a staircase: {made:?} of {len}"),
             );
             walk.act(Action::Unplot(key));
@@ -1231,6 +1327,59 @@ fn plot_options(walk: &mut Walk, a: SeriesKey, p: &crate::files::Prepared) {
 
 fn key(key: egui::Key) -> Event {
     Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+}
+
+/// The overview: its steps are the time axis's own when everything is shown, its window's
+/// times appear once it is not, and both are a clock or seconds as the settings have it.
+fn timeline(walk: &mut Walk) {
+    let axis_steps = |walk: &Walk| -> Vec<String> {
+        let Some(row) = walk.app.pane.last.rows().last().map(|r| r.id) else { return vec![] };
+        let Some(f) = walk.app.pane.figure(row) else { return vec![] };
+        let [x0, x1, ..] = f.view();
+        let width = walk.app.pane.last.track.width();
+        f.ticks_between(plotcore::Axis::X, x0, x1, f64::from(width))
+            .map(|t| t.into_iter().map(|(_, text)| text).collect())
+            .unwrap_or_default()
+    };
+    let steps = |walk: &Walk| -> Vec<String> {
+        walk.app.pane.last.steps.iter().map(|(_, text)| text.clone()).collect()
+    };
+    let (want, got) = (axis_steps(walk), steps(walk));
+    walk.check(
+        want == got && got.len() > 2 && walk.app.pane.last.shown.is_none(),
+        &format!("zoomed out, the overview has the steps of the plots' axis: {got:?}"),
+    );
+    let [e0, e1] = walk.app.pane.extent.unwrap();
+    walk.app.pane.x_view = Some([e0 + (e1 - e0) * 0.5, e0 + (e1 - e0) * 0.6]);
+    walk.app.pane.x_follow = false;
+    walk.settle();
+    let clock = walk.app.pane.last.shown.clone();
+    walk.check(
+        steps(walk) == got && clock.as_ref().is_some_and(|[a, b]| a != b && !a.ends_with('s')),
+        &format!("zoomed in, the steps stay and the window says where it is: {clock:?}"),
+    );
+    let mut s = walk.app.settings.clone();
+    s.only_seconds = true;
+    walk.app.set_settings(s.clone());
+    walk.settle();
+    let seconds = walk.app.pane.last.shown.clone();
+    let reads = |walk: &Walk| {
+        let row = walk.app.pane.last.rows().next()?.id;
+        walk.app.pane.figure(row)?.get_bool("xClock").ok()
+    };
+    walk.check(
+        seconds.as_ref().is_some_and(|t| t.iter().all(|t| t.ends_with(" s")))
+            && reads(walk) == Some(false),
+        &format!("with Only Seconds, in seconds: {seconds:?}"),
+    );
+    s.only_seconds = false;
+    walk.app.set_settings(s);
+    walk.settle();
+    walk.check(
+        reads(walk) == Some(true) && walk.app.pane.last.shown == clock,
+        "…and without it, as a clock again, on the plots' axes too",
+    );
+    walk.act(Action::FitAll);
 }
 
 /// Select All: every series found by a search, and nothing else, plotted.

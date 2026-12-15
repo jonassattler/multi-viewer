@@ -1,50 +1,137 @@
 //! What is around the three panels: the header at the top -- Carbon's UI shell header, Gray
-//! 100 in either theme -- the status line at the bottom, and the badges that tell file
-//! formats apart.
+//! 100 in either theme, which is the window's title bar too -- the window's edges, the status
+//! line at the bottom, and the badges that tell file formats apart.
 
-use egui::{Align2, CornerRadius, Rect, RichText, Sense, Ui, Vec2};
+use egui::{CornerRadius, Rect, RichText, Sense, Ui, Vec2, ViewportCommand};
 
 use crate::app::{Action, App};
-use crate::carbon::{self, Checkbox, Icon, Severity, Tag, Tokens};
+use crate::carbon::{self, Checkbox, Hint, Icon, Severity, Tag, Tokens};
 use crate::files::{FileKind, Status};
 use crate::settings::{LineMode, Theme};
 use crate::text;
 use crate::units;
 
-/// The header: the product's name, Open… and Options at the left, the theme at the right.
+/// The header: the product's name, Open… and Options at the left, the window's own buttons at
+/// the right. The window has no title bar but this: dragged by what is free of it, it moves
+/// the window, and a double click there maximises it, as a window manager has it.
 pub fn top_bar(ui: &mut Ui, app: &mut App) {
     ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let bar = ui.max_rect();
+    // Under the items, which are added after it and take their own clicks.
+    let free = ui.interact(bar, egui::Id::unique("title bar"), Sense::click_and_drag());
+    let maximised = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+    if free.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    if free.double_clicked() {
+        ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximised));
+    }
+    let mut buttons = [Rect::NOTHING; 3];
     ui.horizontal(|ui| {
         carbon::header_name(ui, "multi-viewer");
         if carbon::header_item(ui, "Open…", false)
-            .on_hover_text("Open MDF, RPC III or Parquet files (Ctrl+O)")
+            .hint("Open MDF, RPC III or Parquet files (Ctrl+O)")
             .clicked()
         {
             app.act(Action::OpenDialog);
         }
         options_menu(ui, app);
+        // From the right: close in the window's corner.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            theme_button(ui, app);
+            let close = carbon::window_button(ui, Icon::Close, "Close", true);
+            let (icon, label) =
+                if maximised { (Icon::Popup, "Restore") } else { (Icon::Square, "Maximise") };
+            let size = carbon::window_button(ui, icon, label, false);
+            let minimise = carbon::window_button(ui, Icon::Subtract, "Minimise", false);
+            buttons = [minimise.rect, size.rect, close.rect];
+            let ctx = ui.ctx();
+            if close.hint("Close").clicked() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            if size.hint(label).clicked() {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximised));
+            }
+            if minimise.hint("Minimise").clicked() {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
         });
     });
+    app.chrome.window_buttons = buttons;
 }
 
-/// One button for the theme: a click moves on from system to light to dark and back.
-fn theme_button(ui: &mut Ui, app: &mut App) {
-    let theme = app.settings.theme;
-    let next = theme.next();
-    let response = carbon::header_action(ui, theme.icon(), &format!("Theme: {}", theme.label()))
-        .on_hover_text(format!("Theme: {}. Click for {}.", theme.label(), next.label()));
-    if response.clicked() {
-        let mut s = app.settings.clone();
-        s.theme = next;
-        app.set_settings(s);
+/// How far in from the window's edge a press resizes it, and along an edge from a corner.
+const EDGE: f32 = 4.0;
+const CORNER: f32 = 12.0;
+
+/// Which way a press at `p` resizes a window that covers `window`, if it does.
+fn resize_at(window: Rect, p: egui::Pos2) -> Option<egui::ResizeDirection> {
+    use egui::ResizeDirection as D;
+    if !window.contains(p) {
+        return None;
+    }
+    let (l, r) = (p.x - window.left(), window.right() - p.x);
+    let (t, b) = (p.y - window.top(), window.bottom() - p.y);
+    if l.min(r).min(t).min(b) > EDGE {
+        return None;
+    }
+    let (west, east) = (l <= CORNER, r <= CORNER);
+    let (north, south) = (t <= CORNER, b <= CORNER);
+    Some(match (north, south, west, east) {
+        (true, _, true, _) => D::NorthWest,
+        (true, _, _, true) => D::NorthEast,
+        (_, true, true, _) => D::SouthWest,
+        (_, true, _, true) => D::SouthEast,
+        _ if t <= EDGE => D::North,
+        _ if b <= EDGE => D::South,
+        _ if l <= EDGE => D::West,
+        _ => D::East,
+    })
+}
+
+/// The window's edges, which a window manager would draw and resize it by: a line around it,
+/// and a strip that takes the press. Drawn last, so that the strip is over the panels.
+pub fn window_edges(ui: &mut Ui) {
+    let fixed = ui.input(|i| {
+        let v = i.viewport();
+        v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false)
+    });
+    if fixed {
+        return;
+    }
+    let window = ui.ctx().content_rect();
+    let line = egui::Stroke::new(1.0, carbon::of(ui).border_subtle_01);
+    ui.painter().rect_stroke(window, CornerRadius::ZERO, line, egui::StrokeKind::Inside);
+    let strips = [
+        Rect::from_min_max(window.min, egui::pos2(window.right(), window.top() + EDGE)),
+        Rect::from_min_max(egui::pos2(window.left(), window.bottom() - EDGE), window.max),
+        Rect::from_min_max(window.min, egui::pos2(window.left() + EDGE, window.bottom())),
+        Rect::from_min_max(egui::pos2(window.right() - EDGE, window.top()), window.max),
+    ];
+    for (i, strip) in strips.into_iter().enumerate() {
+        let edge =
+            ui.interact(strip, egui::Id::unique(("window edge", i)), Sense::click_and_drag());
+        let at = ui.input(|i| i.pointer.press_origin().or(i.pointer.hover_pos()));
+        let way = at.and_then(|p| resize_at(window, p));
+        let Some(way) = way.filter(|_| edge.hovered() || edge.dragged()) else { continue };
+        use egui::{CursorIcon as C, ResizeDirection as D};
+        ui.ctx().set_cursor_icon(match way {
+            D::North => C::ResizeNorth,
+            D::South => C::ResizeSouth,
+            D::East => C::ResizeEast,
+            D::West => C::ResizeWest,
+            D::NorthEast => C::ResizeNorthEast,
+            D::NorthWest => C::ResizeNorthWest,
+            D::SouthEast => C::ResizeSouthEast,
+            D::SouthWest => C::ResizeSouthWest,
+        });
+        if edge.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(way));
+        }
     }
 }
 
 /// A heading inside a menu: `label-01`, secondary.
 fn menu_heading(ui: &mut Ui, text: &str) {
-    ui.add_space(2.0);
     carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, text)));
 }
 
@@ -63,119 +150,112 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     let response = carbon::header_item(ui, "Options", true);
     // Where this menu's own widgets were drawn: the self-test clicks by these.
     let mut last = Last { options: Some(response.rect), ..Default::default() };
-    egui::Popup::menu(&response)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            ui.set_min_width(260.0);
-            ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
-            menu_heading(ui, "Theme");
-            carbon::in_menu(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 16.0;
-                    for t in Theme::ALL {
-                        carbon::radio_value(ui, &mut s.theme, t, t.label());
-                    }
-                });
-            });
-            ui.separator();
-            carbon::in_menu(ui, |ui| {
-                ui.add_enabled(starts >= 2, Checkbox::new(align, "Align files by recording start"))
-                    .on_hover_text(
-                        "Place each file's series at its recording's start time relative to \
-                         the earliest file, rather than every file from 0",
-                    )
-                    .on_disabled_hover_text(
-                        "Needs two or more files that know when they were recorded",
-                    );
-            });
-            ui.separator();
-            load_dbc = ui
-                .add_enabled(can > 0, egui::Button::new("Load DBC for all files…"))
-                .on_hover_text(format!(
-                    "Decode the CAN frames of every open file that holds them ({can}) with a \
-                     DBC file. The DBC button beside a file in the list loads one for that \
-                     file alone."
-                ))
-                .on_disabled_hover_text("No open file holds CAN frames")
-                .clicked();
-            if load_dbc {
-                ui.close();
-            }
-            ui.separator();
-            // A plain item, not a submenu: the table it opens holds dropdowns, and egui
-            // closes a menu as soon as one of them is clicked. It opens a window instead.
-            let units_item = ui
-                .button("Units Menu")
-                .on_hover_text("Quantities that convert of their own accord, and their units");
-            last.units_item = Some(units_item.rect);
-            open_units = units_item.clicked();
-            if open_units {
-                ui.close();
-            }
-            ui.separator();
-            ui.menu_button("Plot settings", |ui| {
-                ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
-                carbon::in_menu(ui, |ui| {
-                    carbon::checkbox(ui, &mut s.auto_fit_other, "Auto Fit Other").on_hover_text(
-                        "When a plot is zoomed or moved, the other plots fit their y axis to the \
-                         time they now show. Off, they keep their y axis. Their time follows \
-                         either way, and the plot under the pointer never refits.",
-                    )
-                });
-                ui.separator();
-                menu_heading(ui, "Lines");
-                carbon::in_menu(ui, |ui| {
-                    for m in LineMode::ALL {
-                        carbon::radio_value(ui, &mut s.line_mode, m, m.label())
-                            .on_hover_text(m.hint());
-                    }
-                });
-                ui.separator();
-                carbon::in_menu(ui, |ui| {
-                    carbon::checkbox(ui, &mut s.antialias, "Antialiasing").on_hover_text(
-                        "Smooth edges, which egui feathers; off, plotcore's own triangles, \
-                         sharper and a little cheaper with very many lines",
-                    )
-                });
-                ui.separator();
-                menu_heading(ui, "Colours");
-                for name in plotcore::palette_names() {
-                    let colours = crate::app::palette(&name, dark);
-                    carbon::in_menu(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            carbon::radio_value(
-                                ui,
-                                &mut s.palette,
-                                name.clone(),
-                                palette_label(&name),
-                            );
-                            let n = colours.len().min(10);
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(12.0 * n as f32, 12.0),
-                                Sense::hover(),
-                            );
-                            for (i, c) in colours.iter().take(n).enumerate() {
-                                let r = Rect::from_min_size(
-                                    rect.min + egui::vec2(12.0 * i as f32, 0.0),
-                                    egui::vec2(12.0, 12.0),
-                                );
-                                ui.painter().rect_filled(
-                                    r,
-                                    CornerRadius::ZERO,
-                                    plotcore_egui::colour(*c),
-                                );
-                            }
-                        })
-                    });
+    carbon::menu(&response).show(|ui| {
+        ui.set_min_width(260.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        menu_heading(ui, "Theme");
+        carbon::in_menu(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for t in Theme::ALL {
+                    carbon::radio_value(ui, &mut s.theme, t, t.label());
                 }
             });
         });
+        carbon::menu_divider(ui);
+        menu_heading(ui, "Time");
+        carbon::in_menu(ui, |ui| {
+            let seconds = carbon::checkbox(ui, &mut s.only_seconds, "Only Seconds");
+            last.only_seconds = Some(seconds.rect);
+            seconds.hint(
+                "Write times as seconds, 3725.5 s. Off, they are written as a clock, \
+                     01:02:05.5, without the hours and minutes while there are none.",
+            );
+            ui.add_enabled(starts >= 2, Checkbox::new(align, "Align files by recording start"))
+                .hint(
+                    "Place each file's series at its recording's start time relative to \
+                         the earliest file, rather than every file from 0",
+                )
+                .hint_disabled("Needs two or more files that know when they were recorded");
+        });
+        carbon::menu_divider(ui);
+        load_dbc = ui
+            .add_enabled_ui(can > 0, |ui| carbon::menu_item(ui, "Load DBC for all files…"))
+            .inner
+            .hint(format!(
+                "Decode the CAN frames of every open file that holds them ({can}) with a \
+                     DBC file. The DBC button beside a file in the list loads one for that \
+                     file alone."
+            ))
+            .hint_disabled("No open file holds CAN frames")
+            .clicked();
+        if load_dbc {
+            ui.close();
+        }
+        // A plain item, not a submenu: the table it opens holds dropdowns, and egui
+        // closes a menu as soon as one of them is clicked. It opens a window instead.
+        let units_item = carbon::menu_item(ui, "Units Menu")
+            .hint("Quantities that convert of their own accord, and their units");
+        last.units_item = Some(units_item.rect);
+        open_units = units_item.clicked();
+        if open_units {
+            ui.close();
+        }
+        carbon::submenu(ui, "Plot settings", None, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            carbon::in_menu(ui, |ui| {
+                carbon::checkbox(ui, &mut s.auto_fit_other, "Auto Fit Other").hint(
+                    "When a plot is zoomed or moved, the other plots fit their y axis to the \
+                         time they now show. Off, they keep their y axis. Their time follows \
+                         either way, and the plot under the pointer never refits.",
+                )
+            });
+            carbon::menu_divider(ui);
+            menu_heading(ui, "Lines");
+            carbon::in_menu(ui, |ui| {
+                for m in LineMode::ALL {
+                    carbon::radio_value(ui, &mut s.line_mode, m, m.label()).hint(m.hint());
+                }
+            });
+            carbon::menu_divider(ui);
+            carbon::in_menu(ui, |ui| {
+                carbon::checkbox(ui, &mut s.antialias, "Antialiasing").hint(
+                    "Smooth edges, which egui feathers; off, plotcore's own triangles, \
+                         sharper and a little cheaper with very many lines",
+                )
+            });
+            carbon::menu_divider(ui);
+            menu_heading(ui, "Colours");
+            for name in plotcore::palette_names() {
+                let colours = crate::app::palette(&name, dark);
+                carbon::in_menu(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        carbon::radio_value(ui, &mut s.palette, name.clone(), palette_label(&name));
+                        let n = colours.len().min(10);
+                        let (rect, _) = ui
+                            .allocate_exact_size(egui::vec2(12.0 * n as f32, 12.0), Sense::hover());
+                        for (i, c) in colours.iter().take(n).enumerate() {
+                            let r = Rect::from_min_size(
+                                rect.min + egui::vec2(12.0 * i as f32, 0.0),
+                                egui::vec2(12.0, 12.0),
+                            );
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::ZERO,
+                                plotcore_egui::colour(*c),
+                            );
+                        }
+                    })
+                });
+            }
+        });
+    });
     if s != app.settings {
         app.set_settings(s);
     }
     app.chrome = last;
     if open_units {
-        app.units_window = true;
+        app.units_draft = Some(app.settings.units.clone());
     }
     if load_dbc {
         app.act(Action::DbcDialogAll);
@@ -184,13 +264,29 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
 
 /// Where the Options menu drew its own widgets last frame. The self-test drives the Units
 /// menu through egui headless, and can only click where something is: these are its coordinates.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Last {
     /// The Options button in the header.
     pub options: Option<egui::Rect>,
+    /// Minimise, maximise and close, at the header's right.
+    pub window_buttons: [Rect; 3],
+    /// Options ▸ Time ▸ Only Seconds.
+    pub only_seconds: Option<egui::Rect>,
     /// The "Units Menu" item of the open menu, and the table it opens.
     pub units_item: Option<egui::Rect>,
     pub units: Option<units::MenuGeom>,
+}
+
+impl Default for Last {
+    fn default() -> Last {
+        Last {
+            options: None,
+            window_buttons: [Rect::NOTHING; 3],
+            only_seconds: None,
+            units_item: None,
+            units: None,
+        }
+    }
 }
 
 /// A palette's name as a person writes it: `tol muted` is Tol muted, `safe` is
@@ -206,9 +302,10 @@ fn palette_label(name: &str) -> String {
     }
 }
 
-/// The × that closes or removes something: Carbon's close icon as a ghost button.
+/// The × that closes or removes something: Carbon's close icon, red, as what it does cannot
+/// be taken back.
 pub fn close_button(ui: &mut Ui, rect: Rect, id: egui::Id, hint: &str) -> egui::Response {
-    carbon::icon_button_at(ui, rect, id, Icon::Close).on_hover_text(hint)
+    carbon::danger_icon_button_at(ui, rect, id, Icon::Close).hint(hint)
 }
 
 /// A notice's icon and text, in a line.
@@ -244,12 +341,12 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
             ui.add_space(12.0);
         }
         if let Some(last) = app.notices.last().cloned() {
-            ui.scope(|ui| notice(ui, &last.text, last.error, t)).response.on_hover_ui(|ui| {
+            ui.scope(|ui| notice(ui, &last.text, last.error, t)).response.hint_ui(|ui| {
                 for n in app.notices.iter().rev().take(20) {
                     notice(ui, &n.text, n.error, t);
                 }
             });
-            if carbon::icon_button(ui, Icon::Close, 20.0).on_hover_text("Dismiss").clicked() {
+            if carbon::icon_button(ui, Icon::Close, 20.0).hint("Dismiss").clicked() {
                 app.notices.clear();
             }
         }
@@ -257,13 +354,14 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
             let cached: usize =
                 app.files.iter().filter_map(|f| f.handle.as_ref()).map(|h| h.cache_bytes()).sum();
             let counts = format!(
-                "{} files · {} plotted · {} cached",
+                "{} {} · {} plotted · {} cached",
                 app.files.len(),
+                if app.files.len() == 1 { "file" } else { "files" },
                 app.pane.model.count(),
                 text::bytes(cached as u64)
             );
             ui.label(carbon::numbers_in(&counts, carbon::LABEL, t.text_secondary))
-                .on_hover_text("Samples read stay in memory until their file is closed");
+                .hint("Samples read stay in memory until their file is closed");
         });
     });
 }
@@ -294,11 +392,32 @@ pub fn paint_badge(ui: &Ui, rect: Rect, kind: Option<FileKind>) {
     let tag = badge_tag(carbon::of(ui), kind);
     let (letter, _) = badge(kind);
     ui.painter().rect_filled(rect, CornerRadius::same(2), tag.background);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        letter,
-        carbon::semibold(rect.height() * 0.7),
-        tag.text,
-    );
+    let font = carbon::semibold(rect.height() * 0.7);
+    carbon::paint_letter(ui.painter(), rect, letter, font, tag.text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, ResizeDirection as D};
+
+    #[test]
+    fn a_window_is_resized_by_its_edges_and_its_corners_only() {
+        let w = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
+        for (p, way) in [
+            (pos2(1.0, 300.0), Some(D::West)),
+            (pos2(799.0, 300.0), Some(D::East)),
+            (pos2(400.0, 1.0), Some(D::North)),
+            (pos2(400.0, 599.0), Some(D::South)),
+            (pos2(1.0, 8.0), Some(D::NorthWest)),
+            (pos2(792.0, 1.0), Some(D::NorthEast)),
+            (pos2(8.0, 599.0), Some(D::SouthWest)),
+            (pos2(799.0, 592.0), Some(D::SouthEast)),
+            (pos2(8.0, 8.0), None),
+            (pos2(400.0, 300.0), None),
+            (pos2(-3.0, 300.0), None),
+        ] {
+            assert_eq!(resize_at(w, p), way, "{p:?}");
+        }
+    }
 }

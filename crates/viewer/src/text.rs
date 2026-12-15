@@ -63,6 +63,85 @@ pub fn number(x: f64) -> String {
     }
 }
 
+/// A time in seconds as the app writes times: as a clock, `01:02:05.5`, without the hours
+/// and minutes while there are none, or, with `only_seconds`, as seconds with their unit.
+pub fn time(seconds: f64, only_seconds: bool) -> String {
+    if only_seconds || !seconds.is_finite() {
+        return format!("{} s", number(seconds));
+    }
+    clock(seconds, 6, true)
+}
+
+/// [`time`], to the decimals that tell times `apart` seconds apart from one another; `trim`
+/// leaves out those that are zero, for a time that does not change while it is looked at.
+pub fn time_about(seconds: f64, only_seconds: bool, apart: f64, trim: bool) -> String {
+    let decimals = if apart > 0.0 { (-apart.log10()).ceil().clamp(0.0, 9.0) as usize } else { 9 };
+    if !seconds.is_finite() {
+        return format!("{seconds}");
+    }
+    if !only_seconds {
+        return clock(seconds, decimals, trim);
+    }
+    let text = format!("{seconds:.decimals$}");
+    let text = if trim { trimmed(&text) } else { &text };
+    // Nothing is ever written as minus nothing.
+    let nothing = text.starts_with('-') && !text.contains(|c: char| ('1'..='9').contains(&c));
+    format!("{} s", if nothing { &text[1..] } else { text })
+}
+
+/// A note of a reader's with what it has in backticks, as code is quoted, in quotation
+/// marks: in Plex a backtick after a letter reads as its accent.
+pub fn quoted(text: &str) -> String {
+    let mut open = false;
+    text.chars()
+        .map(|c| match c {
+            '`' => {
+                open = !open;
+                if open {
+                    '“'
+                } else {
+                    '”'
+                }
+            }
+            c => c,
+        })
+        .collect()
+}
+
+/// A decimal without the zeros it ends in, nor the point before them.
+fn trimmed(text: &str) -> &str {
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        text
+    }
+}
+
+/// Seconds as `hh:mm:ss` and `decimals` of a second.
+fn clock(seconds: f64, decimals: usize, trim: bool) -> String {
+    // Rounded before it is taken apart: 59.9999999 is a minute, not 60 seconds.
+    let scale = 10f64.powi(decimals as i32);
+    let parts = (seconds.abs() * scale).round();
+    let whole = (parts / scale).floor();
+    let (h, m, s) = ((whole / 3600.0).floor(), (whole / 60.0).floor() % 60.0, whole % 60.0);
+    let mut text = if seconds < 0.0 && parts > 0.0 { "-".to_owned() } else { String::new() };
+    if h > 0.0 {
+        text.push_str(&format!("{h:02}:"));
+    }
+    if h > 0.0 || m > 0.0 {
+        text.push_str(&format!("{m:02}:"));
+    }
+    text.push_str(&format!("{s:02}"));
+    if decimals > 0 {
+        text.push_str(&format!(".{:0decimals$}", (parts - whole * scale).max(0.0)));
+    }
+    if trim {
+        trimmed(&text).to_owned()
+    } else {
+        text
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +167,38 @@ mod tests {
     #[test]
     fn nothing_fits_leaves_the_ellipsis() {
         assert_eq!(ellipsize_middle("abcdef", 0.5, width), "…");
+    }
+
+    #[test]
+    fn times_are_a_clock_or_seconds() {
+        assert_eq!(time(0.0, false), "00");
+        assert_eq!(time(5.25, false), "05.25");
+        assert_eq!(time(65.0, false), "01:05");
+        assert_eq!(time(3725.5, false), "01:02:05.5");
+        assert_eq!(time(3600.0, false), "01:00:00");
+        assert_eq!(time(59.999_999_9, false), "01:00");
+        assert_eq!(time(-65.5, false), "-01:05.5");
+        assert_eq!(time(1.5e6, false), "416:40:00");
+        assert_eq!(time(3725.5, true), "3725.5 s");
+    }
+
+    #[test]
+    fn code_in_a_note_is_quoted() {
+        assert_eq!(quoted("`time` holds timestamps"), "“time” holds timestamps");
+        assert_eq!(quoted("no code"), "no code");
+    }
+
+    #[test]
+    fn a_time_has_the_decimals_its_window_asks_for() {
+        assert_eq!(time_about(15.552, false, 0.0155, true), "15.55");
+        assert_eq!(time_about(10.0, false, 0.0155, true), "10");
+        assert_eq!(time_about(10.0, false, 0.0155, false), "10.00");
+        assert_eq!(time_about(3725.5, false, 3.6, false), "01:02:06");
+        assert_eq!(time_about(59.999, false, 0.1, false), "01:00.0");
+        assert_eq!(time_about(60.0, false, 10.0, true), "01:00");
+        assert_eq!(time_about(15.552, true, 0.0155, true), "15.55 s");
+        assert_eq!(time_about(100.0, true, 1.0, true), "100 s");
+        assert_eq!(time_about(-0.001, true, 0.1, false), "0.0 s");
     }
 
     #[test]

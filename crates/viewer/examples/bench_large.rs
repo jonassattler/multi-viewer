@@ -30,8 +30,7 @@ impl Bench {
             events,
             ..RawInput::default()
         };
-        let pointer = self.ctx.input(|i| i.pointer.latest_pos());
-        self.app.wheel_zooms_time(&mut input, pointer);
+        self.app.wheel_zooms_time(&self.ctx, &mut input);
         let app = &mut self.app;
         let output = self.ctx.run_ui(input, |ui| app.draw(ui));
         let _ = self.ctx.tessellate(output.shapes, output.pixels_per_point);

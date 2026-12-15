@@ -14,30 +14,11 @@ pub enum Theme {
 impl Theme {
     pub const ALL: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
 
-    /// The one after this, for the button that cycles through them.
-    pub fn next(self) -> Theme {
-        match self {
-            Theme::System => Theme::Light,
-            Theme::Light => Theme::Dark,
-            Theme::Dark => Theme::System,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Theme::System => "System",
             Theme::Light => "Light",
             Theme::Dark => "Dark",
-        }
-    }
-
-    /// Carbon's icon for it: a screen for the system's, the sun, the moon asleep.
-    pub fn icon(self) -> crate::carbon::Icon {
-        use crate::carbon::Icon;
-        match self {
-            Theme::System => Icon::Screen,
-            Theme::Light => Icon::Light,
-            Theme::Dark => Icon::Asleep,
         }
     }
 
@@ -111,6 +92,8 @@ pub struct Settings {
     /// off, they keep their y. Their time follows either way, and the plot under the
     /// pointer never refits.
     pub auto_fit_other: bool,
+    /// Times as seconds, with their unit; off, as a clock, `hh:mm:ss.fraction`.
+    pub only_seconds: bool,
     /// The Units menu: which quantities convert to which units.
     pub units: crate::units::UnitsSettings,
 }
@@ -123,6 +106,7 @@ impl Default for Settings {
             antialias: true,
             palette: DEFAULT_PALETTE.to_owned(),
             auto_fit_other: true,
+            only_seconds: false,
             units: crate::units::UnitsSettings::default(),
         }
     }
@@ -137,18 +121,6 @@ pub const KEY: &str = "multi-viewer settings";
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_theme_button_cycles_through_all_three() {
-        let mut t = Theme::System;
-        let mut seen = Vec::new();
-        for _ in 0..3 {
-            seen.push(t);
-            t = t.next();
-        }
-        assert_eq!(t, Theme::System);
-        assert_eq!(seen, Theme::ALL);
-    }
 
     #[test]
     fn settings_survive_a_round_trip_and_fill_in_what_is_missing() {

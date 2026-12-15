@@ -2,9 +2,8 @@
 //! marked and with what, and whether its line runs straight from sample to sample or holds
 //! each value until the next as a staircase.
 //!
-//! The marks are painted here, over the figure, rather than by plotcore: plotcore marks every
-//! point of a line, and a staircase's line has a corner between every two samples that is
-//! not one.
+//! The marks are painted here, over the figure, rather than by plotcore: plotcore marks with
+//! one shape a figure, and by a rule of its own for when they are too close together.
 
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 use tsmodel::DType;
@@ -195,68 +194,64 @@ pub fn paint_mark(painter: &Painter, centre: Pos2, shape: MarkShape, r: f32, ink
 
 // --- the menu -------------------------------------------------------------------------------
 
-/// The options of one plot, as a menu shows them:
+/// The options of one plot, as a menu shows them, the choices of each one below the other as
+/// Carbon's radio group has them, so that the menu is as wide as the longest and no wider:
 ///
 /// ```text
-/// Mark   (•) Auto  ( ) On  ( ) Off
-/// Mark type                    Circle ▸
-/// ----------------------------------------
-/// Line   (•) Straight  ( ) Staircase
+/// Marks
+/// (•) Auto  ( ) On  ( ) Off
+/// Mark type: Circle       ▸
+/// -------------------------
+/// Line
+/// (•) Straight (default)
+/// ( ) Staircase
 /// ```
 ///
 /// The style changed, if it was.
 pub fn options_menu(ui: &mut Ui, style: LineStyle, dtype: Option<DType>) -> Option<LineStyle> {
+    use crate::carbon::{self, Hint};
     let mut s = style;
-    ui.spacing_mut().button_padding = Vec2::new(12.0, 4.0);
-    let grid_id = ui.next_auto_id();
-    crate::carbon::in_menu(ui, |ui| {
-        egui::Grid::new(grid_id).num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-            ui.label(crate::carbon::key(ui, "Mark"));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                for m in Marks::ALL {
-                    crate::carbon::radio_value(ui, &mut s.marks, m, m.label())
-                        .on_hover_text(m.hint());
-                }
-            });
-            ui.end_row();
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let heading = |ui: &mut Ui, text: &str| {
+        carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, text)));
+    };
+    heading(ui, "Marks");
+    carbon::in_menu(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            for m in Marks::ALL {
+                carbon::radio_value(ui, &mut s.marks, m, m.label()).hint(m.hint());
+            }
         })
     });
-    ui.menu_button(format!("Mark type: {}", s.shape.label()), |ui| {
+    carbon::submenu(ui, &format!("Mark type: {}", s.shape.label()), None, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
         for shape in MarkShape::ALL {
-            crate::carbon::in_menu(ui, |ui| {
+            carbon::in_menu(ui, |ui| {
                 ui.horizontal(|ui| {
+                    carbon::radio_value(ui, &mut s.shape, shape, "");
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
                     let ink = ui.visuals().text_color();
                     paint_mark(ui.painter(), rect.center(), shape, 4.0, ink);
-                    crate::carbon::radio_value(ui, &mut s.shape, shape, shape.label());
+                    let name = egui::Label::new(shape.label()).sense(egui::Sense::click());
+                    if ui.add(name.extend()).clicked() {
+                        s.shape = shape;
+                    }
                 })
             });
         }
     });
-    ui.separator();
-    let grid_id = ui.next_auto_id();
-    crate::carbon::in_menu(ui, |ui| {
-        egui::Grid::new(grid_id).num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-            let usual = dtype.map(Interp::default_for);
-            ui.label(crate::carbon::key(ui, "Line")).on_hover_text(
-                "Decimal numbers are drawn straight by default, integers and booleans as a \
-             staircase",
-            );
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                for l in Interp::ALL {
-                    let text = if usual == Some(l) {
-                        format!("{} (default)", l.label())
-                    } else {
-                        l.label().to_owned()
-                    };
-                    crate::carbon::radio_value(ui, &mut s.line, l, text).on_hover_text(l.hint());
-                }
-            });
-            ui.end_row();
-        })
-    });
+    carbon::menu_divider(ui);
+    heading(ui, "Line");
+    let usual = dtype.map(Interp::default_for);
+    for l in Interp::ALL {
+        let text = if usual == Some(l) {
+            format!("{} (default)", l.label())
+        } else {
+            l.label().to_owned()
+        };
+        carbon::in_menu(ui, |ui| carbon::radio_value(ui, &mut s.line, l, text).hint(l.hint()));
+    }
     (s != style).then_some(s)
 }
 

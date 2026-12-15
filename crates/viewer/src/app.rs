@@ -98,6 +98,10 @@ pub enum Action {
     Drop(Dragged, Target),
     RemoveItem(ItemId),
     Ungroup(ItemId),
+    /// Take one plot out of its group, to stand alone right below it.
+    Detach(ItemId, SeriesKey),
+    /// Show only a plot's or a group's header, or all of it again.
+    SetCollapsed(ItemId, bool),
     SetMode(ItemId, GroupMode),
     SetTransform(SeriesKey, Transform),
     /// The right panel's "Convert to".
@@ -147,8 +151,9 @@ pub struct App {
     pub inspector: crate::inspector::Drawn,
     /// Where the Options menu and the Units window drew their widgets, for the self-test.
     pub chrome: crate::chrome::Last,
-    /// The Units window, where Options ▸ Units Menu sends the table of quantities.
-    pub units_window: bool,
+    /// The Units dialog while it is open, and what was picked in it so far: nothing of it
+    /// is in force until it is applied.
+    pub units_draft: Option<units::UnitsSettings>,
     pub selection: Selection,
     pub transforms: HashMap<SeriesKey, Transform>,
     /// Units assigned by hand to series the file left without one.
@@ -195,7 +200,7 @@ impl App {
             pane: PaneState::default(),
             inspector: crate::inspector::Drawn::default(),
             chrome: crate::chrome::Last::default(),
-            units_window: false,
+            units_draft: None,
             selection: Selection::None,
             transforms: HashMap::new(),
             unit_overrides: HashMap::new(),
@@ -269,9 +274,11 @@ impl App {
     /// The "Convert to" in force for a series: what was set for it, else what the Units
     /// menu says for its quantity — on when the menu converts that quantity at all.
     pub fn conversion_of(&self, key: SeriesKey) -> UnitConvert {
-        if let Some(c) = self.unit_picks.get(&key) {
-            return c.clone();
-        }
+        self.unit_picks.get(&key).cloned().unwrap_or_else(|| self.default_conversion(key))
+    }
+
+    /// What the Units menu says for a series: what it converts to until set otherwise.
+    fn default_conversion(&self, key: SeriesKey) -> UnitConvert {
         let m = self.measure(key);
         let prefs = m.and_then(|m| self.settings.units.prefs(m));
         UnitConvert {
@@ -713,6 +720,19 @@ impl App {
             }
             Action::RemoveItem(id) => self.pane.model.remove_item(id),
             Action::Ungroup(id) => self.pane.model.ungroup(id),
+            Action::Detach(id, key) => {
+                if self.pane.model.detach(id, key) {
+                    self.pane.reveal = self.pane.model.item_of(key);
+                }
+            }
+            Action::SetCollapsed(id, collapsed) => {
+                if let Some(item) = self.pane.model.item_mut(id) {
+                    item.collapsed = collapsed;
+                    if !collapsed {
+                        self.pane.reveal = Some(id);
+                    }
+                }
+            }
             Action::SetMode(id, mode) => {
                 if let Some(item) = self.pane.model.item_mut(id) {
                     item.mode = mode;
@@ -726,8 +746,9 @@ impl App {
                 }
             }
             Action::SetConvert(key, c) => {
-                // What the Units menu says for this series' quantity needs no entry.
-                if c == self.conversion_of(key) {
+                // What the Units menu says for this series' quantity needs no entry, and
+                // follows the menu from then on.
+                if c == self.default_conversion(key) {
                     self.unit_picks.remove(&key);
                 } else {
                     self.unit_picks.insert(key, c);
@@ -816,19 +837,21 @@ impl App {
             .show(ui, |ui| crate::inspector::show(ui, self));
         egui::CentralPanel::default().show(ui, |ui| crate::pane::show(ui, self));
 
-        // Options ▸ Units Menu: the table of quantities, floating over the plots in the
-        // middle of the window, where a tick or a pick can be seen taking effect on them.
-        if self.units_window {
-            let mut s = self.settings.clone();
+        // Options ▸ Units Menu: the table of quantities, a dialog over everything else.
+        self.chrome.units = None;
+        if let Some(mut draft) = self.units_draft.take() {
             let mut geom = units::MenuGeom::default();
-            units::window(ui.ctx(), &mut self.units_window, &mut s.units, Some(&mut geom));
-            self.chrome.units = Some(geom);
-            if s != self.settings {
-                self.set_settings(s);
+            match units::window(ui.ctx(), &mut draft, Some(&mut geom)) {
+                None => self.units_draft = Some(draft),
+                Some(false) => {}
+                Some(true) => {
+                    let s = Settings { units: draft, ..self.settings.clone() };
+                    self.set_settings(s);
+                }
             }
-        } else {
-            self.chrome.units = None;
+            self.chrome.units = Some(geom);
         }
+        crate::chrome::window_edges(ui);
 
         self.apply_actions();
         if self.jobs.busy() > 0 {
@@ -837,14 +860,19 @@ impl App {
         }
     }
 
-    /// Plain wheel turns over a plot zoom time: plotcore zooms x with Shift held.
-    pub fn wheel_zooms_time(&self, input: &mut egui::RawInput, pointer: Option<egui::Pos2>) {
-        let mut at = pointer;
+    /// Plain wheel turns over a plot zoom time: plotcore zooms x with Shift held. Not those
+    /// over a menu or a dialog that lies over a plot: a list in it scrolls.
+    pub fn wheel_zooms_time(&self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let mut at = ctx.input(|i| i.pointer.latest_pos());
+        let over_plot = |p: egui::Pos2| {
+            self.pane.over_plot(p)
+                && ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background)
+        };
         for event in &mut input.events {
             match event {
                 egui::Event::PointerMoved(p) => at = Some(*p),
                 egui::Event::MouseWheel { modifiers, .. }
-                    if modifiers.is_none() && at.is_some_and(|p| self.pane.over_plot(p)) =>
+                    if modifiers.is_none() && at.is_some_and(over_plot) =>
                 {
                     modifiers.shift = true;
                 }
@@ -874,7 +902,6 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        let pointer = ctx.input(|i| i.pointer.latest_pos());
-        self.wheel_zooms_time(raw_input, pointer);
+        self.wheel_zooms_time(ctx, raw_input);
     }
 }

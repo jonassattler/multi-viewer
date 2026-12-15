@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use egui::{RichText, Ui, WidgetText};
 
-use crate::carbon::{self, Button, Severity, Size};
+use crate::carbon::{self, Button, Hint, Severity, Size};
 use tsmodel::{
     meta::format_utc_ns, Confidence, Dataset, GroupId, MetaValue, Metadata, Quantity, SeriesInfo,
     TimeBase, TimeKind, TimeOverride, UcumStatus, Values,
@@ -132,6 +132,8 @@ fn jump_to_issues() -> egui::Id {
 
 /// The width of the keys' column: the keys of every section line up.
 const KEY_W: f32 = 88.0;
+/// Between a key and what goes with it.
+const KEY_GAP: f32 = 12.0;
 /// How far a key beside a field is lowered, to its middle.
 const FIELD: f32 = 4.0;
 
@@ -146,7 +148,7 @@ fn cells<R>(
 ) -> (egui::Response, R) {
     let top_down = egui::Layout::top_down(egui::Align::Min);
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.spacing_mut().item_spacing.x = KEY_GAP;
         let key = ui
             .allocate_ui_with_layout(egui::vec2(KEY_W, 0.0), top_down, |ui| {
                 ui.set_width(KEY_W);
@@ -199,22 +201,17 @@ fn helper(ui: &mut Ui, text: impl Into<String>) {
 /// A Carbon dropdown for a value out of `values`, `width` wide.
 fn dropdown<V: PartialEq + Clone>(
     ui: &mut Ui,
-    id: impl egui::AsIdSalt,
+    id: impl std::hash::Hash + std::fmt::Debug,
     current: &mut V,
     selected: String,
     values: impl IntoIterator<Item = (V, String)>,
     width: f32,
 ) {
-    let shown = ui.scope(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(12.0, 3.0);
-        carbon::combo(id).selected_text(selected).width(width).truncate().show_ui(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (v, text) in values {
-                carbon::option(ui, current, v, text);
-            }
-        })
+    carbon::Dropdown::new(id, selected).width(width).font(VALUE).show(ui, |ui| {
+        for (v, text) in values {
+            carbon::option(ui, current, v, text);
+        }
     });
-    carbon::underline(ui, shown.inner.response.rect);
 }
 
 // --- a series ----------------------------------------------------------------------------
@@ -229,13 +226,9 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         let title = title.interact(egui::Sense::click());
         let style = app.style(key);
         let mut changed = None;
-        egui::Popup::context_menu(&title)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.menu_button("Plot Settings", |ui| {
-                    changed = crate::style::options_menu(ui, style, Some(s.dtype));
-                });
-            });
+        carbon::context_menu(&title).show(|ui| {
+            changed = crate::style::options_menu(ui, style, Some(s.dtype));
+        });
         if let Some(style) = changed {
             app.act(Action::SetStyle(key, style));
         }
@@ -306,23 +299,34 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         let shift = egui::DragValue::new(&mut t.shift).speed(0.01).suffix(" s").max_decimals(9);
         cells(ui, carbon::key(ui, "Shift"), FIELD, |ui| number(ui, shift))
             .0
-            .on_hover_text("Moves the series along the time axis: t' = t + shift");
+            .hint("Moves the series along the time axis: t' = t + shift");
         let suffix = if unit.is_empty() { String::new() } else { format!(" {unit}") };
         let offset = egui::DragValue::new(&mut t.offset).speed(0.01).suffix(suffix).max_decimals(9);
-        cells(ui, carbon::key(ui, "Offset"), FIELD, |ui| number(ui, offset)).0.on_hover_text(
-            "Moves the series up and down, before scaling: y' = (y + offset) · scale",
-        );
+        cells(ui, carbon::key(ui, "Offset"), FIELD, |ui| number(ui, offset))
+            .0
+            .hint("Moves the series up and down, before scaling: y' = (y + offset) · scale");
         let scale = egui::DragValue::new(&mut t.scale).speed(0.001).max_decimals(9);
         cells(ui, carbon::key(ui, "Scale"), FIELD, |ui| number(ui, scale))
             .0
-            .on_hover_text("Multiplies the values, after the offset: y' = (y + offset) · scale");
+            .hint("Multiplies the values, after the offset: y' = (y + offset) · scale");
         // Units.md's "[] Convert to < >", under Scale and lined up with the fields.
+        // The units of an acceleration are too many to go beside it: they get a line.
+        let mut beside = true;
         ui.horizontal(|ui| {
-            ui.add_space(KEY_W + ui.spacing().item_spacing.x);
+            ui.add_space(KEY_W + KEY_GAP);
             carbon::checkbox(ui, &mut conv.enabled, "Convert to")
-                .on_hover_text("Show this series in another unit, after the scale");
-            units::convert_to(ui, measure, &src, &mut conv);
+                .hint("Show this series in another unit, after the scale");
+            beside = ui.available_width() >= units::convert_width(measure);
+            if beside {
+                units::convert_to(ui, measure, &src, &mut conv);
+            }
         });
+        if !beside {
+            ui.horizontal(|ui| {
+                ui.add_space(KEY_W + KEY_GAP);
+                units::convert_to(ui, measure, &src, &mut conv);
+            });
+        }
     });
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -401,9 +405,12 @@ fn unit_rows(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
     ui.scope(|ui| {
         units::assign_ui(ui, draft);
         ui.horizontal(|ui| {
-            let ready = !draft.pick.label().is_empty() && draft.measure.is_some();
+            // A unit that can be read: one that cannot would leave the series as unknown as
+            // it was, under another name.
+            let unit = units::unit_for(&draft.pick);
+            let ready = draft.measure.is_some() && !unit.is_none();
             if ui.add_enabled(ready, Button::primary("Assign").size(Size::Xs)).clicked() {
-                assign = Some(units::unit_for(&draft.pick));
+                assign = Some(unit);
                 done = true;
             }
             if ui.add(Button::ghost("Cancel").size(Size::Xs)).clicked() {
@@ -566,85 +573,91 @@ fn time_base(
     tb: &TimeBase,
 ) {
     let unclear = tb.confidence.needs_attention();
-    carbon::accordion(RichText::new("Time").font(carbon::semibold(VALUE)))
-        .id_salt(("time", key))
-        .default_open(true)
-        .show(ui, |ui| {
-            if unclear {
-                let link = ui
-                    .horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (r, _) =
-                            ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-                        carbon::paint_warning(ui.painter(), r, carbon::of(ui));
-                        ui.link("Unclear: see Issues below")
-                    })
-                    .inner;
-                if link.on_hover_text("Go to the Issues").clicked() {
-                    ui.ctx().data_mut(|d| d.insert_temp(jump_to_issues(), true));
-                }
-                ui.add_space(4.0);
+    carbon::accordion("Time").id_salt(("time", key)).default_open(true).show(ui, |ui| {
+        if unclear {
+            let link = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+                    carbon::paint_warning(ui.painter(), r, carbon::of(ui));
+                    ui.link("Unclear: see Issues below")
+                })
+                .inner;
+            if link.hint("Go to the Issues").clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(jump_to_issues(), true));
             }
-            let handle = app.file(key.file).and_then(|f| f.handle.clone());
-            let times = handle.as_ref().and_then(|h| match &tb.kind {
-                TimeKind::Uniform { .. } => h.time(tb.id).ok(),
-                // Read already, or cheap to: only what is cached is shown.
-                _ if h.is_cached(s.id) => h.time(tb.id).ok(),
-                _ => None,
-            });
-            table(ui, |ui| {
-                row(ui, "Name", tb.name.as_str());
-                match &tb.kind {
-                    TimeKind::Uniform { start, step } => {
-                        let text = format!(
-                            "evenly spaced: from {} every {}",
-                            text::number(*start),
-                            text::number(*step)
-                        );
-                        nrow(ui, "From", &text);
+            ui.add_space(4.0);
+        }
+        let handle = app.file(key.file).and_then(|f| f.handle.clone());
+        let times = handle.as_ref().and_then(|h| match &tb.kind {
+            TimeKind::Uniform { .. } => h.time(tb.id).ok(),
+            // Read already, or cheap to: only what is cached is shown.
+            _ if h.is_cached(s.id) => h.time(tb.id).ok(),
+            _ => None,
+        });
+        table(ui, |ui| {
+            row(ui, "Name", tb.name.as_str());
+            match &tb.kind {
+                TimeKind::Uniform { start, step } => {
+                    let text = format!(
+                        "evenly spaced: from {} every {}",
+                        text::number(*start),
+                        text::number(*step)
+                    );
+                    nrow(ui, "From", &text);
+                }
+                TimeKind::Series(id) => {
+                    let name = ds.series(*id).map_or("?", |s| s.name.as_str());
+                    row(ui, "From", format!("the values of {name}"));
+                }
+                TimeKind::Source => row(ui, "From", "time stamps read with the series"),
+            }
+            row(ui, "Measures", quantity(tb.quantity));
+            let unit = tb.unit.label();
+            if !unit.is_empty() {
+                row(ui, "Unit", unit);
+            }
+            row(ui, "Certainty", confidence(tb.confidence));
+            if let Some(n) = &tb.note {
+                row(ui, "Note", text::quoted(n));
+            }
+            nrow(ui, "Samples", &tb.len.to_string());
+            if let Some(t) = &times {
+                if let (Some(a), Some(b)) = (t.first(), t.last()) {
+                    let time = tb.quantity == Quantity::Time;
+                    let only_seconds = app.settings.only_seconds;
+                    let say = |x: f64| match time {
+                        true => text::time(x, only_seconds),
+                        false => text::number(x),
+                    };
+                    nrow(ui, "Range", &format!("{} … {}", say(a), say(b)));
+                    if tb.len > 1 {
+                        let step = (b - a) / (tb.len - 1) as f64;
+                        // A length of time, not a time: in seconds either way.
+                        let step = if time { text::time(step, true) } else { text::number(step) };
+                        nrow(ui, "Mean step", &step);
                     }
-                    TimeKind::Series(id) => {
-                        let name = ds.series(*id).map_or("?", |s| s.name.as_str());
-                        row(ui, "From", format!("the values of {name}"));
-                    }
-                    TimeKind::Source => row(ui, "From", "time stamps read with the series"),
                 }
-                row(ui, "Measures", quantity(tb.quantity));
-                let unit = tb.unit.label();
-                if !unit.is_empty() {
-                    row(ui, "Unit", unit);
-                }
-                row(ui, "Certainty", confidence(tb.confidence));
-                if let Some(n) = &tb.note {
-                    row(ui, "Note", n.as_str());
-                }
-                nrow(ui, "Samples", &tb.len.to_string());
-                if let Some(t) = &times {
-                    if let (Some(a), Some(b)) = (t.first(), t.last()) {
-                        nrow(ui, "Range", &format!("{} … {}", text::number(a), text::number(b)));
-                        if tb.len > 1 {
-                            nrow(ui, "Mean step", &text::number((b - a) / (tb.len - 1) as f64));
-                        }
-                    }
-                }
-                let users = ds.users_of(tb.id);
-                if users > 1 {
-                    nrow(ui, "Shared by", &format!("{users} series"));
-                }
-                if let Some(start) = ds.start_time_ns {
-                    nrow(ui, "Recording start", &format_utc_ns(start));
-                }
-            });
-            // Set by hand, it can be given back; the file's own is put back as it was.
-            if tb.original.is_some()
-                && ui
-                    .add(Button::ghost("Back to the file's time").size(Size::Xs))
-                    .on_hover_text("Undo the time set here")
-                    .clicked()
-            {
-                app.act(Action::SetTime(key.file, tb.id, TimeOverride::Reset));
+            }
+            let users = ds.users_of(tb.id);
+            if users > 1 {
+                nrow(ui, "Shared by", &format!("{users} series"));
+            }
+            if let Some(start) = ds.start_time_ns {
+                nrow(ui, "Recording start", &format_utc_ns(start));
             }
         });
+        // Set by hand, it can be given back; the file's own is put back as it was.
+        if tb.original.is_some()
+            && ui
+                .add(Button::ghost("Back to the file's time").size(Size::Xs))
+                .hint("Undo the time set here")
+                .clicked()
+        {
+            app.act(Action::SetTime(key.file, tb.id, TimeOverride::Reset));
+        }
+    });
 }
 
 fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &TimeBase) {
@@ -694,7 +707,7 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
     });
     ui.add_enabled_ui(!candidates.is_empty(), |ui| {
         carbon::radio_value(ui, &mut edit.uniform, false, "The values of another series")
-            .on_disabled_hover_text("No numeric series of the same length shares this time");
+            .hint_disabled("No numeric series of the same length shares this time");
     });
     if !edit.uniform {
         let label = edit.series.and_then(|id| ds.series(id)).map_or("—", |s| s.name.as_str());
@@ -978,7 +991,7 @@ fn parquet_section(ui: &mut Ui, app: &mut App, id: FileId) {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(layout.is_some(), Button::primary("Read again").size(Size::Xs))
-                .on_hover_text("Open the file again with this layout; its plots are removed")
+                .hint("Open the file again with this layout; its plots are removed")
                 .clicked()
             {
                 if let Some(layout) = layout.clone() {
@@ -987,7 +1000,7 @@ fn parquet_section(ui: &mut Ui, app: &mut App, id: FileId) {
             }
             if ui
                 .add(Button::secondary("Detect").size(Size::Xs))
-                .on_hover_text("Open the file again and let the layout be detected")
+                .hint("Open the file again and let the layout be detected")
                 .clicked()
             {
                 app.act(Action::Reopen(id, tsio::ParquetLayout::Auto));
@@ -1065,15 +1078,13 @@ fn group_details(ui: &mut Ui, app: &mut App, ds: &Dataset, file: FileId, gid: Gr
                     Button::primary(format!("Plot all {} as a group", members.len()))
                         .size(Size::Xs),
                 )
-                .on_hover_text(
-                    "One plot of all its plottable series, each against a y axis of its own",
-                )
+                .hint("One plot of all its plottable series, each against a y axis of its own")
                 .clicked()
             {
                 app.act(Action::PlotGroup(members.clone(), GroupMode::Shared));
             }
             let each = ui.add(Button::secondary("Plot each").size(Size::Xs));
-            if each.on_hover_text("A plot for every plottable series").clicked() {
+            if each.hint("A plot for every plottable series").clicked() {
                 for k in &members {
                     app.act(Action::Plot(*k));
                 }

@@ -41,7 +41,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([800.0, 500.0])
             .with_title("multi-viewer")
             .with_app_id("multi-viewer")
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            // The header is the title bar, with the window's buttons in it (chrome.rs).
+            .with_decorations(false),
         event_loop_builder: backend(),
         ..Default::default()
     };

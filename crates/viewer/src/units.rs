@@ -13,13 +13,14 @@
 //! Conversions are multiplicative only, which is all the quantities here need: a value in
 //! some unit times `source factor / target factor`, factors counted in one base unit per
 //! dimension (metres, seconds, newtons …). A Celsius value therefore never becomes Kelvin —
-//! that would need an offset, and there is none anywhere in this module.
+//! that would need an offset, and there is none anywhere in this module: Celsius and
+//! Fahrenheit have no factor, so nothing is offered to convert them to.
 
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use tsmodel::{ucum, UcumStatus, Unit};
 
-use crate::carbon;
+use crate::carbon::{self, Dropdown, Hint};
 use crate::search::Pattern;
 
 // --- quantities ---------------------------------------------------------------------------
@@ -151,7 +152,7 @@ pub fn quantity_options(
             continue;
         }
         if at > 0 {
-            ui.separator();
+            carbon::menu_divider(ui);
         }
         for &q in shown {
             if carbon::option(ui, picked, Some(q), q.label()).clicked() {
@@ -396,10 +397,11 @@ impl UnitPick {
             UnitPick::Torque(f, l) => format!("{}·{}", f.label(), l.label()),
             UnitPick::Frequency(t) => format!("1/{}", t.label()),
             UnitPick::Custom { label, factor } => {
-                if label.is_empty() {
-                    crate::text::number(*factor)
+                // Without a name, what was done to the values; nothing, if nothing was.
+                if label.trim().is_empty() && *factor != 1.0 {
+                    format!("×{}", crate::text::number(*factor))
                 } else {
-                    label.clone()
+                    label.trim().to_owned()
                 }
             }
         }
@@ -507,8 +509,11 @@ pub fn unit_for(pick: &UnitPick) -> Unit {
 
 // --- conversion -------------------------------------------------------------------------
 
-/// Metres per `mm[Hg]` and the like, in the base unit of the atom's quantity. An atom
-/// without a factor is a unit values cannot be converted through.
+/// How much one of an atom is in SI: metres, kilograms, seconds, radians, amperes, and the
+/// newtons, joules and watts made of them -- kilograms and not grams, though UCUM's own atom
+/// is the gram, or a force written `kg.m/s2` would be a thousand newtons. An atom without a
+/// factor is a unit values cannot be converted through: a temperature above a zero of its
+/// own -- Celsius, Fahrenheit -- is one, and so is a unit nothing is known of.
 fn atom_factor(sym: &str) -> Option<f64> {
     let f = match sym {
         "m" => 1.0,
@@ -523,11 +528,11 @@ fn atom_factor(sym: &str) -> Option<f64> {
         "min" => 60.0,
         "h" => 3600.0,
         "d" => 86400.0,
-        "g" => 1.0,
-        "t" => 1e6,
-        "u" => 1.660_539_066_6e-24,
-        "[lb_av]" => 453.592_37,
-        "[oz_av]" => 28.349_523_125,
+        "g" => 1e-3,
+        "t" => 1e3,
+        "u" => 1.660_539_066_6e-27,
+        "[lb_av]" => 0.453_592_37,
+        "[oz_av]" => 0.028_349_523_125,
         "rad" => 1.0,
         "deg" => std::f64::consts::PI / 180.0,
         "gon" => std::f64::consts::PI / 200.0,
@@ -540,7 +545,7 @@ fn atom_factor(sym: &str) -> Option<f64> {
         "bar" => 1e5,
         "atm" => 101_325.0,
         "[psi]" => 6_894.757_293_168,
-        "m[Hg]" => 133.322_387_415,
+        "m[Hg]" => 133_322.387_415,
         "m[H2O]" => 9806.65,
         "J" => 1.0,
         "eV" => 1.602_176_634e-19,
@@ -549,8 +554,7 @@ fn atom_factor(sym: &str) -> Option<f64> {
         "V" => 1.0,
         "C" => 1.0,
         "Ohm" => 1.0,
-        "K" | "Cel" => 1.0,
-        "[degF]" => 5.0 / 9.0,
+        "K" => 1.0,
         "%" | "[ppth]" | "[ppm]" | "[ppb]" | "[pptr]" | "1" => 1.0,
         _ => return None,
     };
@@ -725,11 +729,25 @@ impl UnitsSettings {
 
 /// Where the Units window drew its widgets last frame: the self-test's way to click
 /// them, and their `id`s the way to check no two widgets share one.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct MenuGeom {
-    /// The window's own bounds, title bar and all.
+    /// The dialog's own bounds.
     pub rect: Option<egui::Rect>,
+    /// Its buttons.
+    pub discard: egui::Rect,
+    pub apply: egui::Rect,
     pub rows: Vec<RowGeom>,
+}
+
+impl Default for MenuGeom {
+    fn default() -> MenuGeom {
+        MenuGeom {
+            rect: None,
+            discard: egui::Rect::NOTHING,
+            apply: egui::Rect::NOTHING,
+            rows: Vec::new(),
+        }
+    }
 }
 
 /// One row of the table: the tick, and the unit dropdowns after it, in order.
@@ -748,7 +766,7 @@ pub struct ComboGeom {
     pub items: Vec<(String, egui::Rect)>,
 }
 
-/// A small Carbon dropdown for a unit choice, `width` wide, its line drawn under.
+/// A small Carbon dropdown for a unit choice, `width` wide.
 fn pick_menu<V: PartialEq + Clone>(
     ui: &mut Ui,
     id: &str,
@@ -760,22 +778,17 @@ fn pick_menu<V: PartialEq + Clone>(
     let selected =
         items.iter().find(|(v, _)| *v == *current).map_or_else(String::new, |(_, t)| t.clone());
     let mut shown_items: Vec<(String, egui::Rect)> = Vec::new();
-    let shown = ui.scope(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
-        carbon::combo(id).selected_text(selected).width(width).truncate().show_ui(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (v, text) in items {
-                let response = carbon::option(ui, current, v.clone(), text);
-                // The list is only drawn while the dropdown is open: record every item
-                // then, so the self-test can click one wherever it landed.
-                shown_items.push((text.clone(), response.rect));
-            }
-        })
+    let response = Dropdown::new(id, selected).width(width).show(ui, |ui| {
+        for (v, text) in items {
+            let response = carbon::option(ui, current, v.clone(), text);
+            // The list is only drawn while the dropdown is open: record every item
+            // then, so the self-test can click one wherever it landed.
+            shown_items.push((text.clone(), response.rect));
+        }
     });
-    carbon::underline(ui, shown.inner.response.rect);
     if let Some(g) = geom {
-        g.id = Some(shown.inner.response.id);
-        g.button = shown.inner.response.rect;
+        g.id = Some(response.id);
+        g.button = response.rect;
         g.items = shown_items;
     }
 }
@@ -815,14 +828,17 @@ pub fn picker(
                 }
                 Measure::Acceleration => {
                     if let UnitPick::Acceleration(mode, l, t) = pick {
-                        carbon::radio_value(ui, mode, AccelMode::Base, "base");
+                        // Units.md's "() [m] / [s]²  () g": the first names itself.
+                        carbon::radio_value(ui, mode, AccelMode::Base, "")
+                            .hint("In units of length and time");
                         if *mode == AccelMode::Base {
                             length_menu(ui, "len", l, geom.as_deref_mut().map(next));
                             ui.label("/");
                             time_menu(ui, "time", t, geom.as_deref_mut().map(next));
                             ui.label("²");
                         }
-                        carbon::radio_value(ui, mode, AccelMode::G, "g");
+                        carbon::radio_value(ui, mode, AccelMode::G, "g")
+                            .hint("In multiples of standard gravity, 9.80665 m/s²");
                     }
                 }
                 Measure::Force => {
@@ -855,95 +871,137 @@ fn next(geoms: &mut Vec<ComboGeom>) -> &mut ComboGeom {
     geoms.last_mut().unwrap()
 }
 
+/// A unit's dropdown: the longest of them, `min`, beside the chevron.
+const UNIT_W: f32 = 66.0;
+
 fn length_menu(ui: &mut Ui, id: &str, cur: &mut LengthUnit, geom: Option<&mut ComboGeom>) {
     let items = items_of(&[(LengthUnit::M, "m"), (LengthUnit::Mm, "mm"), (LengthUnit::Km, "km")]);
-    pick_menu(ui, id, cur, &items, 56.0, geom);
+    pick_menu(ui, id, cur, &items, UNIT_W, geom);
 }
 
 fn time_menu(ui: &mut Ui, id: &str, cur: &mut TimeUnit, geom: Option<&mut ComboGeom>) {
     let items = items_of(&[(TimeUnit::S, "s"), (TimeUnit::Min, "min"), (TimeUnit::H, "h")]);
-    pick_menu(ui, id, cur, &items, 56.0, geom);
+    pick_menu(ui, id, cur, &items, UNIT_W, geom);
 }
 
 fn force_menu(ui: &mut Ui, id: &str, cur: &mut ForceUnit, geom: Option<&mut ComboGeom>) {
     let items = items_of(&[(ForceUnit::N, "N"), (ForceUnit::kN, "kN")]);
-    pick_menu(ui, id, cur, &items, 56.0, geom);
+    pick_menu(ui, id, cur, &items, UNIT_W, geom);
 }
 
-/// A column of fixed width, its content vertically centred in the row beside it.
-fn column<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope(|ui| {
-        ui.set_width(width);
-        add(ui)
-    })
-    .inner
-}
-
-/// The Units window: the table floating over the plots, in the middle, where Options ▸
-/// Units Menu puts it. A window and not a menu: egui dismisses a menu the moment a dropdown
-/// inside it is clicked, and ticks and dropdowns are no good if the first pick closes shop.
+/// The Units dialog: the table of quantities, where Options ▸ Units Menu puts it. Carbon's
+/// modal: the app behind it is greyed out and takes no input until the dialog is answered,
+/// and there is nothing to close it by but its two buttons -- what is picked is a draft,
+/// which Apply takes over and Discard, or Escape, throws away. A dialog and not a menu: egui
+/// dismisses a menu the moment a dropdown inside it is clicked.
+///
+/// Some(true) when it is to be applied, Some(false) when it is to be discarded, and None
+/// while it is open.
 pub fn window(
     ctx: &egui::Context,
-    open: &mut bool,
     s: &mut UnitsSettings,
     mut geom: Option<&mut MenuGeom>,
-) {
-    let mut open_here = *open;
-    let mut escaped = false;
-    let shown = egui::Window::new("Units")
-        .open(&mut open_here)
-        .collapsible(false)
-        .resizable(false)
-        .movable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ctx, |ui| {
-            // Escape, as elsewhere in the app, puts the window away.
-            if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
-                escaped = true;
-            }
+) -> Option<bool> {
+    let mut answer = None;
+    let modal = carbon::modal(ctx, "units", MODAL_W, |ui| {
+        carbon::modal_body(ui, "Units", |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Series of these quantities are shown in the unit picked here. What a \
+                     series' own Convert to says goes first.",
+                )
+                .color(carbon::of(ui).text_secondary),
+            );
+            ui.add_space(8.0);
             table(ui, s, geom.as_deref_mut());
         });
-    if escaped {
-        open_here = false;
+        let [discard, apply] = carbon::modal_buttons(ui, MODAL_W, "Discard", "Apply");
+        if discard.clicked() {
+            answer = Some(false);
+        }
+        if apply.clicked() {
+            answer = Some(true);
+        }
+        if let Some(g) = geom.as_deref_mut() {
+            (g.discard, g.apply) = (discard.rect, apply.rect);
+        }
+    });
+    // Escape while one of its lists is open closes that list, not the dialog.
+    if answer.is_none()
+        && modal.is_top_modal
+        && !modal.any_popup_open
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        answer = Some(false);
     }
-    *open = open_here;
     if let Some(g) = geom {
-        g.rect = shown.map(|shown| shown.response.rect);
+        g.rect = Some(modal.response.rect);
     }
+    answer
 }
 
+/// The dialog's width, and its table's columns: the quantity, whether it converts, the units.
+const MODAL_W: f32 = 560.0;
+const NAME_W: f32 = 136.0;
+const AUTO_W: f32 = 112.0;
+/// The height of the table's rows.
+const TABLE_ROW: f32 = 40.0;
+
 /// The table itself: a row per quantity of the set — its name, whether it converts, and
-/// the units — as Units.md sketches it.
+/// the units — as Units.md sketches it, drawn as Carbon's data table.
 fn table(ui: &mut Ui, s: &mut UnitsSettings, mut geom: Option<&mut MenuGeom>) {
-    ui.set_min_width(430.0);
-    ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
-    ui.horizontal(|ui| {
-        column(ui, NAME_W, |ui| ui.label(carbon::key(ui, "Quantity")));
-        column(ui, AUTO_W, |ui| ui.label(carbon::key(ui, "Auto Convert")));
-        ui.label(carbon::key(ui, "Units"));
+    let t = carbon::of(ui);
+    let width = ui.available_width();
+    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+    let line = |ui: &mut Ui, height: f32, add: &mut dyn FnMut(&mut [Ui; 3])| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        let x =
+            [rect.left() + 16.0, rect.left() + 16.0 + NAME_W, rect.left() + 16.0 + NAME_W + AUTO_W];
+        let ends = [x[1], x[2], rect.right() - 16.0];
+        let mut cell = |k: usize| {
+            ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(k)
+                    .max_rect(egui::Rect::from_min_max(
+                        egui::pos2(x[k], rect.top()),
+                        egui::pos2(ends[k], rect.bottom()),
+                    ))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            )
+        };
+        let mut cells = [cell(0), cell(1), cell(2)];
+        add(&mut cells);
+        rect
+    };
+    // Its header, on the accent: painted under what is in it.
+    let ground = ui.painter().add(egui::Shape::Noop);
+    let header = line(ui, 32.0, &mut |cells| {
+        for (ui, title) in cells.iter_mut().zip(["Quantity", "Auto Convert", "Units"]) {
+            let text = egui::RichText::new(title).font(carbon::semibold(carbon::BODY));
+            ui.add(egui::Label::new(text).extend());
+        }
     });
+    ui.painter().set(ground, egui::Shape::rect_filled(header, 0.0, t.layer_accent_01));
     for m in Measure::MENU {
         let Some(p) = s.prefs_mut(m) else { continue };
         let mut row = RowGeom { measure: m, check: egui::Rect::NOTHING, combos: Vec::new() };
-        ui.horizontal(|ui| {
-            column(ui, NAME_W, |ui| {
-                ui.add(egui::Label::new(m.label()).wrap());
-            });
-            column(ui, AUTO_W, |ui| {
-                row.check = carbon::checkbox(ui, &mut p.auto, "").rect;
-            });
+        let rect = line(ui, TABLE_ROW, &mut |cells| {
+            let [name, auto, units] = cells;
+            name.add(egui::Label::new(m.label()).extend());
+            let check = carbon::checkbox(auto, &mut p.auto, "");
+            row.check = check.rect;
+            check.hint(format!("Show every {} in the unit picked here", m.label().to_lowercase()));
             let mut combos = Vec::new();
-            picker(ui, m, p.auto, &mut p.pick, Some(&mut combos));
+            picker(units, m, p.auto, &mut p.pick, Some(&mut combos));
             row.combos = combos;
         });
+        let rule = egui::Stroke::new(1.0, t.border_subtle_01);
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, rule);
         if let Some(g) = geom.as_deref_mut() {
             g.rows.push(row);
         }
     }
 }
-
-const NAME_W: f32 = 130.0;
-const AUTO_W: f32 = 90.0;
 
 /// The right panel's "Convert to" row, under Scale: the tick is the caller's; this draws the
 /// units for the series' quantity — as the Units menu for its six, from a list of units of
@@ -954,53 +1012,54 @@ pub fn convert_to(ui: &mut Ui, m: Option<Measure>, src: &Unit, conv: &mut UnitCo
         // The six pick as the Units menu does.
         Some(m) if m.is_menu() => picker(ui, m, conv.enabled, &mut conv.pick, None),
         // The known rest: units of the same kind, listed.
-        Some(m) if !catalog(m).is_empty() => {
+        Some(m) if !convertible(m, src).is_empty() => {
             ui.add_enabled_ui(conv.enabled, |ui| catalog_menu(ui, m, src, conv));
         }
-        // Other and Unknown: a name and a factor of one's own.
+        // Other and Unknown, and what no factor converts: a name and a factor of one's own.
         _ => custom_fields(ui, conv),
     }
 }
 
-/// The dropdown of units of a quantity outside the six, `selected` shown; a pick hands
-/// the label and UCUM code back to `on_pick`, which makes of them what its caller needs.
-fn catalog_combo(
-    ui: &mut Ui,
-    m: Measure,
-    id: &str,
-    selected: String,
-    width: f32,
-    mut on_pick: impl FnMut(&str, &str, &mut Ui),
-) {
-    let shown = ui.scope(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
-        carbon::combo(id).selected_text(selected).width(width).truncate().show_ui(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (label, code) in catalog(m) {
-                if carbon::option(ui, &mut (), (), *label).clicked() {
-                    on_pick(label, code, ui);
-                    ui.close();
-                }
-            }
-        })
-    });
-    carbon::underline(ui, shown.inner.response.rect);
+/// The width [`convert_to`] draws in, about.
+pub fn convert_width(m: Option<Measure>) -> f32 {
+    match m {
+        Some(Measure::Acceleration) => 3.5 * UNIT_W + 32.0,
+        Some(Measure::Speed | Measure::Torque) => 2.5 * UNIT_W,
+        _ => 1.5 * UNIT_W,
+    }
+}
+
+/// The units of `m` that values in `src` can be shown in, each with its factor: those of the
+/// list both can be weighed of. Nothing for a Celsius, which no factor makes a Kelvin of.
+fn convertible(m: Measure, src: &Unit) -> Vec<(&'static str, f64)> {
+    let Some(from) = src.ucum.as_deref().and_then(base_factor) else { return Vec::new() };
+    catalog(m)
+        .iter()
+        .filter_map(|&(label, code)| Some((label, from / base_factor(code)?)))
+        .filter(|(_, factor)| factor.is_finite() && *factor != 0.0)
+        .collect()
 }
 
 /// A dropdown of the units of a quantity outside the six; choosing one bakes in the ratio
-/// between the series' own unit and it.
+/// between the series' own unit and it: the pick then behaves like any custom one.
 fn catalog_menu(ui: &mut Ui, m: Measure, src: &Unit, conv: &mut UnitConvert) {
-    let src_code = src.ucum.as_deref().unwrap_or("");
-    let selected = conv.pick.label();
-    catalog_combo(ui, m, "unit catalog", selected, 96.0, |label, code, _ui| {
-        // What one unit of the list is worth of the series' own, once; the pick then
-        // behaves like any custom one.
-        let factor = match (base_factor(src_code), base_factor(code)) {
-            (Some(s), Some(t)) if t != 0.0 => s / t,
-            _ => 1.0,
-        };
-        conv.pick = UnitPick::Custom { label: label.to_owned(), factor };
+    let units = convertible(m, src);
+    let own = src.label().to_owned();
+    let mut picked = match &conv.pick {
+        UnitPick::Custom { label, .. } if !label.is_empty() => label.clone(),
+        _ => own,
+    };
+    let before = picked.clone();
+    Dropdown::new("unit catalog", picked.clone()).width(96.0).show(ui, |ui| {
+        for (label, _) in &units {
+            carbon::option(ui, &mut picked, (*label).to_owned(), *label);
+        }
     });
+    if picked != before {
+        if let Some((label, factor)) = units.iter().find(|(l, _)| *l == picked) {
+            conv.pick = UnitPick::Custom { label: (*label).to_owned(), factor: *factor };
+        }
+    }
 }
 
 /// A unit of one's own: a label to show and the factor to multiply by.
@@ -1037,21 +1096,12 @@ pub fn assign_ui(ui: &mut Ui, draft: &mut AssignDraft) {
     // The quantity, as a search-like menu: a field on top of the list it filters.
     let selected = draft.measure.map_or_else(|| "Quantity".to_owned(), |m| m.label().to_owned());
     let mut picked: Option<QuantityFilter> = None;
-    let shown = ui.scope(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
-        carbon::combo("assign quantity").selected_text(selected).width(160.0).truncate().show_ui(
-            ui,
-            |ui| {
-                ui.set_width(240.0);
-                carbon::search(ui, &mut draft.query, "assign query", "Search quantities", 24.0);
-                ui.add_space(2.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let pat = Pattern::new(&draft.query, false);
-                quantity_options(ui, &pat, &mut picked, false);
-            },
-        )
+    Dropdown::new("assign quantity", selected).width(176.0).show(ui, |ui| {
+        ui.set_min_width(240.0);
+        carbon::search(ui, &mut draft.query, "assign query", "Search quantities", 32.0);
+        let pat = Pattern::new(&draft.query, false);
+        quantity_options(ui, &pat, &mut picked, false);
     });
-    carbon::underline(ui, shown.inner.response.rect);
     if let Some(QuantityFilter::Measure(m)) = picked {
         draft.measure = Some(m);
         draft.pick = UnitPick::default_for(m);
@@ -1062,12 +1112,19 @@ pub fn assign_ui(ui: &mut Ui, draft: &mut AssignDraft) {
         if m.is_menu() {
             picker(ui, m, true, &mut draft.pick, None);
         } else if !catalog(m).is_empty() {
-            let selected = draft.pick.label();
-            catalog_combo(ui, m, "assign unit", selected, 96.0, |label, _code, _ui| {
-                // The label doubles as the spelling the unit is read from; no factor: the
-                // assignment only says what the values are in.
-                draft.pick = UnitPick::Custom { label: label.to_owned(), factor: 1.0 };
+            // The label doubles as the spelling the unit is read from; no factor: the
+            // assignment only says what the values are in.
+            let mut picked = draft.pick.label();
+            let before = picked.clone();
+            let shown = if picked.is_empty() { "Unit".to_owned() } else { picked.clone() };
+            Dropdown::new("assign unit", shown).width(96.0).show(ui, |ui| {
+                for (label, _) in catalog(m) {
+                    carbon::option(ui, &mut picked, (*label).to_owned(), *label);
+                }
             });
+            if picked != before {
+                draft.pick = UnitPick::Custom { label: picked, factor: 1.0 };
+            }
         } else {
             // Other: one writes the unit down as one would spell it in a file.
             if !matches!(draft.pick, UnitPick::Custom { .. }) {
@@ -1165,6 +1222,44 @@ mod tests {
         assert!((base_factor("[g]").unwrap() - STANDARD_G).abs() < 1e-9);
         assert!((base_factor("N.m").unwrap() - 1.0).abs() < 1e-12);
         assert_eq!(base_factor("{foo}"), None);
+    }
+
+    /// Every conversion the lists offer must be what it says: the factors of a quantity's
+    /// atoms are all in the same base units, or `kg.m/s2` would not be a newton.
+    #[test]
+    fn mixed_units_of_one_quantity_weigh_the_same() {
+        for (code, newton) in [("kg.m/s2", 1.0), ("g.m/s2", 1e-3), ("t.m/s2", 1e3)] {
+            let f = convert_factor(code, &UnitPick::Force(ForceUnit::N)).unwrap();
+            assert!((f / newton - 1.0).abs() < 1e-12, "{code}: {f}");
+        }
+        for (code, pascal) in [
+            ("mm[Hg]", 133.322_387_415),
+            ("m[H2O]", 9806.65),
+            ("[psi]", 6894.757),
+            ("kg/(m.s2)", 1.0),
+        ] {
+            let f = base_factor(code).unwrap();
+            assert!((f / pascal - 1.0).abs() < 1e-6, "{code}: {f}");
+        }
+        let kg = convertible(Measure::Mass, &u("[lb_av]"));
+        let kg = kg.iter().find(|(l, _)| *l == "kg").unwrap().1;
+        assert!((kg - 0.453_592_37).abs() < 1e-12);
+    }
+
+    /// 25 °C is not 25 K: without an offset there is nothing to offer.
+    #[test]
+    fn a_temperature_above_a_zero_of_its_own_converts_to_nothing() {
+        assert!(convertible(Measure::Temperature, &u("°C")).is_empty());
+        assert!(convertible(Measure::Temperature, &u("°F")).is_empty());
+        assert_eq!(convertible(Measure::Temperature, &u("K")), vec![("K", 1.0)]);
+        assert_eq!(classify(&u("°C")), Some(Measure::Temperature));
+    }
+
+    #[test]
+    fn a_unit_of_ones_own_without_a_name_says_what_it_does() {
+        assert_eq!(UnitPick::default().label(), "");
+        assert_eq!(UnitPick::Custom { label: String::new(), factor: 2.5 }.label(), "×2.5");
+        assert_eq!(UnitPick::Custom { label: " bar ".into(), factor: 2.5 }.label(), "bar");
     }
 
     #[test]

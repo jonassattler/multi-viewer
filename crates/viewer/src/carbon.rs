@@ -1,5 +1,5 @@
 //! IBM's Carbon Design System, as far as this app needs it: the colour tokens of its White
-//! and Gray 90 themes, IBM Plex for text (Sans) and numbers (Mono), Carbon's icons, and the
+//! and Gray 100 themes, IBM Plex for text (Sans) and numbers (Mono), Carbon's icons, and the
 //! controls egui does not draw the Carbon way by itself -- buttons, checkboxes, radio buttons,
 //! tags, the header of the UI shell, inline notifications -- painted here.
 //!
@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
 
-use egui::style::WidgetVisuals;
+use egui::style::{ScrollStyle, WidgetVisuals};
 use egui::{
     vec2, Color32, ColorImage, Context, CornerRadius, FontData, FontDefinitions, FontFamily,
     FontId, Id, Margin, Painter, Pos2, Rect, Response, RichText, Role, Sense, Shadow, Stroke,
@@ -52,6 +52,9 @@ pub struct Tokens {
     pub layer_accent_01: Color32,
     pub field_01: Color32,
     pub field_hover_01: Color32,
+    /// A field on `layer-01` -- in a modal, on a tile -- rather than on the background.
+    pub field_02: Color32,
+    pub field_hover_02: Color32,
     pub border_subtle_00: Color32,
     pub border_subtle_01: Color32,
     pub border_strong_01: Color32,
@@ -66,7 +69,7 @@ pub struct Tokens {
     pub text_error: Color32,
     pub text_inverse: Color32,
     /// Not a Carbon token: warning text, which Carbon has none for. IBM's Yellow 60 on
-    /// white, where its Yellow 30 cannot be read; Yellow 30 on Gray 90.
+    /// white, where its Yellow 30 cannot be read; Yellow 30 on Gray 100.
     pub text_warning: Color32,
     pub link_primary: Color32,
     pub link_primary_hover: Color32,
@@ -143,6 +146,8 @@ pub const WHITE: Tokens = Tokens {
     layer_accent_01: hex(0xe0e0e0),
     field_01: hex(0xf4f4f4),
     field_hover_01: hex(0xe8e8e8),
+    field_02: hex(0xffffff),
+    field_hover_02: hex(0xe8e8e8),
     border_subtle_00: hex(0xe0e0e0),
     border_subtle_01: hex(0xc6c6c6),
     border_strong_01: hex(0x8d8d8d),
@@ -195,34 +200,36 @@ pub const WHITE: Tokens = Tokens {
     overlay: alpha(0x000000, 153),
 };
 
-/// Carbon's Gray 90 theme: the dark one, on a dark neutral gray.
-pub const G90: Tokens = Tokens {
+/// Carbon's Gray 100 theme: the dark one, on a near black.
+pub const G100: Tokens = Tokens {
     dark: true,
-    background: hex(0x262626),
+    background: hex(0x161616),
     background_hover: alpha(0x8d8d8d, 41),
     background_active: alpha(0x8d8d8d, 102),
     background_inverse: hex(0xf4f4f4),
-    layer_01: hex(0x393939),
-    layer_hover_01: hex(0x474747),
-    layer_active_01: hex(0x6f6f6f),
-    layer_selected_01: hex(0x525252),
-    layer_selected_hover_01: hex(0x636363),
+    layer_01: hex(0x262626),
+    layer_hover_01: hex(0x333333),
+    layer_active_01: hex(0x525252),
+    layer_selected_01: hex(0x393939),
+    layer_selected_hover_01: hex(0x474747),
     layer_selected_inverse: hex(0xf4f4f4),
-    layer_accent_01: hex(0x525252),
-    field_01: hex(0x393939),
-    field_hover_01: hex(0x474747),
-    border_subtle_00: hex(0x525252),
-    border_subtle_01: hex(0x6f6f6f),
-    border_strong_01: hex(0x8d8d8d),
+    layer_accent_01: hex(0x393939),
+    field_01: hex(0x262626),
+    field_hover_01: hex(0x333333),
+    field_02: hex(0x393939),
+    field_hover_02: hex(0x474747),
+    border_subtle_00: hex(0x393939),
+    border_subtle_01: hex(0x525252),
+    border_strong_01: hex(0x6f6f6f),
     border_interactive: hex(0x4589ff),
     text_primary: hex(0xf4f4f4),
     text_secondary: hex(0xc6c6c6),
-    text_helper: hex(0xc6c6c6),
+    text_helper: hex(0xa8a8a8),
     text_placeholder: alpha(0xf4f4f4, 102),
     text_on_color: hex(0xffffff),
     text_on_color_disabled: alpha(0xffffff, 64),
     text_disabled: alpha(0xf4f4f4, 64),
-    text_error: hex(0xffb3b8),
+    text_error: hex(0xff8389),
     text_inverse: hex(0x161616),
     text_warning: hex(0xf1c21b),
     link_primary: hex(0x78a9ff),
@@ -234,7 +241,7 @@ pub const G90: Tokens = Tokens {
     interactive: hex(0x4589ff),
     focus: hex(0xffffff),
     focus_inset: hex(0x161616),
-    highlight: hex(0x002d9c),
+    highlight: hex(0x001d6c),
     button_primary: hex(0x0f62fe),
     button_primary_hover: hex(0x0050e6),
     button_primary_active: hex(0x002d9c),
@@ -245,14 +252,14 @@ pub const G90: Tokens = Tokens {
     button_danger_hover: hex(0xb81921),
     button_danger_active: hex(0x750e13),
     button_disabled: alpha(0x8d8d8d, 77),
-    support_error: hex(0xff8389),
+    support_error: hex(0xfa4d56),
     support_success: hex(0x42be65),
     support_warning: hex(0xf1c21b),
     support_info: hex(0x4589ff),
-    notification_error: hex(0x393939),
-    notification_warning: hex(0x393939),
-    notification_info: hex(0x393939),
-    notification_success: hex(0x393939),
+    notification_error: hex(0x262626),
+    notification_warning: hex(0x262626),
+    notification_info: hex(0x262626),
+    notification_success: hex(0x262626),
     tag_gray: tag(0x525252, 0xf4f4f4, 0x636363),
     tag_green: tag(0x0e6027, 0xa7f0ba, 0x11742f),
     tag_blue: tag(0x0043ce, 0xd0e2ff, 0x0053ff),
@@ -268,24 +275,30 @@ pub mod header {
     use super::hex;
     use egui::Color32;
 
-    pub const HEIGHT: f32 = 48.0;
+    /// Carbon's small: the header is the window's title bar as well, and leaves the room to
+    /// the plots.
+    pub const HEIGHT: f32 = 32.0;
     pub const BACKGROUND: Color32 = hex(0x161616);
     /// Gray 100's `background-hover` over its ground.
     pub const HOVER: Color32 = hex(0x292929);
     /// Its `layer-01`: an item whose menu is open.
     pub const OPEN: Color32 = hex(0x262626);
     pub const ACTIVE: Color32 = hex(0x393939);
-    pub const RULE: Color32 = hex(0x393939);
+    /// The line between the product's name and what follows: `border-subtle-01`.
+    pub const RULE_STRONG: Color32 = hex(0x525252);
     pub const TEXT: Color32 = hex(0xc6c6c6);
     pub const TEXT_HOVER: Color32 = hex(0xf4f4f4);
     pub const FOCUS: Color32 = hex(0xffffff);
     pub const ACCENT: Color32 = hex(0x4589ff);
+    /// The close button's ground under the pointer, and pressed: `button-danger`.
+    pub const DANGER: Color32 = hex(0xda1e28);
+    pub const DANGER_ACTIVE: Color32 = hex(0x750e13);
 }
 
 /// The tokens of a theme.
 pub fn tokens(dark: bool) -> &'static Tokens {
     if dark {
-        &G90
+        &G100
     } else {
         &WHITE
     }
@@ -385,10 +398,20 @@ pub fn style(style: &mut Style, t: &Tokens) {
     s.icon_width = 16.0;
     s.icon_width_inner = 8.0;
     s.icon_spacing = 8.0;
-    s.menu_margin = Margin::symmetric(4, 6);
+    // A popover's; a menu has its own (see `menu_style`).
+    s.menu_margin = Margin::symmetric(16, 12);
     s.window_margin = Margin::same(16);
     s.tooltip_width = 288.0;
     s.combo_height = 320.0;
+    // Beside what scrolls rather than over it: a bar over the list covered the buttons at
+    // its right.
+    s.scroll = ScrollStyle {
+        bar_width: 8.0,
+        handle_min_length: 24.0,
+        bar_inner_margin: 4.0,
+        bar_outer_margin: 0.0,
+        ..ScrollStyle::solid()
+    };
 
     let v = &mut style.visuals;
     *v = if t.dark { Visuals::dark() } else { Visuals::light() };
@@ -444,7 +467,7 @@ pub fn install(ctx: &Context) {
     ctx.data_mut(|d| d.insert_temp(id, true));
     ctx.set_fonts(fonts());
     ctx.style_mut_of(Theme::Light, |s| style(s, &WHITE));
-    ctx.style_mut_of(Theme::Dark, |s| style(s, &G90));
+    ctx.style_mut_of(Theme::Dark, |s| style(s, &G100));
 }
 
 // --- icons ---------------------------------------------------------------------------------
@@ -453,7 +476,6 @@ pub fn install(ctx: &Context) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     ArrowsHorizontal,
-    Asleep,
     CaretDown,
     CaretRight,
     Checkmark,
@@ -465,10 +487,16 @@ pub enum Icon {
     ErrorFilled,
     FolderOpen,
     InformationFilled,
-    Light,
-    Screen,
+    /// An arrow out of a box: what takes something out to stand on its own.
+    Launch,
+    Maximize,
+    /// Two windows, one over the other: a maximised window back to its size.
+    Popup,
     Search,
     Settings,
+    /// Carbon's empty checkbox: a window's outline, for maximising it.
+    Square,
+    Subtract,
     WarningAltFilled,
 }
 
@@ -482,7 +510,6 @@ impl Icon {
     fn svg(self) -> &'static [u8] {
         match self {
             Icon::ArrowsHorizontal => icon!("arrows--horizontal"),
-            Icon::Asleep => icon!("asleep"),
             Icon::CaretDown => icon!("caret--down"),
             Icon::CaretRight => icon!("caret--right"),
             Icon::Checkmark => icon!("checkmark"),
@@ -494,10 +521,13 @@ impl Icon {
             Icon::ErrorFilled => icon!("error--filled"),
             Icon::FolderOpen => icon!("folder--open"),
             Icon::InformationFilled => icon!("information--filled"),
-            Icon::Light => icon!("light"),
-            Icon::Screen => icon!("screen"),
+            Icon::Launch => icon!("launch"),
+            Icon::Maximize => icon!("maximize"),
+            Icon::Popup => icon!("popup"),
             Icon::Search => icon!("search"),
             Icon::Settings => icon!("settings"),
+            Icon::Square => icon!("checkbox"),
+            Icon::Subtract => icon!("subtract"),
             Icon::WarningAltFilled => icon!("warning--alt--filled"),
         }
     }
@@ -782,6 +812,58 @@ pub fn icon_button_at(ui: &mut Ui, rect: Rect, id: Id, icon: Icon) -> Response {
     response
 }
 
+/// An icon-only button at `rect` that removes something: Carbon's danger, ghost -- red at
+/// rest, and white on red under the pointer, so that what a click does is said before it.
+pub fn danger_icon_button_at(ui: &mut Ui, rect: Rect, id: Id, icon: Icon) -> Response {
+    let response = ui.interact(rect, id, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let t = of(ui);
+        let p = ui.painter();
+        let (ground, ink) = if !ui.is_enabled() {
+            (Color32::TRANSPARENT, t.icon_disabled)
+        } else if response.is_pointer_button_down_on() {
+            (t.button_danger_active, t.text_on_color)
+        } else if response.hovered() {
+            (t.button_danger, t.text_on_color)
+        } else {
+            (Color32::TRANSPARENT, t.support_error)
+        };
+        p.rect_filled(rect, CornerRadius::ZERO, ground);
+        paint_icon(p, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, ink);
+        if response.has_focus() {
+            focus_ring(p, t, rect, false);
+        }
+    }
+    response
+}
+
+/// `galley`, a line of Plex Sans `size` px, at `left` and centred on `centre` by its letters.
+/// A line's own middle is above the middle of what is written in it -- the room over the
+/// capitals is larger than the room under the baseline -- which shows in anything as low as
+/// a tag.
+pub fn paint_centred(
+    p: &Painter,
+    left: f32,
+    centre: f32,
+    galley: Arc<egui::Galley>,
+    size: f32,
+    ink: Color32,
+) {
+    let ppp = p.pixels_per_point();
+    let y = centre - galley.size().y / 2.0 - 0.06 * size;
+    p.galley(Pos2::new(left, (y * ppp).round() / ppp), galley, ink);
+}
+
+/// One letter in the middle of `rect`, by what of it is inked: a font's line is centred by
+/// its height and its advance, and a letter sits in neither's middle.
+pub fn paint_letter(p: &Painter, rect: Rect, letter: &str, font: FontId, ink: Color32) {
+    let galley = p.layout_no_wrap(letter.to_owned(), font, ink);
+    let at = rect.center() - galley.mesh_bounds.center().to_vec2();
+    let ppp = p.pixels_per_point();
+    // Upright strokes on whole pixels stay sharp.
+    p.galley(Pos2::new((at.x * ppp).round() / ppp, (at.y * ppp).round() / ppp), galley, ink);
+}
+
 /// The look of an icon-only ghost button at `rect`, for a response had elsewhere.
 pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: Icon) {
     if !ui.is_rect_visible(rect) {
@@ -922,8 +1004,16 @@ pub fn radio_value<V: PartialEq>(
     response
 }
 
+/// The most of the window's width a dropdown's list takes for a long entry.
+const LIST_MAX: f32 = 480.0;
+/// Right of an option's text: a gap and the checkmark of the one selected, which is where
+/// the field has its chevron.
+const LIST_MARK: f32 = 8.0 + 16.0;
+
 /// An item of a Carbon dropdown's list: secondary text that turns primary under the pointer,
-/// the selected one on `layer-selected` with a checkmark at the right.
+/// the selected one on `layer-selected` with a checkmark at the right. Set as the field the
+/// list is of is -- its text, its inset ([`Dropdown`]) -- so that the two line up, and never
+/// cut off: the list is as wide as its longest entry, up to [`LIST_MAX`].
 pub fn option<V: PartialEq>(
     ui: &mut Ui,
     current: &mut V,
@@ -934,11 +1024,11 @@ pub fn option<V: PartialEq>(
     let selected = *current == value;
     let text = text.into();
     let label = text.text().to_owned();
-    let pad = 16.0;
-    let width = ui.available_width().max(120.0);
-    let wrap = width - 2.0 * pad - 24.0;
-    let galley = text.into_galley(ui, Some(TextWrapMode::Truncate), wrap, TextStyle::Body);
-    let size = vec2(width.max(galley.size().x + 2.0 * pad + 24.0), 32.0);
+    let pad = ui.spacing().button_padding.x;
+    let galley = text.into_galley(ui, Some(TextWrapMode::Truncate), LIST_MAX, TextStyle::Button);
+    let natural = pad + galley.size().x + LIST_MARK + pad;
+    let height = ui.spacing().interact_size.y;
+    let size = vec2(across(ui, natural), height);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let hot = response.hovered();
@@ -975,6 +1065,290 @@ pub fn option<V: PartialEq>(
     response
 }
 
+/// A Carbon dropdown: a field with the selected entry and a chevron, a line under it, and the
+/// list below it, of [`option`]s, its entries where the field has its own.
+#[must_use = "show it with .show(ui, …)"]
+pub struct Dropdown {
+    id_salt: Id,
+    selected: String,
+    width: f32,
+    height: f32,
+    pad: f32,
+    font: f32,
+    inline: bool,
+}
+
+impl Dropdown {
+    pub fn new(
+        id_salt: impl std::hash::Hash + std::fmt::Debug,
+        selected: impl Into<String>,
+    ) -> Dropdown {
+        Dropdown {
+            id_salt: Id::unique(id_salt),
+            selected: selected.into(),
+            width: 160.0,
+            height: 24.0,
+            pad: 8.0,
+            font: BODY,
+            inline: false,
+        }
+    }
+
+    pub fn width(mut self, width: f32) -> Dropdown {
+        self.width = width;
+        self
+    }
+
+    /// The height of the field and of each entry.
+    pub fn height(mut self, height: f32) -> Dropdown {
+        self.height = height;
+        self
+    }
+
+    /// The inset of the text, in the field as in the list.
+    pub fn pad(mut self, pad: f32) -> Dropdown {
+        self.pad = pad;
+        self
+    }
+
+    pub fn font(mut self, size: f32) -> Dropdown {
+        self.font = size;
+        self
+    }
+
+    /// Carbon's inline dropdown: no ground until the pointer is on it, and no line.
+    pub fn inline(mut self) -> Dropdown {
+        self.inline = true;
+        self
+    }
+
+    /// How wide an inline one has to be for `text`.
+    pub fn inline_width(ui: &Ui, text: &str, pad: f32, font: f32) -> f32 {
+        let galley = ui.painter().layout_no_wrap(text.to_owned(), sans(font), Color32::WHITE);
+        pad + galley.size().x.ceil() + LIST_MARK + pad
+    }
+
+    /// The field; `list` adds the entries while it is open, and a click on one closes it.
+    pub fn show(self, ui: &mut Ui, list: impl FnOnce(&mut Ui)) -> Response {
+        let t = of(ui);
+        let (rect, _) = ui.allocate_exact_size(vec2(self.width, self.height), Sense::hover());
+        let response = ui.interact(rect, ui.scope_id().with(self.id_salt), Sense::click());
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+        let enabled = ui.is_enabled();
+        if ui.is_rect_visible(rect) {
+            let p = painter(ui);
+            let hot = enabled && (response.hovered() || open);
+            // On a layer -- a modal -- a field is of the layer above it.
+            let raised = ui.visuals().widgets.inactive.weak_bg_fill == t.field_02
+                && t.field_02 != t.field_01;
+            let fill = match (self.inline, hot, raised) {
+                (true, false, _) => Color32::TRANSPARENT,
+                (true, true, _) => t.background_hover,
+                (false, false, false) => t.field_01,
+                (false, true, false) => t.field_hover_01,
+                (false, false, true) => t.field_02,
+                (false, true, true) => t.field_hover_02,
+            };
+            p.rect_filled(rect, CornerRadius::ZERO, fill);
+            let ink = if enabled { t.text_primary } else { t.text_disabled };
+            let room = (rect.width() - 2.0 * self.pad - LIST_MARK).max(8.0);
+            let galley = WidgetText::from(RichText::new(&self.selected).font(sans(self.font)))
+                .into_galley(ui, Some(TextWrapMode::Truncate), room, TextStyle::Button);
+            let at = Pos2::new(rect.left() + self.pad, rect.center().y - galley.size().y / 2.0);
+            p.galley(at, galley, ink);
+            let centre = Pos2::new(rect.right() - self.pad - 8.0, rect.center().y);
+            let icon = if enabled { t.icon_primary } else { t.icon_disabled };
+            paint_chevron(&p, centre, if open { PI } else { 0.0 }, icon);
+            if response.has_focus() || (open && !self.inline) {
+                focus_ring(&p, t, rect, false);
+            } else if !self.inline {
+                let line = if enabled { t.border_strong_01 } else { t.border_subtle_01 };
+                p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, line));
+            }
+        }
+        response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, enabled, &self.selected));
+        let (pad, font, height) = (self.pad, self.font, self.height.max(24.0));
+        let frame = egui::Frame::new().fill(t.layer_01).shadow(ui.visuals().popup_shadow);
+        egui::Popup::menu(&response).frame(frame).gap(0.0).width(rect.width()).show(|ui| {
+            ui.spacing_mut().button_padding.x = pad;
+            ui.spacing_mut().interact_size.y = height;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.style_mut().text_styles.insert(TextStyle::Button, sans(font));
+            let most = ui.spacing().combo_height;
+            egui::ScrollArea::vertical().max_height(most).show(ui, |ui| {
+                ui.set_min_width(rect.width());
+                list(ui);
+            });
+        });
+        response
+    }
+}
+
+/// Room `natural` wide, or as wide as what it is in: in a menu or a list, all items are as
+/// wide as the widest. The first time one is shown egui only measures it, offering a width
+/// of its own choosing, which nothing is to take.
+fn across(ui: &Ui, natural: f32) -> f32 {
+    if ui.is_sizing_pass() {
+        natural
+    } else {
+        ui.available_width().max(natural)
+    }
+}
+
+/// Carbon's menus reach from edge to edge; what is in them is inset by itself.
+fn menu_style(style: &mut Style) {
+    egui::containers::menu::menu_style(style);
+    style.spacing.menu_margin = Margin::symmetric(0, 4);
+    style.spacing.item_spacing.y = 0.0;
+}
+
+/// The menu a button opens: closed by a click beside it, so that several of the choices in
+/// it can be made at once. An item that does something closes it with `ui.close()`.
+pub fn menu(button: &Response) -> egui::Popup<'_> {
+    egui::Popup::menu(button)
+        .style(menu_style)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
+/// The menu a right click on `of` opens.
+pub fn context_menu(of: &Response) -> egui::Popup<'_> {
+    egui::Popup::context_menu(of)
+        .style(menu_style)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
+/// Carbon's tooltips, instead of egui's: the inverse of the ground, the text inset.
+pub trait Hint: Sized {
+    /// Said under the pointer.
+    fn hint(self, text: impl Into<String>) -> Self;
+    /// Said under the pointer while it is disabled: why.
+    fn hint_disabled(self, text: impl Into<String>) -> Self;
+    /// Carbon's popover: what `add` puts in it, on a layer.
+    fn hint_ui(self, add: impl FnOnce(&mut Ui)) -> Self;
+}
+
+fn tooltip(ctx: &Context, mut tip: egui::Tooltip<'_>, text: String) {
+    let t = if ctx.theme() == Theme::Dark { &G100 } else { &WHITE };
+    let frame =
+        egui::Frame::new().fill(t.background_inverse).inner_margin(Margin::symmetric(16, 8));
+    tip.popup = tip.popup.frame(frame);
+    tip.show(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width - 32.0);
+        ui.label(RichText::new(text).color(t.text_inverse));
+    });
+}
+
+impl Hint for Response {
+    fn hint(self, text: impl Into<String>) -> Response {
+        let text = text.into();
+        // As egui's own tooltips do: said to a screen reader too, and the name of a button
+        // that has only an icon.
+        if self.ctx.has_accesskit_node(self.id) {
+            self.ctx.accesskit_node_builder(self.id, |node| {
+                if node.description().is_none() {
+                    node.set_description(text.as_str());
+                }
+                if node.role() != egui::accesskit::Role::Label
+                    && node.labelled_by().is_empty()
+                    && node.label().is_none_or(str::is_empty)
+                {
+                    node.set_label(text.as_str());
+                }
+            });
+        }
+        tooltip(&self.ctx, egui::Tooltip::for_enabled(&self), text);
+        self
+    }
+
+    fn hint_disabled(self, text: impl Into<String>) -> Response {
+        tooltip(&self.ctx, egui::Tooltip::for_disabled(&self), text.into());
+        self
+    }
+
+    fn hint_ui(self, add: impl FnOnce(&mut Ui)) -> Response {
+        self.on_hover_ui(add)
+    }
+}
+
+/// An item of a Carbon menu, as wide as the menu: `swatch`, if any, then its text, and a
+/// caret if it opens a menu of its own.
+fn menu_row(ui: &mut Ui, text: &str, swatch: Option<Color32>, submenu: bool) -> Response {
+    let t = of(ui);
+    let pad = MENU_INSET;
+    let font = TextStyle::Button.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let dot = if swatch.is_some() { 8.0 + 8.0 } else { 0.0 };
+    let natural = pad + dot + galley.size().x + if submenu { 8.0 + 16.0 } else { 0.0 } + pad;
+    let size = vec2(across(ui, natural.max(MENU_LEAST)), MENU_ROW);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let open = submenu && {
+            let id = egui::containers::menu::SubMenu::id_from_widget_id(response.id);
+            egui::containers::menu::MenuState::from_ui(ui, |s, _| s.open_item == Some(id))
+        };
+        let hot = enabled && (response.hovered() || open);
+        let p = painter(ui);
+        if hot {
+            p.rect_filled(rect, CornerRadius::ZERO, t.layer_hover_01);
+        }
+        let ink = match (enabled, hot) {
+            (false, _) => t.text_disabled,
+            (true, true) => t.text_primary,
+            (true, false) => t.text_secondary,
+        };
+        if let Some(c) = swatch {
+            p.circle_filled(Pos2::new(rect.left() + pad + 4.0, rect.center().y), 4.0, c);
+        }
+        let x = rect.left() + pad + dot;
+        p.galley(Pos2::new(x, rect.center().y - galley.size().y / 2.0), galley, ink);
+        if submenu {
+            let c = Pos2::new(rect.right() - pad - 8.0, rect.center().y);
+            paint_icon(&p, Rect::from_center_size(c, Vec2::splat(16.0)), Icon::CaretRight, ink);
+        }
+        if response.has_focus() {
+            focus_ring(&p, t, rect, false);
+        }
+    }
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(Role::MenuItem, enabled, text));
+    response
+}
+
+/// The inset of everything in a menu, and the height of its items: Carbon's small.
+pub const MENU_INSET: f32 = 16.0;
+const MENU_ROW: f32 = 32.0;
+/// Carbon's narrowest menu.
+const MENU_LEAST: f32 = 160.0;
+
+/// An item of a Carbon menu.
+pub fn menu_item(ui: &mut Ui, text: &str) -> Response {
+    menu_row(ui, text, None, false)
+}
+
+/// An item of a Carbon menu that opens a menu beside it, `swatch` a dot before its text.
+pub fn submenu<R>(
+    ui: &mut Ui,
+    text: &str,
+    swatch: Option<Color32>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Response {
+    let response = menu_row(ui, text, swatch, true);
+    let config = egui::containers::menu::MenuConfig::new()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .style(menu_style);
+    egui::containers::menu::SubMenu::new().config(config).show(ui, &response, add);
+    response
+}
+
+/// The line between two parts of a menu.
+pub fn menu_divider(ui: &mut Ui) {
+    let size = vec2(across(ui, MENU_LEAST), 9.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let stroke = Stroke::new(1.0, of(ui).border_subtle_01);
+    ui.painter().hline(rect.x_range(), rect.center().y, stroke);
+}
+
 /// Carbon's search field, `height` tall: a magnifier, the text, a close button to clear it
 /// while there is text; a line under it, or the focus around it. The text edit is given
 /// `id_salt`, so that what is around it cannot change its id and take its focus.
@@ -1006,7 +1380,7 @@ pub fn search(ui: &mut Ui, text: &mut String, id_salt: &str, hint: &str, height:
     if !text.is_empty() {
         let r = Rect::from_min_max(Pos2::new(rect.right() - clear, rect.top()), rect.max);
         let id = ui.scope_id().with((id_salt, "clear"));
-        if icon_button_at(ui, r, id, Icon::Close).on_hover_text("Clear the search").clicked() {
+        if icon_button_at(ui, r, id, Icon::Close).hint("Clear the search").clicked() {
             text.clear();
             response.request_focus();
         }
@@ -1019,11 +1393,11 @@ pub fn search(ui: &mut Ui, text: &mut String, id_salt: &str, hint: &str, height:
     response
 }
 
-/// What is not a button in a menu -- a heading, radio buttons, a checkbox -- inset as far as
-/// a button's text is, as Carbon's menus have everything.
+/// What is not an item in a menu -- a heading, radio buttons, a checkbox -- inset as far as
+/// an item's text is, as Carbon's menus have everything.
 pub fn in_menu<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let inset = (ui.spacing().button_padding.x as i8).max(0);
-    egui::Frame::new().inner_margin(Margin::symmetric(inset, 0)).show(ui, add).inner
+    let inset = Margin::symmetric(MENU_INSET as i8, 2);
+    egui::Frame::new().inner_margin(inset).show(ui, add).inner
 }
 
 /// A tag's ground: a pill.
@@ -1032,21 +1406,162 @@ pub fn paint_tag(p: &Painter, rect: Rect, fill: Color32) {
     p.rect_filled(rect, CornerRadius::same(r), fill);
 }
 
-/// A Carbon accordion item: a chevron that points down when it is closed and up when open.
-pub fn accordion(text: impl Into<WidgetText>) -> egui::CollapsingHeader {
-    egui::CollapsingHeader::new(text).icon(|ui, openness, response| {
-        let t = of(ui);
-        let ink = if response.hovered() { t.icon_primary } else { t.icon_secondary };
-        paint_chevron(ui.painter(), response.rect.center(), openness * PI, ink);
-    })
+/// A Carbon accordion item, flush: a row as wide as the panel with a line over it, its title
+/// where the text around it starts and a chevron at its right, pointing down while it is
+/// closed and up while it is open; below it, when open, what it holds, and a line again.
+#[must_use = "show it with .show(ui, …)"]
+pub struct Accordion {
+    title: String,
+    id_salt: Id,
+    open: bool,
 }
 
-/// A Carbon dropdown: egui's combo box with Carbon's chevron. Draw [`underline`] under it.
-pub fn combo(id_salt: impl egui::AsIdSalt) -> egui::ComboBox<'static> {
-    egui::ComboBox::from_id_salt(id_salt).icon(|ui, rect, _, open| {
-        let ink = of(ui).icon_primary;
-        paint_chevron(ui.painter(), rect.center(), if open { PI } else { 0.0 }, ink);
+/// How far an accordion's row reaches beyond the text around it, under the pointer.
+const ACCORDION_REACH: f32 = 8.0;
+/// Its height: Carbon's small.
+const ACCORDION_ROW: f32 = 32.0;
+
+pub fn accordion(title: impl Into<String>) -> Accordion {
+    let title = title.into();
+    Accordion { id_salt: Id::unique(&title), title, open: false }
+}
+
+impl Accordion {
+    pub fn id_salt(mut self, salt: impl std::hash::Hash + std::fmt::Debug) -> Accordion {
+        self.id_salt = Id::unique(salt);
+        self
+    }
+
+    /// Whether it is open until it is first clicked.
+    pub fn default_open(mut self, open: bool) -> Accordion {
+        self.open = open;
+        self
+    }
+
+    /// The row, and what `add` made if it is open.
+    pub fn show<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> (Response, Option<R>) {
+        let t = of(ui);
+        let id = ui.make_persistent_id(self.id_salt);
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            id,
+            self.open,
+        );
+        let rule = Stroke::new(1.0, t.border_subtle_00);
+        // Its lines are its own: nothing between it and the item after it.
+        let spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let size = vec2(ui.available_width(), ACCORDION_ROW);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        if response.clicked() {
+            state.toggle(ui);
+        }
+        if ui.is_rect_visible(rect) {
+            // As far as the panel lets it: where it has no margin, the row ends with it.
+            let clip = ui.clip_rect();
+            let ground = rect.expand2(vec2(ACCORDION_REACH, 0.0)).intersect(clip);
+            let p = ui.painter();
+            if response.is_pointer_button_down_on() {
+                p.rect_filled(ground, CornerRadius::ZERO, t.layer_active_01);
+            } else if response.hovered() {
+                p.rect_filled(ground, CornerRadius::ZERO, t.layer_hover_01);
+            }
+            p.hline(rect.x_range(), rect.top() + 0.5, rule);
+            let room = (rect.width() - 16.0 - 8.0).max(8.0);
+            let galley = WidgetText::from(RichText::new(&self.title).font(sans(BODY))).into_galley(
+                ui,
+                Some(TextWrapMode::Truncate),
+                room,
+                TextStyle::Body,
+            );
+            let at = Pos2::new(rect.left(), rect.center().y - galley.size().y / 2.0);
+            p.galley(at, galley, t.text_primary);
+            let centre = Pos2::new(rect.right() - 8.0, rect.center().y);
+            paint_chevron(p, centre, state.openness(ui.ctx()) * PI, t.icon_primary);
+            if response.has_focus() {
+                focus_ring(p, t, ground, false);
+            }
+        }
+        let open = state.is_open();
+        response.widget_info(|| {
+            WidgetInfo::selected(Role::DisclosureTriangle, true, open, &self.title)
+        });
+        let body = state.show_body_unindented(ui, |ui| {
+            ui.spacing_mut().item_spacing = spacing;
+            ui.add_space(4.0);
+            let out = add(ui);
+            ui.add_space(12.0);
+            out
+        });
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().hline(line.x_range(), line.top() + 0.5, rule);
+        // The item after it draws its line over this one.
+        ui.add_space(-1.0);
+        ui.spacing_mut().item_spacing = spacing;
+        (response, body.map(|b| b.inner))
+    }
+}
+
+/// Carbon's modal, `width` wide: a tile in the middle of the window, everything behind it
+/// under the overlay and out of reach until it is gone. What is in it -- [`modal_body`],
+/// [`modal_buttons`] -- is all of it: it has no bar of its own.
+pub fn modal<R>(
+    ctx: &Context,
+    id: &str,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let t = tokens(ctx.global_style().visuals.dark_mode);
+    let shadow = ctx.global_style().visuals.window_shadow;
+    egui::Modal::new(Id::unique(("modal", id)))
+        .frame(egui::Frame::new().fill(t.layer_01).shadow(shadow))
+        .backdrop_color(t.overlay)
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            on_layer(ui);
+            add(ui)
+        })
+}
+
+/// What a modal says, under its heading.
+pub fn modal_body<R>(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .inner_margin(Margin { left: 16, right: 16, top: 16, bottom: 32 })
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(RichText::new(heading).font(sans(HEADING)));
+            add(ui)
+        })
+        .inner
+}
+
+/// The buttons across a modal's foot: the one that leaves things as they are, and the one
+/// the modal is there for.
+pub fn modal_buttons(ui: &mut Ui, width: f32, leave: &str, go: &str) -> [Response; 2] {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 1.0;
+        let half = ((width - 1.0) / 2.0).floor();
+        let leave = ui.add(Button::secondary(leave).size(Size::Lg).width(half));
+        let go = ui.add(Button::primary(go).size(Size::Lg).width(width - half - 1.0));
+        [leave, go]
     })
+    .inner
+}
+
+/// Fields on a layer -- in a modal -- rather than on the panel's ground: Carbon gives them
+/// the next layer's field, or they could not be told from what they are on.
+pub fn on_layer(ui: &mut Ui) {
+    let t = of(ui);
+    let v = ui.visuals_mut();
+    for (w, fill) in [
+        (&mut v.widgets.inactive, t.field_02),
+        (&mut v.widgets.hovered, t.field_hover_02),
+        (&mut v.widgets.open, t.field_hover_02),
+    ] {
+        (w.bg_fill, w.weak_bg_fill) = (fill, fill);
+    }
+    v.text_edit_bg_color = Some(t.field_02);
 }
 
 /// The line under a Carbon field -- a text box, a dropdown, a number -- at `rect`'s bottom.
@@ -1112,20 +1627,21 @@ pub fn spinner(ui: &Ui, size: f32) -> egui::Spinner {
 
 // --- the header ----------------------------------------------------------------------------
 
-/// The product's name at the header's left.
+/// The product's name at the header's left, a line after it, and room before what follows:
+/// an item's ground under the pointer stays clear of the line.
 pub fn header_name(ui: &mut Ui, name: &str) {
     let galley = ui.painter().layout_no_wrap(name.to_owned(), semibold(BODY), header::TEXT_HOVER);
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(16.0 + galley.size().x + 32.0, header::HEIGHT), Sense::hover());
+    let (before, after) = (16.0, 8.0);
+    let size = vec2(16.0 + galley.size().x + before + 1.0 + after, header::HEIGHT);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let at = Pos2::new(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(at, galley, header::TEXT_HOVER);
-    // The rule between the name and what follows.
-    let x = rect.right() - 0.5;
-    let half = 12.0;
+    let x = rect.right() - after - 0.5;
+    let half = 8.0;
     ui.painter().vline(
         x,
         (rect.center().y - half)..=(rect.center().y + half),
-        Stroke::new(1.0, header::RULE),
+        Stroke::new(1.0, header::RULE_STRONG),
     );
 }
 
@@ -1133,8 +1649,9 @@ pub fn header_name(ui: &mut Ui, name: &str) {
 /// [`egui::Popup::menu`] of the response; the item shows it open while it is.
 pub fn header_item(ui: &mut Ui, text: &str, menu: bool) -> Response {
     let galley = ui.painter().layout_no_wrap(text.to_owned(), sans(BODY), Color32::PLACEHOLDER);
+    let pad = 12.0;
     let chevron = if menu { 8.0 + 12.0 } else { 0.0 };
-    let size = vec2(16.0 + galley.size().x + chevron + 16.0, header::HEIGHT);
+    let size = vec2(pad + galley.size().x + chevron + pad, header::HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let open =
         menu && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
@@ -1151,15 +1668,15 @@ pub fn header_item(ui: &mut Ui, text: &str, menu: bool) -> Response {
     let ink = if hot { header::TEXT_HOVER } else { header::TEXT };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::ZERO, fill);
-    let at = Pos2::new(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0);
+    let at = Pos2::new(rect.left() + pad, rect.center().y - galley.size().y / 2.0);
     p.galley(at, galley, ink);
     if menu {
-        let centre = Pos2::new(rect.right() - 16.0 - 6.0, rect.center().y);
+        let centre = Pos2::new(rect.right() - pad - 6.0, rect.center().y);
         paint_chevron(p, centre, if open { PI } else { 0.0 }, ink);
     }
     if open {
         p.rect_filled(
-            Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 3.0), rect.max),
+            Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 2.0), rect.max),
             CornerRadius::ZERO,
             header::ACCENT,
         );
@@ -1176,21 +1693,22 @@ pub fn header_item(ui: &mut Ui, text: &str, menu: bool) -> Response {
     response
 }
 
-/// A global action at the header's right: an icon 20 px in a square as tall as the header.
-pub fn header_action(ui: &mut Ui, icon: Icon, label: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(header::HEIGHT), Sense::click());
+/// One of the window's own buttons at the header's right: an icon in a square a little wider
+/// than the header is tall, `danger` -- the one that closes -- on red under the pointer.
+pub fn window_button(ui: &mut Ui, icon: Icon, label: &str, danger: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(44.0, header::HEIGHT), Sense::click());
     let p = ui.painter();
-    if response.is_pointer_button_down_on() {
-        p.rect_filled(rect, CornerRadius::ZERO, header::ACTIVE);
-    } else if response.hovered() {
-        p.rect_filled(rect, CornerRadius::ZERO, header::HOVER);
-    }
-    paint_icon(
-        p,
-        Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
-        icon,
-        header::TEXT_HOVER,
-    );
+    let (down, hot) = (response.is_pointer_button_down_on(), response.hovered());
+    let ground = match (danger, down, hot) {
+        (true, true, _) => header::DANGER_ACTIVE,
+        (true, false, true) => header::DANGER,
+        (false, true, _) => header::ACTIVE,
+        (false, false, true) => header::HOVER,
+        _ => Color32::TRANSPARENT,
+    };
+    p.rect_filled(rect, CornerRadius::ZERO, ground);
+    let ink = if hot || down { Color32::WHITE } else { header::TEXT };
+    paint_icon(p, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, ink);
     if response.has_focus() {
         p.rect_stroke(
             rect,
@@ -1256,7 +1774,6 @@ mod tests {
     fn every_icon_rasterises() {
         let all = [
             Icon::ArrowsHorizontal,
-            Icon::Asleep,
             Icon::CaretDown,
             Icon::CaretRight,
             Icon::Checkmark,
@@ -1268,10 +1785,13 @@ mod tests {
             Icon::ErrorFilled,
             Icon::FolderOpen,
             Icon::InformationFilled,
-            Icon::Light,
-            Icon::Screen,
+            Icon::Launch,
+            Icon::Maximize,
+            Icon::Popup,
             Icon::Search,
             Icon::Settings,
+            Icon::Square,
+            Icon::Subtract,
             Icon::WarningAltFilled,
         ];
         for icon in all {

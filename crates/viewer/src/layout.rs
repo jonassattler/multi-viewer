@@ -42,6 +42,8 @@ pub struct Item {
     pub id: ItemId,
     pub members: Vec<SeriesKey>,
     pub mode: GroupMode,
+    /// Only its header is shown.
+    pub collapsed: bool,
 }
 
 impl Item {
@@ -112,7 +114,7 @@ impl Pane {
 
     fn new_item(&mut self, members: Vec<SeriesKey>) -> Item {
         self.next += 1;
-        Item { id: self.next, members, mode: GroupMode::default() }
+        Item { id: self.next, members, mode: GroupMode::default(), collapsed: false }
     }
 
     /// Plot a series at the bottom; the item it is in.
@@ -177,13 +179,29 @@ impl Pane {
             // The first plot keeps the group's id, so its figure carries on.
             let item = if first {
                 first = false;
-                Item { id: group.id, members: vec![key], mode: GroupMode::default() }
+                Item {
+                    id: group.id,
+                    members: vec![key],
+                    mode: GroupMode::default(),
+                    collapsed: group.collapsed,
+                }
             } else {
                 self.new_item(vec![key])
             };
             singles.push(item);
         }
         self.items.splice(at..at, singles);
+    }
+
+    /// Take one plot out of a group and plot it alone right below; whether there was one to
+    /// take out.
+    pub fn detach(&mut self, id: ItemId, key: SeriesKey) -> bool {
+        match self.index_of(id) {
+            Some(at) if self.items[at].is_group() => {
+                self.drop(Dragged::Member(id, key), Target::Insert(at + 1))
+            }
+            _ => false,
+        }
     }
 
     /// Apply a drop; whether anything changed.
@@ -332,6 +350,22 @@ mod tests {
         // The group of one left behind is a plot again, with the group's id.
         assert_eq!(p.items[0].id, a);
         assert!(!p.items[0].is_group());
+    }
+
+    #[test]
+    fn a_detached_plot_stands_right_below_its_group() {
+        let mut p = pane(4);
+        let ids: Vec<_> = p.items.iter().map(|i| i.id).collect();
+        p.drop(Dragged::Item(ids[1]), Target::Join(ids[0]));
+        p.drop(Dragged::Item(ids[2]), Target::Join(ids[0]));
+        assert_eq!(shape(&p), [vec![0, 1, 2], vec![3]]);
+        assert!(p.detach(ids[0], key(1)));
+        assert_eq!(shape(&p), [vec![0, 2], vec![1], vec![3]]);
+        // What is not in it, or is no group, stays as it is.
+        assert!(!p.detach(ids[0], key(1)));
+        assert!(!p.detach(ids[3], key(3)));
+        assert!(p.detach(ids[0], key(0)));
+        assert_eq!(shape(&p), [vec![2], vec![0], vec![1], vec![3]]);
     }
 
     #[test]

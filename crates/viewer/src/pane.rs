@@ -5,16 +5,19 @@
 //! figure (one y axis, or a y axis for each series), or one plot of a group whose series are
 //! drawn apart. A header of chips names what each plot or group shows; a line between two
 //! rows can be dragged to give one of them room from the other. Each plot or group has its
-//! Plot Options (the settings icon, or a right click on a plot or its chip): marks, and a straight line or a
-//! staircase, series by series (see [`crate::style`]).
+//! Plot Options (the settings icon, or a right click on a plot or its chip): marks, and a
+//! straight line or a staircase, series by series (see [`crate::style`]). Minimised, it is
+//! its header and nothing else; its figures are kept for when it is opened again.
 //!
 //! Three things hold the stack together:
 //!
 //! - **One x view.** Whatever moves the time axis of one figure -- a drag, the wheel, a band,
-//!   a double click, the overview -- becomes the view of every figure. A figure that is told
-//!   a new x fits its y to what is in it (plotcore's `set_x_view`) when Auto Fit Other is on,
-//!   and keeps its y when it is off. The figure under the pointer never fits its y: a zoom
-//!   there changes only what the user asked it to.
+//!   a double click, the overview -- becomes the view of every figure, to the bit: plotcore
+//!   is told to take a window as it is stated (`viewAsStated`), where it would else keep
+//!   each figure's near its own data, and figures of different files would drift apart. A
+//!   figure that is told a new x fits its y to what is in it (plotcore's `set_x_view`) when
+//!   Auto Fit Other is on, and keeps its y when it is off. The figure under the pointer never
+//!   fits its y: a zoom there changes only what the user asked it to.
 //! - **One pane width.** plotcore measures each figure's left gutter from its own y numbers,
 //!   so figures laid out in the same rectangle would not share an x pixel for a time. Each
 //!   frame, every figure is placed so that its pane starts at the widest left gutter and ends
@@ -24,24 +27,24 @@
 //!   even where a scroll area hides it, so the stack never shows part of a plot: when the
 //!   plots do not fit, it pages through them, a plot (or a group) at a time.
 //!
-//! A plot keeps plotcore's colours but for its ground, which is the ground it is on: the
-//! panel's, or the tile of its group.
+//! A plot keeps plotcore's colours but for its grounds: behind its numbers it is what it is
+//! on, the panel or the tile of its group, and behind its lines the panel's ground, on which
+//! they stand out the most.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-use egui::layers::ShapeIdx;
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense,
-    Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2,
 };
-use plotcore::Figure;
+use plotcore::{Axis, Figure};
 use plotcore_egui::{PlotView, Strokes};
 use tsmodel::TimeData;
 
 use crate::app::{Action, App, Selection, SeriesData, Transform};
-use crate::carbon::{self, Icon};
+use crate::carbon::{self, Dropdown, Hint, Icon};
 use crate::chrome;
 use crate::files::{FileId, Prepared, SeriesKey};
 use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
@@ -49,18 +52,26 @@ use crate::settings::LineMode;
 use crate::style::{self, Interp, Marks};
 use crate::text;
 
-/// The chips above a plot or a group.
-const HEADER_H: f32 = 22.0;
+/// The chips above a plot or a group: Carbon's medium tags, and 2 px around them.
+const HEADER_H: f32 = 28.0;
+/// The buttons at its right, and what is between them: the options are apart from the two
+/// that take the plot away, and those from one another, so that none is hit for another.
+const BUTTON_W: f32 = 24.0;
+const BUTTON_GAP: f32 = 8.0;
+const BUTTONS_APART: f32 = 20.0;
 /// The grip right of a plot.
 const HANDLE_W: f32 = 12.0;
+/// The icon at the end of a group's chip.
+const DETACH_W: f32 = 18.0;
 /// Between two plots or groups: the line that resizes them.
 const SEP: f32 = 6.0;
 /// Between the plots of a group drawn apart.
 const ROW_GAP: f32 = 5.0;
 /// A group's lines at its top and its bottom.
 const GROUP_EDGE: f32 = 3.0;
-/// The overview: one line, the track and its times.
-const OVERVIEW_H: f32 = 24.0;
+/// The overview: the track, and a line of times under it.
+const OVERVIEW_H: f32 = 42.0;
+const TRACK_H: f32 = 22.0;
 const SCROLL_W: f32 = 10.0;
 /// plotcore's gutter right of a pane (its `s9`, 24 by default): the handle sits close.
 const RIGHT_GUTTER: f32 = 14.0;
@@ -96,8 +107,11 @@ pub struct Geometry {
     pub items: Vec<ItemRects>,
     /// The pane every figure's time axis spans, left and right, in window coordinates.
     pub pane_x: Option<[f32; 2]>,
-    /// The overview's track.
+    /// The overview's track, and the steps marked on it with what each is written as.
     pub track: Rect,
+    pub steps: Vec<(f64, String)>,
+    /// What the overview says the window starts and stops at; None when it is everything.
+    pub shown: Option<[String; 2]>,
     /// Items not shown because the stack is paged.
     pub hidden: usize,
 }
@@ -109,6 +123,8 @@ impl Default for Geometry {
             items: Vec::new(),
             pane_x: None,
             track: Rect::NOTHING,
+            steps: Vec::new(),
+            shown: None,
             hidden: 0,
         }
     }
@@ -128,11 +144,15 @@ pub struct ItemRects {
     /// All of it: its header, its figures and its handle.
     pub rect: Rect,
     pub header: Rect,
-    /// The ⚙ that opens its Plot Options.
+    /// The ⚙ that opens its Plot Options, and the buttons that minimise and remove it.
     pub options: Rect,
+    pub collapse: Rect,
+    pub close: Rect,
     pub handle: Rect,
     /// The chip of each series named in the header.
     pub chips: Vec<(SeriesKey, Rect)>,
+    /// The icon on a group's chip that takes its plot out of the group.
+    pub detach: Vec<(SeriesKey, Rect)>,
     pub rows: Vec<RowRects>,
 }
 
@@ -153,8 +173,7 @@ struct Fig {
     lines: Vec<(SeriesKey, i32)>,
     gutters: Option<[f32; 2]>,
     fit: Option<[f64; 2]>,
-    dark: Option<bool>,
-    drawing: Option<LineMode>,
+    paint: Option<Paint>,
     /// The colour each line was given.
     colours: Vec<Option<plotcore::Rgba>>,
     /// The series whose samples were marked last frame, and how many marks each had.
@@ -209,6 +228,9 @@ pub struct PaneState {
     /// An item to page into view: one just plotted, or the selected series'.
     pub reveal: Option<ItemId>,
     grab: Option<OverviewGrab>,
+    /// A figure of nothing, asked how the time axis is numbered: the overview's steps are
+    /// the plots' own.
+    ruler: Option<Figure>,
     /// Figures whose lines are to be made again, left for a later frame or being made.
     waiting: usize,
     makers: Makers,
@@ -249,8 +271,17 @@ fn same_window(a: [f64; 2], b: [f64; 2]) -> bool {
     close(a[0], b[0], span) && close(a[1], b[1], span)
 }
 
-/// The figures an item is drawn as.
+/// The figures an item is drawn as: none while it is minimised.
 pub fn rows_of(item: &Item) -> Vec<RowId> {
+    if item.collapsed {
+        Vec::new()
+    } else {
+        figures_of(item)
+    }
+}
+
+/// The figures an item has, shown or not.
+fn figures_of(item: &Item) -> Vec<RowId> {
     if item.is_group() && item.mode == GroupMode::Separate {
         item.members.iter().map(|&k| RowId { item: item.id, member: Some(k) }).collect()
     } else {
@@ -437,8 +468,7 @@ fn signature(
 
 /// About what making a figure's lines takes, in nanoseconds: plotcore folds a line into its
 /// pyramid at some 7 ns a sample and takes an explicit x at some 1.5 ns a sample (measured,
-/// release build); a transformed or shifted copy costs a little more. A staircase is twice
-/// the points, its x read through a reader.
+/// release build); a transformed or shifted copy costs a little more.
 fn build_cost(app: &App, members: &[SeriesKey]) -> u64 {
     members
         .iter()
@@ -447,9 +477,6 @@ fn build_cost(app: &App, members: &[SeriesKey]) -> u64 {
                 let n = p.len() as u64;
                 // Samples that are not f64 are made so first.
                 let convert = if p.is_f64() { 0 } else { n };
-                if app.style(*k).line == Interp::Staircase {
-                    return 16 * n + 6 * n + convert;
-                }
                 let x = if matches!(p.time, TimeData::Explicit(_)) { 2 * n } else { 0 };
                 let copied = !app.transform(*k).is_identity()
                     || app.conversion(*k).is_some_and(|c| c.factor != 1.0);
@@ -472,6 +499,8 @@ fn base_figure() -> Figure {
     // The header names the series; the right panel moves and scales them.
     let _ = figure.set_bool("legend", false);
     let _ = figure.set_bool("lineGestures", false);
+    // Every figure shows the window it is given, however far past its own data that is.
+    let _ = figure.set_bool("viewAsStated", true);
     let _ = figure.set_style("s9", f64::from(RIGHT_GUTTER));
     figure
 }
@@ -483,52 +512,10 @@ fn new_fig(label: &str) -> Fig {
         lines: Vec::new(),
         gutters: None,
         fit: None,
-        dark: None,
-        drawing: None,
+        paint: None,
         colours: Vec::new(),
         marked: HashMap::new(),
     }
-}
-
-/// plotcore (at the rev pinned) folds a line's whole-line summary at one bucket a pane column
-/// but makes a closer look only at two: a line against a time base of its own that is longer
-/// than its pane has columns, but not twice as long, is drawn from a summary of two samples a
-/// bucket however far it is zoomed in -- every other sample at its neighbour's x, the marks
-/// beside the line, a staircase's steps gone. A line held at least this long is past that
-/// in any pane of up to 8192 columns...
-pub const HELD_AT_LEAST: usize = 2 * 8192 + 1;
-/// ...and one this short is drawn sample for sample in any pane wider than it.
-const PAD_FROM: usize = 128;
-
-/// How long a line of `n` points against a time base of its own is held: padded with gaps
-/// past the reach of plotcore's fault when it is within it.
-pub fn held_len(n: usize) -> usize {
-    if n > PAD_FROM && n < HELD_AT_LEAST {
-        HELD_AT_LEAST
-    } else {
-        n
-    }
-}
-
-/// A straight line against its own time, padded with gaps after its last sample (at that
-/// sample's x) up to [`held_len`].
-fn add_padded(f: &mut Figure, r: &LineRecipe, x: &[f64]) -> plotcore::Result<i32> {
-    let n = x.len();
-    let held = held_len(n);
-    let t = r.transform;
-    let fac = r.factor;
-    let mut y: Vec<f64> = r.prepared.y().iter().map(|&v| t.y(v) * fac).collect();
-    y.resize(held, f64::NAN);
-    let line = f.add_line(&y, &r.label)?;
-    drop(y);
-    let last = x.last().copied().unwrap_or(0.0);
-    let x: Vec<f64> =
-        x.iter().chain(std::iter::repeat_n(&last, held - n)).map(|v| v + r.shift).collect();
-    if let Err(e) = f.set_line_time(line, Some(&x)) {
-        let _ = f.remove_line(line);
-        return Err(e);
-    }
-    Ok(line)
 }
 
 fn set_time(f: &mut Figure, line: i32, time: &TimeData, shift: f64) {
@@ -611,31 +598,21 @@ fn make(f: &mut Figure, recipe: &Recipe) -> Vec<(SeriesKey, i32)> {
     let mut lines = Vec::new();
     let mut units: Vec<&str> = Vec::new();
     for r in &recipe.lines {
-        let explicit = match &r.prepared.time {
-            TimeData::Explicit(x) if held_len(x.len()) > x.len() => Some(x),
-            _ => None,
-        };
-        let line = if r.stairs && r.prepared.len() >= 2 {
-            add_stairs(f, r)
-        } else if let Some(x) = explicit.filter(|x| x.len() == r.prepared.len()) {
-            add_padded(f, r, &x[..])
+        let y = r.prepared.y();
+        let t = r.transform;
+        let line = if t.offset == 0.0 && t.scale == 1.0 && r.factor == 1.0 {
+            f.add_line(&y, &r.label)
         } else {
-            let y = r.prepared.y();
-            let t = r.transform;
-            let line = if t.offset == 0.0 && t.scale == 1.0 && r.factor == 1.0 {
-                f.add_line(&y, &r.label)
-            } else {
-                let fac = r.factor;
-                let y: Vec<f64> = y.iter().map(|&v| t.y(v) * fac).collect();
-                f.add_line(&y, &r.label)
-            };
-            drop(y);
-            if let Ok(line) = line {
-                set_time(f, line, &r.prepared.time, r.shift);
-            }
-            line
+            let fac = r.factor;
+            let y: Vec<f64> = y.iter().map(|&v| t.y(v) * fac).collect();
+            f.add_line(&y, &r.label)
         };
+        drop(y);
         let Ok(line) = line else { continue };
+        set_time(f, line, &r.prepared.time, r.shift);
+        // Each value held until the next sample, the step drawn by plotcore: its points are
+        // the samples and nothing else, so what is read off it and marked on it is data.
+        let _ = f.set_line_bool(line, "steps", r.stairs);
         if recipe.shared.is_some() {
             let _ = f.set_line_text(line, "axisLabel", &r.unit);
             let _ = f.set_line_bool(line, "ownAxis", recipe.shared == Some(GroupMode::Shared));
@@ -652,68 +629,6 @@ fn make(f: &mut Figure, recipe: &Recipe) -> Vec<(SeriesKey, i32)> {
     lines
 }
 
-/// What a staircase's y is appended in: it is made in pieces, never whole beside the samples.
-const STAIR_PIECE: usize = 1 << 16;
-
-/// A line of `r`'s samples as a staircase: each value held from its sample to the next
-/// sample's x, then a step to the next value -- 2n - 1 points, point k at the x of sample
-/// (k + 1) / 2 and the value of sample k / 2. An invalid sample leaves a gap until the next.
-/// Its x is read through a reader from the samples' own time, so no copy of it is made here;
-/// a short one is padded with gaps up to [`held_len`].
-fn add_stairs(f: &mut Figure, r: &LineRecipe) -> plotcore::Result<i32> {
-    let y = r.prepared.y();
-    let n = y.len();
-    let count = 2 * n - 1;
-    let held = held_len(count);
-    let line = f.begin_line(held, &r.label)?;
-    let mut fill = || -> plotcore::Result<()> {
-        let t = r.transform;
-        let fac = r.factor;
-        let mut piece = Vec::with_capacity(STAIR_PIECE.min(count) + 1);
-        for (i, &v) in y.iter().enumerate() {
-            let v = t.y(v) * fac;
-            piece.push(v);
-            if i + 1 < n {
-                piece.push(v);
-            }
-            if piece.len() >= STAIR_PIECE {
-                f.append_line(line, &piece)?;
-                piece.clear();
-            }
-        }
-        if !piece.is_empty() {
-            f.append_line(line, &piece)?;
-        }
-        if held > count {
-            f.append_line(line, &vec![f64::NAN; held - count])?;
-        }
-        f.finish_line(line)?;
-        let samples = r.prepared.clone();
-        let shift = r.shift;
-        let x = move |start: i64, out: &mut [f64]| {
-            let Ok(start) = usize::try_from(start) else { return false };
-            if start + out.len() > held {
-                return false;
-            }
-            for (j, x) in out.iter_mut().enumerate() {
-                // The padding after the last sample stays at its x.
-                *x = samples.x_at((start + j).min(count - 1).div_ceil(2)) + shift;
-            }
-            true
-        };
-        f.set_line_time_reader(line, held, Some(Box::new(x)))
-    };
-    let filled = fill();
-    drop(y);
-    match filled {
-        Ok(()) => Ok(line),
-        Err(e) => {
-            let _ = f.remove_line(line);
-            Err(e)
-        }
-    }
-}
-
 /// A figure made on another thread: its lines, and what they were made from.
 struct Made {
     row: RowId,
@@ -723,12 +638,41 @@ struct Made {
     look: Look,
 }
 
+/// How a figure is painted: the theme, how its lines are drawn, how its time axis is
+/// written, and its grounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Paint {
+    dark: bool,
+    drawing: LineMode,
+    /// The time as a clock, rather than in seconds.
+    clock: bool,
+    /// Behind the numbers: what the figure is on.
+    ground: Color32,
+    /// Behind the lines.
+    pane: Color32,
+}
+
+impl Paint {
+    fn apply(&self, f: &mut Figure) {
+        let _ = f.set_bool("dark", self.dark);
+        let _ = f.set_text("drawing", self.drawing.name());
+        let _ = f.set_bool("xClock", self.clock);
+        let _ = f.set_colour("groundColour", rgba(self.ground));
+        let _ = f.set_colour("paneColour", rgba(self.pane));
+    }
+}
+
+/// An opaque colour as plotcore has them.
+fn rgba(c: Color32) -> plotcore::Rgba {
+    let part = |v: u8| f64::from(v) / 255.0;
+    plotcore::Rgba::new(part(c.r()), part(c.g()), part(c.b()), 1.0)
+}
+
 /// How a figure is to look, given to one made on another thread so that it is ready to be
 /// shown: a figure's first view of lines of millions of samples costs milliseconds too.
 #[derive(Clone, Copy, PartialEq)]
 struct Look {
-    dark: bool,
-    drawing: LineMode,
+    paint: Paint,
     fit: Option<[f64; 2]>,
     x_view: Option<[f64; 2]>,
     /// The size it was last shown at, and the pixels per point.
@@ -737,8 +681,7 @@ struct Look {
 
 impl Look {
     fn apply(&self, f: &mut Figure) {
-        let _ = f.set_bool("dark", self.dark);
-        let _ = f.set_text("drawing", self.drawing.name());
+        self.paint.apply(f);
         let [lo, hi] = self.fit.unwrap_or([f64::NAN, f64::NAN]);
         let _ = f.set_number("fitXLow", lo);
         let _ = f.set_number("fitXHigh", hi);
@@ -787,52 +730,74 @@ pub fn show(ui: &mut Ui, app: &mut App) {
 }
 
 /// The colours of the stack, Carbon's: a plot alone on the panel's ground, a group a tile
-/// on `layer-01` with its plots on it, a subtle line between them.
+/// on `layer-01` with its plots on it, each pane on the panel's ground again, a subtle line
+/// between them.
 struct Ink {
     ground: Color32,
     group: Color32,
+    pane: Color32,
     divider: Color32,
 }
 
 impl Ink {
     fn of(ui: &Ui) -> Ink {
         let t = carbon::of(ui);
-        Ink { ground: t.background, group: t.layer_01, divider: t.border_subtle_00 }
+        Ink {
+            ground: t.background,
+            group: t.layer_01,
+            pane: t.background,
+            divider: t.border_subtle_00,
+        }
     }
 }
 
-/// plotcore paints a figure's ground first, black or white, across the figure; painted over
-/// in `behind`, the figure sits on what it is on. Only that rectangle is changed: the lines,
-/// the grid and the text keep plotcore's colours.
-fn reground(
-    ui: &Ui,
-    layer: LayerId,
-    from: ShapeIdx,
-    figure: Rect,
-    ground: Color32,
-    behind: Color32,
-) {
-    ui.ctx().graphics_mut(|g| {
-        let list = g.entry(layer);
-        let end = list.next_idx().0;
-        // The ground is the first shape; a few more are looked at, should anything ever come
-        // before it.
-        for i in from.0..end.min(from.0 + 4) {
-            let mut found = false;
-            list.mutate_shape(ShapeIdx(i), |c| {
-                if let egui::Shape::Rect(r) = &mut c.shape {
-                    let whole = (r.rect.size() - figure.size()).length() < 1.0;
-                    if r.fill == ground && whole {
-                        r.fill = behind;
-                        found = true;
-                    }
+/// The window every figure shows after one of them was moved to `to` from `from`, `whole`
+/// being the range of everything plotted. Zoomed out over all of it, it is all of it, and not
+/// a window that hangs over one end; zoomed out near an end, what the window gained is taken
+/// where there is data. A window that only moved stays where it was put, past an end too.
+fn settled(to: [f64; 2], from: Option<[f64; 2]>, whole: Option<[f64; 2]>) -> [f64; 2] {
+    let Some([e0, e1]) = whole else { return to };
+    let (width, span) = (to[1] - to[0], e1 - e0);
+    let grew = from.is_some_and(|f| width > (f[1] - f[0]) * (1.0 + 1e-6));
+    if !grew {
+        return to;
+    }
+    if width >= span * (1.0 - 1e-9) {
+        [e0, e1]
+    } else if to[0] < e0 {
+        [e0, e0 + width]
+    } else if to[1] > e1 {
+        [e1 - width, e1]
+    } else {
+        to
+    }
+}
+
+/// The line of a scene drawn within `reach` of `at`, the nearest: plotcore's `line_at` finds
+/// samples, and between two that are far apart -- along the tread of a staircase -- there is
+/// a line and no sample.
+fn line_under(scene: &plotcore::Scene, at: Vec2, reach: f32) -> Option<i32> {
+    let mut best: Option<(f32, i32)> = None;
+    for line in &scene.lines {
+        for run in &line.runs {
+            let point = |p: &[f64; 2]| Vec2::new(p[0] as f32, p[1] as f32);
+            for w in run.windows(2) {
+                let d = off_segment(at, point(&w[0]), point(&w[1]));
+                if d <= reach && best.is_none_or(|(b, _)| d < b) {
+                    best = Some((d, line.line));
                 }
-            });
-            if found {
-                break;
             }
         }
-    });
+    }
+    best.map(|(_, line)| line)
+}
+
+/// The distance from `p` to the segment `a`..`b`, in points.
+fn off_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let l2 = ab.length_sq();
+    let t = if l2 == 0.0 { 0.0 } else { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) };
+    (p - (a + ab * t)).length()
 }
 
 impl PaneState {
@@ -852,14 +817,21 @@ impl PaneState {
         }
 
         // A figure for every row, its lines as its series are.
-        let dark = ui.visuals().dark_mode;
+        let ink = Ink::of(ui);
+        let paint = |item: &Item| Paint {
+            dark: ui.visuals().dark_mode,
+            drawing: app.settings.line_mode,
+            clock: !app.settings.only_seconds,
+            ground: if item.is_group() { ink.group } else { ink.ground },
+            pane: ink.pane,
+        };
         let strokes = if app.settings.antialias { Strokes::Feathered } else { Strokes::Triangles };
         let rows: Vec<(usize, RowId)> = self
             .model
             .items
             .iter()
             .enumerate()
-            .flat_map(|(i, item)| rows_of(item).into_iter().map(move |r| (i, r)))
+            .flat_map(|(i, item)| figures_of(item).into_iter().map(move |r| (i, r)))
             .collect();
         let gone: Vec<Fig> = self
             .figs
@@ -893,8 +865,7 @@ impl PaneState {
             fig.built = Some(made.built);
             fig.colours.clear();
             // As it was made to look; the rows below set what changed since.
-            fig.dark = Some(made.look.dark);
-            fig.drawing = Some(made.look.drawing);
+            fig.paint = Some(made.look.paint);
             fig.fit = made.look.fit;
             if let (Some([a, b]), Some(v)) = (self.x_view, kept) {
                 let _ = fig.view.figure.set_view(a, b, v[2], v[3]);
@@ -908,8 +879,13 @@ impl PaneState {
         self.waiting = 0;
         for &(i, row) in &rows {
             let item = &self.model.items[i];
+            if item.collapsed {
+                // Out of sight: made, or made again, once it is opened.
+                continue;
+            }
             let members = row_members(item, row);
             let shared = row_shared(item, row);
+            let paint = paint(item);
             let label = members
                 .iter()
                 .filter_map(|&k| app.info(k).map(|s| s.label()))
@@ -918,13 +894,9 @@ impl PaneState {
             let fig = self.figs.entry(row).or_insert_with(|| new_fig(&label));
             fig.view.set_label(Some(label));
             fig.view.strokes = strokes;
-            if fig.dark != Some(dark) {
-                let _ = fig.view.figure.set_bool("dark", dark);
-                fig.dark = Some(dark);
-            }
-            if fig.drawing != Some(app.settings.line_mode) {
-                let _ = fig.view.figure.set_text("drawing", app.settings.line_mode.name());
-                fig.drawing = Some(app.settings.line_mode);
+            if fig.paint != Some(paint) {
+                paint.apply(&mut fig.view.figure);
+                fig.paint = Some(paint);
             }
             if fig.fit != self.extent {
                 let [lo, hi] = self.extent.unwrap_or([f64::NAN, f64::NAN]);
@@ -943,8 +915,7 @@ impl PaneState {
                     let tx = self.makers.tx.clone();
                     let ctx = ui.ctx().clone();
                     let look = Look {
-                        dark,
-                        drawing: app.settings.line_mode,
+                        paint,
                         fit: self.extent,
                         x_view: self.x_view,
                         size: self
@@ -1107,8 +1078,11 @@ impl PaneState {
                 ),
                 header,
                 options: Rect::NOTHING,
+                collapse: Rect::NOTHING,
+                close: Rect::NOTHING,
                 handle,
                 chips: Vec::new(),
+                detach: Vec::new(),
                 rows: rects,
             });
             y += SEP;
@@ -1147,10 +1121,9 @@ impl PaneState {
             stack.left() + GUTTERS[0].min(stack.width() / 3.0),
             (stack.right() - HANDLE_W - GUTTERS[1]).max(stack.left() + stack.width() * 2.0 / 3.0),
         ]);
-        self.overview(ui, overview, track_x, stack.x_range());
+        self.overview(ui, app, overview, track_x, stack.x_range());
 
         // The items: their grounds and headers, then their figures.
-        let ink = Ink::of(ui);
         let mut moved: Option<[f64; 2]> = None;
         let mut regauged = false;
         for it in &mut items {
@@ -1170,21 +1143,12 @@ impl PaneState {
                         show_x(&mut fig.view.figure, x, pointed || !auto_fit);
                     }
                 }
-                // The figure on the ground behind it, which runs across the whole column:
-                // aligned figures start at different x, and the stack should not show it.
-                let behind = if item.is_group() { ink.group } else { ink.ground };
                 let mut child = ui.new_child(UiBuilder::new().max_rect(row.figure).id_salt((
                     "figure",
                     row.id.item,
                     row.id.member,
                 )));
-                let layer = child.layer_id();
-                let first = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
                 let response = fig.view.show(&mut child);
-                if let Some(scene) = fig.view.last_scene() {
-                    let ground = plotcore_egui::colour(scene.ground);
-                    reground(ui, layer, first, row.figure, ground, behind);
-                }
                 let members = row_members(&item, row.id);
                 plot_menu(&response, app, &members, acts);
                 if fig.view.changed() {
@@ -1197,9 +1161,12 @@ impl PaneState {
                 if response.clicked() {
                     if let Some(p) = response.interact_pointer_pos() {
                         let local = p - row.figure.min;
-                        if let Some(line) =
-                            fig.view.figure.line_at(f64::from(local.x), f64::from(local.y), 8.0)
-                        {
+                        let hit = fig
+                            .view
+                            .figure
+                            .line_at(f64::from(local.x), f64::from(local.y), 8.0)
+                            .or_else(|| line_under(fig.view.last_scene()?, local, 6.0));
+                        if let Some(line) = hit {
                             if let Some((key, _)) = fig.lines.iter().find(|(_, l)| *l == line) {
                                 acts.push(Action::Select(Selection::Series(*key)));
                             }
@@ -1233,6 +1200,7 @@ impl PaneState {
         }
         if let Some(x) = moved {
             // Every other figure follows next frame; the one moved keeps the y it was given.
+            let x = settled(x, self.x_view, self.extent);
             self.x_view = Some(x);
             self.x_follow = self.extent.is_some_and(|e| same_window(e, x));
             ui.ctx().request_repaint();
@@ -1256,8 +1224,14 @@ impl PaneState {
             );
         }
 
-        self.last =
-            Geometry { stack, items, pane_x, track: self.last.track, hidden: n - shown.len() };
+        self.last = Geometry {
+            stack,
+            items,
+            pane_x,
+            hidden: n - shown.len(),
+            // The overview set its own.
+            ..std::mem::take(&mut self.last)
+        };
         self.drag_and_drop(ui, acts);
 
         if ui.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -1284,25 +1258,32 @@ impl PaneState {
     /// The lines between rows: drawn, and dragged to give one of the two rows room from the
     /// other. Every other row keeps its height.
     fn dividers(&mut self, ui: &mut Ui, items: &[ItemRects], ink: &Ink) {
-        // Each pair of rows one above the other, the band between them, whether a header is
-        // below it, and whether a group's line is there already.
-        let mut pairs: Vec<(&RowRects, &RowRects, f32, f32, bool, bool)> = Vec::new();
+        // Each pair of rows one above the other, the band between them, and whether a header
+        // is below it.
+        let mut pairs: Vec<(&RowRects, &RowRects, f32, f32, bool)> = Vec::new();
         for (k, it) in items.iter().enumerate() {
+            // Between two plots alone a line; a group's tile ends by itself.
+            if let Some(next) = items.get(k + 1) {
+                let group = |x: &ItemRects| self.model.item(x.id).is_some_and(Item::is_group);
+                if !group(it) && !group(next) {
+                    let y = (it.rect.bottom() + next.rect.top()) / 2.0;
+                    let stroke = Stroke::new(1.0, ink.divider);
+                    ui.painter().hline(it.rect.x_range(), y, stroke);
+                }
+            }
             for w in it.rows.windows(2) {
-                pairs.push((&w[0], &w[1], w[0].column.bottom(), w[1].column.top(), false, false));
+                pairs.push((&w[0], &w[1], w[0].column.bottom(), w[1].column.top(), false));
             }
             if let Some(next) = items.get(k + 1) {
-                let groups =
-                    [it, next].iter().any(|x| self.model.item(x.id).is_some_and(Item::is_group));
                 if let (Some(a), Some(b)) = (it.rows.last(), next.rows.first()) {
-                    pairs.push((a, b, it.rect.bottom(), next.rect.top(), true, groups));
+                    pairs.push((a, b, it.rect.bottom(), next.rect.top(), true));
                 }
             }
         }
         let mut resize: Option<(RowId, f32, RowId, f32, f32)> = None;
-        for (a, b, top, bottom, header, grouped) in pairs {
+        for (a, b, top, bottom, header) in pairs {
             let mid = (top + bottom) / 2.0;
-            if !grouped {
+            if !header {
                 ui.painter().line_segment(
                     [Pos2::new(a.column.left(), mid), Pos2::new(a.column.right() + HANDLE_W, mid)],
                     Stroke::new(1.0, ink.divider),
@@ -1326,7 +1307,7 @@ impl PaneState {
             }
             response
                 .on_hover_cursor(CursorIcon::ResizeVertical)
-                .on_hover_text("Drag to give the plot above or below more room");
+                .hint("Drag to give the plot above or below more room");
         }
         if let Some((a, ha, b, hb, dy)) = resize {
             let (Some(ia), Some(ib)) =
@@ -1355,72 +1336,80 @@ impl PaneState {
         acts: &mut Vec<Action>,
     ) {
         let header = it.header;
-        let close = Rect::from_min_max(
-            Pos2::new(header.right() - HANDLE_W - 6.0, header.top()),
-            header.max,
-        );
-        let hint =
-            if item.is_group() { "Remove the group and its plots" } else { "Remove the plot" };
+        if item.collapsed {
+            // Its figures are gone, and the grip beside them with them: the header is it.
+            let rest = ui.interact(header, Id::unique(("header", item.id)), Sense::drag());
+            if rest.drag_started() {
+                self.drag_item(app, item);
+            }
+            rest.on_hover_cursor(CursorIcon::Grab);
+        }
+        // From the right: remove, minimise, and, apart from them, the options.
+        let button = |right: f32| {
+            Rect::from_center_size(
+                Pos2::new(right - BUTTON_W / 2.0, header.center().y),
+                Vec2::splat(BUTTON_W),
+            )
+        };
+        let close = button(header.right());
+        let collapse = button(close.left() - BUTTON_GAP);
+        let options = button(collapse.left() - BUTTONS_APART);
+        let group = item.is_group();
+        let hint = if group { "Remove the group and its plots" } else { "Remove the plot" };
         let x = chrome::close_button(ui, close, Id::unique(("remove item", item.id)), hint);
         if x.clicked() {
-            acts.push(if item.is_group() {
+            acts.push(if group {
                 Action::RemoveItem(item.id)
             } else {
                 Action::Unplot(item.members[0])
             });
         }
-        let options = close.translate(Vec2::new(-close.width(), 0.0));
+        let (icon, hint) = match (item.collapsed, group) {
+            (false, false) => (Icon::Subtract, "Minimise: only this line of the plot stays"),
+            (false, true) => (Icon::Subtract, "Minimise: only this line of the group stays"),
+            (true, false) => (Icon::Maximize, "Show the plot again"),
+            (true, true) => (Icon::Maximize, "Show the group's plots again"),
+        };
+        let id = Id::unique(("collapse item", item.id));
+        if carbon::icon_button_at(ui, collapse, id, icon).hint(hint).clicked() {
+            acts.push(Action::SetCollapsed(item.id, !item.collapsed));
+        }
         options_button(ui, app, item, options, acts);
-        it.options = options;
-        let mut right = options.left() - 4.0;
-        if item.is_group() {
-            // The way the group is drawn, at the right of its chips.
-            let combo_w = 128.0;
-            let combo = Rect::from_min_max(
-                Pos2::new((right - combo_w).max(header.left() + 60.0), header.top() + 1.0),
-                Pos2::new(right, header.bottom() - 1.0),
+        (it.options, it.collapse, it.close) = (options, collapse, close);
+        let right = options.left() - 8.0;
+        if group {
+            // The way the group is drawn, at the right of its chips: Carbon's inline
+            // dropdown, as wide as the longest of them.
+            const PAD: f32 = 8.0;
+            let width = GroupMode::ALL
+                .iter()
+                .map(|m| Dropdown::inline_width(ui, m.label(), PAD, carbon::LABEL))
+                .fold(0.0, f32::max);
+            let least = header.left() + 60.0;
+            let end = self.chips(ui, app, item, it, (right - width - 8.0).max(least), acts);
+            let combo = Rect::from_center_size(
+                Pos2::new(end + 8.0 + width / 2.0, header.center().y),
+                Vec2::new(width, BUTTON_W),
             );
-            right = combo.left() - 6.0;
-            let chips_end = self.chips(ui, app, item, it, right, true, acts);
-            let combo = combo.translate(Vec2::new((chips_end + 6.0 - combo.left()).min(0.0), 0.0));
-            let mut cui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(combo)
-                    .layout(egui::Layout::left_to_right(Align::Center))
-                    .id_salt(("mode", item.id)),
-            );
-            // Carbon's inline dropdown: text and a chevron, a ground only under the pointer.
-            let t = carbon::of(ui);
-            let w = &mut cui.visuals_mut().widgets;
-            for (v, fill) in [
-                (&mut w.inactive, Color32::TRANSPARENT),
-                (&mut w.hovered, t.background_hover),
-                (&mut w.active, t.background_active),
-                (&mut w.open, t.background_hover),
-            ] {
-                (v.bg_fill, v.weak_bg_fill) = (fill, fill);
-            }
-            cui.spacing_mut().button_padding = Vec2::new(8.0, 1.0);
-            cui.style_mut()
-                .text_styles
-                .insert(egui::TextStyle::Button, carbon::sans(carbon::LABEL));
+            let mut cui = ui.new_child(UiBuilder::new().max_rect(combo).id_salt(("mode", item.id)));
             let mut mode = item.mode;
-            carbon::combo(("mode", item.id))
-                .selected_text(mode.label())
-                .width(combo.width())
-                .show_ui(&mut cui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
+            Dropdown::new(("mode", item.id), mode.label())
+                .inline()
+                .width(width)
+                .height(BUTTON_W)
+                .pad(PAD)
+                .font(carbon::LABEL)
+                .show(&mut cui, |ui| {
                     for m in GroupMode::ALL {
-                        carbon::option(ui, &mut mode, m, m.label()).on_hover_text(m.hint());
+                        carbon::option(ui, &mut mode, m, m.label()).hint(m.hint());
                     }
                 })
-                .response
-                .on_hover_text(mode.hint());
+                .hint(item.mode.hint());
             if mode != item.mode {
                 acts.push(Action::SetMode(item.id, mode));
             }
         } else {
-            let end = self.chips(ui, app, item, it, right, false, acts);
+            let end = self.chips(ui, app, item, it, right, acts);
             // After the chip: where the series comes from.
             let key = item.members[0];
             let mut rest =
@@ -1436,22 +1425,19 @@ impl PaneState {
                         f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE).size().x
                     })
                 });
-                ui.painter().text(
-                    Pos2::new(end + 6.0, header.center().y),
-                    Align2::LEFT_CENTER,
-                    shown,
-                    font,
-                    carbon::of(ui).text_secondary,
-                );
+                let ink = carbon::of(ui).text_secondary;
+                let galley = ui.painter().layout_no_wrap(shown, font, ink);
+                let cy = header.center().y;
+                carbon::paint_centred(ui.painter(), end + 8.0, cy, galley, carbon::LABEL, ink);
             }
         }
     }
 
     /// The chips of an item's series from the header's left, up to `right`: Carbon's tags,
     /// the selected one inverted. Drag one to move it (a plot alone, or out of its group),
-    /// click it to select its series, its close button to remove a group's. Where the last
-    /// one ends.
-    #[allow(clippy::too_many_arguments)]
+    /// click it to select its series. A group's end in an icon that takes the plot out of the
+    /// group: a button of its own, with a pointer and a colour of its own. Where the last one
+    /// ends.
     fn chips(
         &mut self,
         ui: &mut Ui,
@@ -1459,7 +1445,6 @@ impl PaneState {
         item: &Item,
         it: &mut ItemRects,
         right: f32,
-        with_x: bool,
         acts: &mut Vec<Action>,
     ) -> f32 {
         let t = carbon::of(ui);
@@ -1467,11 +1452,12 @@ impl PaneState {
         let row = it.header;
         let mut x = row.left() + 4.0;
         let n = item.members.len();
+        let group = item.is_group();
         // Room for "+N" when not all fit.
         let more_w = if n > 1 { 30.0 } else { 0.0 };
         let max_w = ((right - x - more_w) / n as f32).clamp(90.0, 320.0);
-        // The grip, the colour, and the end: the close button, or the tag's padding.
-        let fixed = 4.0 + 12.0 + 4.0 + 8.0 + 6.0 + if with_x { 4.0 + 16.0 + 1.0 } else { 8.0 };
+        // The grip, the colour, and the end: the button, or the tag's padding.
+        let fixed = 6.0 + 12.0 + 4.0 + 8.0 + 6.0 + if group { 6.0 + DETACH_W + 2.0 } else { 10.0 };
         for (index, &key) in item.members.iter().enumerate() {
             let Some(info) = app.info(key) else { continue };
             let name = info.label();
@@ -1506,7 +1492,7 @@ impl PaneState {
                     t.text_secondary,
                 );
                 ui.interact(r, Id::unique(("more chips", item.id)), Sense::hover())
-                    .on_hover_text(hidden.join("\n"));
+                    .hint(hidden.join("\n"));
                 return r.right();
             }
             let chip = Rect::from_min_size(
@@ -1517,7 +1503,17 @@ impl PaneState {
             let response =
                 ui.interact(chip, Id::unique(("chip", item.id, key)), Sense::click_and_drag());
             let selected = app.selection == Selection::Series(key);
-            let hot = response.hovered() || response.dragged();
+            // The button at its end, over the chip: it takes presses, drags too, for itself,
+            // so that a hand that moves a little while it clicks does not drag the chip.
+            let detach = group.then(|| {
+                let r = Rect::from_center_size(
+                    Pos2::new(chip.right() - 2.0 - DETACH_W / 2.0, chip.center().y),
+                    Vec2::splat(DETACH_W),
+                );
+                ui.interact(r, Id::unique(("detach", item.id, key)), Sense::click_and_drag())
+            });
+            let on_button = detach.as_ref().is_some_and(|d| d.hovered() || d.dragged());
+            let hot = (response.hovered() || response.dragged()) && !on_button;
             let (fill, ink) = if selected {
                 (t.layer_selected_inverse, t.text_inverse)
             } else {
@@ -1527,19 +1523,20 @@ impl PaneState {
             // grip, colour, name, warning, close
             let cy = chip.center().y;
             let grip =
-                Rect::from_center_size(Pos2::new(chip.left() + 4.0 + 6.0, cy), Vec2::splat(12.0));
+                Rect::from_center_size(Pos2::new(chip.left() + 6.0 + 6.0, cy), Vec2::splat(12.0));
             carbon::paint_icon(ui.painter(), grip, Icon::Draggable, ink.gamma_multiply(0.75));
             if let Some(c) = app.colour_of(key) {
                 ui.painter().circle_filled(Pos2::new(grip.right() + 4.0 + 4.0, cy), 4.0, c);
             }
             let text_x = grip.right() + 4.0 + 8.0 + 6.0;
-            ui.painter().galley(Pos2::new(text_x, cy - galley.size().y / 2.0), galley.clone(), ink);
+            let name_w = galley.size().x;
+            carbon::paint_centred(ui.painter(), text_x, cy, galley, carbon::LABEL, ink);
             let mut hint = format!(
                 "{name}\nClick to transform it or see its details; right click for its Plot \
                  Settings"
             );
             if unclear {
-                let at = Pos2::new(text_x + galley.size().x + 4.0 + 6.0, cy);
+                let at = Pos2::new(text_x + name_w + 4.0 + 6.0, cy);
                 carbon::paint_warning(
                     ui.painter(),
                     Rect::from_center_size(at, Vec2::splat(12.0)),
@@ -1547,26 +1544,7 @@ impl PaneState {
                 );
                 hint.push_str("\nIts time is unclear: select it to check or set it");
             }
-            let mut removed = false;
-            if with_x {
-                let x_rect = Rect::from_center_size(
-                    Pos2::new(chip.right() - 1.0 - 8.0, cy),
-                    Vec2::splat(16.0),
-                );
-                let remove =
-                    ui.interact(x_rect, Id::unique(("chip x", item.id, key)), Sense::click());
-                if remove.hovered() {
-                    let ground = if selected { ink.gamma_multiply(0.25) } else { t.tag_gray.hover };
-                    ui.painter().circle_filled(x_rect.center(), 8.0, ground);
-                }
-                let icon = Rect::from_center_size(x_rect.center(), Vec2::splat(12.0));
-                carbon::paint_icon(ui.painter(), icon, Icon::Close, ink);
-                removed = remove.on_hover_text("Remove this plot").clicked();
-                if removed {
-                    acts.push(Action::Unplot(key));
-                }
-            }
-            if !removed && response.clicked() {
+            if response.clicked() && !on_button {
                 acts.push(Action::Select(Selection::Series(key)));
             }
             if response.drag_started() {
@@ -1577,20 +1555,55 @@ impl PaneState {
                 };
                 self.start_drag(what, name.clone(), app.colour_of(key));
             }
-            hint.push_str(if item.is_group() {
+            hint.push_str(if group {
                 "\nDrag it out of the group to plot it alone, or onto another plot"
             } else {
                 "\nDrag it to move the plot, or onto another plot to group them"
             });
             plot_menu(&response, app, &[key], acts);
-            response.on_hover_cursor(CursorIcon::Grab).on_hover_text(hint);
             it.chips.push((key, chip));
+            if let Some(detach) = detach {
+                let t = carbon::of(ui);
+                let r = detach.rect;
+                let held = detach.is_pointer_button_down_on();
+                let (ground, icon) = match (held, on_button) {
+                    (true, _) => (t.button_primary_active, t.text_on_color),
+                    (false, true) => (t.button_primary, t.text_on_color),
+                    (false, false) => (Color32::TRANSPARENT, ink),
+                };
+                ui.painter().circle_filled(r.center(), DETACH_W / 2.0, ground);
+                let at = Rect::from_center_size(r.center(), Vec2::splat(14.0));
+                carbon::paint_icon(ui.painter(), at, Icon::Launch, icon);
+                it.detach.push((key, r));
+                if detach.clicked() {
+                    acts.push(Action::Detach(item.id, key));
+                }
+                detach
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .hint(format!("Detach {name}: a plot of its own, below the group"));
+            }
+            if !on_button {
+                response.on_hover_cursor(CursorIcon::Grab).hint(hint);
+            }
         }
         x - 4.0
     }
 
+    fn drag_item(&mut self, app: &App, item: &Item) {
+        let (label, colour) = if item.is_group() {
+            (format!("{} plots", item.members.len()), None)
+        } else {
+            let key = item.members[0];
+            (app.info(key).map_or_else(String::new, |s| s.label()), app.colour_of(key))
+        };
+        self.start_drag(Dragged::Item(item.id), label, colour);
+    }
+
     /// The grip right of an item's figures: drag the plot or the group by it.
     fn handle(&mut self, ui: &mut Ui, app: &App, item: &Item, it: &ItemRects) {
+        if item.collapsed {
+            return;
+        }
         let t = carbon::of(ui);
         let handle = ui.interact(it.handle, Id::unique(("handle", item.id)), Sense::drag());
         let hot = handle.hovered() || handle.dragged();
@@ -1601,17 +1614,11 @@ impl PaneState {
         let grip = Rect::from_center_size(it.handle.center(), Vec2::splat(12.0));
         carbon::paint_icon(ui.painter(), grip, Icon::Draggable, ink);
         if handle.drag_started() {
-            let label = if item.is_group() {
-                format!("{} plots", item.members.len())
-            } else {
-                app.info(item.members[0]).map_or_else(String::new, |s| s.label())
-            };
-            let colour = if item.is_group() { None } else { app.colour_of(item.members[0]) };
-            self.start_drag(Dragged::Item(item.id), label, colour);
+            self.drag_item(app, item);
         }
         handle
             .on_hover_cursor(CursorIcon::Grab)
-            .on_hover_text("Drag to move; drop onto another plot to group them");
+            .hint("Drag to move; drop onto another plot to group them");
     }
 
     fn scrollbar(&mut self, ui: &mut Ui, stack: Rect, n: usize, shown: &[usize]) {
@@ -1635,14 +1642,15 @@ impl PaneState {
             let at = ((p.y - track.top()) / track.height() * n as f32 - count as f32 / 2.0).round();
             self.first = (at.max(0.0) as usize).min(n.saturating_sub(count));
         }
-        response.on_hover_text(format!(
+        response.hint(format!(
             "Plots {}–{} of {n}: the wheel over a plot's header pages through them",
             first + 1,
             first + count
         ));
         // The wheel pages wherever it does not zoom a figure.
         let pointer = ui.input(|i| i.pointer.hover_pos());
-        let over_stack = pointer.is_some_and(|p| stack.contains(p) && !self.over_plot(p));
+        let over_stack =
+            ui.rect_contains_pointer(stack) && pointer.is_some_and(|p| !self.over_plot(p));
         if over_stack {
             let dy = wheel_notches(ui);
             if dy.abs() > 0.01 {
@@ -1655,16 +1663,32 @@ impl PaneState {
         }
     }
 
-    /// The overview: the whole time range across exactly the panes' width, the view in it,
-    /// the first and last time beside it and the view's times on it.
-    fn overview(&mut self, ui: &mut Ui, rect: Rect, [left, right]: [f32; 2], room: egui::Rangef) {
+    /// The overview: the whole time range across exactly the panes' width, its ends in
+    /// brackets, marked at the steps the plots' own time axes have when they show all of it;
+    /// on it the window the plots show, its times beside it; under it the steps' times and
+    /// the first and the last.
+    ///
+    /// ```text
+    ///   [|           |      01:20 [   |     ] 02:05         |              |]
+    ///   00         00:30                                  03:00           03:42
+    /// ```
+    fn overview(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        rect: Rect,
+        [left, right]: [f32; 2],
+        room: egui::Rangef,
+    ) {
         let t = carbon::of(ui);
         let right = right.max(left + 1.0);
         let track = Rect::from_min_max(
-            Pos2::new(left, rect.top() + 3.0),
-            Pos2::new(right, rect.bottom() - 3.0),
+            Pos2::new(left, rect.top() + 2.0),
+            Pos2::new(right, rect.top() + 2.0 + TRACK_H),
         );
         self.last.track = track;
+        self.last.steps.clear();
+        self.last.shown = None;
         ui.painter().rect_filled(track, CornerRadius::ZERO, t.field_01);
         let weak = t.text_secondary;
         let Some([e0, e1]) = self.extent else {
@@ -1793,71 +1817,121 @@ impl PaneState {
             None => CursorIcon::PointingHand,
         };
         let response = response.on_hover_cursor(cursor);
-        let _ = response.on_hover_text(
+        let _ = response.hint(
             "The whole time range, and the part the plots show.\n\
              Drag the window to move it, its edges to resize it, the wheel to zoom; double click: everything",
         );
 
-        // The window: Carbon's highlight, its edges the handles in the interactive blue.
-        let accent = t.interactive;
-        ui.painter().rect_filled(window, CornerRadius::ZERO, t.highlight);
-        for x in [window.left() + 1.0, window.right() - 1.0] {
-            ui.painter().line_segment(
-                [Pos2::new(x, window.top()), Pos2::new(x, window.bottom())],
-                Stroke::new(2.0, accent),
-            );
-        }
+        // The steps of the whole range, from a figure that numbers its time axis as the plots
+        // number theirs.
+        let only_seconds = app.settings.only_seconds;
+        let ruler = self.ruler.get_or_insert_with(base_figure);
+        let _ = ruler.set_bool("xClock", !only_seconds);
+        let steps = ruler.ticks_between(Axis::X, e0, e1, f64::from(width)).unwrap_or_default();
 
-        // The first and last time: beside the track where there is room, else at its ends.
-        let galley = |s: String, colour: Color32| {
-            ui.fonts_mut(|f| f.layout_job(carbon::numbers_in(&s, carbon::LABEL, colour)))
-        };
-        let start = galley(format!("{} s", text::number(e0)), weak);
-        let end = galley(format!("{} s", text::number(e1)), weak);
-        let beside =
-            start.size().x + 6.0 <= left - room.min && end.size().x + 6.0 <= room.max - right;
-        let cy = track.center().y;
-        // What of the track the view's times may take.
-        let (mut free_l, mut free_r) = (track.left() + 4.0, track.right() - 4.0);
-        if beside {
-            ui.painter().galley(
-                Pos2::new(left - 6.0 - start.size().x, cy - start.size().y / 2.0),
-                start,
-                weak,
-            );
-            ui.painter().galley(Pos2::new(right + 6.0, cy - end.size().y / 2.0), end, weak);
-        } else if start.size().x + end.size().x + 24.0 < track.width() {
-            free_l += start.size().x + 8.0;
-            free_r -= end.size().x + 8.0;
-            ui.painter().galley(
-                Pos2::new(track.left() + 5.0, cy - start.size().y / 2.0),
-                start,
-                weak,
-            );
-            ui.painter().galley(
-                Pos2::new(track.right() - 5.0 - end.size().x, cy - end.size().y / 2.0),
-                end,
-                weak,
-            );
+        // The window: Carbon's highlight, its edges the handles in the interactive blue.
+        let p = ui.painter();
+        p.rect_filled(window, CornerRadius::ZERO, t.highlight);
+        let ys = (track.top() + 5.0)..=(track.bottom() - 5.0);
+        for (value, _) in &steps {
+            let x = to_px(*value).clamp(left + 0.5, right - 0.5);
+            p.vline(x, ys.clone(), Stroke::new(1.0, t.border_strong_01));
         }
-        // The view's times: in the window when they fit, else beside it where there is room.
-        if self.x_view.is_some() && !same_window([v0, v1], [e0, e1]) {
-            let ink = t.text_primary;
-            let label = galley(format!("{} – {} s", text::number(v0), text::number(v1)), ink);
-            let w = label.size().x;
-            let x = if window.width() >= w + 10.0 {
-                Some(window.center().x - w / 2.0)
-            } else if window.right() + 6.0 + w <= free_r {
-                Some(window.right() + 6.0)
-            } else if window.left() - 6.0 - w >= free_l {
-                Some(window.left() - 6.0 - w)
-            } else {
-                None
-            };
-            if let Some(x) = x {
-                ui.painter().galley(Pos2::new(x, cy - label.size().y / 2.0), label, ink);
+        // A bracket at `x`, opening to the right with `way` 1 and to the left with -1.
+        let bracket = |x: f32, way: f32, stroke: Stroke| {
+            let half = stroke.width / 2.0;
+            let x = x + way * half;
+            p.vline(x, track.y_range(), stroke);
+            for y in [track.top() + half, track.bottom() - half] {
+                p.hline(egui::Rangef::new(x.min(x + way * 5.0), x.max(x + way * 5.0)), y, stroke);
+            }
+        };
+        bracket(track.left(), 1.0, Stroke::new(1.0, t.icon_secondary));
+        bracket(track.right(), -1.0, Stroke::new(1.0, t.icon_secondary));
+        bracket(window.left(), 1.0, Stroke::new(2.0, t.interactive));
+        bracket(window.right(), -1.0, Stroke::new(2.0, t.interactive));
+
+        let galley = |s: &str, ink: Color32| {
+            ui.fonts_mut(|f| f.layout_job(carbon::numbers_in(s, carbon::LABEL, ink)))
+        };
+        // Under the track: the first and the last time under its ends, and the time of every
+        // step between that has the room.
+        let y = track.bottom() + 1.0;
+        let under = |text: &str, x: f32| {
+            let g = galley(text, weak);
+            let w = g.size().x;
+            let at = (x - w / 2.0).clamp(room.min, (room.max - w).max(room.min));
+            (Rect::from_min_size(Pos2::new(at, y), g.size()), g)
+        };
+        let end_time = |x: f64| text::time_about(x, only_seconds, span / 500.0, true);
+        let ends = [under(&end_time(e0), left), under(&end_time(e1), right)];
+        let mut free = ends[0].0.right() + 8.0;
+        for (value, text) in &steps {
+            let (r, g) = under(text, to_px(*value));
+            if r.left() >= free && r.right() + 8.0 <= ends[1].0.left() {
+                free = r.right() + 8.0;
+                p.galley(r.min, g, weak);
             }
         }
+        for (r, g) in ends {
+            p.galley(r.min, g, weak);
+        }
+        self.last.steps = steps;
+
+        // The window's times, to a pixel of the plots or so: outside its edges, inside
+        // where the track ends there, and both at one side where it is too narrow for that.
+        // Everything in view, they are the first and the last time, which stand below.
+        if same_window([v0, v1], [e0, e1]) {
+            return;
+        }
+        let say = |x: f64| text::time_about(x, only_seconds, (v1 - v0) / 500.0, false);
+        let shown = [say(v0), say(v1)];
+        let ink = t.text_primary;
+        let [a, b] = [galley(&shown[0], ink), galley(&shown[1], ink)];
+        let (wa, wb) = (a.size().x, b.size().x);
+        const GAP: f32 = 6.0;
+        let left_of = window.left() - GAP - wa;
+        let right_of = window.right() + GAP;
+        let (fits_l, fits_r) =
+            (left_of >= track.left() + GAP, right_of + wb <= track.right() - GAP);
+        let inside = window.width() - 2.0 * GAP;
+        let place = |g: Arc<egui::Galley>, x: f32| {
+            // No step marked through the digits.
+            let on =
+                Rect::from_min_size(Pos2::new(x, track.center().y - g.size().y / 2.0), g.size());
+            let ground = if window.contains_rect(on) { t.highlight } else { t.field_01 };
+            let clear = Rect::from_x_y_ranges(on.x_range().expand(2.0), ys.clone());
+            p.rect_filled(clear, CornerRadius::ZERO, ground);
+            p.galley(on.min, g, ink);
+        };
+        match (fits_l, fits_r) {
+            (true, true) => {
+                place(a, left_of);
+                place(b, right_of);
+            }
+            (false, true) if wa <= inside => {
+                place(a, window.left() + GAP);
+                place(b, right_of);
+            }
+            (true, false) if wb <= inside => {
+                place(a, left_of);
+                place(b, window.right() - GAP - wb);
+            }
+            (false, false) if wa + wb + 2.0 * GAP <= inside => {
+                place(a, window.left() + GAP);
+                place(b, window.right() - GAP - wb);
+            }
+            _ => {
+                let both = galley(&format!("{} – {}", shown[0], shown[1]), ink);
+                let w = both.size().x;
+                if right_of + w <= track.right() - GAP {
+                    place(both, right_of);
+                } else if window.left() - GAP - w >= track.left() + GAP {
+                    place(both, window.left() - GAP - w);
+                }
+            }
+        }
+        self.last.shown = Some(shown);
     }
 
     /// Where a drag would land.
@@ -1997,16 +2071,14 @@ fn options_button(ui: &mut Ui, app: &App, item: &Item, rect: Rect, acts: &mut Ve
     } else {
         "Plot Options: marks, and the line"
     };
-    let response = response.on_hover_text(hint);
-    egui::Popup::menu(&response)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            if let [key] = item.members[..] {
-                plot_options(ui, app, key, acts);
-            } else {
-                group_options(ui, app, &item.members, acts);
-            }
-        });
+    let response = response.hint(hint);
+    carbon::menu(&response).show(|ui| {
+        if let [key] = item.members[..] {
+            plot_options(ui, app, key, acts);
+        } else {
+            group_options(ui, app, &item.members, acts);
+        }
+    });
 }
 
 /// One series' Plot Options.
@@ -2019,27 +2091,30 @@ fn plot_options(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action>) 
 
 /// The Plot Options of several series: a list of them, each opening its own.
 fn group_options(ui: &mut Ui, app: &App, members: &[SeriesKey], acts: &mut Vec<Action>) {
-    ui.spacing_mut().button_padding = Vec2::new(12.0, 4.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
     carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
     for &key in members {
         let name = app.info(key).map_or_else(String::new, |s| s.label());
         let colour = app.colour_of(key).unwrap_or(ui.visuals().text_color());
-        ui.menu_button((egui::RichText::new("⏺").color(colour), name), |ui| {
-            plot_options(ui, app, key, acts);
-        });
+        carbon::submenu(ui, &name, Some(colour), |ui| plot_options(ui, app, key, acts));
     }
 }
 
 /// The menu a right click on a plot or its chip opens: its Plot Settings.
 fn plot_menu(response: &egui::Response, app: &App, members: &[SeriesKey], acts: &mut Vec<Action>) {
-    egui::Popup::context_menu(response)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            ui.menu_button("Plot Settings", |ui| match members {
-                [key] => plot_options(ui, app, *key, acts),
-                _ => group_options(ui, app, members, acts),
-            });
+    carbon::context_menu(response).show(|ui| {
+        carbon::submenu(ui, "Plot Settings", None, |ui| match members {
+            [key] => plot_options(ui, app, *key, acts),
+            _ => group_options(ui, app, members, acts),
         });
+        // One plot: what its group's chip has no button for.
+        if let [key] = *members {
+            if carbon::menu_item(ui, "Remove Plot").clicked() {
+                acts.push(Action::Unplot(key));
+                ui.close();
+            }
+        }
+    });
 }
 
 /// The marks on a figure's samples, line by line as their Plot Options say, painted over it
@@ -2076,7 +2151,14 @@ fn paint_marks(
             None if p.len() <= style::MAX_MARKS => 0..p.len(),
             None => continue,
         };
-        if !style::marked(style.marks, range.len(), pane.width(), was.contains_key(&key)) {
+        // How far apart they are goes by the width they cover, not the pane's: past the end
+        // of the data there is none of them.
+        let covered = match p.x_range {
+            Some([a, b]) => ((b + shift).min(x1) - (a + shift).max(x0)) / (x1 - x0),
+            None => 1.0,
+        };
+        let width = pane.width() * covered.clamp(0.0, 1.0) as f32;
+        if !style::marked(style.marks, range.len(), width, was.contains_key(&key)) {
             continue;
         }
         let ink = app.colour_of(key).unwrap_or(ui.visuals().text_color());
@@ -2236,13 +2318,8 @@ mod tests {
         let mut f = base_figure();
         let lines = make(&mut f, &Recipe { lines: vec![line], shared: None });
         assert_eq!(lines.len(), 1);
-        let points = if stairs { 2 * n - 1 } else { n };
-        let held = if stairs || matches!(prepared.time, TimeData::Explicit(_)) {
-            held_len(points)
-        } else {
-            points
-        };
-        assert_eq!(f.line_length(lines[0].1), held as i64);
+        // A staircase's line is its samples and nothing more.
+        assert_eq!(f.line_length(lines[0].1), n as i64);
         f.set_size(400.0, 200.0, 1.0).unwrap();
         f.reset_view().unwrap();
         (f, prepared, lines[0].1)
@@ -2282,8 +2359,8 @@ mod tests {
 
     #[test]
     fn zoomed_in_every_sample_is_drawn_at_its_own_x() {
-        // Longer than the pane has columns, shorter than twice: what plotcore draws from its
-        // summary however far it is zoomed in, unless the line is padded past it.
+        // Longer than the pane has columns, shorter than twice: what plotcore once drew from
+        // its summary however far it was zoomed in.
         let n = 500;
         let x: Vec<f64> = (0..n).map(|i| i as f64 * 0.01).collect();
         let y: Vec<f64> = (0..n).map(|i| ((i / 2) % 2) as f64).collect();
@@ -2296,7 +2373,11 @@ mod tests {
                 values.into_iter().filter(|p| p[0] > 0.035 && p[0] < 0.28).collect();
             // Every point of the line, then those in the window.
             let want: Vec<[f64; 2]> = if stairs {
-                (0..2 * n - 1).map(|k: usize| [x[k.div_ceil(2)], y[k / 2]]).collect()
+                // A corner at each step, and none where the value stays.
+                (0..2 * n - 1)
+                    .filter(|k| k % 2 == 0 || y[k / 2] != y[k / 2 + 1])
+                    .map(|k: usize| [x[k.div_ceil(2)], y[k / 2]])
+                    .collect()
             } else {
                 (0..n).map(|i| [x[i], y[i]]).collect()
             };
@@ -2345,14 +2426,6 @@ mod tests {
                 assert!((*m - *d).length() < 0.01, "stairs {stairs}: mark {m:?}, line {d:?}");
             }
         }
-    }
-
-    /// The distance from `p` to the segment `a`..`b`, in points.
-    fn off_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
-        let ab = b - a;
-        let l2 = ab.length_sq();
-        let t = if l2 == 0.0 { 0.0 } else { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) };
-        (p - (a + ab * t)).length()
     }
 
     /// Marks of a series whose values are huge -- float32 samples at 1e14, as an rpc3
@@ -2410,7 +2483,12 @@ mod tests {
     #[test]
     fn a_group_drawn_apart_is_a_figure_a_series() {
         let k = |n| SeriesKey { file: 1, series: tsmodel::SeriesId(n) };
-        let mut item = Item { id: 7, members: vec![k(1), k(2), k(3)], mode: GroupMode::Separate };
+        let mut item = Item {
+            id: 7,
+            members: vec![k(1), k(2), k(3)],
+            mode: GroupMode::Separate,
+            collapsed: false,
+        };
         assert_eq!(rows_of(&item).len(), 3);
         assert!(rows_of(&item).iter().all(|r| row_shared(&item, *r).is_none()));
         item.mode = GroupMode::Shared;
