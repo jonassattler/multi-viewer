@@ -766,8 +766,8 @@ pub struct ComboGeom {
     pub items: Vec<(String, egui::Rect)>,
 }
 
-/// A small Carbon dropdown for a unit choice, `width` wide.
-fn pick_menu<V: PartialEq + Clone>(
+/// A small Carbon dropdown for a choice, `width` wide.
+pub(crate) fn pick_menu<V: PartialEq + Clone>(
     ui: &mut Ui,
     id: &str,
     current: &mut V,

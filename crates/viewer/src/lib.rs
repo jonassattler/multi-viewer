@@ -4,7 +4,8 @@
 //! - [`tree`]: the left panel, [`pane`]: the plots, [`inspector`]: the right panel;
 //! - [`layout`]: the plot stack as a model, [`search`]: wildcards;
 //! - [`files`]: opened files and the jobs that read them;
-//! - [`settings`]: what the Options menu sets, [`style`]: what a plot's Plot Options set;
+//! - [`settings`]: what the Options menu sets, [`controls`]: what the mouse does on a plot,
+//!   [`style`]: what a plot's Plot Options set;
 //! - [`units`]: quantities, the units to convert between, and their menus;
 //! - [`carbon`]: IBM's Carbon Design System -- its colours, IBM Plex, its icons and controls;
 //! - [`self_test`]: the headless walk behind `multi-viewer --self-test`.
@@ -12,6 +13,7 @@
 pub mod app;
 pub mod carbon;
 pub mod chrome;
+pub mod controls;
 pub mod files;
 pub mod inspector;
 pub mod layout;

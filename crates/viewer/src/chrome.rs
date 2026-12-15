@@ -6,6 +6,7 @@ use egui::{CornerRadius, Rect, RichText, Sense, Ui, Vec2, ViewportCommand};
 
 use crate::app::{Action, App};
 use crate::carbon::{self, Checkbox, Hint, Icon, Severity, Tag, Tokens};
+use crate::controls;
 use crate::files::{FileKind, Status};
 use crate::settings::{LineMode, Theme};
 use crate::text;
@@ -145,6 +146,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     let can = app.files.iter().filter(|f| f.has_can).count();
     let mut load_dbc = false;
     let mut open_units = false;
+    let mut open_controls = false;
     let dark = app.dark;
     let align = &mut app.pane.align_starts;
     let response = carbon::header_item(ui, "Options", true);
@@ -199,6 +201,13 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         last.units_item = Some(units_item.rect);
         open_units = units_item.clicked();
         if open_units {
+            ui.close();
+        }
+        let controls_item = carbon::menu_item(ui, "Controls")
+            .hint("What the mouse does on a plot, and the keys held with it");
+        last.controls_item = Some(controls_item.rect);
+        open_controls = controls_item.clicked();
+        if open_controls {
             ui.close();
         }
         carbon::submenu(ui, "Plot settings", None, |ui| {
@@ -257,6 +266,9 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     if open_units {
         app.units_draft = Some(app.settings.units.clone());
     }
+    if open_controls {
+        app.controls_draft = Some(app.settings.controls);
+    }
     if load_dbc {
         app.act(Action::DbcDialogAll);
     }
@@ -275,6 +287,9 @@ pub struct Last {
     /// The "Units Menu" item of the open menu, and the table it opens.
     pub units_item: Option<egui::Rect>,
     pub units: Option<units::MenuGeom>,
+    /// The "Controls" item, and the dialog it opens.
+    pub controls_item: Option<egui::Rect>,
+    pub controls: Option<controls::Geom>,
 }
 
 impl Default for Last {
@@ -285,6 +300,8 @@ impl Default for Last {
             only_seconds: None,
             units_item: None,
             units: None,
+            controls_item: None,
+            controls: None,
         }
     }
 }

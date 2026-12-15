@@ -14,6 +14,7 @@ use egui::{Color32, Ui};
 use plotcore::Rgba;
 use tsmodel::{Dataset, GroupId, SeriesInfo, TimeBaseId, TimeOverride, Unit};
 
+use crate::controls::{self, Controls};
 use crate::files::{
     dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId, Jobs, Msg, OpenFile,
     Pick, Prepared, SeriesKey, Status,
@@ -154,6 +155,8 @@ pub struct App {
     /// The Units dialog while it is open, and what was picked in it so far: nothing of it
     /// is in force until it is applied.
     pub units_draft: Option<units::UnitsSettings>,
+    /// The Controls dialog while it is open, likewise.
+    pub controls_draft: Option<Controls>,
     pub selection: Selection,
     pub transforms: HashMap<SeriesKey, Transform>,
     /// Units assigned by hand to series the file left without one.
@@ -201,6 +204,7 @@ impl App {
             inspector: crate::inspector::Drawn::default(),
             chrome: crate::chrome::Last::default(),
             units_draft: None,
+            controls_draft: None,
             selection: Selection::None,
             transforms: HashMap::new(),
             unit_overrides: HashMap::new(),
@@ -227,7 +231,8 @@ impl App {
     }
 
     /// Take settings, as the Options menu or the last run left them.
-    pub fn set_settings(&mut self, settings: Settings) {
+    pub fn set_settings(&mut self, mut settings: Settings) {
+        settings.controls = settings.controls.checked();
         if settings.palette != self.settings.palette {
             self.palettes = [palette(&settings.palette, false), palette(&settings.palette, true)];
         }
@@ -851,33 +856,25 @@ impl App {
             }
             self.chrome.units = Some(geom);
         }
+        // Options ▸ Controls: what the mouse does, another.
+        self.chrome.controls = None;
+        if let Some(mut draft) = self.controls_draft.take() {
+            let mut geom = controls::Geom::default();
+            match controls::window(ui.ctx(), &mut draft, &mut geom) {
+                None => self.controls_draft = Some(draft),
+                Some(false) => {}
+                Some(true) => {
+                    self.set_settings(Settings { controls: draft, ..self.settings.clone() });
+                }
+            }
+            self.chrome.controls = Some(geom);
+        }
         crate::chrome::window_edges(ui);
 
         self.apply_actions();
         if self.jobs.busy() > 0 {
             // Spinners turn while anything is being read.
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-        }
-    }
-
-    /// Plain wheel turns over a plot zoom time: plotcore zooms x with Shift held. Not those
-    /// over a menu or a dialog that lies over a plot: a list in it scrolls.
-    pub fn wheel_zooms_time(&self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        let mut at = ctx.input(|i| i.pointer.latest_pos());
-        let over_plot = |p: egui::Pos2| {
-            self.pane.over_plot(p)
-                && ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background)
-        };
-        for event in &mut input.events {
-            match event {
-                egui::Event::PointerMoved(p) => at = Some(*p),
-                egui::Event::MouseWheel { modifiers, .. }
-                    if modifiers.is_none() && at.is_some_and(over_plot) =>
-                {
-                    modifiers.shift = true;
-                }
-                _ => {}
-            }
         }
     }
 }
@@ -899,9 +896,5 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, crate::settings::KEY, &self.settings);
-    }
-
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        self.wheel_zooms_time(ctx, raw_input);
     }
 }

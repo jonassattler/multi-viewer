@@ -25,12 +25,11 @@ impl Bench {
     /// One frame, laid out and tessellated; how long it took.
     fn frame(&mut self, events: Vec<Event>) -> Duration {
         let start = Instant::now();
-        let mut input = RawInput {
+        let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
             events,
             ..RawInput::default()
         };
-        self.app.wheel_zooms_time(&self.ctx, &mut input);
         let app = &mut self.app;
         let output = self.ctx.run_ui(input, |ui| app.draw(ui));
         let _ = self.ctx.tessellate(output.shapes, output.pixels_per_point);

@@ -11,7 +11,9 @@
 //! that a DBC file for all files decodes a CAN log into series that plot, that the right
 //! panel keeps a series' name in sight and scrolls its Information first when it is short,
 //! and that Options ▸ Units Menu opens in line, ticks and picks without a widget ID clash,
-//! and converts a test file's own speed units to the units it picked.
+//! and converts a test file's own speed units to the units it picked; and that the mouse does
+//! what Options ▸ Controls says it does, whatever the keys it sets, a plot moved by hand
+//! staying under the pointer that moves it.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -20,6 +22,7 @@ use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect
 use tsmodel::{TimeKind, TimeOverride};
 
 use crate::app::{Action, App, Selection, SeriesData, Transform};
+use crate::controls::{Axes, Controls, Key, Role};
 use crate::files::{DbcSource, FileId, SeriesKey, Status};
 use crate::layout::{Dragged, GroupMode};
 use crate::pane::rows_of;
@@ -46,12 +49,11 @@ struct Walk {
 
 impl Walk {
     fn frame(&mut self, events: Vec<Event>) {
-        let mut input = RawInput {
+        let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             events,
             ..RawInput::default()
         };
-        self.app.wheel_zooms_time(&self.ctx, &mut input);
         let app = &mut self.app;
         let output = self.ctx.run_ui(input, |ui| app.draw(ui));
         self.cursor = output.platform_output.cursor_icon;
@@ -101,20 +103,22 @@ impl Walk {
     }
 
     fn drag(&mut self, from: Pos2, to: Pos2) {
-        let button = |pressed, pos| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        self.frame(vec![Event::PointerMoved(from)]);
+        self.drag_with(from, to, PointerButton::Primary, Modifiers::NONE);
+    }
+
+    fn drag_with(&mut self, from: Pos2, to: Pos2, button: PointerButton, modifiers: Modifiers) {
+        let button = |pressed, pos| Event::PointerButton { pos, button, pressed, modifiers };
+        self.frame(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(from)]);
         self.frame(vec![button(true, from)]);
         for k in 1..=6 {
             let t = k as f32 / 6.0;
             self.frame(vec![Event::PointerMoved(from + (to - from) * t)]);
         }
         self.frame(vec![button(false, to)]);
-        self.frame(vec![Event::PointerMoved(to + Vec2::new(0.0, 1.0))]);
+        self.frame(vec![
+            Event::ModifiersChanged(Modifiers::NONE),
+            Event::PointerMoved(to + Vec2::new(0.0, 1.0)),
+        ]);
         self.settle();
     }
 
@@ -165,18 +169,43 @@ impl Walk {
     }
 
     fn double_click(&mut self, at: Pos2) {
+        self.double_click_with(at, Modifiers::NONE);
+    }
+
+    fn double_click_with(&mut self, at: Pos2, modifiers: Modifiers) {
         let button = |pressed| Event::PointerButton {
             pos: at,
             button: PointerButton::Primary,
             pressed,
-            modifiers: Modifiers::NONE,
+            modifiers,
         };
-        self.frame(vec![Event::PointerMoved(at)]);
+        // Long enough after the last click not to be one more of the same.
+        for _ in 0..40 {
+            self.frame(vec![]);
+        }
+        self.frame(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(at)]);
         self.frame(vec![button(true)]);
         self.frame(vec![button(false)]);
         self.frame(vec![button(true)]);
         self.frame(vec![button(false)]);
+        self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
         self.settle();
+    }
+
+    /// The window a series' figure shows: x, then y.
+    fn view_of(&self, key: SeriesKey) -> [f64; 4] {
+        let f = self.app.pane.line_of(key).and_then(|(row, _)| self.app.pane.figure(row));
+        f.map_or([f64::NAN; 4], |f| f.view())
+    }
+
+    /// The pane a series is drawn in, and its line there, in window coordinates.
+    fn drawn(&self, key: SeriesKey) -> Option<(Rect, Vec<Pos2>)> {
+        let (id, line) = self.app.pane.line_of(key)?;
+        let row = self.app.pane.last.rows().find(|r| r.id == id)?;
+        let scene = self.app.pane.scene(id)?;
+        let line = scene.lines.iter().find(|l| l.line == line)?;
+        let at = |p: &[f64; 2]| row.figure.min + Vec2::new(p[0] as f32, p[1] as f32);
+        Some((row.pane?, line.runs.iter().flatten().map(at).collect()))
     }
 
     /// A plottable series of a file, the n-th, that is not its time.
@@ -929,6 +958,14 @@ pub fn run(dir: &Path) -> usize {
     // --- the Units menu, opened and clicked like a person would -----------------------------
     units_menu(&mut walk);
 
+    // --- what the mouse does, as the Controls dialog has it ----------------------------------
+    controls_menu(&mut walk);
+    if let (Some(a), Some(b), Some(c)) =
+        (walk.series(rpc, 0), walk.series(rpc, 1), walk.series(mdf, 0))
+    {
+        controls(&mut walk, [a, b, c], many);
+    }
+
     // --- a long series ------------------------------------------------------------------
     // Its lines take longer to make than a frame should: they are made on another thread,
     // the figure shown as it was meanwhile, and made again when the series changes.
@@ -1439,8 +1476,469 @@ fn long_series(walk: &mut Walk) {
         }),
         &format!("…and made again when its offset changes: {moved:?}"),
     );
+    // Moved by hand, it is where the pointer left it once its lines are made, and the view,
+    // zoomed in on a part of it, is the one it was moved in.
+    let pane = walk.app.pane.last.rows().next().and_then(|r| r.pane).unwrap_or(Rect::NOTHING);
+    walk.wheel_with(pane.center(), 3.0, Modifiers::SHIFT);
+    let view = walk.view_of(key);
+    let d = Vec2::new(120.0, -30.0);
+    walk.drag_with(pane.center(), pane.center() + d, PointerButton::Primary, Modifiers::ALT);
+    let t = walk.app.transform(key);
+    let pixel = [
+        (view[1] - view[0]) / f64::from(pane.width()),
+        (view[3] - view[2]) / f64::from(pane.height()),
+    ];
+    let off = [
+        (t.shift / pixel[0] - f64::from(d.x)).abs(),
+        ((t.offset - 5.0) / pixel[1] + f64::from(d.y)).abs(),
+    ];
+    let hi = line(walk).map_or(f64::NAN, |(_, (_, hi))| hi);
+    walk.check(
+        off[0] < 0.1 && off[1] < 0.1 && (hi - 9.99 - t.offset).abs() < 1e-5,
+        &format!("…and moved by hand it goes as far as the pointer, off by {off:?} px: {t:?}"),
+    );
+    let now = walk.view_of(key);
+    walk.check(
+        changed(view, now) == [false, false],
+        &format!("…the view staying where it was: {view:?} -> {now:?}"),
+    );
     walk.act(Action::CloseFile(id));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The keys of some roles, held at once.
+fn held(c: &Controls, roles: &[Role]) -> Modifiers {
+    roles.iter().fold(Modifiers::NONE, |m, &r| {
+        m | match c.key(r) {
+            Key::Ctrl => Modifiers::CTRL,
+            Key::Shift => Modifiers::SHIFT,
+            Key::Alt => Modifiers::ALT,
+        }
+    })
+}
+
+/// Options ▸ Controls, clicked like a person would: a key taken from another thing is swapped
+/// for it, the table follows what is picked, Discard throws it away and Apply takes it over.
+fn controls_menu(walk: &mut Walk) {
+    let open = |walk: &mut Walk| {
+        let Some(options) = walk.app.chrome.options else { return false };
+        walk.click(options.center(), PointerButton::Primary);
+        let Some(item) = walk.app.chrome.controls_item else { return false };
+        walk.click(item.center(), PointerButton::Primary);
+        walk.app.controls_draft.is_some() && !egui::Popup::is_any_open(&walk.ctx)
+    };
+    let geom = |walk: &Walk| walk.app.chrome.controls.clone().unwrap_or_default();
+    let opened = open(walk);
+    walk.check(opened, "Options › Controls opens its dialog and closes the menu");
+    let g = geom(walk);
+    let window = Rect::from_min_size(Pos2::ZERO, walk.size);
+    walk.check(
+        window.contains_rect(g.rect) && g.rect.center().distance(window.center()) < 2.0,
+        &format!("…in the middle of the window: {:?}", g.rect),
+    );
+    walk.check(
+        g.keys.len() == 3 && g.table.len() == 16,
+        &format!("…with {} keys to choose and {} gestures listed", g.keys.len(), g.table.len()),
+    );
+    // The vertical modifier becomes Shift, which the horizontal one has.
+    let pick = |walk: &mut Walk, role: usize, key: Key| {
+        let at = geom(walk).keys.get(role).map_or(Rect::NOTHING, |k| k.button);
+        walk.click(at.center(), PointerButton::Primary);
+        let items = geom(walk).keys.get(role).map(|k| k.items.clone()).unwrap_or_default();
+        if let Some((_, r)) = items.iter().find(|(text, _)| text == key.label()) {
+            walk.click(r.center(), PointerButton::Primary);
+        }
+    };
+    pick(walk, 0, Key::Shift);
+    let d = walk.app.controls_draft.unwrap_or_default();
+    walk.check(
+        (d.vertical, d.horizontal, d.transform) == (Key::Shift, Key::Ctrl, Key::Alt),
+        &format!("Shift for the vertical modifier leaves Ctrl to the horizontal one: {d:?}"),
+    );
+    walk.click(geom(walk).both.center(), PointerButton::Primary);
+    walk.click(geom(walk).reverse.center(), PointerButton::Primary);
+    let g = geom(walk);
+    let says = |what: &str| g.table.iter().find(|(k, _)| k == what).map(|(_, d)| *d);
+    walk.check(
+        says("Shift + Left Mouse") == Some("Drag View only in Vertical Direction")
+            && says("Scrollwheel") == Some("Zoom View")
+            && says("Ctrl + Scrollwheel") == Some("Zoom View only in Horizontal Direction"),
+        "…and the table says so, and what the wheel does now",
+    );
+    walk.click(g.discard.center(), PointerButton::Primary);
+    walk.check(
+        walk.app.controls_draft.is_none() && walk.app.settings.controls == Controls::default(),
+        "Discard closes the dialog and changes nothing",
+    );
+    let opened = open(walk);
+    pick(walk, 2, Key::Ctrl);
+    walk.click(geom(walk).apply.center(), PointerButton::Primary);
+    let want = Controls { vertical: Key::Alt, transform: Key::Ctrl, ..Controls::default() };
+    walk.check(
+        opened && walk.app.controls_draft.is_none() && walk.app.settings.controls == want,
+        &format!("Apply takes over what was picked: {:?}", walk.app.settings.controls),
+    );
+    // In the smallest window the table scrolls, and the buttons are still there.
+    let size = std::mem::replace(&mut walk.size, Vec2::new(800.0, 500.0));
+    walk.app.controls_draft = Some(want);
+    walk.settle();
+    let g = geom(walk);
+    let window = Rect::from_min_size(Pos2::ZERO, walk.size);
+    walk.check(
+        window.contains_rect(g.rect) && g.rect.contains_rect(g.apply),
+        &format!("the dialog fits the smallest window: {:?}", g.rect),
+    );
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.size = size;
+    walk.settle();
+    walk.check(walk.app.controls_draft.is_none(), "…and Escape closes it");
+    set_controls(walk, Controls::default());
+}
+
+fn set_controls(walk: &mut Walk, controls: Controls) {
+    let s = crate::settings::Settings { controls, ..walk.app.settings.clone() };
+    walk.app.set_settings(s);
+    walk.settle();
+}
+
+/// Every gesture the Controls dialog lists, done on a plot of `a` and held against what the
+/// list says of it, for the keys as they are by default and for others; then plots moved and
+/// scaled by hand, alone and in groups.
+fn controls(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], many: FileId) {
+    walk.act(Action::RemoveAll);
+    for key in [a, b, c] {
+        walk.act(Action::Plot(key));
+    }
+    let other = Controls {
+        vertical: Key::Alt,
+        horizontal: Key::Ctrl,
+        transform: Key::Shift,
+        scroll_both: true,
+        reverse_scroll: true,
+    };
+    for controls in [Controls::default(), other] {
+        set_controls(walk, controls);
+        view_gestures(walk, a, &controls);
+    }
+    // Reversed, the wheel zooms the timeline the other way too, and still pages through plots
+    // as the system turns it.
+    walk.act(Action::FitAll);
+    let track = walk.app.pane.last.track;
+    let whole = walk.view_of(a);
+    walk.wheel(track.center(), -2.0);
+    let v = walk.view_of(a);
+    walk.check(
+        v[1] - v[0] < (whole[1] - whole[0]) * 0.9,
+        "Reverse Scrolling turns the wheel over the timeline round",
+    );
+    for n in 0..14 {
+        if let Some(k) = walk.series(many, n) {
+            walk.app.act(Action::Plot(k));
+        }
+    }
+    walk.settle();
+    let first = walk.app.pane.first;
+    let header = walk.app.pane.last.items[0].options.left_center() - Vec2::new(12.0, 0.0);
+    walk.wheel(header, 1.0);
+    walk.check(first > 0 && walk.app.pane.first + 1 == first, "…but not the paging of the plots");
+
+    // --- a plot moved by hand
+    set_controls(walk, Controls::default());
+    walk.act(Action::RemoveAll);
+    for key in [a, b, c] {
+        walk.act(Action::Plot(key));
+    }
+    moved_by_hand(walk, a, "a plot", Axes::Both);
+    moved_by_hand(walk, a, "a plot", Axes::Y);
+    moved_by_hand(walk, a, "a plot", Axes::X);
+    // ...off its figure too, over those below: its view holds there as well.
+    let view = walk.view_of(a);
+    let below = walk.drawn(c).map_or(Pos2::ZERO, |(pane, _)| pane.center());
+    let from = walk.drawn(a).map_or(Pos2::ZERO, |(pane, _)| pane.center());
+    walk.drag_with(from, below, PointerButton::Primary, Modifiers::ALT);
+    let t = walk.app.transform(a);
+    walk.check(
+        t.offset != 0.0 && changed(view, walk.view_of(a)) == [false, false],
+        &format!("dragged onto another plot, it keeps its view and that one is left alone: {t:?}"),
+    );
+    walk.check(walk.app.transform(c).is_identity(), "…as is its transform");
+    walk.act(Action::SetTransform(a, Transform::default()));
+    // ...while the window, and the plots with it, change their size.
+    walk.act(Action::FitAll);
+    let (pane, _) = walk.drawn(a).unwrap_or((Rect::NOTHING, Vec::new()));
+    let value = |walk: &Walk, p: Pos2| {
+        let ((pane, _), v) = (walk.drawn(a)?, walk.view_of(a));
+        let at = (p - pane.min) / pane.size();
+        let along = |i: usize, k: f32| v[i] + (v[i + 1] - v[i]) * f64::from(k);
+        Some([along(0, at.x), along(2, 1.0 - at.y)])
+    };
+    let button = |pressed, pos| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::ALT,
+    };
+    let (from, to) = (pane.center(), pane.center() + Vec2::new(60.0, 25.0));
+    let held = value(walk, from);
+    walk.frame(vec![Event::ModifiersChanged(Modifiers::ALT), Event::PointerMoved(from)]);
+    walk.frame(vec![button(true, from)]);
+    walk.frame(vec![Event::PointerMoved(from + Vec2::new(30.0, 10.0))]);
+    let size = std::mem::replace(&mut walk.size, Vec2::new(1200.0, 800.0));
+    for _ in 0..3 {
+        walk.frame(vec![Event::PointerMoved(to)]);
+    }
+    walk.frame(vec![button(false, to), Event::ModifiersChanged(Modifiers::NONE)]);
+    walk.settle();
+    let (t, now, v) = (walk.app.transform(a), value(walk, to), walk.view_of(a));
+    let off = held.zip(now).map(|(h, n)| {
+        let part = |i: usize, by: f64| (n[i] - h[i] - by) / (v[2 * i + 1] - v[2 * i]);
+        [part(0, t.shift), part(1, t.offset)]
+    });
+    walk.check(
+        off.is_some_and(|o| o.iter().all(|o| o.abs() < 5e-4)) && walk.drawn(a).is_some_and(|d| d.0 != pane),
+        &format!("what was taken hold of stays under the pointer as the window shrinks: {off:?} of the pane off"),
+    );
+    walk.size = size;
+    walk.act(Action::SetTransform(a, Transform::default()));
+    // ...that is scaled and shown in another unit already: an offset is worth that much more.
+    walk.act(Action::SetTransform(a, Transform { shift: 0.0, offset: 0.0, scale: -2.0 }));
+    walk.act(Action::SetUnit(a, Some(tsmodel::Unit::from_raw("m"))));
+    let pick = units::UnitPick::Displacement(units::LengthUnit::Mm);
+    walk.act(Action::SetConvert(a, UnitConvert { enabled: true, pick }));
+    moved_by_hand(walk, a, "a plot scaled by -2 and shown in mm", Axes::Both);
+    walk.act(Action::SetUnit(a, None));
+    walk.act(Action::SetTransform(a, Transform::default()));
+
+    // Its neighbours stay as they are, though the range of everything grows.
+    walk.act(Action::FitAll);
+    let others = |walk: &Walk| [walk.view_of(b), walk.view_of(c)];
+    if let Some((pane, _)) = walk.drawn(b) {
+        walk.wheel_with(pane.center(), 2.0, Modifiers::CTRL);
+    }
+    let (before, extent) = (others(walk), walk.app.pane.extent);
+    if let Some((pane, _)) = walk.drawn(a) {
+        let (from, to) = (pane.center(), pane.center() + Vec2::new(300.0, 0.0));
+        walk.drag_with(from, to, PointerButton::Primary, Modifiers::ALT);
+    }
+    let close = |x: &[f64; 4], y: &[f64; 4]| {
+        let near = |i: usize, span: f64| (x[i] - y[i]).abs() <= span.abs() * 1e-9;
+        (0..2).all(|i| near(i, x[1] - x[0])) && (2..4).all(|i| near(i, x[3] - x[2]))
+    };
+    let after = others(walk);
+    walk.check(
+        before.iter().zip(&after).all(|(x, y)| close(x, y)) && walk.app.pane.extent != extent,
+        &format!("the other plots keep their views meanwhile: {before:?} -> {after:?}"),
+    );
+    // The wheel scales it, and only that; down again it is as it was.
+    let t = walk.app.transform(a);
+    if let Some((pane, _)) = walk.drawn(a) {
+        let view = walk.view_of(a);
+        walk.wheel_with(pane.center(), 2.0, Modifiers::ALT);
+        let up = walk.app.transform(a);
+        walk.check(
+            up == Transform { scale: 1.21, ..t } && walk.view_of(a) == view,
+            &format!("the transform modifier and the wheel scale a plot: {t:?} -> {up:?}"),
+        );
+        walk.wheel_with(pane.center(), -1.0, Modifiers::ALT);
+        walk.wheel_with(pane.center(), -1.0, Modifiers::ALT);
+        walk.check(walk.app.transform(a) == t, "…and back to where it was");
+        // A click that moves nothing is one that selects.
+        walk.act(Action::Select(Selection::None));
+        let view = walk.view_of(a);
+        walk.double_click_with(pane.center(), Modifiers::ALT);
+        walk.check(
+            walk.app.transform(a) == t && walk.view_of(a) == view,
+            "a double click with the transform modifier moves and resets nothing",
+        );
+    }
+    walk.act(Action::SetTransform(a, Transform::default()));
+
+    // --- one of a group in one figure: the line under the pointer
+    for mode in [GroupMode::Same, GroupMode::Shared] {
+        walk.act(Action::RemoveAll);
+        walk.act(Action::PlotGroup(vec![a, b], mode));
+        walk.act(Action::FitAll);
+        for key in [a, b] {
+            let what = format!("a line of a group ({})", mode.label());
+            moved_by_hand(walk, key, &what, Axes::Both);
+        }
+        // Where there is no line it is the selected one that is moved; then, nothing.
+        let free = |walk: &Walk| -> Option<Pos2> {
+            let (pane, la) = walk.drawn(a)?;
+            let (_, lb) = walk.drawn(b)?;
+            let clear = |p: Pos2| {
+                [&la, &lb].iter().all(|l| {
+                    l.windows(2).all(|w| {
+                        crate::pane::off_segment(p.to_vec2(), w[0].to_vec2(), w[1].to_vec2()) > 12.0
+                    })
+                })
+            };
+            let at = |i: usize, k: usize| {
+                pane.min + pane.size() * Vec2::new(i as f32 / 80.0, k as f32 / 40.0)
+            };
+            (4..76)
+                .flat_map(|i| (4..36).map(move |k| (i, k)))
+                .map(|(i, k)| at(i, k))
+                .find(|&p| clear(p))
+        };
+        match free(walk) {
+            None => walk.check(false, "a group's figure has a place without a line"),
+            Some(p) => {
+                walk.act(Action::Select(Selection::Series(b)));
+                let to = p + Vec2::new(20.0, 10.0);
+                walk.drag_with(p, to, PointerButton::Primary, Modifiers::ALT);
+                let moved = |walk: &Walk| [a, b].map(|k| !walk.app.transform(k).is_identity());
+                let selected = moved(walk);
+                walk.act(Action::SetTransform(b, Transform::default()));
+                walk.act(Action::Select(Selection::None));
+                walk.act(Action::FitAll);
+                if let Some(p) = free(walk) {
+                    let to = p + Vec2::new(20.0, 10.0);
+                    walk.drag_with(p, to, PointerButton::Primary, Modifiers::ALT);
+                }
+                walk.check(
+                    selected == [false, true] && moved(walk) == [false, false],
+                    &format!("beside every line, the selected one is moved, or none: {selected:?}"),
+                );
+            }
+        }
+    }
+    walk.act(Action::RemoveAll);
+}
+
+/// Which of x and y a view changed in.
+fn changed(before: [f64; 4], after: [f64; 4]) -> [bool; 2] {
+    let axis = |i: usize| {
+        let span = (before[i + 1] - before[i]).abs();
+        (0..2).any(|k| (before[i + k] - after[i + k]).abs() > span * 1e-6)
+    };
+    [axis(0), axis(2)]
+}
+
+/// The gestures of the view that `controls` lists, one after the other on a series' plot.
+fn view_gestures(walk: &mut Walk, key: SeriesKey, controls: &Controls) {
+    let [view, _] = controls.table();
+    walk.act(Action::FitAll);
+    let whole = walk.view_of(key);
+    let turn = if controls.reverse_scroll { -2.0 } else { 2.0 };
+    for (n, (gesture, does)) in view.into_iter().enumerate() {
+        let want = match does {
+            d if d.ends_with("only in Vertical Direction") => [false, true],
+            d if d.ends_with("only in Horizontal Direction") => [true, false],
+            _ => [true, true],
+        };
+        let m = match n % 3 {
+            0 => Modifiers::NONE,
+            1 => held(controls, &[Role::Vertical]),
+            _ => held(controls, &[Role::Horizontal]),
+        };
+        // From a window that is a part of the whole in both axes.
+        walk.act(Action::FitAll);
+        let Some((pane, _)) = walk.drawn(key) else { continue };
+        let at = |x: f32, y: f32| pane.min + pane.size() * Vec2::new(x, y);
+        walk.drag_with(at(0.2, 0.2), at(0.8, 0.8), PointerButton::Secondary, Modifiers::NONE);
+        let before = walk.view_of(key);
+        let part = |v: [f64; 4], i: usize| (v[i + 1] - v[i]) / (before[i + 1] - before[i]);
+        let close = |a: f64, b: f64| (a - b).abs() < 0.02;
+        let (from, to) = (at(0.3, 0.3), at(0.55, 0.8));
+        let (after, right) = match n / 3 {
+            0 => {
+                walk.drag_with(from, to, PointerButton::Primary, m);
+                // As far as the pointer, and no narrower.
+                let v = walk.view_of(key);
+                let by = |i: usize| (v[i] - before[i]) / (before[i + 1] - before[i]);
+                let ok = (!want[0] || close(by(0), -0.25)) && (!want[1] || close(by(2), 0.5));
+                (v, ok && close(part(v, 0), 1.0) && close(part(v, 2), 1.0))
+            }
+            1 => {
+                walk.wheel_with(at(0.5, 0.5), turn, m);
+                let v = walk.view_of(key);
+                let zoomed = |i: usize| !want[i / 2] || close(part(v, i), 0.64);
+                (v, zoomed(0) && zoomed(2))
+            }
+            2 => {
+                walk.drag_with(from, to, PointerButton::Secondary, m);
+                let v = walk.view_of(key);
+                let ok =
+                    (!want[0] || close(part(v, 0), 0.25)) && (!want[1] || close(part(v, 2), 0.5));
+                (v, ok)
+            }
+            _ => {
+                walk.double_click_with(at(0.5, 0.5), m);
+                let v = walk.view_of(key);
+                let reset = changed(whole, v);
+                (v, (0..2).all(|i| reset[i] != want[i]))
+            }
+        };
+        let got = changed(before, after);
+        walk.check(
+            got == want && right && walk.views_agree(),
+            &format!("{gesture}: {does} (x, y changed: {got:?})"),
+        );
+    }
+    walk.act(Action::FitAll);
+}
+
+/// Move a series' plot with the transform modifier by its line, along `axes`, and check that
+/// the line as drawn went with the pointer, to a pixel, and nothing else changed.
+fn moved_by_hand(walk: &mut Walk, key: SeriesKey, what: &str, axes: Axes) {
+    let c = walk.app.settings.controls;
+    walk.act(Action::FitAll);
+    let Some((pane, line)) = walk.drawn(key) else {
+        walk.check(false, &format!("{what} is drawn"));
+        return;
+    };
+    // A point of the line with room around it, as near the middle as there is.
+    let from = line
+        .iter()
+        .copied()
+        .filter(|p| pane.shrink(8.0).contains(*p))
+        .min_by(|a, b| a.distance(pane.center()).total_cmp(&b.distance(pane.center())));
+    let Some(from) = from else {
+        walk.check(false, &format!("{what} has a point to take hold of"));
+        return;
+    };
+    let way = |p: f32, middle: f32, by: f32| if p < middle { by } else { -by };
+    let d = Vec2::new(way(from.x, pane.center().x, 43.0), way(from.y, pane.center().y, 17.0));
+    let keys = held(
+        &c,
+        match axes {
+            Axes::Both => &[Role::Transform][..],
+            Axes::Y => &[Role::Vertical, Role::Transform],
+            Axes::X => &[Role::Horizontal, Role::Transform],
+        },
+    );
+    let (view, t) = (walk.view_of(key), walk.app.transform(key));
+    walk.drag_with(from, from + d, PointerButton::Primary, keys);
+    let now = walk.app.transform(key);
+    let went = Vec2::new(if axes.x() { d.x } else { 0.0 }, if axes.y() { d.y } else { 0.0 });
+    let after = walk.drawn(key).map(|(_, l)| l).unwrap_or_default();
+    let off = line
+        .iter()
+        .map(|p| *p + went)
+        .filter(|p| pane.shrink(2.0).contains(*p))
+        .map(|p| {
+            after
+                .windows(2)
+                .map(|w| crate::pane::off_segment(p.to_vec2(), w[0].to_vec2(), w[1].to_vec2()))
+                .fold(f32::MAX, f32::min)
+        })
+        .fold(0.0, f32::max);
+    walk.check(
+        off < 1.0
+            && now.scale == t.scale
+            && (now.shift != t.shift) == axes.x()
+            && (now.offset != t.offset) == axes.y()
+            && changed(view, walk.view_of(key)) == [false, false],
+        &format!(
+            "{what} moved by {went:?} goes with the pointer, {off:.2} px off: {t:?} -> {now:?}"
+        ),
+    );
+    walk.check(
+        walk.app.selection == Selection::Series(key),
+        "…and is the one the right panel shows",
+    );
+    walk.act(Action::SetTransform(key, t));
 }
 
 #[cfg(test)]

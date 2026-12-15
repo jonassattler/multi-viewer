@@ -27,6 +27,11 @@
 //!   even where a scroll area hides it, so the stack never shows part of a plot: when the
 //!   plots do not fit, it pages through them, a plot (or a group) at a time.
 //!
+//! What the mouse does in a figure is what Options ▸ Controls says. The view's gestures are
+//! plotcore's, which is handed the frame's events as [`crate::controls`] translates them;
+//! moving and scaling a plot by hand sets its series' shift, offset and scale here, and the
+//! view holds still under it meanwhile: what moves on the screen is the line.
+//!
 //! A plot keeps plotcore's colours but for its grounds: behind its numbers it is what it is
 //! on, the panel or the tile of its group, and behind its lines the panel's ground, on which
 //! they stand out the most.
@@ -46,6 +51,7 @@ use tsmodel::TimeData;
 use crate::app::{Action, App, Selection, SeriesData, Transform};
 use crate::carbon::{self, Dropdown, Hint, Icon};
 use crate::chrome;
+use crate::controls::{self, Axes};
 use crate::files::{FileId, Prepared, SeriesKey};
 use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
 use crate::settings::LineMode;
@@ -178,6 +184,10 @@ struct Fig {
     colours: Vec<Option<plotcore::Rgba>>,
     /// The series whose samples were marked last frame, and how many marks each had.
     marked: HashMap<SeriesKey, usize>,
+    /// The window of a series' own y axis, before any zoom, where it is kept: plotcore fits
+    /// such an axis to its line, and one that followed a line moved by hand would leave the
+    /// line where it was and move the numbers instead.
+    own: HashMap<SeriesKey, [f64; 2]>,
 }
 
 /// What a figure's lines were made from; when it differs, the lines are made again. Their
@@ -206,6 +216,74 @@ struct OverviewGrab {
     x: f32,
 }
 
+/// A plot being moved by hand, with the transform modifier: what was taken hold of is kept
+/// under the pointer. That is a value and not a place on the screen, as the figure may change
+/// its size meanwhile: the right panel, shown the series, takes the width it needs.
+#[derive(Clone, Copy, Debug)]
+struct Hand {
+    row: RowId,
+    key: SeriesKey,
+    /// The time and the value under the pointer then, and the series' transform.
+    from: [f64; 2],
+    start: Transform,
+    /// What its values are multiplied by after the transform.
+    factor: f64,
+    /// It is a drag by now, and not a click that shook a little.
+    moving: bool,
+}
+
+impl Hand {
+    /// The series' transform that has what was taken hold of under the pointer.
+    fn at(&self, under: &Under, axes: Axes) -> Transform {
+        let moved = |start: f64, by: f64, pixel: f64| {
+            // A scale of 0 has a line no offset moves.
+            if by == 0.0 || !by.is_finite() {
+                start
+            } else {
+                to_pixel(start + by, pixel)
+            }
+        };
+        let mut t = self.start;
+        if axes.x() {
+            t.shift = moved(t.shift, under.value[0] - self.from[0], under.pixel[0]);
+        }
+        if axes.y() {
+            let scale = t.scale * self.factor;
+            let by = (under.value[1] - self.from[1]) / scale;
+            t.offset = moved(t.offset, by, under.pixel[1] / scale);
+        }
+        t
+    }
+}
+
+/// What is under a place on a figure: the time and the value on a line's axes, past the pane's
+/// edges too, and what a pixel is worth there.
+struct Under {
+    value: [f64; 2],
+    pixel: [f64; 2],
+}
+
+/// `v` without the digits nobody can see, a pixel being worth `pixel`: to a tenth of one or
+/// less, so that what stands in the right panel can be read.
+fn to_pixel(v: f64, pixel: f64) -> f64 {
+    let digits = -(pixel.abs() / 10.0).log10().floor();
+    round_to(v, digits)
+}
+
+/// `v` to `digits` places after the point, or, below nought, before it.
+fn round_to(v: f64, digits: f64) -> f64 {
+    if !digits.is_finite() {
+        return v;
+    }
+    let p = 10f64.powi(digits.abs().min(300.0) as i32);
+    let r = if digits >= 0.0 { (v * p).round() / p } else { (v / p).round() * p };
+    if r.is_finite() {
+        r
+    } else {
+        v
+    }
+}
+
 #[derive(Default)]
 pub struct PaneState {
     pub model: Pane,
@@ -228,6 +306,16 @@ pub struct PaneState {
     /// An item to page into view: one just plotted, or the selected series'.
     pub reveal: Option<ItemId>,
     grab: Option<OverviewGrab>,
+    /// Where the left button went down for a drag that plotcore is to have.
+    pressed: Option<Pos2>,
+    /// The plot being moved by hand.
+    hand: Option<Hand>,
+    /// The series last scaled by the wheel and where the pointer was: it goes on being the
+    /// one while the pointer stays, though its line has moved from under it.
+    scaled: Option<(SeriesKey, Pos2)>,
+    /// Figures whose series were moved or scaled by hand: they keep their y until their
+    /// lines are made again, wherever the pointer is by then.
+    held: HashSet<RowId>,
     /// A figure of nothing, asked how the time axis is numbered: the overview's steps are
     /// the plots' own.
     ruler: Option<Figure>,
@@ -367,7 +455,7 @@ impl PaneState {
         self.target = None;
     }
 
-    /// Whether a point is over a figure: the wheel there zooms time.
+    /// Whether a point is over a figure: the wheel there is the figure's, and pages nothing.
     pub fn over_plot(&self, p: Pos2) -> bool {
         self.last.rows().any(|r| r.figure.contains(p))
     }
@@ -378,6 +466,7 @@ impl PaneState {
         self.x_follow = true;
         for fig in self.figs.values_mut() {
             let _ = fig.view.figure.reset_view();
+            free_axes(fig);
         }
     }
 
@@ -499,6 +588,8 @@ fn base_figure() -> Figure {
     // The header names the series; the right panel moves and scales them.
     let _ = figure.set_bool("legend", false);
     let _ = figure.set_bool("lineGestures", false);
+    // Shift is y, Control x and neither both: what Controls::translate says it in.
+    let _ = figure.set_text("zoomModifiers", "keycaps");
     // Every figure shows the window it is given, however far past its own data that is.
     let _ = figure.set_bool("viewAsStated", true);
     let _ = figure.set_style("s9", f64::from(RIGHT_GUTTER));
@@ -515,7 +606,100 @@ fn new_fig(label: &str) -> Fig {
         paint: None,
         colours: Vec::new(),
         marked: HashMap::new(),
+        own: HashMap::new(),
     }
+}
+
+/// The window plotcore gives the own axis of a line from `lo` to `hi`: a little air around it.
+fn padded((lo, hi): (f64, f64)) -> [f64; 2] {
+    let air = if hi > lo { (hi - lo) * 0.05 } else { 1.0 };
+    [lo - air, hi + air]
+}
+
+/// Keep a series' own y axis as it is, from before the series is moved. Only a line of a group
+/// with an axis each has one: on a common axis the view is what holds still.
+fn keep_axis(fig: &mut Fig, key: SeriesKey) {
+    if fig.built.as_ref().and_then(|b| b.shared) != Some(GroupMode::Shared) {
+        return;
+    }
+    let Some(&(_, line)) = fig.lines.iter().find(|(k, _)| *k == key) else { return };
+    if let Ok(extent) = fig.view.figure.line_extent(line) {
+        fig.own.entry(key).or_insert(padded(extent));
+    }
+}
+
+/// The own axes that are kept, put back on lines that were made again: plotcore has an axis
+/// as what it fits to the line, that moved and scaled.
+fn put_axes(fig: &mut Fig) {
+    for (key, line) in &fig.lines {
+        let Some(&[lo, hi]) = fig.own.get(key) else { continue };
+        let f = &mut fig.view.figure;
+        let Ok(extent) = f.line_extent(*line) else { continue };
+        let [a, b] = padded(extent);
+        let (scale, shift) = ((b - a) / (hi - lo), (lo + hi) / 2.0 - (a + b) / 2.0);
+        if scale > 0.0 && scale.is_finite() && shift.is_finite() {
+            let _ = f.set_line_number(*line, "scale", scale);
+            let _ = f.set_line_number(*line, "shift", shift);
+        }
+    }
+}
+
+/// Every own axis fitted to its line again.
+fn free_axes(fig: &mut Fig) {
+    for key in std::mem::take(&mut fig.own).into_keys() {
+        if let Some((_, line)) = fig.lines.iter().find(|(k, _)| *k == key) {
+            let _ = fig.view.figure.set_line_number(*line, "scale", 1.0);
+            let _ = fig.view.figure.set_line_number(*line, "shift", 0.0);
+        }
+    }
+}
+
+/// The series whose line is drawn at `local`, from the figure's corner.
+fn series_at(fig: &mut Fig, local: Vec2) -> Option<SeriesKey> {
+    let line = fig
+        .view
+        .figure
+        .line_at(f64::from(local.x), f64::from(local.y), 8.0)
+        .or_else(|| line_under(fig.view.last_scene()?, local, 6.0))?;
+    fig.lines.iter().find(|(_, l)| *l == line).map(|(k, _)| *k)
+}
+
+/// The series a gesture on a plot at `local` is for: a figure's only one, else the one whose
+/// line is there, else the selected one if it is in this figure.
+fn series_meant(fig: &mut Fig, local: Vec2, selection: Selection) -> Option<SeriesKey> {
+    if let [(key, _)] = fig.lines[..] {
+        return Some(key);
+    }
+    series_at(fig, local).or_else(|| match selection {
+        Selection::Series(k) => fig.lines.iter().any(|(l, _)| *l == k).then_some(k),
+        _ => None,
+    })
+}
+
+/// What is at `local`, from the figure's corner, on the axes of a series' line.
+fn under(fig: &mut Fig, key: SeriesKey, local: Vec2) -> Option<Under> {
+    let (_, line) = *fig.lines.iter().find(|(k, _)| *k == key)?;
+    let (x, y, w, h) = {
+        let a = &fig.view.last_scene()?.area;
+        (a.x, a.y, a.width, a.height)
+    };
+    // plotcore clamps a place to the pane: two corners of it say what is beyond as well.
+    let f = &mut fig.view.figure;
+    let (a, b) = (f.data_at(x, y, Some(line))?, f.data_at(x + w, y + h, Some(line))?);
+    let pixel = [(b[0] - a[0]) / w, (b[1] - a[1]) / h];
+    let value =
+        [a[0] + (f64::from(local.x) - x) * pixel[0], a[1] + (f64::from(local.y) - y) * pixel[1]];
+    pixel.iter().chain(&value).all(|v| v.is_finite()).then_some(Under { value, pixel })
+}
+
+/// Show all of a figure along one axis, and leave the other as it is.
+fn reset_along(figure: &mut Figure, axes: Axes) {
+    let was = figure.view();
+    let _ = figure.reset_view();
+    let all = figure.view();
+    let x = if axes.x() { &all } else { &was };
+    let y = if axes.y() { &all } else { &was };
+    let _ = figure.set_view(x[0], x[1], y[2], y[3]);
 }
 
 fn set_time(f: &mut Figure, line: i32, time: &TimeData, shift: f64) {
@@ -793,7 +977,7 @@ fn line_under(scene: &plotcore::Scene, at: Vec2, reach: f32) -> Option<i32> {
 }
 
 /// The distance from `p` to the segment `a`..`b`, in points.
-fn off_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+pub(crate) fn off_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     let ab = b - a;
     let l2 = ab.length_sq();
     let t = if l2 == 0.0 { 0.0 } else { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) };
@@ -849,8 +1033,9 @@ impl PaneState {
         let auto_fit = app.settings.auto_fit_other;
         // A figure made again of the series it drew keeps its y where it would not fit it to
         // a new x; one that draws other series now is fitted to them.
+        let held = &self.held;
         let keeps_y = |row: RowId, before: &[(SeriesKey, i32)], now: &[(SeriesKey, i32)]| {
-            (under == Some(row) || !auto_fit) && same_series(before, now)
+            (under == Some(row) || !auto_fit || held.contains(&row)) && same_series(before, now)
         };
         // Figures made on other threads take the place of those shown. One whose series
         // changed meanwhile is shown all the same, and made again from there.
@@ -864,6 +1049,11 @@ impl PaneState {
             fig.lines = made.lines;
             fig.built = Some(made.built);
             fig.colours.clear();
+            if kept.is_some() {
+                put_axes(fig);
+            } else {
+                fig.own.clear();
+            }
             // As it was made to look; the rows below set what changed since.
             fig.paint = Some(made.look.paint);
             fig.fit = made.look.fit;
@@ -876,6 +1066,7 @@ impl PaneState {
             }
         }
         let mut built_now = 0u64;
+        let mut as_built = Vec::new();
         self.waiting = 0;
         for &(i, row) in &rows {
             let item = &self.model.items[i];
@@ -899,9 +1090,15 @@ impl PaneState {
                 fig.paint = Some(paint);
             }
             if fig.fit != self.extent {
+                // plotcore has a window as a part of its whole: another whole is another
+                // window, until it is put back.
+                let view = fig.fit.is_some().then(|| fig.view.figure.view());
                 let [lo, hi] = self.extent.unwrap_or([f64::NAN, f64::NAN]);
                 let _ = fig.view.figure.set_number("fitXLow", lo);
                 let _ = fig.view.figure.set_number("fitXHigh", hi);
+                if let Some([x0, x1, y0, y1]) = view {
+                    let _ = fig.view.figure.set_view(x0, x1, y0, y1);
+                }
                 fig.fit = self.extent;
             }
             let sig = signature(app, &members, shared, &offsets);
@@ -951,6 +1148,11 @@ impl PaneState {
                     fig.lines = lines;
                     fig.built = Some(sig);
                     fig.colours.clear();
+                    if keep {
+                        put_axes(fig);
+                    } else {
+                        fig.own.clear();
+                    }
                     match self.x_view {
                         Some([a, b]) if keep => {
                             let _ = fig.view.figure.set_view(a, b, view[2], view[3]);
@@ -963,6 +1165,8 @@ impl PaneState {
                         }
                     }
                 }
+            } else {
+                as_built.push(row);
             }
             // Colours as they are now: the palette or the theme may have changed.
             let colours: Vec<Option<plotcore::Rgba>> =
@@ -974,6 +1178,11 @@ impl PaneState {
                 fig.colours = colours;
             }
         }
+        // What was moved by hand is drawn where it was moved to: its y is as any other's again.
+        self.held.retain(|id| {
+            let holding = self.hand.is_some_and(|h| h.row == *id);
+            rows.iter().any(|(_, r)| r == id) && (holding || !as_built.contains(id))
+        });
 
         let overview =
             Rect::from_min_max(Pos2::new(full.left(), full.bottom() - OVERVIEW_H), full.max);
@@ -1123,6 +1332,25 @@ impl PaneState {
         ]);
         self.overview(ui, app, overview, track_x, stack.x_range());
 
+        // The figures' events: what is held means to plotcore what Controls says it does.
+        let controls = app.settings.controls;
+        let (mut events, mut keys) =
+            ui.input(|i| controls.translate(&i.events, i.modifiers, &mut self.pressed));
+        let scaling = ui.input(|i| controls.scaling(&i.events));
+        // A double click ends with the button let go of: what was held then.
+        let double = ui.input(|i| {
+            let released = i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            });
+            released.filter(|_| i.pointer.button_double_clicked(egui::PointerButton::Primary))
+        });
+
         // The items: their grounds and headers, then their figures.
         let mut moved: Option<[f64; 2]> = None;
         let mut regauged = false;
@@ -1139,19 +1367,86 @@ impl PaneState {
                     let v = fig.view.figure.view();
                     if !same_window([v[0], v[1]], x) {
                         // The one under the pointer is the one being looked at: its y stays.
-                        let pointed = pointer.is_some_and(|p| row.figure.contains(p));
+                        let pointed = pointer.is_some_and(|p| row.figure.contains(p))
+                            || self.held.contains(&row.id);
                         show_x(&mut fig.view.figure, x, pointed || !auto_fit);
                     }
+                }
+                // The pointer, where it is on this figure and on nothing over it.
+                let on = ui.input(|i| i.pointer.latest_pos()).filter(|&p| {
+                    row.figure.contains(p)
+                        && ui.is_enabled()
+                        && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
+                });
+                if let Some(p) = on {
+                    self.hand = self.hand.or_else(|| take_hold(ui, app, fig, row));
+                    if scaling != 1.0 && self.hand.is_none() {
+                        let last = self.scaled.filter(|(k, at)| {
+                            *at == p && fig.lines.iter().any(|(line, _)| line == k)
+                        });
+                        let key = last
+                            .map(|(k, _)| k)
+                            .or_else(|| series_meant(fig, p - row.figure.min, app.selection));
+                        if let Some(key) = key {
+                            let t = app.transform(key);
+                            // Six digits: a notch up and one down is where it was.
+                            let scale = t.scale * scaling;
+                            let scale = round_to(scale, 5.0 - scale.abs().log10().floor());
+                            keep_axis(fig, key);
+                            self.held.insert(row.id);
+                            self.scaled = Some((key, p));
+                            acts.push(Action::SetTransform(key, Transform { scale, ..t }));
+                            if app.selection != Selection::Series(key) {
+                                acts.push(Action::Select(Selection::Series(key)));
+                            }
+                        }
+                    }
+                    let keys = ui.input(|i| i.modifiers);
+                    if self.hand.is_none() && pointer.is_some() && controls.transforms(keys) {
+                        ui.ctx().set_cursor_icon(CursorIcon::Move);
+                    }
+                }
+                // A double click that resets one axis, or that is the plot's, is not the one
+                // plotcore has, which resets both.
+                let ours = double
+                    .filter(|&m| controls.transforms(m) || controls.axes(m) != Axes::Both)
+                    .filter(|_| on.is_some());
+                if ours.is_some() {
+                    let _ = fig.view.figure.set_bool("viewGestures", false);
                 }
                 let mut child = ui.new_child(UiBuilder::new().max_rect(row.figure).id_salt((
                     "figure",
                     row.id.item,
                     row.id.member,
                 )));
+                let mut translate = || {
+                    ui.ctx().input_mut(|i| {
+                        std::mem::swap(&mut i.events, &mut events);
+                        std::mem::swap(&mut i.modifiers, &mut keys);
+                    });
+                };
+                translate();
                 let response = fig.view.show(&mut child);
+                translate();
+                if ours.is_some() {
+                    let _ = fig.view.figure.set_bool("viewGestures", true);
+                }
+                let reset = double
+                    .filter(|&m| !controls.transforms(m))
+                    .filter(|_| response.double_clicked_by(egui::PointerButton::Primary))
+                    .map(|m| controls.axes(m));
+                if let Some(axes) = reset {
+                    if axes != Axes::Both {
+                        reset_along(&mut fig.view.figure, axes);
+                    }
+                    if axes.y() {
+                        free_axes(fig);
+                    }
+                    ui.ctx().request_repaint();
+                }
                 let members = row_members(&item, row.id);
                 plot_menu(&response, app, &members, acts);
-                if fig.view.changed() {
+                if fig.view.changed() || reset.is_some() {
                     let v = fig.view.figure.view();
                     if self.x_view.is_none_or(|x| !same_window([v[0], v[1]], x)) {
                         moved = Some([v[0], v[1]]);
@@ -1160,16 +1455,8 @@ impl PaneState {
                 // A click on a line selects its series.
                 if response.clicked() {
                     if let Some(p) = response.interact_pointer_pos() {
-                        let local = p - row.figure.min;
-                        let hit = fig
-                            .view
-                            .figure
-                            .line_at(f64::from(local.x), f64::from(local.y), 8.0)
-                            .or_else(|| line_under(fig.view.last_scene()?, local, 6.0));
-                        if let Some(line) = hit {
-                            if let Some((key, _)) = fig.lines.iter().find(|(_, l)| *l == line) {
-                                acts.push(Action::Select(Selection::Series(*key)));
-                            }
+                        if let Some(key) = series_at(fig, p - row.figure.min) {
+                            acts.push(Action::Select(Selection::Series(key)));
                         }
                     }
                 }
@@ -1194,6 +1481,7 @@ impl PaneState {
                 overlay(ui, app, &members, row);
             }
         }
+        self.move_by_hand(ui, app, &items, acts);
         self.dividers(ui, &items, &ink);
         if regauged {
             ui.ctx().request_repaint();
@@ -1252,6 +1540,45 @@ impl PaneState {
                 carbon::sans(carbon::HEADING),
                 t.text_primary,
             );
+        }
+    }
+
+    /// The plot being moved by hand, where the pointer has it now: its series' shift and
+    /// offset, set every frame until the button is let go of.
+    fn move_by_hand(&mut self, ui: &Ui, app: &App, items: &[ItemRects], acts: &mut Vec<Action>) {
+        let Some(hand) = &mut self.hand else { return };
+        let Hand { row, key, .. } = *hand;
+        let Some(fig) = self.figs.get_mut(&row).filter(|f| f.lines.iter().any(|(k, _)| *k == key))
+        else {
+            // It was closed, or taken out of its group, meanwhile.
+            self.hand = None;
+            return;
+        };
+        let (at, keys, down) = ui.input(|i| {
+            hand.moving |= i.pointer.is_decidedly_dragging();
+            (i.pointer.latest_pos(), i.modifiers, i.pointer.primary_down())
+        });
+        let corner = items.iter().flat_map(|i| &i.rows).find(|r| r.id == row).map(|r| r.figure.min);
+        if let (true, Some(p), Some(corner)) = (hand.moving, at, corner) {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            let was = app.transform(key);
+            let axes = app.settings.controls.axes(keys);
+            let t = under(fig, key, p - corner).map_or(was, |u| hand.at(&u, axes));
+            if t != was {
+                // The view stays: one that went on showing everything would go with the plot.
+                if t.shift != was.shift {
+                    self.x_follow = false;
+                }
+                keep_axis(fig, key);
+                self.held.insert(row);
+                acts.push(Action::SetTransform(key, t));
+            }
+            if app.selection != Selection::Series(key) {
+                acts.push(Action::Select(Selection::Series(key)));
+            }
+        }
+        if !down {
+            self.hand = None;
         }
     }
 
@@ -1799,7 +2126,7 @@ impl PaneState {
             view = [e0, e1];
         }
         if response.hovered() {
-            let notches = wheel_notches(ui);
+            let notches = app.settings.controls.turned(wheel_notches(ui));
             if notches.abs() > 0.01 {
                 let about = pointer.map_or((v0 + v1) / 2.0, |p| from_px(p.x));
                 let factor = 0.85f64.powf(f64::from(notches));
@@ -2256,22 +2583,27 @@ fn overlay(ui: &Ui, app: &App, members: &[SeriesKey], row: &RowRects) {
 
 /// How many wheel notches turned this frame, up positive.
 fn wheel_notches(ui: &Ui) -> f32 {
-    ui.input(|i| {
-        i.events
-            .iter()
-            .map(|e| match e {
-                egui::Event::MouseWheel { unit, delta, .. } => {
-                    let d = if delta.y != 0.0 { delta.y } else { delta.x };
-                    match unit {
-                        egui::MouseWheelUnit::Point => d / 50.0,
-                        egui::MouseWheelUnit::Line => d,
-                        egui::MouseWheelUnit::Page => d * 3.0,
-                    }
-                }
-                _ => 0.0,
-            })
-            .sum()
-    })
+    ui.input(|i| i.events.iter().map(controls::notches).sum())
+}
+
+/// A plot taken hold of in this frame, with the transform modifier and the left button.
+fn take_hold(ui: &Ui, app: &App, fig: &mut Fig, row: &RowRects) -> Option<Hand> {
+    let controls = app.settings.controls;
+    let from = ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            } if controls.transforms(*modifiers) && row.figure.contains(*pos) => Some(*pos),
+            _ => None,
+        })
+    })?;
+    let key = series_meant(fig, from - row.figure.min, app.selection)?;
+    let (start, from) = (app.transform(key), under(fig, key, from - row.figure.min)?.value);
+    let factor = app.conversion(key).map_or(1.0, |c| c.factor);
+    Some(Hand { row: row.id, key, from, start, factor, moving: false })
 }
 
 #[cfg(test)]
@@ -2477,6 +2809,71 @@ mod tests {
             for (g, w) in got.iter().zip(&want) {
                 assert!((g - w).abs() < 1e-9, "stairs {stairs}: {got:?}");
             }
+        }
+    }
+
+    #[test]
+    fn an_axis_of_its_own_is_kept_while_its_line_is_moved() {
+        let key = |n| SeriesKey { file: 1, series: tsmodel::SeriesId(n) };
+        let line = |n: u32, offset: f64, scale: f64| LineRecipe {
+            key: key(n),
+            label: "s".into(),
+            unit: String::new(),
+            prepared: Arc::new(Prepared::new(
+                Arc::new(tsmodel::Values::from(tsmodel::Data::F64(vec![1.0, 5.0, 3.0]))),
+                TimeData::Uniform { start: 0.0, step: 1.0, len: 3 },
+            )),
+            transform: Transform { shift: 0.0, offset, scale },
+            factor: 1.0,
+            shift: 0.0,
+            stairs: false,
+        };
+        let shared = Some(GroupMode::Shared);
+        let mut fig = new_fig("two");
+        let make_with = |fig: &mut Fig, offset, scale| {
+            let lines = vec![line(1, 0.0, 1.0), line(2, offset, scale)];
+            fig.lines = make(&mut fig.view.figure, &Recipe { lines, shared });
+            fig.built = Some(Built { members: Vec::new(), shared });
+            let _ = fig.view.figure.set_size(400.0, 200.0, 1.0);
+        };
+        let height = |fig: &mut Fig, y: f64| {
+            let (_, line) = fig.lines[1];
+            fig.view.figure.pixel_at(0.0, y, Some(line)).unwrap()[1]
+        };
+        make_with(&mut fig, 0.0, 1.0);
+        let at = height(&mut fig, 3.0);
+        // Moved up by 2 and made again, plotcore has the axis where the line now is...
+        make_with(&mut fig, 2.0, 1.0);
+        assert!((height(&mut fig, 5.0) - at).abs() < 1e-6);
+        // ...and kept, the axis is where it was: a 3 is drawn where a 3 was.
+        make_with(&mut fig, 0.0, 1.0);
+        keep_axis(&mut fig, key(2));
+        for (offset, scale) in [(2.0, 1.0), (-7.5, 3.0), (0.0, -1.0)] {
+            make_with(&mut fig, offset, scale);
+            put_axes(&mut fig);
+            assert!((height(&mut fig, 3.0) - at).abs() < 1e-6, "offset {offset}, scale {scale}");
+        }
+        make_with(&mut fig, 2.0, 1.0);
+        put_axes(&mut fig);
+        free_axes(&mut fig);
+        assert!((height(&mut fig, 5.0) - at).abs() < 1e-6, "a reset fits it to the line again");
+        // A line on the common axis has none to keep.
+        fig.built = Some(Built { members: Vec::new(), shared: Some(GroupMode::Same) });
+        keep_axis(&mut fig, key(2));
+        assert!(fig.own.is_empty());
+    }
+
+    #[test]
+    fn a_move_by_hand_is_written_to_a_tenth_of_a_pixel() {
+        for (v, pixel, want) in [
+            (2.216_943_1, 0.0512, 2.217),
+            (-0.545_871_3, -0.0317, -0.546),
+            (512_345.6, 31.0, 512_346.0),
+            (1_234_567.0, 4_000.0, 1_234_600.0),
+            (0.123_456_789, 0.0, 0.123_456_789),
+        ] {
+            let got = to_pixel(v, pixel);
+            assert_eq!(got, want, "{v} at {pixel} a pixel");
         }
     }
 

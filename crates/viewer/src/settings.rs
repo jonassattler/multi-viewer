@@ -96,6 +96,8 @@ pub struct Settings {
     pub only_seconds: bool,
     /// The Units menu: which quantities convert to which units.
     pub units: crate::units::UnitsSettings,
+    /// The Controls dialog: the keys held with the mouse, and the wheel.
+    pub controls: crate::controls::Controls,
 }
 
 impl Default for Settings {
@@ -108,6 +110,7 @@ impl Default for Settings {
             auto_fit_other: true,
             only_seconds: false,
             units: crate::units::UnitsSettings::default(),
+            controls: crate::controls::Controls::default(),
         }
     }
 }
@@ -133,6 +136,8 @@ mod tests {
         assert!(old.auto_fit_other, "Auto Fit Other is on unless turned off");
         // A settings file from before the Units menu gains one with nothing converting.
         assert_eq!(old.units, crate::units::UnitsSettings::default());
+        // ...and one from before the Controls dialog the keys there were.
+        assert_eq!(old.controls, crate::controls::Controls::default());
     }
 
     #[test]
