@@ -801,6 +801,211 @@ impl Parser<'_> {
     }
 }
 
+// --- analysis ---------------------------------------------------------------------------
+
+/// One symbol of a valid UCUM expression: the atom, kept whole when it is a bracketed or
+/// annotated symbol and stripped of its metric prefix otherwise, that prefix when it had
+/// one ("k" in "km"), and the exponent it carries, signed by the divisions around it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Atom {
+    pub atom: String,
+    pub prefix: Option<String>,
+    pub exponent: i32,
+}
+
+/// Walk a valid UCUM expression and list the atoms it is built from with the exponents they
+/// carry: parentheses folded in, and in `a/b.c` the division reaches everything after it, so
+/// all three come out as they are written. Pure factors -- bare numbers, `10*`, annotations
+/// attached to a symbol -- carry nothing and are left out; an annotation standing on its own
+/// (`{rev}`) is an atom. None if the text does not parse.
+pub fn analyse(code: &str) -> Option<Vec<Atom>> {
+    let mut a = Analyser { s: code.as_bytes(), i: 0, out: Vec::new() };
+    // A leading '/' inverts the whole term ("/min").
+    let sign = if a.eat(b'/') { -1 } else { 1 };
+    if !a.term(sign) || a.i != a.s.len() {
+        return None;
+    }
+    Some(a.out)
+}
+
+/// Split a metric prefix off a symbol, the way [`is_atom`] accepts one. Bracketed symbols
+/// and annotations never carry one, and a symbol that is an atom itself keeps its spelling:
+/// "T" is tesla, not a prefixed nothing, and "min" is the minute, not milli-inches.
+fn split_prefix(sym: &str) -> (Option<String>, &str) {
+    if METRIC.contains(&sym) || NON_METRIC.contains(&sym) || sym.starts_with(['[', '{']) {
+        return (None, sym);
+    }
+    for p in PREFIXES {
+        if let Some(rest) = sym.strip_prefix(p) {
+            if METRIC.contains(&rest) {
+                return (Some((*p).to_owned()), rest);
+            }
+        }
+    }
+    (None, sym)
+}
+
+struct Analyser<'a> {
+    s: &'a [u8],
+    i: usize,
+    out: Vec<Atom>,
+}
+
+impl<'a> Analyser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        if self.peek() == Some(c) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn at_ten_star(&self) -> bool {
+        self.s[self.i..].starts_with(b"10*") || self.s[self.i..].starts_with(b"10^")
+    }
+
+    fn term(&mut self, sign: i32) -> bool {
+        let mut sign = sign;
+        if !self.component(sign) {
+            return false;
+        }
+        while matches!(self.peek(), Some(b'.' | b'/')) {
+            if self.peek() == Some(b'/') {
+                sign = -1;
+            }
+            self.i += 1;
+            if !self.component(sign) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn component(&mut self, sign: i32) -> bool {
+        match self.peek() {
+            None => false,
+            Some(b'(') => {
+                self.i += 1;
+                self.term(sign) && self.eat(b')')
+            }
+            Some(b'{') => match self.annotation() {
+                Some(inner) => {
+                    self.push(inner, sign);
+                    true
+                }
+                None => false,
+            },
+            Some(c) if c.is_ascii_digit() && !self.at_ten_star() => {
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.i += 1;
+                }
+                // A factor may carry an annotation ("10{cells}"); it says nothing here.
+                self.peek() != Some(b'{') || self.annotation().is_some()
+            }
+            Some(_) => {
+                let Some(sym) = self.simple_unit() else { return false };
+                let exp = self.exponent() * sign;
+                // An annotation on a unit ("[psi]{gauge}") qualifies it; it changes nothing.
+                if self.peek() == Some(b'{') && self.annotation().is_none() {
+                    return false;
+                }
+                self.push(sym, exp);
+                true
+            }
+        }
+    }
+
+    fn push(&mut self, sym: &str, exponent: i32) {
+        if sym.starts_with("10") {
+            return; // 10* and 10^: a factor, not an atom.
+        }
+        let (atom, prefix) = if sym.starts_with('{') {
+            (sym.to_owned(), None)
+        } else {
+            let (prefix, atom) = split_prefix(sym);
+            (atom.to_owned(), prefix)
+        };
+        self.out.push(Atom { atom, prefix, exponent });
+    }
+
+    /// The annotation at the cursor, braces and all.
+    fn annotation(&mut self) -> Option<&'a str> {
+        let start = self.i;
+        if !self.eat(b'{') {
+            return None;
+        }
+        while let Some(c) = self.peek() {
+            self.i += 1;
+            match c {
+                b'}' => return std::str::from_utf8(&self.s[start..self.i]).ok(),
+                b'{' => return None,
+                33..=126 => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The exponent at the cursor, 1 when there is none.
+    fn exponent(&mut self) -> i32 {
+        let start = self.i;
+        let neg = self.peek() == Some(b'-');
+        if matches!(self.peek(), Some(b'+' | b'-')) {
+            self.i += 1;
+        }
+        if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            let mut e = 0i32;
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                e = e * 10 + i32::from(self.s[self.i] - b'0');
+                self.i += 1;
+            }
+            if e > 127 {
+                return 127; // the exponents that matter are small; clamp rather than wrap
+            }
+            return if neg { -e } else { e };
+        }
+        self.i = start;
+        1
+    }
+
+    /// The symbol at the cursor, brackets taken whole, as [`Parser::simple_unit`] reads it.
+    fn simple_unit(&mut self) -> Option<&'a str> {
+        let start = self.i;
+        if self.at_ten_star() {
+            self.i += 3;
+            return std::str::from_utf8(&self.s[start..self.i]).ok();
+        }
+        let mut depth = 0;
+        while let Some(c) = self.peek() {
+            match c {
+                b'[' => depth += 1,
+                b']' => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
+                _ if depth > 0 => {}
+                b'.' | b'/' | b'(' | b')' | b'{' | b'}' | b'+' | b'-' => break,
+                c if c.is_ascii_digit() => break,
+                c if !(33..=126).contains(&c) => return None,
+                _ => {}
+            }
+            self.i += 1;
+        }
+        if depth != 0 || self.i == start {
+            return None;
+        }
+        let sym = std::str::from_utf8(&self.s[start..self.i]).ok()?;
+        is_atom(sym).then_some(sym)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,5 +1139,53 @@ mod tests {
         assert_eq!(u.label(), "km/h");
         assert!(Unit::from_raw("   ").is_none());
         assert_eq!(Unit::from_option(None), Unit::none());
+    }
+
+    fn atom(sym: &str, prefix: Option<&str>, exp: i32) -> Atom {
+        Atom { atom: sym.into(), prefix: prefix.map(str::to_owned), exponent: exp }
+    }
+
+    fn got(code: &str) -> Option<Vec<Atom>> {
+        analyse(code)
+    }
+
+    #[test]
+    fn analyse_lists_atoms_and_exponents() {
+        assert_eq!(got("m"), Some(vec![atom("m", None, 1)]));
+        assert_eq!(got("kg"), Some(vec![atom("g", Some("k"), 1)]));
+        assert_eq!(got("km/h"), Some(vec![atom("m", Some("k"), 1), atom("h", None, -1)]));
+        assert_eq!(got("m/s2"), Some(vec![atom("m", None, 1), atom("s", None, -2)]));
+        assert_eq!(got("N.m"), Some(vec![atom("N", None, 1), atom("m", None, 1)]));
+        assert_eq!(got("s-1"), Some(vec![atom("s", None, -1)]));
+    }
+
+    #[test]
+    fn analyse_divides_the_rest_of_the_term() {
+        // a/b.c is a/(b·c); a leading '/' inverts the whole thing.
+        assert_eq!(
+            got("m/s.h"),
+            Some(vec![atom("m", None, 1), atom("s", None, -1), atom("h", None, -1)])
+        );
+        assert_eq!(got("/min"), Some(vec![atom("min", None, -1)]));
+        assert_eq!(got("L/(100.km)"), Some(vec![atom("L", None, 1), atom("m", Some("k"), -1)]));
+    }
+
+    #[test]
+    fn analyse_keeps_whole_atoms_and_skips_factors() {
+        assert_eq!(got("{rev}/min"), Some(vec![atom("{rev}", None, 1), atom("min", None, -1)]));
+        assert_eq!(got("[psi]"), Some(vec![atom("[psi]", None, 1)]));
+        assert_eq!(got("mm[Hg]"), Some(vec![atom("m[Hg]", Some("m"), 1)]));
+        assert_eq!(got("[g]"), Some(vec![atom("[g]", None, 1)]));
+        // Numbers, 10* and annotations on a unit carry no atoms.
+        assert_eq!(got("10*3/uL"), Some(vec![atom("L", Some("u"), -1)]));
+        assert_eq!(got("[psi]{gauge}"), Some(vec![atom("[psi]", None, 1)]));
+        assert_eq!(got("1"), Some(vec![]));
+    }
+
+    #[test]
+    fn analyse_refuses_invalid_text() {
+        for u in ["", "m/", "((m)", "Nm", "xyz"] {
+            assert_eq!(got(u), None, "{u}");
+        }
     }
 }
