@@ -12,7 +12,7 @@
   <g id="Layer_1" data-name="Layer 1">
     <path d="M48 8 L208 8 C230.091 8 248 25.909 248 48 L248 208 C248 230.091 230.091 248 208 248 L48 248 C25.909 248 8 230.091 8 208 L8 48 C8 25.909 25.909 8 48 8 Z" class="cls-1"/>
     <polyline points="45,180 99,144 144,171 216,108" class="cls-2"/>
-    <polyline points="45,90 99,126 144,99 216,90" class="cls-3"/>
+    <polyline points="45,90 99,117 144,99 216,90" class="cls-3"/>
     <g>
       <g>
         <path d="M47 36 L47 207 L45 207 L45 205 L216 205 L216 209 L45 209 L43 209 L43 207 L43 36 Z" class="cls-4"/>
