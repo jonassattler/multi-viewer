@@ -1,5 +1,3 @@
-@Claude DO NOT IMPLEMENT ignore the content
-
 # Units and Quantities
 - Under Options there should be "Units Menu", which creates a Popover Menu, where the User can select what Units for which Quantities he wants.
 - It should look as follows:

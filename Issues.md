@@ -4,6 +4,7 @@
 # Left panel
 - The Scrollbar, when active reaches over the contents inside the panel.
 - The X for removing things should be clearly colored red to indicate a removal action.
+- When the Search results are long, they suddenly get cut off at the bottom
 # Central panel
 - The Drop Down for the Y Axis Method does not look good at all. The entries get cut off and they are not aligned at all. They should look more like the selected value.
 - The X for removing things should be clearly colored red to indicate a removal action.
