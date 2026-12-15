@@ -22,6 +22,7 @@ use crate::files::{FileId, OpenFile, SeriesKey, Status};
 use crate::layout::Dragged;
 use crate::search::Pattern;
 use crate::text;
+use crate::units::{self, QuantityFilter};
 
 /// The series of one container that matched, with what of their names to highlight.
 type Hits = Vec<(SeriesId, Vec<Range<usize>>)>;
@@ -36,6 +37,9 @@ pub const SELECT_ALL_ASK: usize = 100;
 pub struct Filters {
     /// The unit, as [`unit_key`] gives it.
     pub unit: Option<String>,
+    /// The physical quantity the series' unit is a unit of; Unknown for those whose unit
+    /// nothing could be read out of.
+    pub quantity: Option<QuantityFilter>,
     pub file: Option<FileId>,
     pub case_sensitive: bool,
     /// Match the comment and the unit as well as the name.
@@ -52,6 +56,7 @@ pub struct Filters {
 impl Filters {
     fn narrows(&self) -> bool {
         self.unit.is_some()
+            || self.quantity.is_some()
             || self.file.is_some()
             || self.only_plotted
             || self.only_unclear
@@ -129,8 +134,15 @@ impl TreeState {
         !Pattern::new(&self.search, false).is_empty() || self.filters.narrows()
     }
 
-    /// Rebuild the rows if anything they depend on changed.
-    pub fn refresh(&mut self, app_files: &[OpenFile], plotted: &[SeriesKey], generation: u64) {
+    /// Rebuild the rows if anything they depend on changed. `assigned` holds the units
+    /// set by hand, which the quantity and unit filters read instead of the file's.
+    pub fn refresh(
+        &mut self,
+        app_files: &[OpenFile],
+        plotted: &[SeriesKey],
+        generation: u64,
+        assigned: &HashMap<SeriesKey, Unit>,
+    ) {
         let query = (self.search.clone(), self.filters.clone());
         if self.last_query.as_ref() != Some(&query) {
             self.expanded.clear();
@@ -144,24 +156,40 @@ impl TreeState {
         if self.filters.only_plotted {
             plotted.hash(&mut h);
         }
+        if self.filters.quantity.is_some() || self.filters.unit.is_some() {
+            // Assigned units can change what the two filters pick out; sorted, so that
+            // only the contents of the map decide.
+            let mut assigned: Vec<(&SeriesKey, String)> =
+                assigned.iter().map(|(k, u)| (k, unit_key(u))).collect();
+            assigned.sort_by_key(|(k, _)| (k.file, k.series));
+            assigned.hash(&mut h);
+        }
         let key = h.finish();
         if self.built_for == Some(key) {
             return;
         }
         self.built_for = Some(key);
-        self.build(app_files, plotted);
+        self.build(app_files, plotted, assigned);
     }
 
-    fn build(&mut self, files: &[OpenFile], plotted: &[SeriesKey]) {
+    fn build(
+        &mut self,
+        files: &[OpenFile],
+        plotted: &[SeriesKey],
+        assigned: &HashMap<SeriesKey, Unit>,
+    ) {
         let pattern = Pattern::new(&self.search, self.filters.case_sensitive);
         let searching = !pattern.is_empty() || self.filters.narrows();
         let f = &self.filters;
 
-        // Units over every file, for the filter's list.
+        // Units over every file, for the filter's list; assigned units count as the file's.
         let mut units: BTreeMap<String, usize> = BTreeMap::new();
-        for ds in files.iter().filter_map(|f| f.dataset.as_ref()) {
+        for file in files {
+            let Some(ds) = &file.dataset else { continue };
             for s in &ds.series {
-                *units.entry(unit_key(&s.unit)).or_default() += 1;
+                let key = SeriesKey { file: file.id, series: s.id };
+                let unit = assigned.get(&key).unwrap_or(&s.unit);
+                *units.entry(unit_key(unit)).or_default() += 1;
             }
         }
         self.units = units.into_iter().collect();
@@ -175,7 +203,10 @@ impl TreeState {
             let mut hits = Vec::new();
             if let Some(ds) = &file.dataset {
                 for s in &ds.series {
-                    if let Some(h) = matches(&pattern, f, ds, s, file.id, plotted) {
+                    let key = SeriesKey { file: file.id, series: s.id };
+                    if let Some(h) =
+                        matches(&pattern, f, ds, s, file.id, assigned.get(&key), plotted)
+                    {
                         hits.push((s.id, h));
                     }
                 }
@@ -335,16 +366,28 @@ impl TreeState {
 }
 
 /// Whether a series passes the search and the filters, and what of its name to highlight.
+/// `assigned`, if given, is the unit set by hand and replaces the file's.
 fn matches(
     pattern: &Pattern,
     f: &Filters,
     ds: &Dataset,
     s: &SeriesInfo,
     file: FileId,
+    assigned: Option<&Unit>,
     plotted: &[SeriesKey],
 ) -> Option<Vec<Range<usize>>> {
-    if f.unit.as_ref().is_some_and(|u| *u != unit_key(&s.unit)) {
+    let unit = assigned.unwrap_or(&s.unit);
+    if f.unit.as_ref().is_some_and(|u| *u != unit_key(unit)) {
         return None;
+    }
+    if let Some(q) = &f.quantity {
+        let holds = match q {
+            QuantityFilter::Unknown => units::classify(unit).is_none(),
+            QuantityFilter::Measure(m) => units::classify(unit) == Some(*m),
+        };
+        if !holds {
+            return None;
+        }
     }
     if f.hide_unplottable && !s.dtype.is_plottable() {
         return None;
@@ -385,7 +428,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     ui.add_space(4.0);
 
     let plotted: Vec<SeriesKey> = app.pane.model.plotted().collect();
-    app.tree.refresh(&app.files, &plotted, app.generation);
+    app.tree.refresh(&app.files, &plotted, app.generation, &app.unit_overrides);
 
     let t = carbon::of(ui);
     egui::Panel::bottom("tree bottom")
@@ -573,6 +616,13 @@ fn options(ui: &mut Ui, app: &mut App) {
             let text = if u.is_empty() { "(no unit)".to_owned() } else { u.clone() };
             carbon::option(ui, &mut f.unit, Some(u.clone()), format!("{text}  ({n})"));
         }
+    });
+    // The physical quantity, as units.rs lists it: the six, Other and Unknown, the rest.
+    let label = f.quantity.map_or("Any quantity", QuantityFilter::label).to_owned();
+    dropdown(ui, "Quantity", "quantity filter", label, width, |ui| {
+        carbon::option(ui, &mut f.quantity, None, "Any quantity");
+        let any = Pattern::new("", false);
+        units::quantity_options(ui, &any, &mut f.quantity, true);
     });
     let label = f
         .file
@@ -983,7 +1033,9 @@ fn series_row(
     if at < s.name.len() {
         job.append(&s.name[at..], 0.0, TextFormat::simple(font.clone(), text_colour));
     }
-    let unit = s.unit.label();
+    // The unit shown is the one in force: the file's, or the one assigned to it here.
+    let assigned_unit = app.unit_of(key);
+    let unit = assigned_unit.label();
     if !unit.is_empty() {
         job.append(unit, 8.0, TextFormat::simple(carbon::sans(carbon::LABEL), t.text_secondary));
     }
@@ -1004,11 +1056,12 @@ fn series_row(
         app.pane.start_drag(Dragged::Series(key), s.label(), app.colour_of(key));
     }
     if !response.dragged() {
-        response.clone().on_hover_ui(|ui| series_tooltip(ui, &ds, s, unclear));
+        let unit = app.unit_of(key).label().to_owned();
+        response.clone().on_hover_ui(|ui| series_tooltip(ui, &ds, s, unclear, &unit));
     }
 }
 
-fn series_tooltip(ui: &mut Ui, ds: &Dataset, s: &SeriesInfo, unclear: bool) {
+fn series_tooltip(ui: &mut Ui, ds: &Dataset, s: &SeriesInfo, unclear: bool, unit: &str) {
     let t = carbon::of(ui);
     ui.label(RichText::new(&s.name).font(carbon::semibold(carbon::BODY)));
     let mut path = Vec::new();
@@ -1022,7 +1075,6 @@ fn series_tooltip(ui: &mut Ui, ds: &Dataset, s: &SeriesInfo, unclear: bool) {
     if !path.is_empty() {
         ui.label(carbon::key(ui, path.join(" › ")));
     }
-    let unit = s.unit.label();
     let facts = format!(
         "{} · {} samples{}",
         s.dtype,

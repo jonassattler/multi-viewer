@@ -1,0 +1,1244 @@
+//! Physical quantities, the units one can pick for them, and what turns values of one unit
+//! into another. Three places read from here: the Units menu in Options, which sets a unit
+//! per quantity for every new series to convert to; "Convert to" under the right panel's
+//! Transform Data, which does it for one series; and the left panel's quantity filter,
+//! which classifies a series' unit by the same rules the unit assignment uses.
+//!
+//! Classification works on the UCUM code a file's unit became (see `tsmodel::ucum`): the
+//! `analyse` walk yields the atoms an expression is built from, atoms carry dimensions, and
+//! the dimensions decide the quantity — `km/h` is length over time and so a speed, `N.m` is
+//! a torque, `deg` an angle. Quantities nothing is known of are Other; units that never
+//! became UCUM are Unknown (no quantity at all: [`classify`]'s None).
+//!
+//! Conversions are multiplicative only, which is all the quantities here need: a value in
+//! some unit times `source factor / target factor`, factors counted in one base unit per
+//! dimension (metres, seconds, newtons …). A Celsius value therefore never becomes Kelvin —
+//! that would need an offset, and there is none anywhere in this module.
+
+use egui::Ui;
+use serde::{Deserialize, Serialize};
+use tsmodel::{ucum, UcumStatus, Unit};
+
+use crate::carbon;
+use crate::search::Pattern;
+
+// --- quantities ---------------------------------------------------------------------------
+
+/// A physical quantity a unit can be a unit of. "Unknown" is not a variant: a unit that
+/// cannot be understood has no quantity, and [`classify`] says so with None.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Measure {
+    // The six the Units menu sets units for, in the order it lists them.
+    Displacement,
+    Speed,
+    Acceleration,
+    Force,
+    Torque,
+    Frequency,
+    // The rest the filter and the unit dialogs list, alphabetical.
+    Angle,
+    AngularVelocity,
+    Current,
+    Energy,
+    Mass,
+    Power,
+    Pressure,
+    Resistance,
+    Temperature,
+    Time,
+    Voltage,
+    /// A unit understood enough to read, of no quantity listed here.
+    Other,
+}
+
+impl Measure {
+    /// The six the Units menu is a table of.
+    pub const MENU: [Measure; 6] = [
+        Measure::Displacement,
+        Measure::Speed,
+        Measure::Acceleration,
+        Measure::Force,
+        Measure::Torque,
+        Measure::Frequency,
+    ];
+
+    /// The others, in the order the filter lists them.
+    pub const EXTRA: [Measure; 11] = [
+        Measure::Angle,
+        Measure::AngularVelocity,
+        Measure::Current,
+        Measure::Energy,
+        Measure::Mass,
+        Measure::Power,
+        Measure::Pressure,
+        Measure::Resistance,
+        Measure::Temperature,
+        Measure::Time,
+        Measure::Voltage,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Measure::Displacement => "Displacement",
+            Measure::Speed => "Speed",
+            Measure::Acceleration => "Acceleration",
+            Measure::Force => "Force",
+            Measure::Torque => "Torque",
+            Measure::Frequency => "Frequency",
+            Measure::Angle => "Angle",
+            Measure::AngularVelocity => "Angular Velocity",
+            Measure::Current => "Current",
+            Measure::Energy => "Energy",
+            Measure::Mass => "Mass",
+            Measure::Power => "Power",
+            Measure::Pressure => "Pressure",
+            Measure::Resistance => "Resistance",
+            Measure::Temperature => "Temperature",
+            Measure::Time => "Time",
+            Measure::Voltage => "Voltage",
+            Measure::Other => "Other",
+        }
+    }
+
+    /// Whether the Units menu sets units for this quantity.
+    pub fn is_menu(self) -> bool {
+        Measure::MENU.contains(&self)
+    }
+}
+
+/// What the left panel's filter lists: the quantities, and Unknown for the series whose
+/// unit nothing could be read out of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuantityFilter {
+    Measure(Measure),
+    Unknown,
+}
+
+impl QuantityFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            QuantityFilter::Measure(m) => m.label(),
+            QuantityFilter::Unknown => "Unknown",
+        }
+    }
+}
+
+/// The six of the Units menu, then Other and Unknown below a line, then the rest. The
+/// unit assignment has no Unknown to offer, so it asks for the list without one.
+fn filter_entries(with_unknown: bool) -> Vec<Vec<QuantityFilter>> {
+    let menu = Measure::MENU.iter().map(|&m| QuantityFilter::Measure(m)).collect();
+    let mut middle = vec![QuantityFilter::Measure(Measure::Other)];
+    if with_unknown {
+        middle.push(QuantityFilter::Unknown);
+    }
+    let extra = Measure::EXTRA.iter().map(|&m| QuantityFilter::Measure(m)).collect();
+    vec![menu, middle, extra]
+}
+
+/// The quantity list the filter and the unit dialogs share. A click sets `picked` and the
+/// bool comes back true, so the caller can close what it opened.
+pub fn quantity_options(
+    ui: &mut Ui,
+    pat: &Pattern,
+    picked: &mut Option<QuantityFilter>,
+    with_unknown: bool,
+) -> bool {
+    let mut chosen = false;
+    for (at, group) in filter_entries(with_unknown).into_iter().enumerate() {
+        let shown: Vec<&QuantityFilter> =
+            group.iter().filter(|q| pat.is_empty() || pat.matches(q.label())).collect();
+        if shown.is_empty() {
+            continue;
+        }
+        if at > 0 {
+            ui.separator();
+        }
+        for &q in shown {
+            if carbon::option(ui, picked, Some(q), q.label()).clicked() {
+                *picked = Some(q);
+                chosen = true;
+                ui.close();
+            }
+        }
+    }
+    chosen
+}
+
+// --- dimensions -------------------------------------------------------------------------
+
+/// [length, mass, time, angle, current, temperature], in small integers: enough for every
+/// unit that reaches a viewer, and every product or quotient of them.
+type Dim = [i8; 6];
+
+const L: Dim = [1, 0, 0, 0, 0, 0];
+const M: Dim = [0, 1, 0, 0, 0, 0];
+const T: Dim = [0, 0, 1, 0, 0, 0];
+const A: Dim = [0, 0, 0, 1, 0, 0];
+const I: Dim = [0, 0, 0, 0, 1, 0];
+const TH: Dim = [0, 0, 0, 0, 0, 1];
+const ZERO: Dim = [0, 0, 0, 0, 0, 0];
+
+/// What an atom means, stripped of any prefix, with brackets and annotations kept whole.
+/// A prefix never changes an atom's dimension — a kilometre is still length.
+fn atom_dim(sym: &str) -> Option<Dim> {
+    let d = match sym {
+        "m" | "[in_i]" | "[ft_i]" | "[yd_i]" | "[mi_i]" | "[nmi_i]" | "[mil_i]" => L,
+        "l" | "L" => [3, 0, 0, 0, 0, 0], // litres: a cube of length
+        "s" | "min" | "h" | "d" => T,
+        "g" | "t" | "u" | "[lb_av]" | "[oz_av]" => M,
+        "rad" | "deg" | "gon" => A,
+        "{rev}" => ZERO, // turns counted, not an angle unit of its own
+        "Hz" => [0, 0, -1, 0, 0, 0],
+        "N" | "[lbf_av]" => [1, 1, -2, 0, 0, 0], // M·L·T⁻²
+        "[g]" => [1, 0, -2, 0, 0, 0],            // standard gravity: an acceleration
+        "Pa" | "bar" | "atm" | "[psi]" | "m[Hg]" | "m[H2O]" => [-1, 1, -2, 0, 0, 0], // M·L⁻¹·T⁻²
+        "J" | "eV" => [2, 1, -2, 0, 0, 0],
+        "W" => [2, 1, -3, 0, 0, 0],
+        "A" => I,
+        "V" => [2, 1, -3, 0, -1, 0],
+        "C" => [0, 0, 1, 0, 1, 0], // coulomb
+        "Ohm" => [2, 1, -3, 0, -2, 0],
+        "K" | "Cel" | "[degF]" => TH,
+        "%" | "[ppth]" | "[ppm]" | "[ppb]" | "[pptr]" | "1" | "dB" => ZERO,
+        _ => return None,
+    };
+    Some(d)
+}
+
+/// Dimensions of the quantities, matched in this order — the first match is the answer.
+/// Energy and torque share theirs; the atoms decide above, not here.
+const DIM_TABLE: &[(Dim, Measure)] = &[
+    ([1, 0, 0, 0, 0, 0], Measure::Displacement),
+    ([1, 0, -1, 0, 0, 0], Measure::Speed),
+    ([1, 0, -2, 0, 0, 0], Measure::Acceleration),
+    ([1, 1, -2, 0, 0, 0], Measure::Force),
+    ([0, 0, -1, 0, 0, 0], Measure::Frequency),
+    ([0, 0, 1, 0, 0, 0], Measure::Time),
+    ([0, 1, 0, 0, 0, 0], Measure::Mass),
+    ([0, 0, 0, 1, 0, 0], Measure::Angle),
+    ([0, 0, -1, 1, 0, 0], Measure::AngularVelocity),
+    ([-1, 1, -2, 0, 0, 0], Measure::Pressure),
+    ([2, 1, -2, 0, 0, 0], Measure::Energy),
+    ([2, 1, -3, 0, 0, 0], Measure::Power),
+    ([0, 0, 0, 0, 0, 1], Measure::Temperature),
+    ([2, 1, -3, 0, -1, 0], Measure::Voltage),
+    ([0, 0, 0, 0, 1, 0], Measure::Current),
+    ([2, 1, -3, 0, -2, 0], Measure::Resistance),
+];
+
+/// What quantity a unit is a unit of; None when the unit says nothing: no unit at all, or
+/// one that never became UCUM. Anything else, understood or not, is some quantity —
+/// Other when it is none of the ones listed here.
+pub fn classify(unit: &Unit) -> Option<Measure> {
+    if unit.is_none() || matches!(unit.status, UcumStatus::Annotated | UcumStatus::Unknown) {
+        return None;
+    }
+    let atoms = ucum::analyse(unit.ucum.as_deref()?)?;
+    let mut unknown = false;
+    let mut dim = ZERO;
+    for a in &atoms {
+        match atom_dim(&a.atom) {
+            Some(d) => {
+                for k in 0..6 {
+                    dim[k] = dim[k].saturating_add(d[k].saturating_mul(a.exponent as i8));
+                }
+            }
+            None => unknown = true,
+        }
+    }
+    // A unit built partly of unknown atoms — "{count}/s" — is not the quantity its known
+    // atoms would suggest.
+    if unknown {
+        return Some(Measure::Other);
+    }
+    if dim == [2, 1, -2, 0, 0, 0] && atoms.iter().any(|a| a.atom == "N" && a.exponent > 0) {
+        return Some(Measure::Torque); // newton-metres are torque, joules are energy
+    }
+    DIM_TABLE.iter().find(|(d, _)| *d == dim).map(|&(_, m)| m).or(Some(Measure::Other))
+}
+
+// --- units and picks ---------------------------------------------------------------------
+
+/// The length units the menu offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LengthUnit {
+    M,
+    Mm,
+    Km,
+}
+
+impl LengthUnit {
+    fn label(self) -> &'static str {
+        match self {
+            LengthUnit::M => "m",
+            LengthUnit::Mm => "mm",
+            LengthUnit::Km => "km",
+        }
+    }
+    fn ucum(self) -> &'static str {
+        self.label()
+    }
+    /// Metres in one of these.
+    fn factor(self) -> f64 {
+        match self {
+            LengthUnit::M => 1.0,
+            LengthUnit::Mm => 1e-3,
+            LengthUnit::Km => 1e3,
+        }
+    }
+}
+
+/// The time units the menu offers; `h` is for hours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimeUnit {
+    S,
+    Min,
+    H,
+}
+
+impl TimeUnit {
+    fn label(self) -> &'static str {
+        match self {
+            TimeUnit::S => "s",
+            TimeUnit::Min => "min",
+            TimeUnit::H => "h",
+        }
+    }
+    fn ucum(self) -> &'static str {
+        self.label()
+    }
+    /// Seconds in one of these.
+    fn factor(self) -> f64 {
+        match self {
+            TimeUnit::S => 1.0,
+            TimeUnit::Min => 60.0,
+            TimeUnit::H => 3600.0,
+        }
+    }
+}
+
+/// The force units the menu offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForceUnit {
+    N,
+    /// Written as one writes kilo-newtons; it is the label, not the name, a user sees.
+    #[allow(non_camel_case_types)]
+    kN,
+}
+
+impl ForceUnit {
+    fn label(self) -> &'static str {
+        match self {
+            ForceUnit::N => "N",
+            ForceUnit::kN => "kN",
+        }
+    }
+    fn ucum(self) -> &'static str {
+        self.label()
+    }
+    /// Newtons in one of these.
+    fn factor(self) -> f64 {
+        match self {
+            ForceUnit::N => 1.0,
+            ForceUnit::kN => 1e3,
+        }
+    }
+}
+
+/// Whether acceleration is written in its base units or as multiples of g.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccelMode {
+    Base,
+    G,
+}
+
+/// The units chosen for one quantity. The six of the Units menu carry their own; anything
+/// else converts by a factor the user picked or gave, shown under a label.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum UnitPick {
+    Displacement(LengthUnit),
+    Speed(LengthUnit, TimeUnit),
+    Acceleration(AccelMode, LengthUnit, TimeUnit),
+    Force(ForceUnit),
+    Torque(ForceUnit, LengthUnit),
+    Frequency(TimeUnit),
+    /// A unit of no listed quantity: shown as `label`, values multiplied by `factor`.
+    Custom {
+        label: String,
+        factor: f64,
+    },
+}
+
+impl UnitPick {
+    /// The quantity this is a pick for; None for a custom pick.
+    pub fn measure(&self) -> Option<Measure> {
+        Some(match self {
+            UnitPick::Displacement(_) => Measure::Displacement,
+            UnitPick::Speed(..) => Measure::Speed,
+            UnitPick::Acceleration(..) => Measure::Acceleration,
+            UnitPick::Force(_) => Measure::Force,
+            UnitPick::Torque(..) => Measure::Torque,
+            UnitPick::Frequency(_) => Measure::Frequency,
+            UnitPick::Custom { .. } => return None,
+        })
+    }
+
+    /// How to write one of these units: the text the axis and the menus show.
+    pub fn label(&self) -> String {
+        match self {
+            UnitPick::Displacement(l) => l.label().to_owned(),
+            UnitPick::Speed(l, t) => format!("{}/{}", l.label(), t.label()),
+            UnitPick::Acceleration(AccelMode::G, ..) => "g".to_owned(),
+            UnitPick::Acceleration(AccelMode::Base, l, t) => {
+                format!("{}/{}²", l.label(), t.label())
+            }
+            UnitPick::Force(f) => f.label().to_owned(),
+            UnitPick::Torque(f, l) => format!("{}·{}", f.label(), l.label()),
+            UnitPick::Frequency(t) => format!("1/{}", t.label()),
+            UnitPick::Custom { label, factor } => {
+                if label.is_empty() {
+                    crate::text::number(*factor)
+                } else {
+                    label.clone()
+                }
+            }
+        }
+    }
+
+    /// The pick a quantity starts with: its base units.
+    pub fn default_for(m: Measure) -> UnitPick {
+        match m {
+            Measure::Displacement => UnitPick::Displacement(LengthUnit::M),
+            Measure::Speed => UnitPick::Speed(LengthUnit::M, TimeUnit::S),
+            Measure::Acceleration => {
+                UnitPick::Acceleration(AccelMode::Base, LengthUnit::M, TimeUnit::S)
+            }
+            Measure::Force => UnitPick::Force(ForceUnit::N),
+            Measure::Torque => UnitPick::Torque(ForceUnit::N, LengthUnit::M),
+            Measure::Frequency => UnitPick::Frequency(TimeUnit::S),
+            _ => UnitPick::Custom { label: String::new(), factor: 1.0 },
+        }
+    }
+
+    /// The UCUM code for one of these, so dimensions and factors can be read from it;
+    /// None for a custom pick, which stands for no code.
+    fn ucum(&self) -> Option<String> {
+        Some(match self {
+            UnitPick::Displacement(l) => l.ucum().to_owned(),
+            UnitPick::Speed(l, t) => format!("{}/{}", l.ucum(), t.ucum()),
+            UnitPick::Acceleration(AccelMode::G, ..) => "[g]".to_owned(),
+            UnitPick::Acceleration(AccelMode::Base, l, t) => {
+                format!("{}/{}2", l.ucum(), t.ucum())
+            }
+            UnitPick::Force(f) => f.ucum().to_owned(),
+            UnitPick::Torque(f, l) => format!("{}.{}", f.ucum(), l.ucum()),
+            UnitPick::Frequency(t) => format!("/{}", t.ucum()),
+            UnitPick::Custom { .. } => return None,
+        })
+    }
+
+    /// How big one of these is in the base units of its quantity; None for a custom pick,
+    /// whose factor is already the ratio to the series' own unit.
+    fn base(&self) -> Option<f64> {
+        Some(match self {
+            UnitPick::Displacement(l) => l.factor(),
+            UnitPick::Speed(l, t) => l.factor() / t.factor(),
+            UnitPick::Acceleration(AccelMode::G, ..) => STANDARD_G,
+            UnitPick::Acceleration(AccelMode::Base, l, t) => l.factor() / (t.factor() * t.factor()),
+            UnitPick::Force(f) => f.factor(),
+            UnitPick::Torque(f, l) => f.factor() * l.factor(),
+            UnitPick::Frequency(t) => 1.0 / t.factor(),
+            UnitPick::Custom { .. } => return None,
+        })
+    }
+}
+
+/// Nothing picked yet.
+impl Default for UnitPick {
+    fn default() -> UnitPick {
+        UnitPick::Custom { label: String::new(), factor: 1.0 }
+    }
+}
+
+/// Standard gravity: the g an acceleration can be specified as multiples of.
+const STANDARD_G: f64 = 9.80665;
+
+/// The units the dialogs offer for a quantity outside the six: label and UCUM code. The
+/// factors come from the source, so these are only candidates to turn into a pick.
+pub fn catalog(m: Measure) -> &'static [(&'static str, &'static str)] {
+    match m {
+        Measure::Angle => &[("deg", "deg"), ("rad", "rad"), ("gon", "gon")],
+        Measure::AngularVelocity => &[("deg/s", "deg/s"), ("rad/s", "rad/s")],
+        Measure::Current => &[("A", "A"), ("mA", "mA")],
+        Measure::Energy => {
+            &[("J", "J"), ("kJ", "kJ"), ("MJ", "MJ"), ("W.h", "W.h"), ("kW.h", "kW.h")]
+        }
+        Measure::Mass => &[("g", "g"), ("kg", "kg"), ("t", "t")],
+        Measure::Power => &[("W", "W"), ("kW", "kW"), ("MW", "MW")],
+        Measure::Pressure => &[
+            ("Pa", "Pa"),
+            ("kPa", "kPa"),
+            ("MPa", "MPa"),
+            ("bar", "bar"),
+            ("mbar", "mbar"),
+            ("psi", "[psi]"),
+        ],
+        Measure::Resistance => &[("Ohm", "Ohm"), ("kOhm", "kOhm")],
+        // No Celsius, no Fahrenheit: they would need an offset, and this converts by
+        // multiplication only.
+        Measure::Temperature => &[("K", "K")],
+        Measure::Time => &[("s", "s"), ("h", "h"), ("min", "min")],
+        Measure::Voltage => &[("V", "V"), ("mV", "mV"), ("kV", "kV")],
+        _ => &[],
+    }
+}
+
+/// The unit a pick stands for — what assigning units writes into the app: a menu quantity
+/// keeps its exact UCUM code, anything else is read back from the label the user picked or
+/// typed, the way a file's spelling would be.
+pub fn unit_for(pick: &UnitPick) -> Unit {
+    match pick.ucum() {
+        Some(code) => {
+            Unit { raw: Some(pick.label()), ucum: Some(code), status: UcumStatus::Mapped }
+        }
+        None => Unit::from_raw(&pick.label()),
+    }
+}
+
+// --- conversion -------------------------------------------------------------------------
+
+/// Metres per `mm[Hg]` and the like, in the base unit of the atom's quantity. An atom
+/// without a factor is a unit values cannot be converted through.
+fn atom_factor(sym: &str) -> Option<f64> {
+    let f = match sym {
+        "m" => 1.0,
+        "[in_i]" => 0.0254,
+        "[ft_i]" => 0.3048,
+        "[yd_i]" => 0.9144,
+        "[mi_i]" => 1609.344,
+        "[nmi_i]" => 1852.0,
+        "[mil_i]" => 2.54e-5,
+        "l" | "L" => 1e-3,
+        "s" => 1.0,
+        "min" => 60.0,
+        "h" => 3600.0,
+        "d" => 86400.0,
+        "g" => 1.0,
+        "t" => 1e6,
+        "u" => 1.660_539_066_6e-24,
+        "[lb_av]" => 453.592_37,
+        "[oz_av]" => 28.349_523_125,
+        "rad" => 1.0,
+        "deg" => std::f64::consts::PI / 180.0,
+        "gon" => std::f64::consts::PI / 200.0,
+        "{rev}" => 1.0,
+        "Hz" => 1.0,
+        "N" => 1.0,
+        "[lbf_av]" => 4.448_221_615_260_5,
+        "[g]" => STANDARD_G,
+        "Pa" => 1.0,
+        "bar" => 1e5,
+        "atm" => 101_325.0,
+        "[psi]" => 6_894.757_293_168,
+        "m[Hg]" => 133.322_387_415,
+        "m[H2O]" => 9806.65,
+        "J" => 1.0,
+        "eV" => 1.602_176_634e-19,
+        "W" => 1.0,
+        "A" => 1.0,
+        "V" => 1.0,
+        "C" => 1.0,
+        "Ohm" => 1.0,
+        "K" | "Cel" => 1.0,
+        "[degF]" => 5.0 / 9.0,
+        "%" | "[ppth]" | "[ppm]" | "[ppb]" | "[pptr]" | "1" | "dB" => 1.0,
+        _ => return None,
+    };
+    Some(f)
+}
+
+/// What to multiply a value with to count it without its prefix.
+fn prefix_factor(p: &str) -> Option<f64> {
+    let f = match p {
+        "da" => 1e1,
+        "Ki" => 1024.0,
+        "Mi" => 1024.0 * 1024.0,
+        "Gi" => 1024.0 * 1024.0 * 1024.0,
+        "Ti" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "Y" => 1e24,
+        "Z" => 1e21,
+        "E" => 1e18,
+        "P" => 1e15,
+        "T" => 1e12,
+        "G" => 1e9,
+        "M" => 1e6,
+        "k" => 1e3,
+        "h" => 1e2,
+        "d" => 1e-1,
+        "c" => 1e-2,
+        "m" => 1e-3,
+        "u" => 1e-6,
+        "n" => 1e-9,
+        "p" => 1e-12,
+        "f" => 1e-15,
+        "a" => 1e-18,
+        "z" => 1e-21,
+        "y" => 1e-24,
+        _ => return None,
+    };
+    Some(f)
+}
+
+/// How big one unit is in the base units of its quantity: `km/h` becomes a seventh of its
+/// value in metres per second, so 0.277…; None when some atom cannot be weighed.
+pub fn base_factor(code: &str) -> Option<f64> {
+    let atoms = ucum::analyse(code)?;
+    let mut f = 1.0f64;
+    for a in &atoms {
+        let mut x = atom_factor(&a.atom)?;
+        if let Some(p) = &a.prefix {
+            x *= prefix_factor(p)?;
+        }
+        f *= x.powi(a.exponent);
+    }
+    (f.is_finite() && f != 0.0).then_some(f)
+}
+
+/// The dimensions of a unit's code; None when some atom carries no dimension of its own.
+fn dim_of(code: &str) -> Option<Dim> {
+    let atoms = ucum::analyse(code)?;
+    let mut dim = ZERO;
+    for a in &atoms {
+        let d = atom_dim(&a.atom)?;
+        for k in 0..6 {
+            dim[k] = dim[k].saturating_add(d[k].saturating_mul(a.exponent as i8));
+        }
+    }
+    Some(dim)
+}
+
+/// What to multiply values written in `code` by to show them in the picked units. None
+/// when the source unit cannot be weighed or is of another quantity than the pick's — the
+/// caller keeps values and labels untouched then.
+pub fn convert_factor(code: &str, pick: &UnitPick) -> Option<f64> {
+    let target = match pick {
+        UnitPick::Custom { factor, .. } => {
+            return (*factor != 0.0 && factor.is_finite()).then_some(*factor)
+        }
+        p => p.base()?,
+    };
+    if target == 0.0 || !target.is_finite() {
+        return None;
+    }
+    if dim_of(code)? != dim_of(&pick.ucum()?)? {
+        return None;
+    }
+    Some(base_factor(code)? / target)
+}
+
+// --- what the user turns on per series ----------------------------------------------------
+
+/// The right panel's "Convert to": this series, into these units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnitConvert {
+    pub enabled: bool,
+    pub pick: UnitPick,
+}
+
+/// What the Information's unit assignment holds between frames.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AssignDraft {
+    pub query: String,
+    pub measure: Option<Measure>,
+    pub pick: UnitPick,
+}
+
+impl AssignDraft {
+    pub fn new() -> AssignDraft {
+        AssignDraft::default()
+    }
+}
+
+// --- the settings of the Units menu -------------------------------------------------------
+
+/// One row of the Units menu: whether its quantity converts at all, and to what.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuantityPrefs {
+    pub auto: bool,
+    pub pick: UnitPick,
+}
+
+/// What the Units menu in Options sets, kept between runs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UnitsSettings {
+    pub displacement: QuantityPrefs,
+    pub speed: QuantityPrefs,
+    pub acceleration: QuantityPrefs,
+    pub force: QuantityPrefs,
+    pub torque: QuantityPrefs,
+    pub frequency: QuantityPrefs,
+}
+
+impl Default for UnitsSettings {
+    fn default() -> Self {
+        let row = |m| QuantityPrefs { auto: false, pick: UnitPick::default_for(m) };
+        UnitsSettings {
+            displacement: row(Measure::Displacement),
+            speed: row(Measure::Speed),
+            acceleration: row(Measure::Acceleration),
+            force: row(Measure::Force),
+            torque: row(Measure::Torque),
+            frequency: row(Measure::Frequency),
+        }
+    }
+}
+
+impl UnitsSettings {
+    pub fn prefs(&self, m: Measure) -> Option<&QuantityPrefs> {
+        Some(match m {
+            Measure::Displacement => &self.displacement,
+            Measure::Speed => &self.speed,
+            Measure::Acceleration => &self.acceleration,
+            Measure::Force => &self.force,
+            Measure::Torque => &self.torque,
+            Measure::Frequency => &self.frequency,
+            _ => return None,
+        })
+    }
+
+    pub fn prefs_mut(&mut self, m: Measure) -> Option<&mut QuantityPrefs> {
+        Some(match m {
+            Measure::Displacement => &mut self.displacement,
+            Measure::Speed => &mut self.speed,
+            Measure::Acceleration => &mut self.acceleration,
+            Measure::Force => &mut self.force,
+            Measure::Torque => &mut self.torque,
+            Measure::Frequency => &mut self.frequency,
+            _ => return None,
+        })
+    }
+}
+
+// --- ui -----------------------------------------------------------------------------------
+
+/// Where the Units window drew its widgets last frame: the self-test's way to click
+/// them, and their `id`s the way to check no two widgets share one.
+#[derive(Clone, Debug, Default)]
+pub struct MenuGeom {
+    /// The window's own bounds, title bar and all.
+    pub rect: Option<egui::Rect>,
+    pub rows: Vec<RowGeom>,
+}
+
+/// One row of the table: the tick, and the unit dropdowns after it, in order.
+#[derive(Clone, Debug)]
+pub struct RowGeom {
+    pub measure: Measure,
+    pub check: egui::Rect,
+    pub combos: Vec<ComboGeom>,
+}
+
+/// One unit dropdown: its button, and the items of its list while it is open.
+#[derive(Clone, Debug)]
+pub struct ComboGeom {
+    pub id: Option<egui::Id>,
+    pub button: egui::Rect,
+    pub items: Vec<(String, egui::Rect)>,
+}
+
+/// A small Carbon dropdown for a unit choice, `width` wide, its line drawn under.
+fn pick_menu<V: PartialEq + Clone>(
+    ui: &mut Ui,
+    id: &str,
+    current: &mut V,
+    items: &[(V, String)],
+    width: f32,
+    geom: Option<&mut ComboGeom>,
+) {
+    let selected =
+        items.iter().find(|(v, _)| *v == *current).map_or_else(String::new, |(_, t)| t.clone());
+    let mut shown_items: Vec<(String, egui::Rect)> = Vec::new();
+    let shown = ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+        carbon::combo(id).selected_text(selected).width(width).truncate().show_ui(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (v, text) in items {
+                let response = carbon::option(ui, current, v.clone(), text);
+                // The list is only drawn while the dropdown is open: record every item
+                // then, so the self-test can click one wherever it landed.
+                shown_items.push((text.clone(), response.rect));
+            }
+        })
+    });
+    carbon::underline(ui, shown.inner.response.rect);
+    if let Some(g) = geom {
+        g.id = Some(shown.inner.response.id);
+        g.button = shown.inner.response.rect;
+        g.items = shown_items;
+    }
+}
+
+/// Items for a choice list: the value and its text.
+fn items_of<T: Clone + PartialEq>(list: &[(T, &'static str)]) -> Vec<(T, String)> {
+    list.iter().map(|(v, t)| (v.clone(), (*t).to_owned())).collect()
+}
+
+/// The pickers for one of the six, inline as the Units menu draws it: `mm ▾ / h ▾` for a
+/// speed, the base-or-g choice for an acceleration. Greyed unless `active`. Every quantity
+/// picks under its own id, so two of them in one pass never share a dropdown's state.
+pub fn picker(
+    ui: &mut Ui,
+    m: Measure,
+    active: bool,
+    pick: &mut UnitPick,
+    mut geom: Option<&mut Vec<ComboGeom>>,
+) {
+    if pick.measure() != Some(m) {
+        *pick = UnitPick::default_for(m);
+    }
+    ui.push_id(m.label(), |ui| {
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(active, |ui| match m {
+                Measure::Displacement => {
+                    if let UnitPick::Displacement(l) = pick {
+                        length_menu(ui, "len", l, geom.as_deref_mut().map(next));
+                    }
+                }
+                Measure::Speed => {
+                    if let UnitPick::Speed(l, t) = pick {
+                        length_menu(ui, "len", l, geom.as_deref_mut().map(next));
+                        ui.label("/");
+                        time_menu(ui, "time", t, geom.as_deref_mut().map(next));
+                    }
+                }
+                Measure::Acceleration => {
+                    if let UnitPick::Acceleration(mode, l, t) = pick {
+                        carbon::radio_value(ui, mode, AccelMode::Base, "base");
+                        if *mode == AccelMode::Base {
+                            length_menu(ui, "len", l, geom.as_deref_mut().map(next));
+                            ui.label("/");
+                            time_menu(ui, "time", t, geom.as_deref_mut().map(next));
+                            ui.label("²");
+                        }
+                        carbon::radio_value(ui, mode, AccelMode::G, "g");
+                    }
+                }
+                Measure::Force => {
+                    if let UnitPick::Force(f) = pick {
+                        force_menu(ui, "force", f, geom.as_deref_mut().map(next));
+                    }
+                }
+                Measure::Torque => {
+                    if let UnitPick::Torque(f, l) = pick {
+                        force_menu(ui, "force", f, geom.as_deref_mut().map(next));
+                        ui.label("·");
+                        length_menu(ui, "len", l, geom.as_deref_mut().map(next));
+                    }
+                }
+                Measure::Frequency => {
+                    if let UnitPick::Frequency(t) = pick {
+                        ui.label("1 /");
+                        time_menu(ui, "time", t, geom.map(next));
+                    }
+                }
+                _ => {}
+            });
+        });
+    });
+}
+
+/// The geometry slot for the next dropdown of a row: a fresh one at the end of the list.
+fn next(geoms: &mut Vec<ComboGeom>) -> &mut ComboGeom {
+    geoms.push(ComboGeom { id: None, button: egui::Rect::NOTHING, items: Vec::new() });
+    geoms.last_mut().unwrap()
+}
+
+fn length_menu(ui: &mut Ui, id: &str, cur: &mut LengthUnit, geom: Option<&mut ComboGeom>) {
+    let items = items_of(&[(LengthUnit::M, "m"), (LengthUnit::Mm, "mm"), (LengthUnit::Km, "km")]);
+    pick_menu(ui, id, cur, &items, 56.0, geom);
+}
+
+fn time_menu(ui: &mut Ui, id: &str, cur: &mut TimeUnit, geom: Option<&mut ComboGeom>) {
+    let items = items_of(&[(TimeUnit::S, "s"), (TimeUnit::Min, "min"), (TimeUnit::H, "h")]);
+    pick_menu(ui, id, cur, &items, 56.0, geom);
+}
+
+fn force_menu(ui: &mut Ui, id: &str, cur: &mut ForceUnit, geom: Option<&mut ComboGeom>) {
+    let items = items_of(&[(ForceUnit::N, "N"), (ForceUnit::kN, "kN")]);
+    pick_menu(ui, id, cur, &items, 56.0, geom);
+}
+
+/// A column of fixed width, its content vertically centred in the row beside it.
+fn column<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.set_width(width);
+        add(ui)
+    })
+    .inner
+}
+
+/// The Units window: the table floating over the plots, in the middle, where Options ▸
+/// Units Menu puts it. A window and not a menu: egui dismisses a menu the moment a dropdown
+/// inside it is clicked, and ticks and dropdowns are no good if the first pick closes shop.
+pub fn window(
+    ctx: &egui::Context,
+    open: &mut bool,
+    s: &mut UnitsSettings,
+    mut geom: Option<&mut MenuGeom>,
+) {
+    let mut open_here = *open;
+    let mut escaped = false;
+    let shown = egui::Window::new("Units")
+        .open(&mut open_here)
+        .collapsible(false)
+        .resizable(false)
+        .movable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            // Escape, as elsewhere in the app, puts the window away.
+            if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                escaped = true;
+            }
+            table(ui, s, geom.as_deref_mut());
+        });
+    if escaped {
+        open_here = false;
+    }
+    *open = open_here;
+    if let Some(g) = geom {
+        g.rect = shown.map(|shown| shown.response.rect);
+    }
+}
+
+/// The table itself: a row per quantity of the set — its name, whether it converts, and
+/// the units — as Units.md sketches it.
+fn table(ui: &mut Ui, s: &mut UnitsSettings, mut geom: Option<&mut MenuGeom>) {
+    ui.set_min_width(430.0);
+    ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
+    ui.horizontal(|ui| {
+        column(ui, NAME_W, |ui| ui.label(carbon::key(ui, "Quantity")));
+        column(ui, AUTO_W, |ui| ui.label(carbon::key(ui, "Auto Convert")));
+        ui.label(carbon::key(ui, "Units"));
+    });
+    for m in Measure::MENU {
+        let Some(p) = s.prefs_mut(m) else { continue };
+        let mut row = RowGeom { measure: m, check: egui::Rect::NOTHING, combos: Vec::new() };
+        ui.horizontal(|ui| {
+            column(ui, NAME_W, |ui| {
+                ui.add(egui::Label::new(m.label()).wrap());
+            });
+            column(ui, AUTO_W, |ui| {
+                row.check = carbon::checkbox(ui, &mut p.auto, "").rect;
+            });
+            let mut combos = Vec::new();
+            picker(ui, m, p.auto, &mut p.pick, Some(&mut combos));
+            row.combos = combos;
+        });
+        if let Some(g) = geom.as_deref_mut() {
+            g.rows.push(row);
+        }
+    }
+}
+
+const NAME_W: f32 = 130.0;
+const AUTO_W: f32 = 90.0;
+
+/// The right panel's "Convert to" row, under Scale: the tick is the caller's; this draws the
+/// units for the series' quantity — as the Units menu for its six, from a list of units of
+/// the same kind for the rest, and for a quantity nothing is known of, a factor of one's own
+/// beside a name to show for it.
+pub fn convert_to(ui: &mut Ui, m: Option<Measure>, src: &Unit, conv: &mut UnitConvert) {
+    match m {
+        // The six pick as the Units menu does.
+        Some(m) if m.is_menu() => picker(ui, m, conv.enabled, &mut conv.pick, None),
+        // The known rest: units of the same kind, listed.
+        Some(m) if !catalog(m).is_empty() => {
+            ui.add_enabled_ui(conv.enabled, |ui| catalog_menu(ui, m, src, conv));
+        }
+        // Other and Unknown: a name and a factor of one's own.
+        _ => custom_fields(ui, conv),
+    }
+}
+
+/// The dropdown of units of a quantity outside the six, `selected` shown; a pick hands
+/// the label and UCUM code back to `on_pick`, which makes of them what its caller needs.
+fn catalog_combo(
+    ui: &mut Ui,
+    m: Measure,
+    id: &str,
+    selected: String,
+    width: f32,
+    mut on_pick: impl FnMut(&str, &str, &mut Ui),
+) {
+    let shown = ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+        carbon::combo(id).selected_text(selected).width(width).truncate().show_ui(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (label, code) in catalog(m) {
+                if carbon::option(ui, &mut (), (), *label).clicked() {
+                    on_pick(label, code, ui);
+                    ui.close();
+                }
+            }
+        })
+    });
+    carbon::underline(ui, shown.inner.response.rect);
+}
+
+/// A dropdown of the units of a quantity outside the six; choosing one bakes in the ratio
+/// between the series' own unit and it.
+fn catalog_menu(ui: &mut Ui, m: Measure, src: &Unit, conv: &mut UnitConvert) {
+    let src_code = src.ucum.as_deref().unwrap_or("");
+    let selected = conv.pick.label();
+    catalog_combo(ui, m, "unit catalog", selected, 96.0, |label, code, _ui| {
+        // What one unit of the list is worth of the series' own, once; the pick then
+        // behaves like any custom one.
+        let factor = match (base_factor(src_code), base_factor(code)) {
+            (Some(s), Some(t)) if t != 0.0 => s / t,
+            _ => 1.0,
+        };
+        conv.pick = UnitPick::Custom { label: label.to_owned(), factor };
+    });
+}
+
+/// A unit of one's own: a label to show and the factor to multiply by.
+fn custom_fields(ui: &mut Ui, conv: &mut UnitConvert) {
+    let UnitPick::Custom { label, factor } = &mut conv.pick else {
+        conv.pick = UnitPick::Custom { label: String::new(), factor: 1.0 };
+        return;
+    };
+    ui.add_enabled_ui(conv.enabled, |ui| {
+        let width = ui.available_width().clamp(80.0, 130.0);
+        let edit = egui::TextEdit::singleline(label)
+            .id_salt("custom unit")
+            .hint_text("unit")
+            .desired_width(width);
+        let response = ui.add_sized([width, 24.0], edit);
+        carbon::underline(ui, response.rect);
+        ui.label("×");
+        let mut f = *factor;
+        let dv = egui::DragValue::new(&mut f).speed(0.01).max_decimals(9);
+        let response = ui.add_sized([96.0, 24.0], dv);
+        carbon::underline(ui, response.rect);
+        if f.is_finite() {
+            *factor = f;
+        }
+    });
+}
+
+// --- the unit assignment --------------------------------------------------------------------
+
+/// The unit assignment for a series the file left without one: first the quantity — found
+/// by typing — then a unit of it; `unit_for` makes of the pick what the app then keeps.
+pub fn assign_ui(ui: &mut Ui, draft: &mut AssignDraft) {
+    ui.spacing_mut().item_spacing.y = 6.0;
+    // The quantity, as a search-like menu: a field on top of the list it filters.
+    let selected = draft.measure.map_or_else(|| "Quantity".to_owned(), |m| m.label().to_owned());
+    let mut picked: Option<QuantityFilter> = None;
+    let shown = ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+        carbon::combo("assign quantity").selected_text(selected).width(160.0).truncate().show_ui(
+            ui,
+            |ui| {
+                ui.set_width(240.0);
+                carbon::search(ui, &mut draft.query, "assign query", "Search quantities", 24.0);
+                ui.add_space(2.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let pat = Pattern::new(&draft.query, false);
+                quantity_options(ui, &pat, &mut picked, false);
+            },
+        )
+    });
+    carbon::underline(ui, shown.inner.response.rect);
+    if let Some(QuantityFilter::Measure(m)) = picked {
+        draft.measure = Some(m);
+        draft.pick = UnitPick::default_for(m);
+    }
+
+    // A unit of that quantity, once a quantity is picked.
+    if let Some(m) = draft.measure {
+        if m.is_menu() {
+            picker(ui, m, true, &mut draft.pick, None);
+        } else if !catalog(m).is_empty() {
+            let selected = draft.pick.label();
+            catalog_combo(ui, m, "assign unit", selected, 96.0, |label, _code, _ui| {
+                // The label doubles as the spelling the unit is read from; no factor: the
+                // assignment only says what the values are in.
+                draft.pick = UnitPick::Custom { label: label.to_owned(), factor: 1.0 };
+            });
+        } else {
+            // Other: one writes the unit down as one would spell it in a file.
+            if !matches!(draft.pick, UnitPick::Custom { .. }) {
+                draft.pick = UnitPick::default();
+            }
+            let UnitPick::Custom { label, .. } = &mut draft.pick else { return };
+            let width = ui.available_width().clamp(96.0, 150.0);
+            let edit = egui::TextEdit::singleline(label)
+                .id_salt("assign unit")
+                .hint_text("unit")
+                .desired_width(width);
+            let r = ui.add_sized([width, 24.0], edit);
+            carbon::underline(ui, r.rect);
+        }
+    }
+}
+
+// --- tests --------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u(raw: &str) -> Unit {
+        Unit::from_raw(raw)
+    }
+
+    #[test]
+    fn the_six_are_found_in_their_spellings() {
+        for (raw, m) in [
+            ("m", Measure::Displacement),
+            ("mm", Measure::Displacement),
+            ("km", Measure::Displacement),
+            ("[ft_i]", Measure::Displacement),
+            ("m/s", Measure::Speed),
+            ("km/h", Measure::Speed),
+            ("kph", Measure::Speed),
+            ("mph", Measure::Speed),
+            ("m/s²", Measure::Acceleration),
+        ] {
+            assert_eq!(classify(&u(raw)), Some(m), "{raw}");
+        }
+        // "g" alone is a gram; "N" is a newton and "N.m" a torque.
+        assert_eq!(classify(&u("g")), Some(Measure::Mass));
+    }
+
+    #[test]
+    fn acceleration_is_the_gravity_atom_or_base_units() {
+        assert_eq!(classify(&u("G")), Some(Measure::Acceleration));
+        assert_eq!(classify(&u("m/s2")), Some(Measure::Acceleration));
+        assert_eq!(classify(&u("mm/ms")), Some(Measure::Speed));
+    }
+
+    #[test]
+    fn forces_torques_and_frequencies() {
+        assert_eq!(classify(&u("N")), Some(Measure::Force));
+        assert_eq!(classify(&u("kN")), Some(Measure::Force));
+        assert_eq!(classify(&u("N.m")), Some(Measure::Torque));
+        assert_eq!(classify(&u("Nm")), Some(Measure::Torque)); // mapped to N.m
+        assert_eq!(classify(&u("J")), Some(Measure::Energy)); // same dimensions, no newton
+        assert_eq!(classify(&u("1/s")), Some(Measure::Frequency));
+        assert_eq!(classify(&u("Hz")), Some(Measure::Frequency));
+        assert_eq!(classify(&u("rpm")), Some(Measure::Frequency));
+        assert_eq!(classify(&u("/min")), Some(Measure::Frequency));
+    }
+
+    #[test]
+    fn the_extras_and_other() {
+        assert_eq!(classify(&u("deg")), Some(Measure::Angle));
+        assert_eq!(classify(&u("rad/s")), Some(Measure::AngularVelocity));
+        assert_eq!(classify(&u("Pa")), Some(Measure::Pressure));
+        assert_eq!(classify(&u("psi")), Some(Measure::Pressure));
+        assert_eq!(classify(&u("N/m²")), Some(Measure::Pressure));
+        assert_eq!(classify(&u("°C")), Some(Measure::Temperature));
+        assert_eq!(classify(&u("V")), Some(Measure::Voltage));
+        assert_eq!(classify(&u("kWh")), Some(Measure::Energy));
+        assert_eq!(classify(&u("kW")), Some(Measure::Power));
+        assert_eq!(classify(&u("%")), Some(Measure::Other));
+        assert_eq!(classify(&u("kmol")), Some(Measure::Other)); // mol: not weighed
+        assert_eq!(classify(&u("{count}/s")), Some(Measure::Other));
+    }
+
+    #[test]
+    fn nothing_and_ununderstood_are_unknown() {
+        assert_eq!(classify(&Unit::none()), None);
+        assert_eq!(classify(&u("Fahrzeugeinheit")), None);
+    }
+
+    #[test]
+    fn factors_turn_units_into_base_units() {
+        assert!((base_factor("m").unwrap() - 1.0).abs() < 1e-12);
+        assert!((base_factor("mm").unwrap() - 1e-3).abs() < 1e-12);
+        assert!((base_factor("min").unwrap() - 60.0).abs() < 1e-12);
+        assert!((base_factor("km/h").unwrap() - 1.0 / 3.6).abs() < 1e-12);
+        assert!((base_factor("[g]").unwrap() - STANDARD_G).abs() < 1e-9);
+        assert!((base_factor("N.m").unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(base_factor("{foo}"), None);
+    }
+
+    #[test]
+    fn converting_meters_into_millimeters_multiplies_by_a_thousand() {
+        let pick = UnitPick::Displacement(LengthUnit::Mm);
+        assert!((convert_factor("m", &pick).unwrap() - 1e3).abs() < 1e-9);
+        let pick = UnitPick::Speed(LengthUnit::Km, TimeUnit::H);
+        assert!((convert_factor("m/s", &pick).unwrap() - 3.6).abs() < 1e-9);
+        // Minutes: a metre per second is sixty metres a minute; a per-second a minute is sixty.
+        let pick = UnitPick::Speed(LengthUnit::M, TimeUnit::Min);
+        assert!((convert_factor("m/s", &pick).unwrap() - 60.0).abs() < 1e-9);
+        assert!((convert_factor("km/h", &pick).unwrap() - 50.0 / 3.0).abs() < 1e-9);
+        let pick = UnitPick::Frequency(TimeUnit::Min);
+        assert!((convert_factor("/s", &pick).unwrap() - 60.0).abs() < 1e-9);
+        let pick = UnitPick::Acceleration(AccelMode::G, LengthUnit::M, TimeUnit::S);
+        assert!((convert_factor("m/s2", &pick).unwrap() - 1.0 / STANDARD_G).abs() < 1e-9);
+        let pick = UnitPick::Frequency(TimeUnit::H);
+        assert!((convert_factor("/s", &pick).unwrap() - 3600.0).abs() < 1e-9);
+        // A speed unit applied to a force: no conversion.
+        let pick = UnitPick::Speed(LengthUnit::M, TimeUnit::S);
+        assert_eq!(convert_factor("N", &pick), None);
+    }
+
+    #[test]
+    fn custom_picks_multiply_by_their_factor() {
+        let pick = UnitPick::Custom { label: "°API".into(), factor: 0.5 };
+        assert_eq!(convert_factor("anything", &pick), Some(0.5));
+        let pick = UnitPick::Custom { label: String::new(), factor: 0.0 };
+        assert_eq!(convert_factor("m", &pick), None);
+    }
+
+    #[test]
+    fn picked_units_read_as_the_sketch_writes_them() {
+        assert_eq!(UnitPick::Displacement(LengthUnit::Mm).label(), "mm");
+        assert_eq!(UnitPick::Speed(LengthUnit::Mm, TimeUnit::S).label(), "mm/s");
+        assert_eq!(UnitPick::Speed(LengthUnit::M, TimeUnit::Min).label(), "m/min");
+        assert_eq!(
+            UnitPick::Acceleration(AccelMode::Base, LengthUnit::M, TimeUnit::Min).label(),
+            "m/min²"
+        );
+        assert_eq!(
+            UnitPick::Acceleration(AccelMode::Base, LengthUnit::M, TimeUnit::H).label(),
+            "m/h²"
+        );
+        assert_eq!(UnitPick::Acceleration(AccelMode::G, LengthUnit::M, TimeUnit::S).label(), "g");
+        assert_eq!(UnitPick::Torque(ForceUnit::kN, LengthUnit::M).label(), "kN·m");
+        assert_eq!(UnitPick::Frequency(TimeUnit::H).label(), "1/h");
+    }
+
+    #[test]
+    fn assigned_units_stay_valid_ucum_and_classify_back() {
+        let pick = UnitPick::Speed(LengthUnit::Km, TimeUnit::H);
+        let unit = unit_for(&pick);
+        assert_eq!(unit.ucum.as_deref(), Some("km/h"));
+        assert_eq!(classify(&unit), Some(Measure::Speed));
+        let pick = UnitPick::Acceleration(AccelMode::G, LengthUnit::M, TimeUnit::S);
+        let unit = unit_for(&pick);
+        assert_eq!(unit.ucum.as_deref(), Some("[g]"));
+        assert_eq!(classify(&unit), Some(Measure::Acceleration));
+        let pick = UnitPick::Custom { label: "bar".into(), factor: 1e5 };
+        let unit = unit_for(&pick);
+        assert_eq!(classify(&unit), Some(Measure::Pressure));
+    }
+
+    #[test]
+    fn settings_round_trip_and_fill_in_what_is_missing() {
+        let mut s = UnitsSettings::default();
+        s.speed.auto = true;
+        s.speed.pick = UnitPick::Speed(LengthUnit::Km, TimeUnit::H);
+        let text = ron::to_string(&s).unwrap();
+        assert_eq!(ron::from_str::<UnitsSettings>(&text).unwrap(), s);
+        let empty: UnitsSettings = ron::from_str("()").unwrap();
+        assert_eq!(empty, UnitsSettings::default());
+        assert!(!empty.speed.auto);
+        assert_eq!(empty.speed.pick, UnitPick::default_for(Measure::Speed));
+    }
+}

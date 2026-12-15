@@ -9,6 +9,7 @@ use crate::carbon::{self, Checkbox, Icon, Severity, Tag, Tokens};
 use crate::files::{FileKind, Status};
 use crate::settings::{LineMode, Theme};
 use crate::text;
+use crate::units;
 
 /// The header: the product's name, Open… and Options at the left, the theme at the right.
 pub fn top_bar(ui: &mut Ui, app: &mut App) {
@@ -56,9 +57,12 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         .count();
     let can = app.files.iter().filter(|f| f.has_can).count();
     let mut load_dbc = false;
+    let mut open_units = false;
     let dark = app.dark;
     let align = &mut app.pane.align_starts;
     let response = carbon::header_item(ui, "Options", true);
+    // Where this menu's own widgets were drawn: the self-test clicks by these.
+    let mut last = Last { options: Some(response.rect), ..Default::default() };
     egui::Popup::menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -95,6 +99,17 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
                 .on_disabled_hover_text("No open file holds CAN frames")
                 .clicked();
             if load_dbc {
+                ui.close();
+            }
+            ui.separator();
+            // A plain item, not a submenu: the table it opens holds dropdowns, and egui
+            // closes a menu as soon as one of them is clicked. It opens a window instead.
+            let units_item = ui
+                .button("Units Menu")
+                .on_hover_text("Quantities that convert of their own accord, and their units");
+            last.units_item = Some(units_item.rect);
+            open_units = units_item.clicked();
+            if open_units {
                 ui.close();
             }
             ui.separator();
@@ -158,9 +173,24 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     if s != app.settings {
         app.set_settings(s);
     }
+    app.chrome = last;
+    if open_units {
+        app.units_window = true;
+    }
     if load_dbc {
         app.act(Action::DbcDialogAll);
     }
+}
+
+/// Where the Options menu drew its own widgets last frame. The self-test drives the Units
+/// menu through egui headless, and can only click where something is: these are its coordinates.
+#[derive(Clone, Debug, Default)]
+pub struct Last {
+    /// The Options button in the header.
+    pub options: Option<egui::Rect>,
+    /// The "Units Menu" item of the open menu, and the table it opens.
+    pub units_item: Option<egui::Rect>,
+    pub units: Option<units::MenuGeom>,
 }
 
 /// A palette's name as a person writes it: `tol muted` is Tol muted, `safe` is

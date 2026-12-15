@@ -23,6 +23,7 @@ use crate::app::{Action, App, Selection, Transform};
 use crate::files::{DbcSource, FileId, OpenFile, SeriesKey, Status};
 use crate::layout::GroupMode;
 use crate::text;
+use crate::units;
 
 /// What the time-base editor holds between frames.
 #[derive(Clone, Debug, PartialEq)]
@@ -254,7 +255,7 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         .max_height(room.max(40.0))
         .min_scrolled_height(40.0)
         .auto_shrink([false, true])
-        .show(ui, |ui| transform(ui, app, key, s));
+        .show(ui, |ui| transform(ui, app, key));
     // Its inner rectangle is what it may take; it shrinks to what it holds.
     let bottom = ui.cursor().min.y - ui.spacing().item_spacing.y;
     let taken = egui::Rect::from_x_y_ranges(shown.inner_rect.x_range(), top..=bottom);
@@ -291,10 +292,16 @@ fn time_issue(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Tim
     time_editor(ui, app, ds, key, tb);
 }
 
-fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
+fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let mut t = app.transform(key);
     let before = t;
-    let unit = s.unit.label().to_owned();
+    // The offset is added before the unit conversion, so it is in the series' own unit —
+    // the one assigned to it, if the file did not give one.
+    let unit = app.unit_of(key).label().to_owned();
+    let mut conv = app.conversion_of(key);
+    let conv_before = conv.clone();
+    let measure = app.measure(key);
+    let src = app.unit_of(key).into_owned();
     table(ui, |ui| {
         let shift = egui::DragValue::new(&mut t.shift).speed(0.01).suffix(" s").max_decimals(9);
         cells(ui, carbon::key(ui, "Shift"), FIELD, |ui| number(ui, shift))
@@ -309,20 +316,31 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
         cells(ui, carbon::key(ui, "Scale"), FIELD, |ui| number(ui, scale))
             .0
             .on_hover_text("Multiplies the values, after the offset: y' = (y + offset) · scale");
+        // Units.md's "[] Convert to < >", under Scale and lined up with the fields.
+        ui.horizontal(|ui| {
+            ui.add_space(KEY_W + ui.spacing().item_spacing.x);
+            carbon::checkbox(ui, &mut conv.enabled, "Convert to")
+                .on_hover_text("Show this series in another unit, after the scale");
+            units::convert_to(ui, measure, &src, &mut conv);
+        });
     });
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let reset = Button::ghost("Reset").size(Size::Xs);
-        if ui.add_enabled(!t.is_identity(), reset).clicked() {
+        if ui.add_enabled(!t.is_identity() || conv.enabled, reset).clicked() {
             t = Transform::default();
+            conv.enabled = false;
         }
-        helper(ui, "Applied in order: shift, offset, scale.");
+        helper(ui, "Applied in order: shift, offset, scale, unit.");
     });
     if !t.shift.is_finite() || !t.offset.is_finite() || !t.scale.is_finite() {
         t = before;
     }
     if t != before {
         app.act(Action::SetTransform(key, t));
+    }
+    if conv != conv_before {
+        app.act(Action::SetConvert(key, conv));
     }
     if !app.pane.model.contains(key) {
         helper(ui, "Takes effect when the series is plotted.");
@@ -351,6 +369,55 @@ fn ucum_text(status: UcumStatus) -> &'static str {
     }
 }
 
+/// The Unit and UCUM rows of a series, and — for a series the file left without a unit —
+/// the assignment of one: the quantity, then a unit of it, in the Information's own space.
+fn unit_rows(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
+    let assigned = app.unit_overrides.contains_key(&key);
+    let unit = app.unit_of(key).into_owned();
+    row(ui, "Unit", unit.raw.clone().unwrap_or_else(|| "—".into()));
+    if unit.status != UcumStatus::None {
+        let note = if assigned { "assigned" } else { ucum_text(unit.status) };
+        row(ui, "UCUM", format!("{} ({})", unit.ucum.as_deref().unwrap_or("—"), note));
+    }
+    if !s.unit.is_none() {
+        return; // a unit the file gives needs no assignment
+    }
+    if assigned {
+        if ui.add(Button::ghost("Remove unit").size(Size::Xs)).clicked() {
+            app.act(Action::SetUnit(key, None));
+        }
+        return;
+    }
+    let open = app.assign.as_ref().is_some_and(|(k, _)| *k == key);
+    if !open {
+        if ui.add(Button::ghost("Assign unit").size(Size::Xs)).clicked() {
+            app.assign = Some((key, units::AssignDraft::new()));
+        }
+        return;
+    }
+    let Some((_, draft)) = app.assign.as_mut() else { return };
+    let mut assign = None;
+    let mut done = false;
+    ui.scope(|ui| {
+        units::assign_ui(ui, draft);
+        ui.horizontal(|ui| {
+            let ready = !draft.pick.label().is_empty() && draft.measure.is_some();
+            if ui.add_enabled(ready, Button::primary("Assign").size(Size::Xs)).clicked() {
+                assign = Some(units::unit_for(&draft.pick));
+                done = true;
+            }
+            if ui.add(Button::ghost("Cancel").size(Size::Xs)).clicked() {
+                done = true;
+            }
+        });
+    });
+    if let Some(unit) = assign {
+        app.act(Action::SetUnit(key, Some(unit)));
+    } else if done {
+        app.assign = None;
+    }
+}
+
 fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesInfo) {
     let handle = app.file(key.file).and_then(|f| f.handle.clone());
     let stats = handle.as_ref().and_then(|h| h.stats(key.series));
@@ -363,14 +430,7 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
         if !path.is_empty() {
             row(ui, "Group", path);
         }
-        row(ui, "Unit", s.unit.raw.clone().unwrap_or_else(|| "—".into()));
-        if s.unit.status != UcumStatus::None {
-            row(
-                ui,
-                "UCUM",
-                format!("{} ({})", s.unit.ucum.as_deref().unwrap_or("—"), ucum_text(s.unit.status)),
-            );
-        }
+        unit_rows(ui, app, key, s);
         row(ui, "Type", s.dtype.name());
         nrow(ui, "Samples", &s.len.to_string());
         if let Some(st) = stats {

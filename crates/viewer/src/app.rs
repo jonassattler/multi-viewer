@@ -5,13 +5,14 @@
 //! applied once the frame is laid out. That keeps every change in one place, and lets the
 //! self-test drive the app the same way a click does.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use egui::{Color32, Ui};
 use plotcore::Rgba;
-use tsmodel::{Dataset, GroupId, SeriesInfo, TimeBaseId, TimeOverride};
+use tsmodel::{Dataset, GroupId, SeriesInfo, TimeBaseId, TimeOverride, Unit};
 
 use crate::files::{
     dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId, Jobs, Msg, OpenFile,
@@ -22,6 +23,7 @@ use crate::pane::PaneState;
 use crate::settings::Settings;
 use crate::style::LineStyle;
 use crate::tree::TreeState;
+use crate::units::{self, UnitConvert};
 
 /// Shift, offset and scale of one series, as the right panel sets them: x' = t + shift,
 /// y' = (y + offset) * scale -- shift first, then offset, then scale.
@@ -46,6 +48,14 @@ impl Transform {
     pub fn y(&self, y: f64) -> f64 {
         (y + self.offset) * self.scale
     }
+}
+
+/// A unit conversion in force for one series: values are multiplied by `factor` — last,
+/// after shift, offset and scale — and `label` is the unit the plot then shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Conversion {
+    pub label: String,
+    pub factor: f64,
 }
 
 #[derive(Clone)]
@@ -90,6 +100,10 @@ pub enum Action {
     Ungroup(ItemId),
     SetMode(ItemId, GroupMode),
     SetTransform(SeriesKey, Transform),
+    /// The right panel's "Convert to".
+    SetConvert(SeriesKey, UnitConvert),
+    /// A unit assigned to a series that has none, or None to take it away again.
+    SetUnit(SeriesKey, Option<Unit>),
     /// What a series' Plot Options set.
     SetStyle(SeriesKey, LineStyle),
     FitAll,
@@ -131,8 +145,18 @@ pub struct App {
     pub pane: PaneState,
     /// Where the right panel drew a series' parts last frame.
     pub inspector: crate::inspector::Drawn,
+    /// Where the Options menu and the Units window drew their widgets, for the self-test.
+    pub chrome: crate::chrome::Last,
+    /// The Units window, where Options ▸ Units Menu sends the table of quantities.
+    pub units_window: bool,
     pub selection: Selection,
     pub transforms: HashMap<SeriesKey, Transform>,
+    /// Units assigned by hand to series the file left without one.
+    pub unit_overrides: HashMap<SeriesKey, Unit>,
+    /// "Convert to" set per series; a series not in here uses what the Units menu says.
+    pub unit_picks: HashMap<SeriesKey, UnitConvert>,
+    /// The unit assignment dialog open in the Information, and what was drafted in it.
+    pub assign: Option<(SeriesKey, units::AssignDraft)>,
     /// Plot Options changed from a series' defaults.
     pub styles: HashMap<SeriesKey, LineStyle>,
     pub data: HashMap<SeriesKey, SeriesData>,
@@ -170,8 +194,13 @@ impl App {
             tree: TreeState::default(),
             pane: PaneState::default(),
             inspector: crate::inspector::Drawn::default(),
+            chrome: crate::chrome::Last::default(),
+            units_window: false,
             selection: Selection::None,
             transforms: HashMap::new(),
+            unit_overrides: HashMap::new(),
+            unit_picks: HashMap::new(),
+            assign: None,
             styles: HashMap::new(),
             data: HashMap::new(),
             stamps: HashMap::new(),
@@ -222,6 +251,45 @@ impl App {
 
     pub fn transform(&self, key: SeriesKey) -> Transform {
         self.transforms.get(&key).copied().unwrap_or_default()
+    }
+
+    /// A series' unit: the one assigned by hand if there is one, else the file's.
+    pub fn unit_of(&self, key: SeriesKey) -> Cow<'_, Unit> {
+        if let Some(u) = self.unit_overrides.get(&key) {
+            return Cow::Borrowed(u);
+        }
+        Cow::Owned(self.info(key).map(|s| s.unit.clone()).unwrap_or_else(Unit::none))
+    }
+
+    /// What quantity a series' unit is a unit of; None when its unit says nothing.
+    pub fn measure(&self, key: SeriesKey) -> Option<units::Measure> {
+        units::classify(&self.unit_of(key))
+    }
+
+    /// The "Convert to" in force for a series: what was set for it, else what the Units
+    /// menu says for its quantity — on when the menu converts that quantity at all.
+    pub fn conversion_of(&self, key: SeriesKey) -> UnitConvert {
+        if let Some(c) = self.unit_picks.get(&key) {
+            return c.clone();
+        }
+        let m = self.measure(key);
+        let prefs = m.and_then(|m| self.settings.units.prefs(m));
+        UnitConvert {
+            enabled: m.is_some_and(|m| m.is_menu()) && prefs.is_some_and(|p| p.auto),
+            pick: prefs.map(|p| p.pick.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// The conversion a plotted series is drawn with: its factor and the unit to label the
+    /// axis with, or None when values stay as they are.
+    pub fn conversion(&self, key: SeriesKey) -> Option<Conversion> {
+        let c = self.conversion_of(key);
+        if !c.enabled {
+            return None;
+        }
+        let code = self.unit_of(key).ucum.clone()?;
+        let factor = units::convert_factor(&code, &c.pick)?;
+        Some(Conversion { label: c.pick.label(), factor })
     }
 
     /// How a series is drawn: as its Plot Options set it, else as its type suggests.
@@ -309,9 +377,14 @@ impl App {
         self.pane.model.remove_file(id);
         self.data.retain(|k, _| k.file != id);
         self.transforms.retain(|k, _| k.file != id);
+        self.unit_overrides.retain(|k, _| k.file != id);
+        self.unit_picks.retain(|k, _| k.file != id);
         self.styles.retain(|k, _| k.file != id);
         self.stamps.retain(|k, _| k.file != id);
         self.colours.retain(|k, _| k.file != id);
+        if self.assign.as_ref().is_some_and(|(k, _)| k.file == id) {
+            self.assign = None;
+        }
         if let Some(at) = self.files.iter().position(|f| f.id == id) {
             // Its cache goes when the last plot of it has let go of its samples too.
             let_go(self.files.remove(at));
@@ -611,7 +684,12 @@ impl App {
                 *f = OpenFile::new(file, path.clone(), options.clone());
                 self.pane.model.remove_file(file);
                 self.transforms.retain(|k, _| k.file != file);
+                self.unit_overrides.retain(|k, _| k.file != file);
+                self.unit_picks.retain(|k, _| k.file != file);
                 self.styles.retain(|k, _| k.file != file);
+                if self.assign.as_ref().is_some_and(|(k, _)| k.file == file) {
+                    self.assign = None;
+                }
                 if matches!(self.selection, Selection::Series(k) if k.file == file)
                     || matches!(self.selection, Selection::Group(f, _) if f == file)
                 {
@@ -646,6 +724,27 @@ impl App {
                 } else {
                     self.transforms.insert(key, t);
                 }
+            }
+            Action::SetConvert(key, c) => {
+                // What the Units menu says for this series' quantity needs no entry.
+                if c == self.conversion_of(key) {
+                    self.unit_picks.remove(&key);
+                } else {
+                    self.unit_picks.insert(key, c);
+                }
+            }
+            Action::SetUnit(key, unit) => {
+                match unit {
+                    Some(u) => {
+                        self.unit_overrides.insert(key, u);
+                    }
+                    None => {
+                        self.unit_overrides.remove(&key);
+                    }
+                }
+                // Its quantity changed, so the derived conversion may have too.
+                self.unit_picks.remove(&key);
+                self.assign = None;
             }
             Action::SetStyle(key, style) => {
                 if style == self.default_style(key) {
@@ -716,6 +815,20 @@ impl App {
             .max_size(side_max)
             .show(ui, |ui| crate::inspector::show(ui, self));
         egui::CentralPanel::default().show(ui, |ui| crate::pane::show(ui, self));
+
+        // Options ▸ Units Menu: the table of quantities, floating over the plots in the
+        // middle of the window, where a tick or a pick can be seen taking effect on them.
+        if self.units_window {
+            let mut s = self.settings.clone();
+            let mut geom = units::MenuGeom::default();
+            units::window(ui.ctx(), &mut self.units_window, &mut s.units, Some(&mut geom));
+            self.chrome.units = Some(geom);
+            if s != self.settings {
+                self.set_settings(s);
+            }
+        } else {
+            self.chrome.units = None;
+        }
 
         self.apply_actions();
         if self.jobs.busy() > 0 {

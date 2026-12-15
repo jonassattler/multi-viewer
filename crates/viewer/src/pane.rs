@@ -165,8 +165,9 @@ struct Fig {
 /// colours are not in it: a colour is set on a line as it is.
 #[derive(Clone, Debug, PartialEq)]
 struct Built {
-    /// Each series, its samples, its transform and whether it is a staircase.
-    members: Vec<(SeriesKey, usize, [u64; 3], bool)>,
+    /// Each series, its samples, its transform and unit conversion, and whether it is a
+    /// staircase.
+    members: Vec<(SeriesKey, usize, [u64; 4], bool)>,
     /// Several series in one figure, and how.
     shared: Option<GroupMode>,
 }
@@ -422,7 +423,13 @@ fn signature(
             let t = app.transform(key);
             let shift = t.shift + offsets.get(&key.file).copied().unwrap_or(0.0);
             let stairs = app.style(key).line == Interp::Staircase;
-            (key, data, [shift.to_bits(), t.offset.to_bits(), t.scale.to_bits()], stairs)
+            let factor = app.conversion(key).map_or(1.0, |c| c.factor);
+            (
+                key,
+                data,
+                [shift.to_bits(), t.offset.to_bits(), t.scale.to_bits(), factor.to_bits()],
+                stairs,
+            )
         })
         .collect();
     Built { members, shared }
@@ -444,7 +451,9 @@ fn build_cost(app: &App, members: &[SeriesKey]) -> u64 {
                     return 16 * n + 6 * n + convert;
                 }
                 let x = if matches!(p.time, TimeData::Explicit(_)) { 2 * n } else { 0 };
-                let copy = if app.transform(*k).is_identity() { 0 } else { n };
+                let copied = !app.transform(*k).is_identity()
+                    || app.conversion(*k).is_some_and(|c| c.factor != 1.0);
+                let copy = if copied { n } else { 0 };
                 8 * n + x + copy + convert
             }
             _ => 0,
@@ -507,7 +516,8 @@ fn add_padded(f: &mut Figure, r: &LineRecipe, x: &[f64]) -> plotcore::Result<i32
     let n = x.len();
     let held = held_len(n);
     let t = r.transform;
-    let mut y: Vec<f64> = r.prepared.y().iter().map(|&v| t.y(v)).collect();
+    let fac = r.factor;
+    let mut y: Vec<f64> = r.prepared.y().iter().map(|&v| t.y(v) * fac).collect();
     y.resize(held, f64::NAN);
     let line = f.add_line(&y, &r.label)?;
     drop(y);
@@ -553,6 +563,9 @@ struct LineRecipe {
     unit: String,
     prepared: Arc<Prepared>,
     transform: Transform,
+    /// What to multiply values by, last, after the transform: a unit conversion. 1.0 when
+    /// the series is shown in its own units.
+    factor: f64,
     /// Its shift and its file's place on the time axis.
     shift: f64,
     /// Drawn as a staircase rather than straight.
@@ -571,12 +584,19 @@ fn recipe(
             let Some(SeriesData::Ready(p)) = app.data.get(&key) else { return None };
             let info = app.info(key)?;
             let transform = app.transform(key);
+            // A unit conversion replaces the file's unit with what the values become.
+            let conversion = app.conversion(key);
+            let unit = match &conversion {
+                Some(c) => c.label.clone(),
+                None => app.unit_of(key).label().to_owned(),
+            };
             Some(LineRecipe {
                 key,
                 label: info.label(),
-                unit: info.unit.label().to_owned(),
+                unit,
                 prepared: p.clone(),
                 transform,
+                factor: conversion.map_or(1.0, |c| c.factor),
                 shift: transform.shift + offsets.get(&key.file).copied().unwrap_or(0.0),
                 stairs: app.style(key).line == Interp::Staircase,
             })
@@ -602,10 +622,11 @@ fn make(f: &mut Figure, recipe: &Recipe) -> Vec<(SeriesKey, i32)> {
         } else {
             let y = r.prepared.y();
             let t = r.transform;
-            let line = if t.offset == 0.0 && t.scale == 1.0 {
+            let line = if t.offset == 0.0 && t.scale == 1.0 && r.factor == 1.0 {
                 f.add_line(&y, &r.label)
             } else {
-                let y: Vec<f64> = y.iter().map(|&v| t.y(v)).collect();
+                let fac = r.factor;
+                let y: Vec<f64> = y.iter().map(|&v| t.y(v) * fac).collect();
                 f.add_line(&y, &r.label)
             };
             drop(y);
@@ -647,9 +668,10 @@ fn add_stairs(f: &mut Figure, r: &LineRecipe) -> plotcore::Result<i32> {
     let line = f.begin_line(held, &r.label)?;
     let mut fill = || -> plotcore::Result<()> {
         let t = r.transform;
+        let fac = r.factor;
         let mut piece = Vec::with_capacity(STAIR_PIECE.min(count) + 1);
         for (i, &v) in y.iter().enumerate() {
-            let v = t.y(v);
+            let v = t.y(v) * fac;
             piece.push(v);
             if i + 1 < n {
                 piece.push(v);
@@ -2046,6 +2068,7 @@ fn paint_marks(
         }
         let Some(SeriesData::Ready(p)) = app.data.get(&key) else { continue };
         let t = app.transform(key);
+        let fac = app.conversion(key).map_or(1.0, |c| c.factor);
         let shift = t.shift + offsets.get(&key.file).copied().unwrap_or(0.0);
         // The samples in the window; when x is out of order, all of them, if few.
         let range = match p.within(x0 - shift, x1 - shift) {
@@ -2057,7 +2080,7 @@ fn paint_marks(
             continue;
         }
         let ink = app.colour_of(key).unwrap_or(ui.visuals().text_color());
-        let at = mark_points(&mut fig.view.figure, line, p, t, shift, range);
+        let at = mark_points(&mut fig.view.figure, line, p, t, fac, shift, range);
         for &v in &at {
             style::paint_mark(&painter, origin + v, style.shape, style::MARK_RADIUS, ink);
         }
@@ -2067,12 +2090,14 @@ fn paint_marks(
 
 /// Where the samples `range` of a figure's line are drawn, from the figure's corner: those in
 /// its x window with a value. The line's own window maps its values to pixels -- linearly, as
-/// no axis here is logarithmic, so two points of it are enough.
+/// no axis here is logarithmic, so two points of it are enough. `fac` is the unit conversion
+/// the line is drawn with: the marks sit on the line, so they are multiplied the same way.
 fn mark_points(
     figure: &mut Figure,
     line: i32,
     p: &Prepared,
     t: Transform,
+    fac: f64,
     shift: f64,
     range: std::ops::Range<usize>,
 ) -> Vec<Vec2> {
@@ -2089,7 +2114,7 @@ fn mark_points(
     range
         .filter_map(|i| {
             let x = p.x_at(i) + shift;
-            let y = t.y(p.y_at(i));
+            let y = t.y(p.y_at(i)) * fac;
             (x >= x0 && x <= x1 && y.is_finite())
                 .then(|| Vec2::new((a[0] + (x - x0) * sx) as f32, (a[1] + y * sy) as f32))
         })
@@ -2168,6 +2193,16 @@ mod tests {
 
     /// A figure of one line of these samples, made as the pane makes it, laid out and drawn.
     fn drawn(y: Vec<f64>, time: TimeData, stairs: bool) -> (Figure, Arc<Prepared>, i32) {
+        drawn_converted(y, time, stairs, 1.0)
+    }
+
+    /// …with a unit conversion in force: every value times `factor` after the transform.
+    fn drawn_converted(
+        y: Vec<f64>,
+        time: TimeData,
+        stairs: bool,
+        factor: f64,
+    ) -> (Figure, Arc<Prepared>, i32) {
         let n = y.len();
         let values = Arc::new(tsmodel::Values::from(tsmodel::Data::F64(y)));
         let prepared = Arc::new(Prepared::new(values, time));
@@ -2177,6 +2212,7 @@ mod tests {
             unit: String::new(),
             prepared: prepared.clone(),
             transform: Transform::default(),
+            factor,
             shift: 0.0,
             stairs,
         };
@@ -2265,13 +2301,48 @@ mod tests {
             let time = TimeData::Uniform { start: 2.0, step: 0.25, len: y.len() as u64 };
             let (mut f, p, line) = drawn(y.clone(), time, stairs);
             let (drawn, _) = runs(&mut f);
-            let marks = mark_points(&mut f, line, &p, Transform::default(), 0.0, 0..p.len());
+            let marks = mark_points(&mut f, line, &p, Transform::default(), 1.0, 0.0, 0..p.len());
             // A staircase's samples are every other point: the corners between are not.
             let samples: Vec<Vec2> =
                 drawn.iter().step_by(1 + usize::from(stairs)).copied().collect();
             assert_eq!(marks.len(), y.len());
             for (m, d) in marks.iter().zip(&samples) {
                 assert!((*m - *d).length() < 0.01, "stairs {stairs}: mark {m:?}, line {d:?}");
+            }
+        }
+    }
+
+    /// A unit conversion scales the line; the marks must follow it, or they would sit
+    /// beside the line rather than on it.
+    #[test]
+    fn marks_of_a_converted_line_sit_on_the_converted_line() {
+        for stairs in [false, true] {
+            let time = TimeData::Uniform { start: 0.0, step: 0.5, len: 4 };
+            let (mut f, p, line) = drawn_converted(vec![1.0, 4.0, 2.0, 3.0], time, stairs, 3.6);
+            let (drawn, _) = runs(&mut f);
+            let marks = mark_points(&mut f, line, &p, Transform::default(), 3.6, 0.0, 0..p.len());
+            let samples: Vec<Vec2> =
+                drawn.iter().step_by(1 + usize::from(stairs)).copied().collect();
+            assert_eq!(marks.len(), 4);
+            for (m, d) in marks.iter().zip(&samples) {
+                assert!((*m - *d).length() < 0.01, "stairs {stairs}: mark {m:?}, line {d:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_conversion_multiplies_the_values_as_drawn() {
+        // m/s to km/h: every value 3.6 times as big, straight and as a staircase.
+        for stairs in [false, true] {
+            let even = TimeData::Uniform { start: 0.0, step: 1.0, len: 3 };
+            let (mut f, _, _) = drawn_converted(vec![1.0, 2.0, 3.0], even, stairs, 3.6);
+            let (_, values) = runs(&mut f);
+            let want: Vec<f64> =
+                if stairs { vec![3.6, 3.6, 7.2, 7.2, 10.8] } else { vec![3.6, 7.2, 10.8] };
+            let got: Vec<f64> = values.iter().map(|p| p[1]).collect();
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-9, "stairs {stairs}: {got:?}");
             }
         }
     }

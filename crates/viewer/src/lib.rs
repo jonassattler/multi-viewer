@@ -5,6 +5,7 @@
 //! - [`layout`]: the plot stack as a model, [`search`]: wildcards;
 //! - [`files`]: opened files and the jobs that read them;
 //! - [`settings`]: what the Options menu sets, [`style`]: what a plot's Plot Options set;
+//! - [`units`]: quantities, the units to convert between, and their menus;
 //! - [`carbon`]: IBM's Carbon Design System -- its colours, IBM Plex, its icons and controls;
 //! - [`self_test`]: the headless walk behind `multi-viewer --self-test`.
 
@@ -21,3 +22,4 @@ pub mod settings;
 pub mod style;
 pub mod text;
 pub mod tree;
+pub mod units;

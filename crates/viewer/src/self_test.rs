@@ -8,8 +8,10 @@
 //! group and ungroup by dragging, that a group's modes are plotcore's, that the right panel's
 //! shift, offset and scale reach the plot, that a plot's options mark its samples and draw it
 //! as a staircase, that an unclear time can be set, that Select All plots what a search found,
-//! that a DBC file for all files decodes a CAN log into series that plot, and that the right
-//! panel keeps a series' name in sight and scrolls its Information first when it is short.
+//! that a DBC file for all files decodes a CAN log into series that plot, that the right
+//! panel keeps a series' name in sight and scrolls its Information first when it is short,
+//! and that Options ▸ Units Menu opens in line, ticks and picks without a widget ID clash,
+//! and converts a test file's own speed units to the units it picked.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -24,6 +26,7 @@ use crate::pane::{held_len, rows_of};
 use crate::settings::{LineMode, Theme};
 use crate::style::{self, Interp, LineStyle, Marks};
 use crate::tree::Row;
+use crate::units::{self, UnitConvert};
 
 pub fn default_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/generated")
@@ -606,6 +609,72 @@ pub fn run(dir: &Path) -> usize {
     walk.act(Action::SetTransform(a, Transform::default()));
     walk.act(Action::FitAll);
 
+    // --- units ----------------------------------------------------------------------------
+    // A unit assigned by hand classifies the series, and a conversion by the chosen units
+    // multiplies what is drawn: 1000 m to mm spans ten times as much.
+    walk.act(Action::SetUnit(a, Some(tsmodel::Unit::from_raw("m"))));
+    walk.check(walk.app.measure(a) == Some(units::Measure::Displacement), "m is displacement");
+    walk.act(Action::SetConvert(
+        a,
+        UnitConvert { enabled: true, pick: units::UnitPick::Displacement(units::LengthUnit::Mm) },
+    ));
+    let (row, line) = walk.app.pane.line_of(a).unwrap();
+    let ext = walk.app.pane.figure(row).unwrap().line_extent(line).unwrap();
+    walk.check(
+        (ext.0 - lo * 1e3).abs() < 1e-6 * lo.abs().max(1.0) + 1e-6
+            && (ext.1 - hi * 1e3).abs() < 1e-6 * hi.abs().max(1.0) + 1e-6,
+        &format!("m to mm: the line spans {ext:?}, wanted {} to {}", lo * 1e3, hi * 1e3),
+    );
+    // Marks are painted from the samples by hand, not taken from the line: while a
+    // conversion is in force they must follow the scaled line.
+    let style = walk.app.style(a);
+    walk.act(Action::SetStyle(a, LineStyle { marks: Marks::On, ..style }));
+    let [x0, step] = [p.x_at(0), p.x_at(1) - p.x_at(0)];
+    walk.app.pane.x_view = Some([x0 + 10.5 * step, x0 + 30.5 * step]);
+    walk.app.pane.x_follow = false;
+    walk.settle();
+    let marks = walk.app.pane.marks_of(a);
+    walk.check(
+        marks == Some(20),
+        &format!(
+            "a converted line still gets a mark on every one of its 20 samples shown: {marks:?}"
+        ),
+    );
+    walk.app.pane.x_follow = true;
+    walk.act(Action::FitAll);
+    walk.act(Action::SetStyle(a, LineStyle::default_for(p.dtype())));
+    // A pick of another quantity converts nothing.
+    walk.act(Action::SetConvert(
+        a,
+        UnitConvert { enabled: true, pick: units::UnitPick::Force(units::ForceUnit::kN) },
+    ));
+    let (row, line) = walk.app.pane.line_of(a).unwrap();
+    let ext = walk.app.pane.figure(row).unwrap().line_extent(line).unwrap();
+    walk.check(
+        (ext.0 - lo).abs() < 1e-9 * lo.abs().max(1.0) + 1e-9
+            && (ext.1 - hi).abs() < 1e-9 * hi.abs().max(1.0) + 1e-9,
+        &format!("a force unit on a length leaves it: the line spans {ext:?}"),
+    );
+    // Reset by hand: the unit taken back, the conversion off; the file's own unit counts.
+    walk.act(Action::SetConvert(
+        a,
+        UnitConvert { enabled: false, pick: units::UnitPick::default() },
+    ));
+    walk.act(Action::SetUnit(a, None));
+    let file_measure = units::classify(&walk.app.info(a).map(|s| s.unit.clone()).unwrap());
+    walk.check(
+        walk.app.measure(a) == file_measure,
+        "without the assignment the file's own unit counts again",
+    );
+    let (row, line) = walk.app.pane.line_of(a).unwrap();
+    let ext = walk.app.pane.figure(row).unwrap().line_extent(line).unwrap();
+    walk.check(
+        (ext.0 - lo).abs() < 1e-9 * lo.abs().max(1.0) + 1e-9
+            && (ext.1 - hi).abs() < 1e-9 * hi.abs().max(1.0) + 1e-9,
+        &format!("the conversion off draws the samples as they are: {ext:?}"),
+    );
+    walk.act(Action::FitAll);
+
     // --- Plot Options: marks and the line ------------------------------------------------
     plot_options(&mut walk, a, &p);
     walk.act(Action::FitAll);
@@ -791,6 +860,9 @@ pub fn run(dir: &Path) -> usize {
     walk.app.set_settings(crate::settings::Settings::default());
     walk.settle();
 
+    // --- the Units menu, opened and clicked like a person would -----------------------------
+    units_menu(&mut walk);
+
     // --- a long series ------------------------------------------------------------------
     // Its lines take longer to make than a frame should: they are made on another thread,
     // the figure shown as it was meanwhile, and made again when the series changes.
@@ -860,6 +932,209 @@ fn right_panel(walk: &mut Walk, key: SeriesKey) {
     }
     walk.size = SIZE;
     walk.act(Action::Select(Selection::None));
+}
+
+/// The Units menu from Options, driven by clicks and not by actions: its table drawn in
+/// line, every dropdown its own widget (one shared id had egui shouting "first use of"),
+/// ticks and picks landing on the right row, a test file's own km/h series then converted
+/// to the menu's m/min, and the left panel's quantity filter finding the speeds by unit.
+fn units_menu(walk: &mut Walk) {
+    let row = |walk: &Walk, m: units::Measure| -> Option<units::RowGeom> {
+        walk.app.chrome.units.as_ref()?.rows.iter().find(|r| r.measure == m).cloned()
+    };
+
+    let Some(options) = walk.app.chrome.options else {
+        walk.check(false, "the header remembers where its Options button is");
+        return;
+    };
+    walk.click(options.center(), PointerButton::Primary);
+    walk.check(egui::Popup::is_any_open(&walk.ctx), "Options opens its menu");
+    let Some(item) = walk.app.chrome.units_item else {
+        walk.check(false, "the open menu shows its Units Menu item");
+        walk.frame(vec![key(egui::Key::Escape)]);
+        walk.settle();
+        return;
+    };
+    walk.click(item.center(), PointerButton::Primary);
+    walk.settle();
+    walk.check(
+        walk.app.units_window && !egui::Popup::is_any_open(&walk.ctx),
+        "the item puts the Units window over the plots and closes the menu",
+    );
+    let geom = walk.app.chrome.units.clone().unwrap_or_default();
+    walk.check(
+        geom.rows.len() == units::Measure::MENU.len(),
+        &format!("the Units window draws a row for each of the six: {}", geom.rows.len()),
+    );
+    let middle = Rect::from_min_size(Pos2::ZERO, walk.size).center();
+    walk.check(
+        geom.rect.is_some_and(|r| r.is_finite() && r.center().distance(middle) < 2.0),
+        &format!("the window floats over everything, in the middle at {middle:?}: {:?}", geom.rect),
+    );
+
+    // In line: the rows that start their Units cell with a dropdown all begin it at the
+    // same x — the acceleration row's radio and the frequency's `1 /` come before theirs —
+    // and every tick sits on its dropdowns' centre line.
+    let left = |m: units::Measure| -> Option<f32> {
+        geom.rows.iter().find(|r| r.measure == m)?.combos.first().map(|c| c.button.left())
+    };
+    let xs: Vec<f32> = [
+        units::Measure::Displacement,
+        units::Measure::Speed,
+        units::Measure::Force,
+        units::Measure::Torque,
+    ]
+    .iter()
+    .filter_map(|m| left(*m))
+    .collect();
+    let centred = geom
+        .rows
+        .iter()
+        .all(|r| r.combos.iter().all(|c| (c.button.center().y - r.check.center().y).abs() < 1.5));
+    walk.check(
+        xs.len() == 4 && xs.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5) && centred,
+        &format!("rows line up: dropdowns from x {xs:?}, ticks on their line: {centred}"),
+    );
+
+    // Two dropdowns sharing one id is the egui error: it draws "First use of widget ID",
+    // and the menu ends up answering to the wrong row.
+    let ids: std::collections::HashSet<egui::Id> =
+        geom.rows.iter().flat_map(|r| r.combos.iter().flat_map(|c| c.id)).collect();
+    let total: usize = geom.rows.iter().map(|r| r.combos.len()).sum();
+    walk.check(
+        total > units::Measure::MENU.len() && ids.len() == total,
+        &format!("every dropdown is its own widget: {}/{} ids distinct", ids.len(), total),
+    );
+
+    // A tick turns its row's Auto Convert on — and only that row's.
+    let Some(disp) = row(walk, units::Measure::Displacement) else {
+        walk.check(false, "the Displacement row is there");
+        return;
+    };
+    walk.click(disp.check.center(), PointerButton::Primary);
+    walk.check(
+        walk.app.settings.units.displacement.auto && !walk.app.settings.units.speed.auto,
+        "a tick turns Auto Convert on for its row alone",
+    );
+    walk.click(disp.check.center(), PointerButton::Primary);
+    walk.check(!walk.app.settings.units.displacement.auto, "…and off again");
+
+    // Speed: tick it on, open the time dropdown, and pick the minutes.
+    let Some(speed) = row(walk, units::Measure::Speed) else {
+        walk.check(false, "the Speed row is there");
+        return;
+    };
+    walk.click(speed.check.center(), PointerButton::Primary);
+    let Some(time) = speed.combos.get(1).cloned() else {
+        walk.check(false, "the Speed row's time dropdown is drawn");
+        return;
+    };
+    walk.click(time.button.center(), PointerButton::Primary);
+    walk.settle();
+    let items: Vec<(String, Rect)> = row(walk, units::Measure::Speed)
+        .and_then(|r| r.combos.get(1).map(|c| c.items.clone()))
+        .unwrap_or_default();
+    let labels: Vec<&str> = items.iter().map(|(t, _)| t.as_str()).collect();
+    walk.check(
+        labels == ["s", "min", "h"],
+        &format!("the time dropdown offers minutes between the seconds and the hours: {labels:?}"),
+    );
+    if let Some((_, r)) = items.iter().find(|(t, _)| t == "min") {
+        walk.click(r.center(), PointerButton::Primary);
+        let picked = walk.app.settings.units.speed.pick.clone();
+        walk.check(
+            picked == units::UnitPick::Speed(units::LengthUnit::M, units::TimeUnit::Min),
+            &format!("clicking min makes the menu's speed unit {picked:?}"),
+        );
+    } else {
+        walk.check(false, "the time dropdown offers minutes");
+    }
+    walk.check(!egui::Popup::is_any_open(&walk.ctx), "picking a unit closes its dropdown");
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+    walk.check(!walk.app.units_window, "…and Escape closes the Units window");
+
+    // A test file's own speed unit: with the menu on it converts of its own accord, and
+    // what is plotted spans that much more.
+    let sp = walk.app.files.iter().find_map(|f| {
+        let ds = f.dataset.as_ref()?;
+        ds.series
+            .iter()
+            .find(|s| {
+                s.dtype.is_plottable()
+                    && !s.is_master
+                    && s.len > 1
+                    && units::classify(&s.unit) == Some(units::Measure::Speed)
+            })
+            .map(|s| SeriesKey { file: f.id, series: s.id })
+    });
+    match sp {
+        None => walk.check(false, "a test file has a series whose own unit is a speed"),
+        Some(k) => {
+            let c = walk.app.conversion(k);
+            walk.check(
+                c.as_ref()
+                    .is_some_and(|c| (c.factor - 50.0 / 3.0).abs() < 1e-9 && c.label == "m/min"),
+                &format!("a km/h series converts to the menu's m/min of its own accord: {c:?}"),
+            );
+            walk.act(Action::Plot(k));
+            let Some(SeriesData::Ready(p)) = walk.app.data.get(&k).cloned() else {
+                walk.check(false, "the speed series' samples are ready");
+                return;
+            };
+            let (lo, hi) = p
+                .y()
+                .iter()
+                .filter(|v| v.is_finite())
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
+            let (row, line) = walk.app.pane.line_of(k).unwrap();
+            let ext = walk.app.pane.figure(row).unwrap().line_extent(line).unwrap();
+            let (w0, w1) = (lo * 50.0 / 3.0, hi * 50.0 / 3.0);
+            walk.check(
+                (ext.0 - w0).abs() < 1e-6 * w0.abs().max(1.0) + 1e-6
+                    && (ext.1 - w1).abs() < 1e-6 * w1.abs().max(1.0) + 1e-6,
+                &format!("plotted, its line spans {ext:?}, the km/h range 50/3 times over"),
+            );
+            walk.check(
+                !walk.app.unit_picks.contains_key(&k),
+                "…and the series itself was never told: it follows the menu",
+            );
+            walk.act(Action::Unplot(k));
+        }
+    }
+
+    // The left panel's quantity filter: the six, and the Unknown, by the same rules.
+    let count = |walk: &Walk, want: Option<units::Measure>| -> usize {
+        walk.app
+            .files
+            .iter()
+            .filter_map(|f| f.dataset.as_ref())
+            .flat_map(|d| d.series.iter())
+            .filter(|s| units::classify(&s.unit) == want)
+            .count()
+    };
+    let speeds = count(walk, Some(units::Measure::Speed));
+    let unknown = count(walk, None);
+    walk.app.tree.filters.quantity = Some(units::QuantityFilter::Measure(units::Measure::Speed));
+    walk.settle();
+    walk.check(
+        speeds > 0 && walk.app.tree.matches == speeds,
+        &format!("the quantity filter finds the {speeds} series whose unit is a speed"),
+    );
+    walk.app.tree.filters.quantity = Some(units::QuantityFilter::Unknown);
+    walk.settle();
+    walk.check(
+        unknown > 0 && walk.app.tree.matches == unknown,
+        &format!("…and the {unknown} whose unit nothing could read out of"),
+    );
+    walk.app.tree.filters.quantity = None;
+    walk.settle();
+
+    // Back to the defaults for the sections that follow.
+    let mut s = walk.app.settings.clone();
+    s.units = units::UnitsSettings::default();
+    walk.app.set_settings(s);
+    walk.settle();
 }
 
 /// A plot's options, as its ⚙, a right click and the actions set them: marks that appear when

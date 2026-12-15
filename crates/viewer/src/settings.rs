@@ -111,6 +111,8 @@ pub struct Settings {
     /// off, they keep their y. Their time follows either way, and the plot under the
     /// pointer never refits.
     pub auto_fit_other: bool,
+    /// The Units menu: which quantities convert to which units.
+    pub units: crate::units::UnitsSettings,
 }
 
 impl Default for Settings {
@@ -121,6 +123,7 @@ impl Default for Settings {
             antialias: true,
             palette: DEFAULT_PALETTE.to_owned(),
             auto_fit_other: true,
+            units: crate::units::UnitsSettings::default(),
         }
     }
 }
@@ -156,6 +159,8 @@ mod tests {
         assert_eq!(old.palette, DEFAULT_PALETTE);
         assert!(!old.antialias);
         assert!(old.auto_fit_other, "Auto Fit Other is on unless turned off");
+        // A settings file from before the Units menu gains one with nothing converting.
+        assert_eq!(old.units, crate::units::UnitsSettings::default());
     }
 
     #[test]
