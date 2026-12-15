@@ -1,4 +1,4 @@
-> Status 2026-12-15: all four entries are done, in plotcore 792d0f0 (branch `viewer-folds` there), which this viewer is pinned to.
+> Status 2026-12-15: all four entries are done, in plotcore 792d0f0, merged there as 9b87cae, which this viewer is pinned to.
 >
 > 1. Staircases: plotcore draws them itself (a line's `steps`); the cursor, the marks and the picking only know samples. `held_len` and the padding are gone from pane.rs. Root cause of the misplaced samples: `foldCloser` in Plot.cpp took a line shorter than its own summary for one that needs none, and drew from the summary.
 > 2. Past the end: `foldCloser` clips the window to the samples there, and a base with repeated x is folded by located scans (`foldUneven`).
