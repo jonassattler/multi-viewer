@@ -1,4 +1,11 @@
-@Claude DO NOT IMPLEMENT THESE
+> Status 2026-12-15: all four entries are done, in plotcore 792d0f0 (branch `viewer-folds` there), which this viewer is pinned to.
+>
+> 1. Staircases: plotcore draws them itself (a line's `steps`); the cursor, the marks and the picking only know samples. `held_len` and the padding are gone from pane.rs. Root cause of the misplaced samples: `foldCloser` in Plot.cpp took a line shorter than its own summary for one that needs none, and drew from the summary.
+> 2. Past the end: `foldCloser` clips the window to the samples there, and a base with repeated x is folded by located scans (`foldUneven`).
+> 3. `set_x_view`: the setting `viewAsStated` takes a window as it is stated; the viewer sets it on every figure. Zooming out also ends at the whole range now instead of hanging over one end.
+> 4. Backgrounds: `groundColour` (behind the numbers) and `paneColour` (behind the lines) in plotcore's settings, so exports and other users of plotcore have them too.
+>
+> Found on the way: plotcore-egui took presses and the wheel in a figure's rectangle even where a menu or a dialog lay over it. Fixed there.
 
 - With the staircases the Curor jumps to points where there is no real datapoint. Plotcore needs a native staircases plot type, which works properly. So the work needs to be done in plotcore and then implemented here.
     - This is needed to fix a zooming bug with staircases.
