@@ -122,6 +122,18 @@ impl Walk {
         self.settle();
     }
 
+    /// The X pressed, with some modifiers held already, or let go of, as a window tells egui:
+    /// with Ctrl it is a cut, and not a key pressed.
+    fn x_key(&mut self, pressed: bool, modifiers: Modifiers) {
+        let event = if pressed && modifiers.command {
+            Event::Cut
+        } else {
+            let key = egui::Key::X;
+            Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }
+        };
+        self.frame(vec![Event::ModifiersChanged(modifiers), event]);
+    }
+
     fn click(&mut self, at: Pos2, button: PointerButton) {
         let event =
             |pressed| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
@@ -1510,9 +1522,11 @@ fn long_series(walk: &mut Walk) {
 fn held(c: &Controls, roles: &[Role]) -> Modifiers {
     roles.iter().fold(Modifiers::NONE, |m, &r| {
         m | match c.key(r) {
-            Key::Ctrl => Modifiers::CTRL,
+            Key::Ctrl => Modifiers::CTRL | Modifiers::COMMAND,
             Key::Shift => Modifiers::SHIFT,
             Key::Alt => Modifiers::ALT,
+            // No modifier: Walk::x_key holds it.
+            Key::X => Modifiers::NONE,
         }
     })
 }
@@ -1578,6 +1592,35 @@ fn controls_menu(walk: &mut Walk) {
         opened && walk.app.controls_draft.is_none() && walk.app.settings.controls == want,
         &format!("Apply takes over what was picked: {:?}", walk.app.settings.controls),
     );
+    // The X is the transform modifier's alone to have; what it is given up for leaves its
+    // owner the modifier that is free.
+    let opened = open(walk);
+    let offered = [0, 1, 2].map(|role: usize| {
+        let at = geom(walk).keys.get(role).map_or(Rect::NOTHING, |k| k.button);
+        walk.click(at.center(), PointerButton::Primary);
+        let items = geom(walk).keys.get(role).map(|k| k.items.clone()).unwrap_or_default();
+        walk.click(at.center(), PointerButton::Primary);
+        items.into_iter().map(|(text, _)| text).collect::<Vec<_>>().join(" ")
+    });
+    walk.check(
+        opened && offered == ["Ctrl Shift Alt", "Ctrl Shift Alt", "Ctrl Shift Alt X"],
+        &format!("X can be picked for the transform modifier alone: {offered:?}"),
+    );
+    pick(walk, 2, Key::X);
+    let g = geom(walk);
+    let d = walk.app.controls_draft.unwrap_or_default();
+    walk.check(
+        d == Controls { transform: Key::X, ..want }
+            && g.table.iter().any(|(k, _)| k == "X + Left Mouse"),
+        &format!("…and the table names it: {d:?}"),
+    );
+    pick(walk, 2, Key::Alt);
+    let d = walk.app.controls_draft.unwrap_or_default();
+    walk.check(
+        (d.vertical, d.horizontal, d.transform) == (Key::Ctrl, Key::Shift, Key::Alt),
+        &format!("…and Alt in its place leaves Ctrl, the free one, to the vertical one: {d:?}"),
+    );
+    walk.click(geom(walk).discard.center(), PointerButton::Primary);
     // In the smallest window the table scrolls, and the buttons are still there.
     let size = std::mem::replace(&mut walk.size, Vec2::new(800.0, 500.0));
     walk.app.controls_draft = Some(want);
@@ -1651,6 +1694,7 @@ fn controls(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], many: FileId) {
     moved_by_hand(walk, a, "a plot", Axes::Both);
     moved_by_hand(walk, a, "a plot", Axes::Y);
     moved_by_hand(walk, a, "a plot", Axes::X);
+    by_the_x(walk, a);
     // ...off its figure too, over those below: its view holds there as well.
     let view = walk.view_of(a);
     let below = walk.drawn(c).map_or(Pos2::ZERO, |(pane, _)| pane.center());
@@ -1806,6 +1850,55 @@ fn controls(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], many: FileId) {
     walk.act(Action::RemoveAll);
 }
 
+/// A plot moved and scaled with the X, which is no modifier to egui: with Ctrl, which makes a
+/// cut of it, without, and not where it is a letter.
+fn by_the_x(walk: &mut Walk, a: SeriesKey) {
+    set_controls(walk, Controls { transform: Key::X, ..Controls::default() });
+    for axes in [Axes::Both, Axes::Y, Axes::X] {
+        moved_by_hand(walk, a, "a plot, with the X,", axes);
+    }
+    let (from, to) = match walk.drawn(a) {
+        Some((pane, _)) => (pane.center(), pane.center() + Vec2::new(60.0, 25.0)),
+        None => return walk.check(false, "a plot to move with the X"),
+    };
+    let drag = |walk: &mut Walk| {
+        walk.act(Action::FitAll);
+        let view = walk.view_of(a);
+        walk.drag_with(from, to, PointerButton::Primary, Modifiers::NONE);
+        let moved = !walk.app.transform(a).is_identity();
+        walk.act(Action::SetTransform(a, Transform::default()));
+        (moved, changed(view, walk.view_of(a)))
+    };
+    let did = drag(walk);
+    walk.check(did == (false, [true, true]), &format!("let go of, a drag is the view's: {did:?}"));
+    walk.act(Action::FitAll);
+    let view = walk.view_of(a);
+    walk.x_key(true, Modifiers::NONE);
+    walk.wheel(from, 2.0);
+    let (up, cursor) = (walk.app.transform(a), walk.cursor);
+    walk.wheel(from, -2.0);
+    walk.x_key(false, Modifiers::NONE);
+    walk.check(
+        up == Transform { scale: 1.21, ..Transform::default() }
+            && walk.app.transform(a).is_identity()
+            && walk.view_of(a) == view
+            && cursor == egui::CursorIcon::Move,
+        &format!("the X and the wheel scale it, the pointer says so: {up:?}, {cursor:?}"),
+    );
+    // In the search it is a letter, and the plots are left alone.
+    walk.click(Pos2::new(160.0, 56.0), PointerButton::Primary);
+    let writing = walk.ctx.text_edit_focused();
+    walk.x_key(true, Modifiers::NONE);
+    walk.wheel(from, 2.0);
+    let left = walk.app.transform(a).is_identity();
+    walk.x_key(false, Modifiers::NONE);
+    walk.check(writing && left, "an X written into the search does nothing to a plot");
+    walk.click(from, PointerButton::Primary);
+    walk.check(!walk.ctx.text_edit_focused(), "…and a click on a plot ends the writing");
+    walk.act(Action::FitAll);
+    set_controls(walk, Controls::default());
+}
+
 /// Which of x and y a view changed in.
 fn changed(before: [f64; 4], after: [f64; 4]) -> [bool; 2] {
     let axis = |i: usize| {
@@ -1909,7 +2002,14 @@ fn moved_by_hand(walk: &mut Walk, key: SeriesKey, what: &str, axes: Axes) {
         },
     );
     let (view, t) = (walk.view_of(key), walk.app.transform(key));
+    let x = c.transform == Key::X;
+    if x {
+        walk.x_key(true, keys);
+    }
     walk.drag_with(from, from + d, PointerButton::Primary, keys);
+    if x {
+        walk.x_key(false, Modifiers::NONE);
+    }
     let now = walk.app.transform(key);
     let went = Vec2::new(if axes.x() { d.x } else { 0.0 }, if axes.y() { d.y } else { 0.0 });
     let after = walk.drawn(key).map(|(_, l)| l).unwrap_or_default();

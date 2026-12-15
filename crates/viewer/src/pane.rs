@@ -1334,9 +1334,10 @@ impl PaneState {
 
         // The figures' events: what is held means to plotcore what Controls says it does.
         let controls = app.settings.controls;
+        let x_key = controls::x_held(ui.ctx());
         let (mut events, mut keys) =
-            ui.input(|i| controls.translate(&i.events, i.modifiers, &mut self.pressed));
-        let scaling = ui.input(|i| controls.scaling(&i.events));
+            ui.input(|i| controls.translate(&i.events, i.modifiers, x_key, &mut self.pressed));
+        let scaling = ui.input(|i| controls.scaling(&i.events, x_key));
         // A double click ends with the button let go of: what was held then.
         let double = ui.input(|i| {
             let released = i.events.iter().rev().find_map(|e| match e {
@@ -1379,7 +1380,7 @@ impl PaneState {
                         && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
                 });
                 if let Some(p) = on {
-                    self.hand = self.hand.or_else(|| take_hold(ui, app, fig, row));
+                    self.hand = self.hand.or_else(|| take_hold(ui, app, fig, row, x_key));
                     if scaling != 1.0 && self.hand.is_none() {
                         let last = self.scaled.filter(|(k, at)| {
                             *at == p && fig.lines.iter().any(|(line, _)| line == k)
@@ -1402,14 +1403,15 @@ impl PaneState {
                         }
                     }
                     let keys = ui.input(|i| i.modifiers);
-                    if self.hand.is_none() && pointer.is_some() && controls.transforms(keys) {
+                    if self.hand.is_none() && pointer.is_some() && controls.transforms(keys, x_key)
+                    {
                         ui.ctx().set_cursor_icon(CursorIcon::Move);
                     }
                 }
                 // A double click that resets one axis, or that is the plot's, is not the one
                 // plotcore has, which resets both.
                 let ours = double
-                    .filter(|&m| controls.transforms(m) || controls.axes(m) != Axes::Both)
+                    .filter(|&m| controls.transforms(m, x_key) || controls.axes(m) != Axes::Both)
                     .filter(|_| on.is_some());
                 if ours.is_some() {
                     let _ = fig.view.figure.set_bool("viewGestures", false);
@@ -1432,7 +1434,7 @@ impl PaneState {
                     let _ = fig.view.figure.set_bool("viewGestures", true);
                 }
                 let reset = double
-                    .filter(|&m| !controls.transforms(m))
+                    .filter(|&m| !controls.transforms(m, x_key))
                     .filter(|_| response.double_clicked_by(egui::PointerButton::Primary))
                     .map(|m| controls.axes(m));
                 if let Some(axes) = reset {
@@ -2586,8 +2588,9 @@ fn wheel_notches(ui: &Ui) -> f32 {
     ui.input(|i| i.events.iter().map(controls::notches).sum())
 }
 
-/// A plot taken hold of in this frame, with the transform modifier and the left button.
-fn take_hold(ui: &Ui, app: &App, fig: &mut Fig, row: &RowRects) -> Option<Hand> {
+/// A plot taken hold of in this frame, with the transform modifier and the left button; `x` is
+/// whether the X is held.
+fn take_hold(ui: &Ui, app: &App, fig: &mut Fig, row: &RowRects, x: bool) -> Option<Hand> {
     let controls = app.settings.controls;
     let from = ui.input(|i| {
         i.events.iter().find_map(|e| match e {
@@ -2596,7 +2599,7 @@ fn take_hold(ui: &Ui, app: &App, fig: &mut Fig, row: &RowRects) -> Option<Hand> 
                 button: egui::PointerButton::Primary,
                 pressed: true,
                 modifiers,
-            } if controls.transforms(*modifiers) && row.figure.contains(*pos) => Some(*pos),
+            } if controls.transforms(*modifiers, x) && row.figure.contains(*pos) => Some(*pos),
             _ => None,
         })
     })?;

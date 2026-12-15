@@ -793,6 +793,7 @@ impl App {
             ui.ctx().set_theme(theme);
         }
         self.dark = ui.visuals().dark_mode;
+        controls::hear_x(ui.ctx());
         self.poll();
         let dropped: Vec<PathBuf> = ui.input(|i| {
             i.raw
