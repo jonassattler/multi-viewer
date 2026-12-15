@@ -1200,12 +1200,12 @@ mod tests {
     fn analyse_clamps_huge_exponents_of_either_sign() {
         assert_eq!(got("m200"), Some(vec![atom("m", None, 127)]));
         assert_eq!(got("s-200"), Some(vec![atom("s", None, -127)]));
-        assert_eq!(
-            got("m/s99999999999999"),
-            Some(vec![atom("m", None, 1), atom("s", None, -127)])
-        );
+        assert_eq!(got("m/s99999999999999"), Some(vec![atom("m", None, 1), atom("s", None, -127)]));
         assert_eq!(got("m2147483648"), Some(vec![atom("m", None, 127)]));
         assert_eq!(got("m-2147483648"), Some(vec![atom("m", None, -127)]));
-        assert!(is_valid("m/s99999999999999"), "the validator lets it in, so analyse must survive it");
+        assert!(
+            is_valid("m/s99999999999999"),
+            "the validator lets it in, so analyse must survive it"
+        );
     }
 }
