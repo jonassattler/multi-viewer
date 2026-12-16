@@ -97,7 +97,9 @@ if ($problems.Count -gt 0) {
 }
 
 Write-Host '-- it runs its self-test'
-Invoke-Native 'the self-test' { & $exe --self-test (Join-Path $root 'testdata/generated') }
+# Out-Host: PowerShell only waits for a windowed program, and has its exit code, if it reads
+# what that prints.
+Invoke-Native 'the self-test' { & $exe --self-test (Join-Path $root 'testdata/generated') | Out-Host }
 
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path

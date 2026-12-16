@@ -51,6 +51,13 @@ flate2.workspace = true
 libc = "0.2"
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+# The executable's icon and version, on Windows (build.rs).
+[build-dependencies]
+embed-resource = "3"
+
 [lints]
 workspace = true
 

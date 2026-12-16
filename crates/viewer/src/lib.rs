@@ -12,12 +12,14 @@
 //! - [`units`]: quantities, the units to convert between, and their menus;
 //! - [`carbon`]: IBM's Carbon Design System -- its colours, IBM Plex, its icons and controls;
 //! - [`about`]: the version, and the licences of what is in the executable;
+//! - [`console`]: where what is printed goes on Windows;
 //! - [`self_test`]: the headless walk behind `multi-viewer --self-test`.
 
 pub mod about;
 pub mod app;
 pub mod carbon;
 pub mod chrome;
+pub mod console;
 pub mod controls;
 pub mod cursor;
 pub mod export;

@@ -7,10 +7,13 @@
 //! multi-viewer --licenses     print its licence, and those of what it is made of
 //! ```
 
+// On Windows, no console beside the window. What is printed is seen to by `console`.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::io::Write;
 use std::path::PathBuf;
 
-use multi_viewer::{about, app, carbon, self_test, settings};
+use multi_viewer::{about, app, carbon, console, self_test, settings};
 
 /// The logo, for the window's entry in a task bar: `packaging/multi-viewer.svg` at 256 px.
 const ICON: &[u8] = include_bytes!("../../../packaging/multi-viewer.png");
@@ -29,6 +32,7 @@ can files be dropped onto its window. MULTI_VIEWER_BACKEND=wayland runs it nativ
 ";
 
 fn main() -> eframe::Result {
+    console::attach();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{USAGE}");
