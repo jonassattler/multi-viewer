@@ -841,7 +841,11 @@ pub fn picker(
         *pick = UnitPick::default_for(m);
     }
     ui.push_id(m.label(), |ui| {
-        ui.horizontal(|ui| {
+        // On a line, or where that has no room on more.
+        let wrap = ui.available_width() < convert_width(Some(m));
+        let line = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(wrap);
+        let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, line, |ui| {
             ui.add_enabled_ui(active, |ui| match m {
                 Measure::Displacement => {
                     if let UnitPick::Displacement(l) = pick {
@@ -1034,8 +1038,7 @@ fn table(ui: &mut Ui, s: &mut UnitsSettings, mut geom: Option<&mut MenuGeom>) {
 
 /// The right panel's "Convert to" row, under Scale: the tick is the caller's; this draws the
 /// units for the series' quantity — as the Units menu for its six, from a list of units of
-/// the same kind for the rest, and for a quantity nothing is known of, a factor of one's own
-/// beside a name to show for it.
+/// the same kind for the rest. Nothing for what [`converts`] says no to.
 pub fn convert_to(ui: &mut Ui, m: Option<Measure>, src: &Unit, conv: &mut UnitConvert) {
     match m {
         // The six pick as the Units menu does.
@@ -1044,9 +1047,45 @@ pub fn convert_to(ui: &mut Ui, m: Option<Measure>, src: &Unit, conv: &mut UnitCo
         Some(m) if !convertible(m, src).is_empty() => {
             ui.add_enabled_ui(conv.enabled, |ui| catalog_menu(ui, m, src, conv));
         }
-        // Other and Unknown, and what no factor converts: a name and a factor of one's own.
-        _ => custom_fields(ui, conv),
+        _ => {}
     }
+}
+
+/// Whether values in a unit can be shown in another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Converts {
+    Yes,
+    /// There is no unit to convert from: one is to be assigned first.
+    NeedsUnit,
+    /// It is a unit, and there is no other for it: °C, %.
+    NoOther,
+}
+
+pub fn converts(src: &Unit) -> Converts {
+    if says_nothing(src) {
+        return Converts::NeedsUnit;
+    }
+    let known = classify(src).is_some_and(|m| {
+        if m.is_menu() {
+            let code = src.ucum.as_deref().unwrap_or_default();
+            convert_factor(code, &UnitPick::default_for(m)).is_some()
+        } else {
+            !convertible(m, src).is_empty()
+        }
+    });
+    if known {
+        Converts::Yes
+    } else {
+        Converts::NoOther
+    }
+}
+
+/// Whether a unit leaves open what values are in: there is none, it only says that there is
+/// none (`-`, `1`, `none`), or it cannot be read.
+pub fn says_nothing(unit: &Unit) -> bool {
+    unit.is_none()
+        || matches!(unit.status, UcumStatus::Annotated | UcumStatus::Unknown)
+        || unit.ucum.as_deref() == Some("1")
 }
 
 /// The width [`convert_to`] draws in, about.
@@ -1089,31 +1128,6 @@ fn catalog_menu(ui: &mut Ui, m: Measure, src: &Unit, conv: &mut UnitConvert) {
             conv.pick = UnitPick::Custom { label: (*label).to_owned(), factor: *factor };
         }
     }
-}
-
-/// A unit of one's own: a label to show and the factor to multiply by.
-fn custom_fields(ui: &mut Ui, conv: &mut UnitConvert) {
-    let UnitPick::Custom { label, factor } = &mut conv.pick else {
-        conv.pick = UnitPick::Custom { label: String::new(), factor: 1.0 };
-        return;
-    };
-    ui.add_enabled_ui(conv.enabled, |ui| {
-        let width = ui.available_width().clamp(80.0, 130.0);
-        let edit = egui::TextEdit::singleline(label)
-            .id_salt("custom unit")
-            .hint_text("unit")
-            .desired_width(width);
-        let response = ui.add_sized([width, 24.0], edit);
-        carbon::underline(ui, response.rect);
-        ui.label("×");
-        let mut f = *factor;
-        let dv = egui::DragValue::new(&mut f).speed(0.01).max_decimals(9);
-        let response = ui.add_sized([96.0, 24.0], dv);
-        carbon::underline(ui, response.rect);
-        if f.is_finite() {
-            *factor = f;
-        }
-    });
 }
 
 // --- the unit assignment --------------------------------------------------------------------
@@ -1371,6 +1385,19 @@ mod tests {
         let pick = UnitPick::Custom { label: "bar".into(), factor: 1e5 };
         let unit = unit_for(&pick);
         assert_eq!(classify(&unit), Some(Measure::Pressure));
+    }
+
+    #[test]
+    fn only_a_unit_with_another_of_its_kind_converts() {
+        for raw in ["", "-", "1", "none", "n/a", "dimensionless", "gibberish unit"] {
+            assert_eq!(converts(&u(raw)), Converts::NeedsUnit, "{raw:?}");
+        }
+        for raw in ["km/h", "mm", "m/s²", "Nm", "bar", "V"] {
+            assert_eq!(converts(&u(raw)), Converts::Yes, "{raw:?}");
+        }
+        for raw in ["°C", "%"] {
+            assert_eq!(converts(&u(raw)), Converts::NoOther, "{raw:?}");
+        }
     }
 
     #[test]

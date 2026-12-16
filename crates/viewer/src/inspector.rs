@@ -5,7 +5,8 @@
 //! unit the file does not give, to be assigned). For a file, its header, its warnings, DBC
 //! decoding and the Parquet layout.
 //!
-//! The button in the line of the name collapses the panel to a bar with one that opens it.
+//! The button at the end of the first line, in the corner of the window, collapses the panel to
+//! a bar with the one that opens it, at the same place.
 //!
 //! The name stays at the top whatever the panel's height; what is under it scrolls. A series'
 //! Transform Data and Information scroll apart: when they do not fit, the Information gives
@@ -62,6 +63,12 @@ pub struct Drawn {
     pub title: Option<egui::Rect>,
     pub transform: Option<(egui::Rect, f32)>,
     pub information: Option<(egui::Rect, f32)>,
+    /// The first line, as wide as the panel's content.
+    pub head: Option<egui::Rect>,
+    /// What is folded: Post processing, Time and Metadata; their rows, and whether each is open.
+    pub folds: [Option<(egui::Rect, bool)>; 3],
+    /// How far what is in it reaches past its width, where it is cut off.
+    pub over: f32,
     /// The button that collapses the panel, or opens it again.
     pub collapse: Option<egui::Rect>,
     /// What sets Shift, Offset and Scale back, and whether there is something to set back.
@@ -115,20 +122,26 @@ fn count(app: &mut App) {
     app.counted = counted;
 }
 
-/// The panel while it is collapsed: how wide, and the button on it.
-pub const COLLAPSED_W: f32 = 40.0;
-const COLLAPSE: f32 = 24.0;
+/// The panel's margins at the left and the right, while it is open.
+pub const MARGIN: f32 = 12.0;
+/// The panel while it is collapsed: as wide as the button on it.
+pub const COLLAPSED_W: f32 = carbon::HEAD_H;
 
 /// The panel collapsed: a bar with the button that opens it.
 pub fn collapsed(ui: &mut Ui, app: &mut App) {
     app.inspector = Drawn::default();
     let bar = ui.available_rect_before_wrap();
-    let at = egui::pos2(bar.center().x - COLLAPSE / 2.0, bar.top());
-    collapse_button(ui, app, egui::Rect::from_min_size(at, egui::Vec2::splat(COLLAPSE)), false);
+    let head = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width(), carbon::HEAD_H));
+    app.inspector.head = Some(head);
+    carbon::head_line(ui, head);
+    collapse_button(ui, app, head, false);
 }
 
-/// The button at `rect` that collapses the panel while it is `open`, and opens it while not.
-fn collapse_button(ui: &mut Ui, app: &mut App, rect: egui::Rect, open: bool) {
+/// The button at the end of `head`, the first line, that collapses the panel while it is `open`,
+/// and opens it while not. The line ends in the corner of the window either way, so the button
+/// stays under the pointer that clicked it. Where it is.
+fn collapse_button(ui: &mut Ui, app: &mut App, head: egui::Rect, open: bool) -> egui::Rect {
+    let rect = head.with_min_x(head.right() - head.height());
     let (icon, hint) = match open {
         true => (Icon::RightPanelClose, "Collapse this panel"),
         false => (Icon::RightPanelOpen, "Show the details of what is selected"),
@@ -138,36 +151,48 @@ fn collapse_button(ui: &mut Ui, app: &mut App, rect: egui::Rect, open: bool) {
     if button.hint(hint).clicked() {
         app.act(Action::CollapseInfo(open));
     }
+    rect
 }
 
-/// The panel's first line: what is selected, and at its right the button that collapses it.
-fn title(ui: &mut Ui, app: &mut App, text: &str) -> egui::Response {
+/// The panel's first line: what is selected, cut in the middle if it is too long, and at its
+/// right the button that collapses the panel.
+fn title(ui: &mut Ui, app: &mut App, name: &str) -> egui::Response {
     let row = ui.available_rect_before_wrap();
-    let at = egui::pos2(row.right() - COLLAPSE, row.top());
-    collapse_button(ui, app, egui::Rect::from_min_size(at, egui::Vec2::splat(COLLAPSE)), true);
-    let name = ui
-        .horizontal_top(|ui| {
-            ui.set_min_height(COLLAPSE);
-            let top_down = egui::Layout::top_down(egui::Align::Min);
-            let width = (row.width() - COLLAPSE - 8.0).max(40.0);
-            ui.allocate_ui_with_layout(egui::vec2(width, 0.0), top_down, |ui| {
-                ui.set_width(width);
-                // A name of one line is in the middle of the button's height.
-                ui.add_space(1.0);
-                heading(ui, text)
-            })
-            .inner
-        })
-        .inner;
-    app.inspector.title = Some(name.rect);
-    name
+    let row = egui::Rect::from_min_size(row.min, egui::vec2(row.width(), carbon::HEAD_H));
+    let head = row.expand2(egui::vec2(MARGIN, 0.0));
+    carbon::head_line(ui, head);
+    let button = collapse_button(ui, app, head, true);
+
+    // Carbon's `heading-02`.
+    let font = carbon::semibold(16.0);
+    let room = row.with_max_x((button.left() - 8.0).max(row.left() + 40.0));
+    let shown = text::ellipsize_middle(name, room.width(), |s| {
+        ui.painter().layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE).size().x
+    });
+    let cut = shown != name;
+    let middle = egui::Layout::left_to_right(egui::Align::Center);
+    let mut at = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(middle));
+    let label = at.add(egui::Label::new(RichText::new(shown).font(font)).extend());
+    let label = if cut { label.hint(name) } else { label };
+    ui.advance_cursor_after_rect(row);
+    ui.add_space(4.0);
+    (app.inspector.head, app.inspector.title) = (Some(row), Some(label.rect));
+    label
 }
 
+/// The panel. It is as wide as the user made it, whatever is in it: what is in it is laid out in
+/// that width on its own, and what did not keep to it would be cut off, not make the panel wider.
 pub fn show(ui: &mut Ui, app: &mut App) {
     app.inspector = Drawn::default();
     count(app);
-    // The panel is as wide as what is in it was last frame: what is in it takes the width.
-    ui.set_min_width(ui.available_width());
+    let full = ui.available_rect_before_wrap();
+    let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(full).id_salt("details"));
+    details(&mut inside, app);
+    app.inspector.over = inside.min_rect().right() - full.right();
+    ui.advance_cursor_after_rect(full);
+}
+
+fn details(ui: &mut Ui, app: &mut App) {
     // Dense: rows close together, controls 20 to 24 px tall, text a size smaller.
     let spacing = ui.spacing_mut();
     spacing.item_spacing.y = 2.0;
@@ -180,7 +205,6 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     match app.selection {
         Selection::None => {
             title(ui, app, "Nothing selected");
-            ui.add_space(2.0);
             ui.label(
                 RichText::new(
                     "Select a file or a time series on the left to see its details here.",
@@ -194,27 +218,26 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     }
 }
 
-/// The name of what is selected: Carbon's `heading-02`.
-fn heading(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(egui::Label::new(RichText::new(text).font(carbon::semibold(16.0))).wrap())
-}
-
-/// What is under a heading, filling the rest of the panel and scrolling when it does not fit.
+/// What is under the first line, filling the rest of the panel and scrolling when it does not fit.
 fn below_heading(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
     add: impl FnOnce(&mut Ui),
 ) {
-    ui.add_space(2.0);
     egui::ScrollArea::vertical().id_salt(id).auto_shrink(false).show(ui, add);
 }
 
-/// A section's header: a line, and its title under it, semibold. The line is drawn in the
-/// space above the title, which takes no more room than that.
+/// A section's title, semibold.
+fn section_title(ui: &mut Ui, title: &str) -> egui::Response {
+    ui.label(RichText::new(title).font(carbon::semibold(VALUE)))
+}
+
+/// A section's header: a line, and its title under it. The line is drawn in the space above the
+/// title, which takes no more room than that.
 fn section_header(ui: &mut Ui, title: &str) -> egui::Response {
     let top = ui.cursor().min.y;
     ui.add_space(6.0);
-    let header = ui.label(RichText::new(title).font(carbon::semibold(VALUE)));
+    let header = section_title(ui, title);
     let line = egui::Stroke::new(1.0, carbon::of(ui).border_subtle_00);
     ui.painter().hline(ui.max_rect().x_range(), top + 2.5, line);
     header
@@ -290,9 +313,15 @@ fn table(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 
 /// A number to set, as Carbon's number input, small: a field with a line under it.
 fn number(ui: &mut Ui, value: egui::DragValue<'_>) -> egui::Response {
-    let width = ui.available_width().clamp(96.0, 180.0);
-    let response = ui.add_sized([width, 24.0], value);
-    carbon::underline(ui, response.rect);
+    // As wide as that whatever it says: a drag value is as wide as its text, and one with a long
+    // unit pushed what is beside it out of the panel.
+    let size = egui::vec2(ui.available_width().clamp(48.0, 180.0), 24.0);
+    let field = egui::Rect::from_min_size(ui.available_rect_before_wrap().min, size);
+    let mut within = ui.new_child(egui::UiBuilder::new().max_rect(field));
+    within.shrink_clip_rect(field);
+    let response = within.add_sized(size, value);
+    carbon::underline(ui, field);
+    ui.advance_cursor_after_rect(field);
     response
 }
 
@@ -308,7 +337,7 @@ fn resettable(
     const GAP: f32 = 4.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
-        let width = (ui.available_width() - GAP - BUTTON).max(96.0);
+        let width = (ui.available_width() - GAP - BUTTON).max(48.0);
         ui.allocate_ui(egui::vec2(width.min(180.0), BUTTON), |ui| number(ui, value));
         ui.add_enabled_ui(changed, |ui| carbon::icon_button(ui, Icon::Reset, BUTTON))
             .inner
@@ -347,22 +376,22 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     if s.dtype.is_plottable() {
         // A right click on the name, as on its plot: its Plot Settings.
         let title = title.interact(egui::Sense::click());
-        let style = app.style(key);
-        let mut changed = None;
+        let mut acts = Vec::new();
         carbon::context_menu(&title).show(|ui| {
-            changed = crate::style::options_menu(ui, style, Some(s.dtype));
+            crate::pane::plot_options(ui, app, key, &mut acts, &mut Vec::new());
         });
-        if let Some(style) = changed {
-            app.act(Action::SetStyle(key, style));
+        for act in acts {
+            app.act(act);
         }
     }
 
     // Transform Data as tall as it is, unless that leaves the Information less than its
-    // least: then it scrolls too. Each header stays above what scrolls under it.
+    // least: then it scrolls too. Each header stays above what scrolls under it. This one has
+    // the line of the name above it, and needs none of its own.
     let top = ui.cursor().min.y;
-    section_header(ui, "Transform Data");
-    let header_h = ui.cursor().min.y - top;
-    // Below it: a gap, the Information's header (as tall as this one) and its least.
+    section_title(ui, "Transform Data");
+    let header_h = ui.cursor().min.y - top + 6.0;
+    // Below it: a gap, the Information's header (a line taller than this one) and its least.
     let gap = ui.spacing().item_spacing.y + 4.0;
     let room = ui.available_height() - gap - header_h - INFO_LEAST;
     let top = ui.cursor().min.y;
@@ -414,11 +443,13 @@ fn issues(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesIn
     ui.separator();
 }
 
-/// Whether a series is of numbers and nobody says what of: neither its file nor the user. What
-/// a script has not made yet has nothing a unit could be missing from.
+/// Whether a series is of numbers and nobody says what of: neither its file, in a unit that can
+/// be read, nor the user. What a script has not made yet has nothing a unit could be missing
+/// from.
 fn lacks_unit(app: &App, key: SeriesKey, s: &SeriesInfo) -> bool {
     let there = app.handle_of(key.file).is_some() || app.result(key.file).is_none();
-    there && s.dtype.is_plottable() && app.unit_of(key).is_none()
+    let assigned = app.unit_overrides.contains_key(&key);
+    there && s.dtype.is_plottable() && !assigned && units::says_nothing(&app.unit_of(key))
 }
 
 /// A link to the Issues, which can be out of sight below.
@@ -431,8 +462,10 @@ fn issues_link(ui: &mut Ui, text: &str) {
 /// The unit of a series that has none: the quantity, then a unit of it.
 fn unit_issue(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     // No fault of the series, and nothing is drawn wrong for it: it is not marked in the tree.
+    let given = app.unit_of(key).raw.clone();
+    let title = given.map_or_else(|| "No unit".to_owned(), |raw| format!("No known unit: “{raw}”"));
     carbon::notification(ui, Severity::Info, |ui| {
-        ui.label(RichText::new("No unit").font(carbon::semibold(VALUE)));
+        ui.label(RichText::new(title).font(carbon::semibold(VALUE)));
         ui.label("Assign one to label the axis with it and to convert the values.");
     });
     ui.add_space(4.0);
@@ -523,8 +556,14 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let mut conv = app.conversion_of(key);
     let conv_before = conv.clone();
     let measure = app.measure(key);
-    // Values in no unit are in none to convert from.
-    let has_unit = !src.is_none();
+    // Values in no unit are in none to convert from, and some units are the only one there is.
+    let can = match units::converts(&src) {
+        units::Converts::NeedsUnit if app.unit_overrides.contains_key(&key) => {
+            units::Converts::NoOther
+        }
+        can => can,
+    };
+    let converts = can == units::Converts::Yes;
     let mut resets = [None; 3];
     let mut convert = None;
     table(ui, |ui| {
@@ -561,17 +600,22 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
             t.scale = usual.scale;
         }
         // Units.md's "[] Convert to < >", under Scale and lined up with the fields.
-        // The units of an acceleration are too many to go beside it: they get a line.
+        // Units that have no room beside it get a line, from its start if they need that.
+        let room = ui.available_width() - KEY_W - KEY_GAP;
         let mut beside = true;
         ui.horizontal(|ui| {
             ui.add_space(KEY_W + KEY_GAP);
-            if !has_unit {
+            if !converts {
                 let mut off = false;
                 let tick = carbon::Checkbox::new(&mut off, "Convert to");
-                let tick = ui.add_enabled(false, tick).hint_disabled(
+                let why = if can == units::Converts::NeedsUnit {
                     "This series has no unit to convert from: one needs to be assigned to it \
-                     first, in the Issues below",
-                );
+                     first, in the Issues below"
+                        .to_owned()
+                } else {
+                    format!("There is no other unit to show {unit} in")
+                };
+                let tick = ui.add_enabled(false, tick).hint_disabled(why);
                 convert = Some((tick.rect, false));
                 return;
             }
@@ -585,17 +629,19 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         });
         if !beside {
             ui.horizontal(|ui| {
-                ui.add_space(KEY_W + KEY_GAP);
+                if units::convert_width(measure) <= room {
+                    ui.add_space(KEY_W + KEY_GAP);
+                }
                 units::convert_to(ui, measure, &src, &mut conv);
             });
         }
     });
     (app.inspector.resets, app.inspector.convert) = (resets, convert);
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let reset = Button::ghost("Reset all").size(Size::Xs);
-        let converts = conv.enabled && has_unit;
-        if ui.add_enabled(!t.is_identity() || converts, reset).clicked() {
+        let converted = conv.enabled && converts;
+        if ui.add_enabled(!t.is_identity() || converted, reset).clicked() {
             t = Transform::default();
             conv.enabled = false;
         }
@@ -632,7 +678,9 @@ fn unit_rows(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
     let assigned = app.unit_overrides.contains_key(&key);
     let unit = app.unit_of(key).into_owned();
     if lacks_unit(app, key, s) {
-        cells(ui, carbon::key(ui, "Unit"), 1.0, |ui| issues_link(ui, "None: see Issues below"));
+        let given = unit.raw.as_deref().map_or_else(|| "None".to_owned(), units::shown);
+        let text = format!("{given}: see Issues below");
+        cells(ui, carbon::key(ui, "Unit"), 1.0, |ui| issues_link(ui, &text));
     } else {
         row(ui, "Unit", unit.raw.as_deref().map_or_else(|| "—".into(), units::shown));
     }
@@ -657,8 +705,9 @@ fn made_by(ui: &mut Ui, app: &mut App, id: FileId) {
     if app.result(id).is_none() {
         return;
     }
-    let accordion = carbon::accordion("Post processing").id_salt(("made by", id));
-    accordion.default_open(true).show(ui, |ui| table(ui, |ui| made_by_rows(ui, app, id)));
+    let accordion = carbon::accordion("Post processing").shared("made by");
+    let (row, body) = accordion.show(ui, |ui| table(ui, |ui| made_by_rows(ui, app, id)));
+    app.inspector.folds[0] = Some((row.rect, body.is_some()));
 }
 
 fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
@@ -784,7 +833,7 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
 
 /// The metadata of a group or a series: what was read of it when its file was opened, and what
 /// is read now that it is selected.
-fn metadata_of(ui: &mut Ui, app: &App, file: FileId, of: Item, known: &Metadata) {
+fn metadata_of(ui: &mut Ui, app: &mut App, file: FileId, of: Item, known: &Metadata) {
     let asked = app.attributes_of(file, of).map(|a| a.found.as_ref());
     let (more, reading, failure) = match asked {
         None => (None, false, None),
@@ -797,7 +846,7 @@ fn metadata_of(ui: &mut Ui, app: &App, file: FileId, of: Item, known: &Metadata)
         return;
     }
     let title = if reading { "Metadata".to_owned() } else { format!("Metadata ({n})") };
-    carbon::accordion(title).id_salt(("meta", file, of)).default_open(true).show(ui, |ui| {
+    let (row, body) = carbon::accordion(title).shared("metadata").show(ui, |ui| {
         metadata(ui, known.iter().chain(more.into_iter().flatten()));
         if reading {
             ui.horizontal(|ui| {
@@ -809,6 +858,7 @@ fn metadata_of(ui: &mut Ui, app: &App, file: FileId, of: Item, known: &Metadata)
             ui.colored_label(carbon::of(ui).text_error, e);
         }
     });
+    app.inspector.folds[2] = Some((row.rect, body.is_some()));
 }
 
 /// The first samples of a series that cannot be drawn (text, bytes).
@@ -875,7 +925,7 @@ fn time_base(
 ) {
     let unclear = tb.confidence.needs_attention();
     let made = app.result(key.file).is_some();
-    carbon::accordion("Time").id_salt(("time", key)).default_open(true).show(ui, |ui| {
+    let (row, body) = carbon::accordion("Time").shared("time").show(ui, |ui| {
         if unclear {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -957,6 +1007,7 @@ fn time_base(
             app.act(Action::SetTime(key.file, tb.id, TimeOverride::Reset));
         }
     });
+    app.inspector.folds[1] = Some((row.rect, body.is_some()));
 }
 
 fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &TimeBase) {
@@ -1143,9 +1194,11 @@ fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
             });
         }
         if !ds.metadata.is_empty() {
-            carbon::accordion(format!("Metadata ({})", ds.metadata.len()))
-                .default_open(true)
+            let title = format!("Metadata ({})", ds.metadata.len());
+            let (row, body) = carbon::accordion(title)
+                .shared("metadata")
                 .show(ui, |ui| metadata(ui, &ds.metadata));
+            app.inspector.folds[2] = Some((row.rect, body.is_some()));
         }
     }
 }

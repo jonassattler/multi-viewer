@@ -20,5 +20,6 @@ def process(series):
     return {
         "values": np.gradient(values, time),
         "time": time,
-        "unit": (series.unit or "1") + "/" + per,
+        # Of values in no unit the derivative is in none either.
+        "unit": f"{series.unit}/{per}" if series.unit else None,
     }

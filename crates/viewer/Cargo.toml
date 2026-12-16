@@ -25,14 +25,17 @@ egui = { version = "0.37", default-features = false, features = ["default_fonts"
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 # Pinned to a commit: v0.4.0 is not tagged on the remote yet. For work on both at once,
 # uncomment the [patch] in the workspace Cargo.toml.
-plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "576f1e4" }
-plotcore-egui = { git = "https://github.com/jonassattler/plotcore", rev = "576f1e4" }
+plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "aeedfda" }
+plotcore-egui = { git = "https://github.com/jonassattler/plotcore", rev = "aeedfda" }
 rfd = "0.15"
 serde.workspace = true
 # What is said to and by the Python that runs the post processing scripts.
 serde_json.workspace = true
 # Raster images for those in an SVG that is picked as the watermark.
 resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
+# The letters of a watermark as outlines: what egui has them from too, in its versions.
+harfrust = "0.12"
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 # The images a watermark can be, other than an SVG.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 

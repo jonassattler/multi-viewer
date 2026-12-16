@@ -7,15 +7,15 @@
 
 use std::path::Path;
 
-use egui::emath::{Rot2, TSTransform};
 use egui::{
     pos2, vec2, Color32, ColorImage, Context, Id, LayerId, Mesh, Order, Painter, Pos2, Rangef,
     Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::carbon::{self, Button, Hint, Severity};
+use crate::carbon::{self, Button, Hint, Icon, Severity};
 use crate::files::{Jobs, Msg};
+use crate::lettering;
 
 // --- what is set -----------------------------------------------------------------------------
 
@@ -93,8 +93,17 @@ impl Direction {
         match self {
             Direction::Vertical => "Vertical",
             Direction::Horizontal => "Horizontal",
-            Direction::Rising => "Diagonal /",
-            Direction::Falling => "Diagonal \\",
+            Direction::Rising => "Diagonal, up to the right",
+            Direction::Falling => "Diagonal, down to the right",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Direction::Vertical => Icon::LineVertical,
+            Direction::Horizontal => Icon::LineHorizontal,
+            Direction::Rising => Icon::LineRising,
+            Direction::Falling => Icon::LineFalling,
         }
     }
 }
@@ -153,6 +162,58 @@ impl Watermark {
 
 fn part(percent: u8) -> f32 {
     f32::from(percent.min(100)) / 100.0
+}
+
+// --- the text --------------------------------------------------------------------------------
+
+/// The text as it was drawn last, kept until it or the window is another.
+#[derive(Default)]
+pub struct Letters {
+    /// What was drawn, and in how many pixels.
+    of: Option<(String, [u32; 2])>,
+    /// Where in the window it is, in points. None if there was nothing to draw.
+    drawn: Option<(TextureHandle, Rect)>,
+}
+
+impl Letters {
+    fn paint(&mut self, p: &Painter, window: Rect, text: &str, ink: Color32) {
+        if text.is_empty() || ink == Color32::TRANSPARENT {
+            return;
+        }
+        let ctx = p.ctx();
+        let most = ctx.input(|i| i.max_texture_side) as f32;
+        // A pixel for a pixel, unless a texture cannot be that large.
+        let longest = window.width().max(window.height()).max(1.0);
+        let ppp = ctx.pixels_per_point().min(most / longest);
+        let pixels = window.size() * ppp;
+        let of = (text.to_owned(), [pixels.x.round() as u32, pixels.y.round() as u32]);
+        if self.of.as_ref() != Some(&of) {
+            self.of = Some(of);
+            let (image, part) = letters_across(text, pixels);
+            self.drawn = part.is_positive().then(|| {
+                let options = egui::TextureOptions::LINEAR;
+                (ctx.load_texture("watermark text", image, options), part / ppp)
+            });
+        }
+        if let Some((texture, part)) = &self.drawn {
+            let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            p.image(texture.id(), part.translate(window.min.to_vec2()), whole, ink);
+        }
+    }
+}
+
+/// `text` on the diagonal of a window of `size` pixels, as large as fits: what of the window it
+/// is in, and where that is.
+fn letters_across(text: &str, size: Vec2) -> (ColorImage, Rect) {
+    let fonts = carbon::faces(&carbon::semibold(1.0).family);
+    let fonts: Vec<&[u8]> = fonts.iter().map(|f| (**f).as_ref()).collect();
+    let Some(letters) = lettering::letters(text, &fonts) else {
+        return (ColorImage::default(), Rect::NOTHING);
+    };
+    // Weighed as a text of some size: a point is not to count as a pixel.
+    const TRIAL: f32 = 100.0;
+    let (scale, angle) = diagonal(size, letters.size * TRIAL);
+    letters.draw(TRIAL * scale, angle, size / 2.0, size)
 }
 
 // --- the image -------------------------------------------------------------------------------
@@ -273,12 +334,19 @@ fn read_pixels(bytes: &[u8]) -> Result<ColorImage, String> {
 /// How much of the window the text and the image take at the most.
 const TEXT_PART: f32 = 0.9;
 const IMAGE_PART: f32 = 0.7;
-/// The height of the largest letters that are drawn, in pixels; larger ones are these scaled
-/// up. All glyphs are in one texture, which has no room for a few that are as tall as a screen.
-const GLYPH_MOST: f32 = 256.0;
 
 /// Paint it over the whole window, if it is on.
-pub fn paint(ctx: &Context, mark: &Watermark, picture: &mut Picture, jobs: &Jobs) {
+pub fn paint(
+    ctx: &Context,
+    mark: &Watermark,
+    picture: &mut Picture,
+    letters: &mut Letters,
+    jobs: &Jobs,
+) {
+    if !mark.enabled || mark.kind != Kind::Text {
+        // As large as the window, it is not kept for nothing.
+        *letters = Letters::default();
+    }
     if !mark.enabled {
         return;
     }
@@ -293,7 +361,7 @@ pub fn paint(ctx: &Context, mark: &Watermark, picture: &mut Picture, jobs: &Jobs
     match mark.kind {
         Kind::Text => {
             let ink = mark.ink.colour(dark).gamma_multiply(part(mark.opacity));
-            paint_text(&p, window, mark.text.trim(), ink);
+            letters.paint(&p, window, mark.text.trim(), ink);
         }
         Kind::Image => {
             let Some(path) = mark.wants_image() else { return };
@@ -380,26 +448,6 @@ fn diagonal(window: Vec2, size: Vec2) -> (f32, f32) {
     let wide = window.x / (size.x * cos + size.y * sin).max(1.0);
     let tall = window.y / (size.x * sin + size.y * cos).max(1.0);
     (TEXT_PART * wide.min(tall), -angle)
-}
-
-fn paint_text(p: &Painter, window: Rect, text: &str, ink: Color32) {
-    if text.is_empty() || ink == Color32::TRANSPARENT {
-        return;
-    }
-    let lay = |size: f32| p.layout_no_wrap(text.to_owned(), carbon::semibold(size), ink);
-    // Measured at one size, laid out at the one that fits.
-    const TRIAL: f32 = 32.0;
-    let (scale, angle) = diagonal(window.size(), lay(TRIAL).size());
-    let wanted = TRIAL * scale;
-    let drawn = wanted.min(GLYPH_MOST / p.pixels_per_point()).max(1.0).round();
-    let galley = lay(drawn);
-    let size = galley.size();
-    // Turned about its middle, which is then put in the middle of the window.
-    let centre = Rot2::from_angle(angle) * (size / 2.0);
-    let mut shape =
-        egui::epaint::TextShape::new(Pos2::ZERO - centre, galley, ink).with_angle(angle);
-    shape.transform(TSTransform::new(window.center().to_vec2(), wanted / drawn));
-    p.add(Shape::Text(shape));
 }
 
 /// Where an image of `size` goes: in the middle, as large as it may be, in its own shape.
@@ -528,11 +576,8 @@ pub fn window(
             geom.lines = lines.rect;
             lines.hint("Below the text or the image, over all the rest");
             ui.add_enabled_ui(draft.lines, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 16.0;
-                    geom.directions = Direction::ALL
-                        .map(|d| carbon::radio_value(ui, &mut draft.direction, d, d.label()).rect);
-                });
+                let all = Direction::ALL.map(|d| (d, d.icon(), d.label()));
+                geom.directions = carbon::icon_switcher(ui, &mut draft.direction, all);
             });
             geom.density = percent(ui, "Density", &mut draft.density, draft.lines);
             geom.lines_opacity =
@@ -615,6 +660,20 @@ fn percent(ui: &mut Ui, name: &str, value: &mut u8, enabled: bool) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::emath::Rot2;
+
+    #[test]
+    fn the_text_is_drawn_across_the_window_a_pixel_for_a_pixel() {
+        for size in [vec2(1500.0, 900.0), vec2(500.0, 1600.0)] {
+            for text in ["CONFIDENTIAL", "i", "Draft — do not share"] {
+                let (image, part) = letters_across(text, size);
+                assert_eq!(image.size, [part.width() as usize, part.height() as usize]);
+                assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(part), "{part:?}");
+                // Its capitals are in the middle: letters that hang below them are beside it.
+                assert!((part.center() - size / 2.0).to_vec2().length() < 0.1 * size.length());
+            }
+        }
+    }
 
     #[test]
     fn it_is_off_until_it_is_switched_on_and_ready_then() {

@@ -53,11 +53,11 @@ use plotcore::{Axis, Figure, TextRole};
 use plotcore_egui::{PlotView, Strokes};
 use tsmodel::TimeData;
 
-use crate::app::{Action, App, Selection, SeriesData, Transform};
+use crate::app::{Action, App, LineColour, Selection, SeriesData, Transform};
 use crate::carbon::{self, Dropdown, Hint, Icon};
 use crate::chrome;
 use crate::controls::{self, Axes};
-use crate::cursor::{self, Line, Note, Readout};
+use crate::cursor::{self, Hairs, Line, Note, Readout};
 use crate::files::{FileId, Prepared, SeriesKey};
 use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
 use crate::post;
@@ -67,7 +67,9 @@ use crate::text;
 use crate::units;
 
 /// The bar over the stack, and the room under it.
-const BAR_H: f32 = 32.0;
+const BAR_H: f32 = carbon::HEAD_H;
+/// The panel's margins at the left and the right, which the bar reaches over.
+pub const MARGIN: f32 = 8.0;
 const BAR_GAP: f32 = 4.0;
 /// The chips above a plot or a group: Carbon's medium tags, and 2 px around them.
 const HEADER_H: f32 = 28.0;
@@ -135,10 +137,8 @@ pub struct Geometry {
     pub hidden: usize,
     /// The bar's buttons: Fit, Equalize, Multi Cursor.
     pub bar: [Rect; 3],
-    /// What is said of the samples under the pointer in the corner of its plot, and beside
-    /// those at its time in the others.
-    pub readout: Option<(RowId, Readout)>,
-    pub beside: Beside,
+    /// The cursors: that of the plot under the pointer, then with Multi Cursor the others'.
+    pub cursors: Vec<Said>,
     /// The items of a plot's context menu while it is open, its submenus' among them.
     pub menu: Vec<(String, Rect)>,
 }
@@ -154,8 +154,7 @@ impl Default for Geometry {
             shown: None,
             hidden: 0,
             bar: [Rect::NOTHING; 3],
-            readout: None,
-            beside: Vec::new(),
+            cursors: Vec::new(),
             menu: Vec::new(),
         }
     }
@@ -187,8 +186,16 @@ pub struct ItemRects {
     pub rows: Vec<RowRects>,
 }
 
-/// What is said beside the samples of each plot that is not under the pointer.
-pub type Beside = Vec<(RowId, Vec<Readout>)>;
+/// A plot's cursor as drawn: the sample its crosshair is on, at `at` in the window and `x` in
+/// time; what is said beside the samples; and the time, on the x axis.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Said {
+    pub row: RowId,
+    pub at: Pos2,
+    pub x: f64,
+    pub boxes: Vec<Readout>,
+    pub time: Readout,
+}
 
 /// A figure as drawn.
 #[derive(Clone, Debug)]
@@ -933,11 +940,11 @@ fn paint_target(p: &egui::Painter, t: &carbon::Tokens, rect: Rect) {
     p.rect(rect, CornerRadius::ZERO, fill, edge, StrokeKind::Inside);
 }
 
-/// A panel files can be dropped on, `rect`, while some are held over the window: wherever in
-/// it they are dropped, they are opened.
-pub fn file_drop(ui: &Ui, rect: Rect) {
+/// What files can be dropped on, `rect`, while some are held over the window: wherever in it
+/// they are dropped, they are opened. `rect`, if it is shown.
+pub fn file_drop(ui: &Ui, rect: Rect) -> Option<Rect> {
     if ui.input(|i| i.raw.hovered_files.is_empty()) {
-        return;
+        return None;
     }
     let t = carbon::of(ui);
     let p = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::unique("file drop")));
@@ -948,6 +955,7 @@ pub fn file_drop(ui: &Ui, rect: Rect) {
     let ground = Rect::from_center_size(rect.center(), says.size() + Vec2::new(32.0, 14.0));
     p.rect_filled(ground, CornerRadius::ZERO, t.button_primary);
     p.galley(ground.center() - says.size() / 2.0, says, t.text_on_color);
+    Some(rect)
 }
 
 /// How a figure is to look, given to one made on another thread so that it is ready to be
@@ -1005,7 +1013,9 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let mut pane = std::mem::take(&mut app.pane);
     let mut acts = Vec::new();
     let full = ui.available_rect_before_wrap();
+    // From edge to edge of the panel.
     let bar = Rect::from_min_size(full.min, Vec2::new(full.width(), BAR_H));
+    let bar = bar.expand2(Vec2::new(MARGIN, 0.0));
     pane.last.bar = top_bar(ui, app, bar, pane.model.is_empty(), &mut acts);
     let stack = full.with_min_y(bar.bottom() + BAR_GAP);
     let mut below = ui.new_child(UiBuilder::new().max_rect(stack).id_salt("stack"));
@@ -1015,41 +1025,35 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     for a in acts {
         app.act(a);
     }
-    file_drop(ui, full);
 }
 
-/// What is done to every plot at once, over them all: Fit, Equalize, and Multi Cursor, which
-/// stays on. Icons alone where their names have no room.
+/// What is done to every plot at once, over them all: the buttons Fit and Equalize, and at the
+/// right the tick of Multi Cursor, which stays on. The buttons are icons alone, and the tick is
+/// without its name, where there is no room for them.
 fn top_bar(ui: &mut Ui, app: &App, bar: Rect, empty: bool, acts: &mut Vec<Action>) -> [Rect; 3] {
-    let t = carbon::of(ui);
-    ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, t.border_subtle_00));
-    let multi = app.settings.multi_cursor;
+    const MULTI: &str = "Multi Cursor";
+    carbon::head_line(ui, bar);
     let buttons = [
-        (Icon::FitToScreen, "Fit", "Show everything in every plot, as a double click does", false),
-        (Icon::Distribute, "Equalize", "Give every plot the same height", false),
-        (
-            Icon::ChartLineData,
-            "Multi Cursor",
-            "A cursor in every plot, on the samples nearest to the pointer's time",
-            multi,
-        ),
+        (Icon::FitToScreen, "Fit", "Show everything in every plot, as a double click does"),
+        (Icon::HorizontalView, "Equalize", "Give every plot the same height"),
     ];
-    let widths = buttons.map(|(_, name, ..)| carbon::tool_width(ui, name));
-    let named = widths.iter().sum::<f32>() <= bar.width();
+    let widths = buttons.map(|(_, name, _)| carbon::tool_width(ui, name));
+    let tick = carbon::checkbox_width(ui, MULTI);
+    let room = bar.width() - 2.0 * MARGIN;
+    let named = widths.iter().sum::<f32>() + tick <= room;
+    let says = named || 2.0 * BAR_H + tick <= room;
     let mut x = bar.left();
     let mut rects = [Rect::NOTHING; 3];
-    let mut clicked = [false; 3];
-    for (i, (icon, name, hint, on)) in buttons.into_iter().enumerate() {
+    let mut clicked = [false; 2];
+    for (i, (icon, name, hint)) in buttons.into_iter().enumerate() {
         let width = if named { widths[i] } else { BAR_H };
         let rect = Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(width, BAR_H));
         x += width;
         let hint = if named { hint.to_owned() } else { format!("{name}: {hint}") };
-        // Multi Cursor can be set before there is a plot; the others have nothing to do.
-        let enabled = i == 2 || !empty;
         let id = Id::unique(("plot tool", i));
-        let response = carbon::tool_button(ui, rect, id, icon, named.then_some(name), on, enabled);
+        let response = carbon::tool_button(ui, rect, id, icon, named.then_some(name), !empty);
         rects[i] = rect;
-        clicked[i] = enabled && response.clicked();
+        clicked[i] = !empty && response.clicked();
         response.hint(hint);
     }
     if clicked[0] {
@@ -1058,9 +1062,19 @@ fn top_bar(ui: &mut Ui, app: &App, bar: Rect, empty: bool, acts: &mut Vec<Action
     if clicked[1] {
         acts.push(Action::Equalize);
     }
-    if clicked[2] {
-        acts.push(Action::MultiCursor(!multi));
+    // It can be set before there is a plot.
+    let mut multi = app.settings.multi_cursor;
+    let width = if says { tick } else { 16.0 };
+    let at = bar.with_min_x(bar.right() - MARGIN - width).with_max_x(bar.right() - MARGIN);
+    let middle = egui::Layout::left_to_right(egui::Align::Center);
+    let mut at = ui.new_child(UiBuilder::new().max_rect(at).layout(middle).id_salt("multi"));
+    let tick = carbon::checkbox(&mut at, &mut multi, if says { MULTI } else { "" });
+    rects[2] = tick.rect;
+    if tick.changed() {
+        acts.push(Action::MultiCursor(multi));
     }
+    let hint = "A cursor in every plot, on the sample nearest in time to the one under the pointer";
+    tick.hint(if says { hint.to_owned() } else { format!("{MULTI}: {hint}") });
     rects
 }
 
@@ -1645,7 +1659,7 @@ impl PaneState {
                 overlay(ui, app, &members, row);
             }
         }
-        let (readout, beside) = self.cursors(ui, app, &items, &offsets);
+        let cursors = self.cursors(ui, app, &items, &offsets);
         self.move_by_hand(ui, app, &items, acts);
         self.dividers(ui, &items, &ink);
         if regauged {
@@ -1682,101 +1696,102 @@ impl PaneState {
             items,
             pane_x,
             hidden: n - shown.len(),
-            readout,
-            beside,
+            cursors,
             // The overview set its own, and the bar and the menus theirs.
             ..std::mem::take(&mut self.last)
         };
         self.drag_and_drop(ui, acts);
     }
 
-    /// What the plots say of the samples under the pointer: the one it is on in its corner,
-    /// and with Multi Cursor the others beside theirs.
+    /// What the plots say of the samples under the pointer: the one it is on what the sample
+    /// nearest to it is at; with Multi Cursor every plot what all its series are at, at the time
+    /// of that one. The plot under the pointer is the first.
     fn cursors(
         &mut self,
         ui: &Ui,
         app: &App,
         items: &[ItemRects],
         offsets: &HashMap<FileId, f64>,
-    ) -> (Option<(RowId, Readout)>, Beside) {
+    ) -> Vec<Said> {
         let t = carbon::of(ui);
         let rows = || items.iter().flat_map(|i| &i.rows).filter_map(|r| Some((r, r.pane?)));
-        // The plot the pointer is on, with nothing over it, and the time it is at there.
+        // The plot the pointer is on, with nothing over it.
         let pointer = ui.input(|i| i.pointer.latest_pos()).filter(|&p| {
             ui.is_enabled() && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
         });
-        let Some((on, pane, at)) =
-            pointer.and_then(|p| rows().find(|(_, r)| r.contains(p)).map(|(row, r)| (row, r, p)))
+        let Some((on, pointer)) =
+            pointer.and_then(|p| rows().find(|(_, r)| r.contains(p)).map(|(row, _)| (row, p)))
         else {
-            return (None, Vec::new());
+            return Vec::new();
         };
-        let Some(fig) = self.figs.get_mut(&on.id) else { return (None, Vec::new()) };
-        let [x0, x1, ..] = fig.view.figure.view();
-        let per_px = (x1 - x0) / f64::from(pane.width().max(1.0));
-        let time = x0 + f64::from(at.x - pane.left()) * per_px;
-        let only_seconds = app.settings.only_seconds;
-        let say_x = |x: f64| format!("x {}", text::time(x, only_seconds));
-        let say_y = |key: SeriesKey, y: f64| match unit_shown(app, key).as_str() {
-            "" => text::reading(y),
-            unit => format!("{} {unit}", text::reading(y)),
-        };
-        // The sample plotcore has its crosshair on.
-        let taken = fig.view.last_scene().and_then(|s| s.reading.clone());
-        let taken = taken.map(|r| (r.line, r.x, r.y));
-        // Another time to the eye than that one's, which is said.
-        let apart = |x: f64| taken.is_none_or(|(_, x0, _)| (x - x0).abs() > per_px);
-
-        let mut lines = Vec::new();
-        if let Some((line, x, y)) = taken {
-            if let [(key, _)] = fig.lines[..] {
-                let text = format!("{}   y {}", say_x(x), say_y(key, y));
-                lines.push(Line { colour: None, text });
-            } else {
-                lines.push(Line { colour: None, text: say_x(x) });
-                for (key, own) in fig.lines.clone() {
-                    let read = if own == line {
-                        Some((x, y))
-                    } else {
-                        read_at(app, fig, key, own, time, offsets).map(|r| (r.x, r.y))
-                    };
-                    let Some((x, y)) = read else { continue };
-                    let mut text = say_y(key, y);
-                    if apart(x) {
-                        text = format!("{text}   {}", say_x(x));
-                    }
-                    lines.push(Line { colour: app.colour_of(key), text });
-                }
-            }
-        }
-        let clip = |pane: Rect| ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
-        let readout = cursor::corner(&clip(pane), t, pane, lines).map(|r| (on.id, r));
-
-        let mut beside = Vec::new();
+        // The sample plotcore has its crosshair on there. The others are asked for its time, not
+        // the pointer's: a sample at the very time of it is found that way.
+        let scene = self.figs.get(&on.id).and_then(|f| f.view.last_scene());
+        let Some(taken) = scene.and_then(|s| s.reading.clone()) else { return Vec::new() };
         // While a button is down a plot is being moved, or a band drawn in it.
-        if app.settings.multi_cursor && !ui.input(|i| i.pointer.any_down()) {
-            for (row, pane) in rows().filter(|(r, _)| r.id != on.id) {
-                let Some(fig) = self.figs.get_mut(&row.id) else { continue };
-                let mut notes = Vec::new();
-                for (key, line) in fig.lines.clone() {
-                    let Some(read) = read_at(app, fig, key, line, time, offsets) else { continue };
+        let multi = app.settings.multi_cursor && !ui.input(|i| i.pointer.any_down());
+        let note = |key: SeriesKey, at: Pos2, y: f64| {
+            let unit = if app.settings.units_in_readout { unit_shown(app, key) } else { "".into() };
+            let text = format!("{} {unit}", text::reading(y)).trim_end().to_owned();
+            Note { at, line: Line { colour: app.colour_of(key), text } }
+        };
+
+        let mut said = Vec::new();
+        let others = rows().filter(|(r, _)| multi && r.id != on.id);
+        for (row, pane) in rows().filter(|(r, _)| r.id == on.id).chain(others) {
+            let Some(fig) = self.figs.get_mut(&row.id) else { continue };
+            let here = row.id == on.id;
+            let [x0, x1, ..] = fig.view.figure.view();
+            let per_px = (x1 - x0) / f64::from(pane.width().max(1.0));
+            let mut notes: Vec<(SeriesKey, f64, Note)> = Vec::new();
+            let mut cross = None;
+            for (key, line) in fig.lines.clone() {
+                if here && line == taken.line {
+                    cross = Some(notes.len());
+                    let at = row.figure.min + Vec2::new(taken.px as f32, taken.py as f32);
+                    notes.push((key, taken.x, note(key, at, taken.y)));
+                } else if !here || multi {
+                    let read = read_at(app, fig, key, line, taken.x, offsets);
                     // Off the plot there is nothing to stand beside.
-                    let Some(v) = read.at else { continue };
-                    let mut text = say_y(key, read.y);
-                    if apart(read.x) {
-                        text = format!("{text}   {}", say_x(read.x));
-                    }
-                    let line = Line { colour: app.colour_of(key), text };
-                    notes.push(Note { at: row.figure.min + v, line });
+                    let Some((read, at)) = read.and_then(|r| r.at.map(|at| (r, at))) else {
+                        continue;
+                    };
+                    notes.push((key, read.x, note(key, row.figure.min + at, read.y)));
                 }
-                let rule = fig
-                    .view
-                    .last_scene()
-                    .map_or(t.border_strong_01, |s| plotcore_egui::colour(s.chrome.axis_rule));
-                let x = pane.left() + ((time - x0) / per_px) as f32;
-                beside.push((row.id, cursor::beside_samples(&clip(pane), t, pane, x, rule, notes)));
             }
+            // In another plot the crosshair is on the sample nearest in time; of some that are
+            // as near to the eye, on that of the series that is selected.
+            let off = |i: usize| (notes[i].1 - taken.x).abs();
+            let cross = cross.or_else(|| {
+                let least = (0..notes.len()).map(off).fold(f64::INFINITY, f64::min);
+                let near = |i: &usize| off(*i) <= least + 0.5 * per_px;
+                let chosen = |i: &usize| app.selection == Selection::Series(notes[*i].0);
+                let mut nearest = (0..notes.len()).filter(near);
+                nearest.clone().find(chosen).or_else(|| nearest.next())
+            });
+            let Some(cross) = cross else { continue };
+            let (_, x, at) = (notes[cross].0, notes[cross].1, notes[cross].2.at);
+
+            let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
+            if !here {
+                let hairs = fig.view.last_scene().map_or(
+                    Hairs { lines: t.border_strong_01, ring: t.icon_primary },
+                    |s| Hairs {
+                        lines: plotcore_egui::colour(s.chrome.axis_rule),
+                        ring: plotcore_egui::colour(s.chrome.cursor_ink),
+                    },
+                );
+                cursor::crosshair(&p, pane, at, hairs);
+            }
+            let notes: Vec<Note> = notes.into_iter().map(|(.., n)| n).collect();
+            let boxes = cursor::beside_samples(&p, t, pane, cross, here.then_some(pointer), &notes);
+            // On the axis, and so outside of the pane.
+            let p = ui.painter().with_clip_rect(row.figure.intersect(ui.clip_rect()));
+            let text = text::time(x, app.settings.only_seconds);
+            let time = cursor::time(&p, t, pane, row.figure, at.x, text);
+            said.push(Said { row: row.id, at, x, boxes, time });
         }
-        (readout, beside)
+        said
     }
 
     /// The plot being moved by hand, where the pointer has it now: its series' shift and
@@ -1937,7 +1952,7 @@ impl PaneState {
         if carbon::icon_button_at(ui, collapse, id, icon).hint(hint).clicked() {
             acts.push(Action::SetCollapsed(item.id, !item.collapsed));
         }
-        options_button(ui, app, item, options, acts);
+        options_button(ui, app, item, options, acts, &mut self.last.menu);
         (it.options, it.collapse, it.close) = (options, collapse, close);
         let right = options.left() - 8.0;
         if group {
@@ -2232,8 +2247,8 @@ impl PaneState {
     /// the first and the last.
     ///
     /// ```text
-    ///   [|           |      01:20 [   |     ] 02:05         |              |]
-    ///   00         00:30                                  03:00           03:42
+    ///   [|           |       1:20 [   |     ] 2:05          |              |]
+    ///   0 s        30 s                                   3:00            3:42
     /// ```
     fn overview(
         &mut self,
@@ -2632,7 +2647,14 @@ impl PaneState {
 
 /// The settings icon left of an item's close button: its Plot Options. A plot's are its
 /// own; a group's list its plots, each with its own.
-fn options_button(ui: &mut Ui, app: &App, item: &Item, rect: Rect, acts: &mut Vec<Action>) {
+fn options_button(
+    ui: &mut Ui,
+    app: &App,
+    item: &Item,
+    rect: Rect,
+    acts: &mut Vec<Action>,
+    seen: &mut Vec<(String, Rect)>,
+) {
     let response = ui.interact(rect, Id::unique(("plot options", item.id)), Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
     if open {
@@ -2640,22 +2662,69 @@ fn options_button(ui: &mut Ui, app: &App, item: &Item, rect: Rect, acts: &mut Ve
     }
     carbon::paint_icon_button(ui, rect, &response, Icon::Settings);
     let hint = if item.is_group() {
-        "Plot Options of the plots in this group: marks, and the line"
+        "Plot Options of the plots in this group: their colours, marks, and the line"
     } else {
-        "Plot Options: marks, and the line"
+        "Plot Options: the colour, marks, and the line"
     };
     let response = response.hint(hint);
     carbon::menu(&response).show(|ui| {
         if let [key] = item.members[..] {
-            plot_options(ui, app, key, acts);
+            plot_options(ui, app, key, acts, seen);
         } else {
-            group_options(ui, app, &item.members, acts);
+            group_options(ui, app, &item.members, acts, seen);
         }
     });
 }
 
-/// One series' Plot Options.
-fn plot_options(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action>) {
+/// One series' Plot Options: its colour, then how its line and its samples are drawn. Where the
+/// items of the colour are goes into `seen`.
+pub fn plot_options(
+    ui: &mut Ui,
+    app: &App,
+    key: SeriesKey,
+    acts: &mut Vec<Action>,
+    seen: &mut Vec<(String, Rect)>,
+) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut note = |text: &str, rect: Rect| seen.push((text.to_owned(), rect));
+    let other = carbon::menu_item(ui, "Different Color");
+    note("Different Color", other.rect);
+    if other.hint("The next of the palette's colours that no other plot has").clicked() {
+        acts.push(Action::OtherColour(key));
+    }
+    let now = app.colour_of(key);
+    let choose = carbon::submenu(ui, "Choose Color", None, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let choices = app.colour_choices();
+        let custom = now.filter(|c| choices.iter().all(|(.., of)| of != c));
+        let mut picker = None;
+        let own = carbon::submenu(ui, "Custom", custom, |ui| {
+            carbon::in_menu(ui, |ui| {
+                let mut colour = now.unwrap_or(ui.visuals().text_color());
+                let opaque = egui::color_picker::Alpha::Opaque;
+                // As wide as the numbers over it.
+                ui.spacing_mut().slider_width = 200.0;
+                if egui::color_picker::color_picker_color32(ui, &mut colour, opaque) {
+                    acts.push(Action::SetColour(key, LineColour::Custom(colour)));
+                }
+                picker = Some(ui.min_rect());
+            });
+        });
+        note("Custom", own.rect);
+        if let Some(r) = picker {
+            note("Custom color", r);
+        }
+        carbon::menu_divider(ui);
+        for (name, choice, colour) in choices {
+            let item = carbon::menu_colour(ui, &name, colour, now == Some(colour));
+            note(&name, item.rect);
+            if item.clicked() {
+                acts.push(Action::SetColour(key, choice));
+            }
+        }
+    });
+    note("Choose Color", choose.rect);
+    carbon::menu_divider(ui);
     let dtype = app.info(key).map(|s| s.dtype);
     if let Some(s) = style::options_menu(ui, app.style(key), dtype) {
         acts.push(Action::SetStyle(key, s));
@@ -2663,13 +2732,19 @@ fn plot_options(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action>) 
 }
 
 /// The Plot Options of several series: a list of them, each opening its own.
-fn group_options(ui: &mut Ui, app: &App, members: &[SeriesKey], acts: &mut Vec<Action>) {
+fn group_options(
+    ui: &mut Ui,
+    app: &App,
+    members: &[SeriesKey],
+    acts: &mut Vec<Action>,
+    seen: &mut Vec<(String, Rect)>,
+) {
     ui.spacing_mut().item_spacing.y = 0.0;
     carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
     for &key in members {
         let name = app.label(key);
         let colour = app.colour_of(key).unwrap_or(ui.visuals().text_color());
-        carbon::submenu(ui, &name, Some(colour), |ui| plot_options(ui, app, key, acts));
+        carbon::submenu(ui, &name, Some(colour), |ui| plot_options(ui, app, key, acts, seen));
     }
 }
 
@@ -2684,8 +2759,8 @@ fn plot_menu(
 ) {
     carbon::context_menu(response).show(|ui| {
         let settings = carbon::submenu(ui, "Plot Settings", None, |ui| match members {
-            [key] => plot_options(ui, app, *key, acts),
-            _ => group_options(ui, app, members, acts),
+            [key] => plot_options(ui, app, *key, acts, seen),
+            _ => group_options(ui, app, members, acts, seen),
         });
         seen.push(("Plot Settings".to_owned(), settings.rect));
         let scripts = carbon::submenu(ui, "Post Processing", None, |ui| {

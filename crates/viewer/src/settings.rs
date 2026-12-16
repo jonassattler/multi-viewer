@@ -95,10 +95,12 @@ pub struct Settings {
     /// off, they keep their y. Their time follows either way, and the plot under the
     /// pointer never refits.
     pub auto_fit_other: bool,
-    /// Times as seconds, with their unit; off, as a clock, `hh:mm:ss.fraction`.
+    /// Times as seconds, with their unit; off, as a clock, `h:mm:ss.fraction`.
     pub only_seconds: bool,
-    /// Every plot has a cursor at the pointer's time, not only the one under the pointer.
+    /// Every plot has a cursor at the time of the one under the pointer, not only that one.
     pub multi_cursor: bool,
+    /// Whether the cursors say the unit of a value too.
+    pub units_in_readout: bool,
     /// The right panel is a bar with a button that opens it.
     pub info_collapsed: bool,
     /// What is over the whole application, from the Watermarking dialog.
@@ -122,6 +124,7 @@ impl Default for Settings {
             auto_fit_other: true,
             only_seconds: false,
             multi_cursor: false,
+            units_in_readout: true,
             info_collapsed: false,
             watermark: crate::watermark::Watermark::default(),
             units: crate::units::UnitsSettings::default(),

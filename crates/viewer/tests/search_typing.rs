@@ -107,7 +107,7 @@ fn typing_a_search_for_nothing() {
                 }],
             );
         }
-        let at = Pos2::new(120.0, 64.0);
+        let at = app.tree.drawn.head.expect("the search is drawn").center();
         let button = |pressed| Event::PointerButton {
             pos: at,
             button: PointerButton::Primary,

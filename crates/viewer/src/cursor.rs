@@ -1,18 +1,19 @@
-//! What the plots say of the samples under the pointer: the cursor and its readouts.
+//! What the plots say of the samples under the pointer: the cursors, and their readouts.
 //!
-//! The plot under the pointer has plotcore's crosshair on the sample nearest to the pointer,
-//! and says what it is in its top left corner; a group drawn in one figure says it of every
-//! series it draws, each beside its colour. With Multi Cursor on, the other plots have a
-//! cursor at the pointer's time too: the sample of each of their series nearest to that time
-//! is marked, and its value stands beside it. Values whose boxes would meet are one box, a
-//! line for each.
+//! The plot under the pointer has plotcore's crosshair on the sample nearest to the pointer, and
+//! says what it is beside it. With Multi Cursor on every plot has such a crosshair, on the sample
+//! nearest in time to that one, and says what every series in it is at there: those the
+//! crosshair is not on are marked, their values beside them. Values whose boxes would meet are
+//! one box, a line for each.
 //!
-//! A time is said once, in the corner of the plot under the pointer. Another value says its
-//! own only where that is another time to the eye, a pixel or more away from it.
+//! A box is where it hides the least: not under the pointer, not over a sample that is marked,
+//! and off the lines of the crosshair if it can be.
+//!
+//! The time is said where the crosshair meets the x axis, and nowhere else.
 //!
 //! The boxes are Carbon's inverse: white on the dark theme, black on the light one.
 
-use egui::{pos2, vec2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{pos2, vec2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2};
 
 use crate::carbon::{self, Tokens};
 
@@ -41,21 +42,26 @@ pub struct Readout {
 const PAD: Vec2 = vec2(8.0, 4.0);
 /// A line's height: Carbon's for 12 px text.
 const LINE_H: f32 = 16.0;
-/// A series' colour left of its line -- as Carbon's chart tooltips have it -- and the room
-/// after it.
-const SWATCH: Vec2 = vec2(4.0, 12.0);
+/// A series' colour left of its line, the circle its plot's name has it in, and the room after
+/// it.
+pub const SWATCH: f32 = 4.0;
 const SWATCH_GAP: f32 = 6.0;
 /// From a sample to its box, past the ring around it.
 const REACH: f32 = 10.0;
 /// Boxes closer than this are one.
 const APART: f32 = 2.0;
-/// From the pane's corner to the box in it.
-const CORNER: f32 = 8.0;
+/// From the x axis to the time on it, and what is around that: as high as the axis' numbers,
+/// which it covers.
+const TIME_DROP: f32 = 3.0;
+const TIME_PAD: Vec2 = vec2(6.0, 1.0);
+/// The ring of a crosshair and its line, as plotcore draws them.
+const RING: f32 = 2.0;
+const RING_LINE: f32 = 2.0;
 
 /// How wide a line is besides its text.
 fn beside(line: &Line) -> f32 {
     if line.colour.is_some() {
-        SWATCH.x + SWATCH_GAP
+        2.0 * SWATCH + SWATCH_GAP
     } else {
         0.0
     }
@@ -82,10 +88,9 @@ fn paint_box(p: &Painter, t: &Tokens, rect: Rect, lines: &[Line]) {
         let y = rect.top() + PAD.y + LINE_H * (i as f32 + 0.5);
         let x = rect.left() + PAD.x;
         if let Some(c) = line.colour {
-            let r = Rect::from_min_size(pos2(x, y - SWATCH.y / 2.0), SWATCH);
             // An edge, or a colour made for the other ground is lost on this one.
             let edge = Stroke::new(1.0, ink.gamma_multiply(0.5));
-            p.rect(r.expand(1.0), CornerRadius::ZERO, c, edge, StrokeKind::Inside);
+            p.circle(pos2(x + SWATCH, y), SWATCH, c, edge);
         }
         let g = galley(p, &line.text, ink);
         carbon::paint_centred(p, x + beside(line), y, g, 0.0, ink);
@@ -97,81 +102,175 @@ pub fn inverse(t: &Tokens) -> (Color32, Color32) {
     (t.layer_selected_inverse, t.text_inverse)
 }
 
-/// The readout in the corner of the pane under the pointer.
-pub fn corner(p: &Painter, t: &Tokens, pane: Rect, lines: Vec<Line>) -> Option<Readout> {
-    if lines.is_empty() {
-        return None;
-    }
-    let rect = Rect::from_min_size(pane.min + Vec2::splat(CORNER), size_of(p, &lines));
-    paint_box(p, t, rect, &lines);
-    Some(Readout { rect, lines })
+/// The time `text` where a crosshair at `x` meets the x axis, the foot of `pane`: in a box of
+/// its own under it, inside `figure`.
+pub fn time(p: &Painter, t: &Tokens, pane: Rect, figure: Rect, x: f32, text: String) -> Readout {
+    let (ground, ink) = inverse(t);
+    let g = galley(p, &text, ink);
+    let size = vec2(g.size().x.ceil(), LINE_H) + 2.0 * TIME_PAD;
+    let left = (x - size.x / 2.0).min(figure.right() - size.x).max(figure.left());
+    let rect = Rect::from_min_size(pos2(left.round(), pane.bottom() + TIME_DROP), size);
+    p.rect_filled(rect, CornerRadius::ZERO, ground);
+    carbon::paint_centred(p, rect.left() + TIME_PAD.x, rect.center().y, g, 0.0, ink);
+    Readout { rect, lines: vec![Line { colour: None, text }] }
 }
 
-/// The cursor of a plot the pointer is not on: a line at the pointer's time, `x`, a ring
-/// around each sample, and their values beside them.
+/// The colours plotcore draws a crosshair in: of its lines, and of the ring on the sample.
+#[derive(Clone, Copy, Debug)]
+pub struct Hairs {
+    pub lines: Color32,
+    pub ring: Color32,
+}
+
+/// A crosshair on `at`, as plotcore draws the one under the pointer.
+pub fn crosshair(p: &Painter, pane: Rect, at: Pos2, hairs: Hairs) {
+    let ppp = p.pixels_per_point();
+    let whole = |v: f32| (v * ppp).floor() / ppp + 0.5 / ppp;
+    let stroke = Stroke::new(1.0, hairs.lines);
+    p.hline(pane.x_range(), whole(at.y), stroke);
+    p.vline(whole(at.x), pane.y_range(), stroke);
+    p.circle_stroke(at, RING, Stroke::new(RING_LINE, hairs.ring));
+}
+
+/// What the samples of a plot are at, each said beside it, the crosshair on the one at `cross`.
+/// Where the `pointer` is, if it is on this plot.
 pub fn beside_samples(
     p: &Painter,
     t: &Tokens,
     pane: Rect,
-    x: f32,
-    rule: Color32,
-    mut notes: Vec<Note>,
+    cross: usize,
+    pointer: Option<Pos2>,
+    notes: &[Note],
 ) -> Vec<Readout> {
-    let ppp = p.pixels_per_point();
-    p.vline((x * ppp).floor() / ppp + 0.5 / ppp, pane.y_range(), Stroke::new(1.0, rule));
-    notes.sort_by(|a, b| a.at.y.total_cmp(&b.at.y));
-    for n in &notes {
+    for (_, n) in notes.iter().enumerate().filter(|(i, _)| *i != cross) {
         let ink = n.line.colour.unwrap_or(t.icon_primary);
         p.circle(n.at, 3.5, ink, Stroke::new(1.5, t.icon_primary));
     }
-    let sizes = |members: &[usize]| {
-        let lines: Vec<Line> = members.iter().map(|&i| notes[i].line.clone()).collect();
-        size_of(p, &lines)
+    // From top to bottom, as they are in a box.
+    let mut order: Vec<usize> = (0..notes.len()).collect();
+    order.sort_by(|&a, &b| notes[a].at.y.total_cmp(&notes[b].at.y));
+    let said = |members: &[usize]| -> Vec<Line> {
+        members.iter().map(|&i| notes[order[i]].line.clone()).collect()
     };
-    let at: Vec<Pos2> = notes.iter().map(|n| n.at).collect();
-    let boxes = place(&at, pane, sizes);
-    boxes
+    let at: Vec<Pos2> = order.iter().map(|&i| notes[i].at).collect();
+    let dodge = Dodge { pointer, cross: notes.get(cross).map(|n| n.at) };
+    place(&at, pane, dodge, |members| size_of(p, &said(members)))
         .into_iter()
         .map(|(members, rect)| {
-            let lines: Vec<Line> = members.iter().map(|&i| notes[i].line.clone()).collect();
+            let lines = said(&members);
             paint_box(p, t, rect, &lines);
             Readout { rect, lines }
         })
         .collect()
 }
 
+/// What boxes stay off besides the samples: the pointer, and the lines of the crosshair.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dodge {
+    pub pointer: Option<Pos2>,
+    pub cross: Option<Pos2>,
+}
+
+impl Dodge {
+    /// The pointer's arrow, which hangs down to the right from where it points.
+    fn arrow(&self) -> Option<Rect> {
+        self.pointer.map(|p| Rect::from_min_max(p - vec2(4.0, 4.0), p + vec2(16.0, 22.0)))
+    }
+
+    /// How bad it is to have a box at `rect`: under the pointer it cannot be read, over a sample
+    /// it hides what it is about, and over a line of the crosshair it only looks worse.
+    fn cost(&self, rect: Rect, samples: &[Pos2]) -> f32 {
+        let pointer = self.arrow().is_some_and(|a| a.intersects(rect));
+        let over = samples.iter().filter(|&&s| rect.expand(RING + 2.0).contains(s)).count();
+        let lines = self.cross.map_or(0, |c| {
+            usize::from(rect.x_range().contains(c.x)) + usize::from(rect.y_range().contains(c.y))
+        });
+        1000.0 * f32::from(u8::from(pointer)) + 100.0 * over as f32 + 10.0 * lines as f32
+    }
+}
+
 /// Boxes for what stands at `at`, from top to bottom, each inside `pane` beside what it is of:
-/// which of `at` is in which, and where it is. `size` is that of the box of some of them. Two
-/// that would meet are one, until none do.
-pub fn place(at: &[Pos2], pane: Rect, size: impl Fn(&[usize]) -> Vec2) -> Vec<(Vec<usize>, Rect)> {
-    let boxed = |members: Vec<usize>| {
-        let size = size(&members);
-        let xs = || members.iter().map(|&i| at[i].x);
-        let (left, right) =
-            (xs().fold(f32::INFINITY, f32::min), xs().fold(f32::NEG_INFINITY, f32::max));
-        let y = members.iter().map(|&i| at[i].y).sum::<f32>() / members.len() as f32;
-        // Right of the samples, or left of them where the pane ends.
-        let x = if right + REACH + size.x <= pane.right() {
-            right + REACH
-        } else {
-            left - REACH - size.x
-        };
-        let within = |v: f32, lo: f32, hi: f32| v.min(hi).max(lo);
-        let min = pos2(
-            within(x, pane.left(), pane.right() - size.x),
-            within(y - size.y / 2.0, pane.top(), pane.bottom() - size.y),
-        );
-        (members, Rect::from_min_size(min, size))
+/// which of `at` is in which, and where it is. `size` is that of the box of some of them. Samples
+/// so close that boxes right beside them would meet are said in one box; so are two for which
+/// there is no room apart.
+pub fn place(
+    at: &[Pos2],
+    pane: Rect,
+    dodge: Dodge,
+    size: impl Fn(&[usize]) -> Vec2,
+) -> Vec<(Vec<usize>, Rect)> {
+    let within = |p: Pos2, size: Vec2| {
+        let x = p.x.min(pane.right() - size.x).max(pane.left());
+        let y = p.y.min(pane.bottom() - size.y).max(pane.top());
+        Rect::from_min_size(pos2(x, y), size)
     };
-    let mut boxes: Vec<(Vec<usize>, Rect)> = (0..at.len()).map(|i| boxed(vec![i])).collect();
-    while let Some((i, j)) = meeting(&boxes) {
+    let around =
+        |members: &[usize]| Rect::from_points(&members.iter().map(|&i| at[i]).collect::<Vec<_>>());
+    let mean =
+        |members: &[usize]| members.iter().map(|&i| at[i].y).sum::<f32>() / members.len() as f32;
+    let one = |boxes: &mut Vec<(Vec<usize>, Rect)>, (i, j): (usize, usize)| {
         let (other, _) = boxes.remove(j);
-        let (mut members, _) = boxes.remove(i);
+        let members = &mut boxes[i].0;
         members.extend(other);
         members.sort_unstable();
-        boxes.insert(i, boxed(members));
+    };
+
+    // Those close together: boxes right beside them, right of them or where the pane ends left.
+    let beside = |members: &[usize]| {
+        let (size, of) = (size(members), around(members));
+        let right = of.right() + REACH;
+        let x = if right + size.x <= pane.right() { right } else { of.left() - REACH - size.x };
+        within(pos2(x, mean(members) - size.y / 2.0), size)
+    };
+    let mut boxes: Vec<_> = (0..at.len()).map(|i| (vec![i], beside(&[i]))).collect();
+    while let Some(pair) = meeting(&boxes) {
+        one(&mut boxes, pair);
+        boxes[pair.0].1 = beside(&boxes[pair.0].0);
     }
-    boxes
+
+    // Then each where it hides the least, the ones before it among what it is not to hide.
+    loop {
+        for i in 0..boxes.len() {
+            let (before, rest) = boxes.split_at_mut(i);
+            let (members, rect) = &mut rest[0];
+            let size = size(members);
+            let of = around(members);
+            let (right, left) = (of.right() + REACH, of.left() - REACH - size.x);
+            let (above, below) = (of.top() - REACH - size.y, of.bottom() + REACH);
+            let level = mean(members) - size.y / 2.0;
+            // In the order they are taken in, all else being equal: the quarters a crosshair
+            // leaves around its sample, then right beside it, over its line, then past the
+            // pointer.
+            let mut places = vec![
+                pos2(right, above),
+                pos2(right, below),
+                pos2(left, above),
+                pos2(left, below),
+                pos2(right, level),
+                pos2(left, level),
+            ];
+            if let Some(arrow) = dodge.arrow().map(|a| a.expand(APART)) {
+                places.extend([
+                    pos2(right, arrow.bottom()),
+                    pos2(right, arrow.top() - size.y),
+                    pos2(arrow.right(), level),
+                    pos2(arrow.left() - size.x, level),
+                ]);
+            }
+            let judged = places.into_iter().map(|p| {
+                let rect = within(p, size);
+                // Moved to be in the pane it is not quite beside its sample any more.
+                let moved = if (rect.min - p).length() > 0.5 { 20.0 } else { 0.0 };
+                let met = before.iter().any(|(_, r)| r.expand(APART).intersects(rect));
+                let met = if met { 500.0 } else { 0.0 };
+                (rect, met + moved + dodge.cost(rect, at))
+            });
+            let best = judged.reduce(|a, b| if b.1 < a.1 { b } else { a });
+            *rect = best.map_or(*rect, |(r, _)| r);
+        }
+        let Some(pair) = meeting(&boxes) else { return boxes };
+        one(&mut boxes, pair);
+    }
 }
 
 /// The first two boxes that meet.
@@ -193,7 +292,11 @@ mod tests {
     }
 
     fn placed(at: &[Pos2]) -> Vec<(Vec<usize>, Rect)> {
-        let boxes = place(at, PANE, size);
+        dodging(at, Dodge::default())
+    }
+
+    fn dodging(at: &[Pos2], dodge: Dodge) -> Vec<(Vec<usize>, Rect)> {
+        let boxes = place(at, PANE, dodge, size);
         let mut seen: Vec<usize> = boxes.iter().flat_map(|(m, _)| m.clone()).collect();
         seen.sort_unstable();
         assert_eq!(seen, (0..at.len()).collect::<Vec<_>>(), "each is said once");
@@ -211,13 +314,38 @@ mod tests {
     fn a_box_stands_beside_its_sample() {
         let boxes = placed(&[pos2(200.0, 150.0)]);
         let r = boxes[0].1;
-        assert_eq!((r.left(), r.center().y), (210.0, 150.0));
+        assert_eq!((r.left(), r.bottom()), (210.0, 140.0));
         // Left of it where there is no room at its right.
         assert_eq!(placed(&[pos2(480.0, 150.0)])[0].1.right(), 470.0);
-        // In the pane, though the sample is at its very top, or past it.
-        assert_eq!(placed(&[pos2(200.0, 50.0)])[0].1.top(), 50.0);
+        // Below it where there is none above, and in the pane though the sample is past it.
+        assert_eq!(placed(&[pos2(200.0, 50.0)])[0].1.top(), 60.0);
         assert_eq!(placed(&[pos2(200.0, 900.0)])[0].1.bottom(), 250.0);
         assert!(placed(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_box_dodges_the_pointer_the_crosshair_and_the_samples() {
+        // Wherever the pointer is around a sample, and wherever in the pane that is.
+        for (x, y) in [(300.0, 150.0), (104.0, 54.0), (496.0, 246.0), (104.0, 246.0), (496.0, 54.0)]
+        {
+            let at = pos2(x, y);
+            for (dx, dy) in [(0.0, 0.0), (20.0, -20.0), (20.0, 20.0), (-20.0, -20.0), (-20.0, 20.0)]
+            {
+                let pointer = (at + vec2(dx, dy)).clamp(PANE.min, PANE.max);
+                let dodge = Dodge { pointer: Some(pointer), cross: Some(at) };
+                let r = dodging(&[at], dodge)[0].1;
+                assert!(!dodge.arrow().unwrap().intersects(r), "{at:?} {pointer:?}: {r:?}");
+                assert!(!r.expand(RING).contains(at), "{at:?} {pointer:?}: {r:?}");
+                if at == pos2(300.0, 150.0) {
+                    assert!(!r.x_range().contains(x) && !r.y_range().contains(y), "{r:?}");
+                }
+            }
+        }
+        // Another sample's box is off the crosshair's line too: it goes below its sample.
+        let at = [pos2(200.0, 120.0), pos2(200.0, 150.0)];
+        let boxes = dodging(&at, Dodge { pointer: None, cross: Some(at[0]) });
+        assert!(boxes.iter().all(|(_, r)| !r.y_range().contains(120.0)), "{boxes:?}");
+        assert_eq!(boxes.len(), 2);
     }
 
     #[test]

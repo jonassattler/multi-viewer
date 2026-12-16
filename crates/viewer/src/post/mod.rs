@@ -284,15 +284,41 @@ pub const EXAMPLES: [(&str, &str); 6] = [
     example!("resample.py"),
 ];
 
+/// What examples were before they were changed, as [`fingerprint`] has them: of a series without
+/// a unit they once made a derivative in `1/s` and an integral in `s`.
+const FORMER: [(&str, u64); 3] = [
+    ("README.md", 0x1d1f_ecb5_facb_c169),
+    ("derivative.py", 0x4bc8_7fc6_96e4_1849),
+    ("integral.py", 0x9a48_c67c_cb18_2aa0),
+];
+
+/// A number that tells one text from another: FNV-1a, which is the same on every machine.
+const fn fingerprint(text: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < text.len() {
+        hash = (hash ^ text[i] as u64).wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
 /// Write the examples into the folder, making it first if it is not there. A file that is there
-/// already stays as it is.
+/// already stays as it is, unless it is an example as it was before: one nobody has changed.
 pub fn add_examples(folder: &Path) -> std::io::Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(folder)?;
     for (name, text) in EXAMPLES {
-        match std::fs::File::create_new(folder.join(name)) {
+        let path = folder.join(name);
+        match std::fs::File::create_new(&path) {
             Ok(mut file) => file.write_all(text.as_bytes())?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // One that cannot be read is not one of them, and stays.
+                let there = std::fs::read(&path).map(|text| fingerprint(&text));
+                if there.is_ok_and(|is| FORMER.contains(&(name, is))) {
+                    std::fs::write(&path, text)?;
+                }
+            }
             Err(e) => return Err(e),
         }
     }
@@ -323,6 +349,30 @@ pub fn open_folder(folder: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_example_as_it_was_before_is_made_the_new_one_and_one_that_was_changed_is_kept() {
+        let folder = std::env::temp_dir().join(format!("mv former {}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (_, now) = EXAMPLES.iter().find(|(name, _)| *name == "derivative.py").unwrap();
+        let before = now
+            .replace("        # Of values in no unit the derivative is in none either.\n", "")
+            .replace(
+                "f\"{series.unit}/{per}\" if series.unit else None",
+                "(series.unit or \"1\") + \"/\" + per",
+            );
+        let path = folder.join("derivative.py");
+        std::fs::write(&path, &before).unwrap();
+        add_examples(&folder).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), *now);
+        let changed = before + "# mine\n";
+        std::fs::write(&path, &changed).unwrap();
+        add_examples(&folder).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        // None of the examples is one of those it was before.
+        assert!(EXAMPLES.iter().all(|(n, t)| !FORMER.contains(&(n, fingerprint(t.as_bytes())))));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn a_script_is_read_from_what_the_host_says() {

@@ -60,7 +60,7 @@ An array, if the result has the time and the unit of the series it was made from
 |---|---|
 | `"values"` | The samples. Required. NaN leaves a gap in the line. |
 | `"time"` | The time of each sample, which may not go back. Needed if there are more or fewer samples than before. |
-| `"unit"` | The unit of the values, best in UCUM: `m/s`, `N.m`. Everything after a `/` is divided by, so write `(m/s2).s`, not `m/s2.s`. |
+| `"unit"` | The unit of the values, best in UCUM: `m/s`, `N.m`. Everything after a `/` is divided by, so write `(m/s2).s`, not `m/s2.s`. Left out or `None`, it is the unit of the series it was made from: return that where `series.unit` is `""`, and the result has no unit either. |
 | `"time_unit"` | The unit of the time, `"s"` or `"ms"` for example. |
 
 A script makes a time series, and only that: a single value, or values over anything but a time (a

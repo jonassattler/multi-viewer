@@ -7,6 +7,7 @@
 //! - [`settings`]: what the Options menu sets, [`controls`]: what the mouse does on a plot,
 //!   [`style`]: what a plot's Plot Options set;
 //! - [`post`]: series made from others by the user's Python scripts;
+//! - [`watermark`]: what is over all of it, if it is to be, its text drawn by [`lettering`];
 //! - [`units`]: quantities, the units to convert between, and their menus;
 //! - [`carbon`]: IBM's Carbon Design System -- its colours, IBM Plex, its icons and controls;
 //! - [`self_test`]: the headless walk behind `multi-viewer --self-test`.
@@ -19,6 +20,7 @@ pub mod cursor;
 pub mod files;
 pub mod inspector;
 pub mod layout;
+pub mod lettering;
 pub mod pane;
 pub mod post;
 pub mod search;

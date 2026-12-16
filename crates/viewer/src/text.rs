@@ -107,8 +107,9 @@ pub fn reading(x: f64) -> String {
     trimmed(&format!("{x:.decimals$}")).to_owned()
 }
 
-/// A time in seconds as the app writes times: as a clock, `01:02:05.5`, without the hours
-/// and minutes while there are none, or, with `only_seconds`, as seconds with their unit.
+/// A time in seconds as the app writes times: as a clock, `1:02:05.5`, which under a minute is
+/// seconds with their unit, `5.25 s`; or, with `only_seconds`, as such seconds however many.
+/// plotcore numbers the time axes by the same rule (its `clockText`).
 pub fn time(seconds: f64, only_seconds: bool) -> String {
     if only_seconds || !seconds.is_finite() {
         return format!("{} s", number(seconds));
@@ -161,7 +162,7 @@ fn trimmed(text: &str) -> &str {
     }
 }
 
-/// Seconds as `hh:mm:ss` and `decimals` of a second.
+/// Seconds as `h:mm:ss` and `decimals` of a second, and as `s` with that unit under a minute.
 fn clock(seconds: f64, decimals: usize, trim: bool) -> String {
     // Rounded before it is taken apart: 59.9999999 is a minute, not 60 seconds.
     let scale = 10f64.powi(decimals as i32);
@@ -169,21 +170,22 @@ fn clock(seconds: f64, decimals: usize, trim: bool) -> String {
     let whole = (parts / scale).floor();
     let (h, m, s) = ((whole / 3600.0).floor(), (whole / 60.0).floor() % 60.0, whole % 60.0);
     let mut text = if seconds < 0.0 && parts > 0.0 { "-".to_owned() } else { String::new() };
-    if h > 0.0 {
-        text.push_str(&format!("{h:02}:"));
+    // Two digits of what has something before it; no nought in front of the first.
+    match (h > 0.0, m > 0.0) {
+        (true, _) => text.push_str(&format!("{h}:{m:02}:{s:02}")),
+        (false, true) => text.push_str(&format!("{m}:{s:02}")),
+        (false, false) => text.push_str(&s.to_string()),
     }
-    if h > 0.0 || m > 0.0 {
-        text.push_str(&format!("{m:02}:"));
-    }
-    text.push_str(&format!("{s:02}"));
     if decimals > 0 {
         text.push_str(&format!(".{:0decimals$}", (parts - whole * scale).max(0.0)));
     }
     if trim {
-        trimmed(&text).to_owned()
-    } else {
-        text
+        text.truncate(trimmed(&text).len());
     }
+    if h == 0.0 && m == 0.0 {
+        text.push_str(" s");
+    }
+    text
 }
 
 #[cfg(test)]
@@ -215,13 +217,16 @@ mod tests {
 
     #[test]
     fn times_are_a_clock_or_seconds() {
-        assert_eq!(time(0.0, false), "00");
-        assert_eq!(time(5.25, false), "05.25");
-        assert_eq!(time(65.0, false), "01:05");
-        assert_eq!(time(3725.5, false), "01:02:05.5");
-        assert_eq!(time(3600.0, false), "01:00:00");
-        assert_eq!(time(59.999_999_9, false), "01:00");
-        assert_eq!(time(-65.5, false), "-01:05.5");
+        assert_eq!(time(0.0, false), "0 s");
+        assert_eq!(time(0.123, false), "0.123 s");
+        assert_eq!(time(5.25, false), "5.25 s");
+        assert_eq!(time(-0.5, false), "-0.5 s");
+        assert_eq!(time(65.0, false), "1:05");
+        assert_eq!(time(600.0, false), "10:00");
+        assert_eq!(time(3725.5, false), "1:02:05.5");
+        assert_eq!(time(3600.0, false), "1:00:00");
+        assert_eq!(time(59.999_999_9, false), "1:00");
+        assert_eq!(time(-65.5, false), "-1:05.5");
         assert_eq!(time(1.5e6, false), "416:40:00");
         assert_eq!(time(3725.5, true), "3725.5 s");
     }
@@ -275,12 +280,12 @@ mod tests {
 
     #[test]
     fn a_time_has_the_decimals_its_window_asks_for() {
-        assert_eq!(time_about(15.552, false, 0.0155, true), "15.55");
-        assert_eq!(time_about(10.0, false, 0.0155, true), "10");
-        assert_eq!(time_about(10.0, false, 0.0155, false), "10.00");
-        assert_eq!(time_about(3725.5, false, 3.6, false), "01:02:06");
-        assert_eq!(time_about(59.999, false, 0.1, false), "01:00.0");
-        assert_eq!(time_about(60.0, false, 10.0, true), "01:00");
+        assert_eq!(time_about(15.552, false, 0.0155, true), "15.55 s");
+        assert_eq!(time_about(10.0, false, 0.0155, true), "10 s");
+        assert_eq!(time_about(10.0, false, 0.0155, false), "10.00 s");
+        assert_eq!(time_about(3725.5, false, 3.6, false), "1:02:06");
+        assert_eq!(time_about(59.999, false, 0.1, false), "1:00.0");
+        assert_eq!(time_about(60.0, false, 10.0, true), "1:00");
         assert_eq!(time_about(15.552, true, 0.0155, true), "15.55 s");
         assert_eq!(time_about(100.0, true, 1.0, true), "100 s");
         assert_eq!(time_about(-0.001, true, 0.1, false), "0.0 s");

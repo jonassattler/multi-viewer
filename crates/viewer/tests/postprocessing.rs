@@ -219,6 +219,19 @@ fn every_example_makes_a_series() {
 }
 
 #[test]
+fn what_is_made_of_values_in_no_unit_is_in_none() {
+    let Some(mut rig) = Rig::new("no unit", &post::EXAMPLES) else { return };
+    let key = rig.series(0);
+    rig.act(Action::SetUnit(key, Some(Unit::none())));
+    for script in ["derivative", "integral"] {
+        let id = rig.run(key, script);
+        rig.samples(id).unwrap();
+        let unit = rig.app.unit_of(rig.result(id).key()).into_owned();
+        assert!(unit.is_none(), "{script}: {unit:?}");
+    }
+}
+
+#[test]
 fn what_a_script_returns_wrongly_is_said() {
     // What follows `return`, and what is said of it.
     let wrong = [

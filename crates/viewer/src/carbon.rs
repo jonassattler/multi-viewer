@@ -339,6 +339,42 @@ pub const CATEGORICAL: [[Color32; 14]; 2] = [
     ],
 ];
 
+/// What Carbon calls those colours.
+pub const CATEGORICAL_NAMES: [[&str; 14]; 2] = [
+    [
+        "Purple 70",
+        "Cyan 50",
+        "Teal 70",
+        "Magenta 70",
+        "Red 50",
+        "Red 90",
+        "Green 60",
+        "Blue 80",
+        "Magenta 50",
+        "Yellow 50",
+        "Teal 50",
+        "Cyan 90",
+        "Orange 70",
+        "Purple 50",
+    ],
+    [
+        "Purple 60",
+        "Cyan 40",
+        "Teal 60",
+        "Magenta 40",
+        "Red 50",
+        "Red 10",
+        "Green 30",
+        "Blue 50",
+        "Magenta 60",
+        "Yellow 40",
+        "Teal 40",
+        "Cyan 20",
+        "Orange 60",
+        "Purple 30",
+    ],
+];
+
 /// The tokens of a theme.
 pub fn tokens(dark: bool) -> &'static Tokens {
     if dark {
@@ -415,6 +451,13 @@ pub fn fonts() -> FontDefinitions {
     f.families.insert(FontFamily::Name(SEMIBOLD.into()), with(&[SEMIBOLD, SANS], &proportional));
     f.families.insert(FontFamily::Name(MONO.into()), with(&[MONO], &monospace));
     f
+}
+
+/// The bytes of the fonts of a family, the first first.
+pub fn faces(family: &FontFamily) -> Vec<Arc<dyn AsRef<[u8]> + Send + Sync>> {
+    let f = fonts();
+    let names = f.families.get(family).into_iter().flatten();
+    names.filter_map(|name| f.font_data.get(name)).map(|data| data.font.clone()).collect()
 }
 
 // --- egui's style --------------------------------------------------------------------------
@@ -521,14 +564,10 @@ pub enum Icon {
     ArrowsHorizontal,
     CaretDown,
     CaretRight,
-    /// A line through its samples: a cursor on every plot.
-    ChartLineData,
     Checkmark,
     CheckmarkFilled,
     ChevronDown,
     Close,
-    /// Two bars on one axis each: as much room for every plot.
-    Distribute,
     Draggable,
     Email,
     ErrorFilled,
@@ -536,9 +575,16 @@ pub enum Icon {
     FolderOpen,
     /// A function of x: post processing.
     FunctionMath,
+    /// Two equal rows, one above the other: as much room for every plot.
+    HorizontalView,
     InformationFilled,
     /// An arrow out of a box: what takes something out to stand on its own.
     Launch,
+    /// A line, upright, level, up and down to the right: which way lines run.
+    LineVertical,
+    LineHorizontal,
+    LineRising,
+    LineFalling,
     Maximize,
     /// Two windows, one over the other: a maximised window back to its size.
     Popup,
@@ -567,20 +613,23 @@ impl Icon {
             Icon::ArrowsHorizontal => icon!("arrows--horizontal"),
             Icon::CaretDown => icon!("caret--down"),
             Icon::CaretRight => icon!("caret--right"),
-            Icon::ChartLineData => icon!("chart--line--data"),
             Icon::Checkmark => icon!("checkmark"),
             Icon::CheckmarkFilled => icon!("checkmark--filled"),
             Icon::ChevronDown => icon!("chevron--down"),
             Icon::Close => icon!("close"),
-            Icon::Distribute => icon!("distribute--vertical-center"),
             Icon::Draggable => icon!("draggable"),
             Icon::Email => icon!("email"),
             Icon::ErrorFilled => icon!("error--filled"),
             Icon::FitToScreen => icon!("fit-to-screen"),
             Icon::FolderOpen => icon!("folder--open"),
             Icon::FunctionMath => icon!("function-math"),
+            Icon::HorizontalView => icon!("horizontal-view"),
             Icon::InformationFilled => icon!("information--filled"),
             Icon::Launch => icon!("launch"),
+            Icon::LineVertical => icon!("line--vertical"),
+            Icon::LineHorizontal => icon!("line--horizontal"),
+            Icon::LineRising => icon!("line--thin"),
+            Icon::LineFalling => icon!("line--falling"),
             Icon::Maximize => icon!("maximize"),
             Icon::Popup => icon!("popup"),
             Icon::Reset => icon!("reset"),
@@ -884,15 +933,24 @@ pub fn tool_width(ui: &Ui, name: &str) -> f32 {
     (2.0 * TOOL_PAD + 16.0 + TOOL_GAP + galley.size().x).ceil()
 }
 
+/// How tall the first line of every panel is. They start at the same height, so that the lines
+/// under them are one line across the window.
+pub const HEAD_H: f32 = 32.0;
+
+/// The line under the first line of a panel, `head`.
+pub fn head_line(ui: &Ui, head: Rect) {
+    let stroke = Stroke::new(1.0, of(ui).border_subtle_00);
+    ui.painter().hline(head.x_range(), head.bottom() - 0.5, stroke);
+}
+
 /// A button of a toolbar, at `rect`: ghost, its icon before its name, if it has the room for
-/// one. One that stays `on` is on a selected ground, with the line of a selected tab under it.
+/// one.
 pub fn tool_button(
     ui: &mut Ui,
     rect: Rect,
     id: Id,
     icon: Icon,
     name: Option<&str>,
-    on: bool,
     enabled: bool,
 ) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
@@ -901,19 +959,13 @@ pub fn tool_button(
         let t = of(ui);
         let p = ui.painter();
         let hot = enabled && response.hovered();
-        let fill = match (enabled && response.is_pointer_button_down_on(), on, hot) {
-            (true, ..) => t.background_active,
-            (_, true, true) => t.layer_selected_hover_01,
-            (_, true, false) => t.layer_selected_01,
-            (_, false, true) => t.background_hover,
-            (_, false, false) => Color32::TRANSPARENT,
+        let fill = match (enabled && response.is_pointer_button_down_on(), hot) {
+            (true, _) => t.background_active,
+            (_, true) => t.background_hover,
+            (_, false) => Color32::TRANSPARENT,
         };
         p.rect_filled(rect, CornerRadius::ZERO, fill);
-        if on {
-            let line = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 2.0), rect.max);
-            p.rect_filled(line, CornerRadius::ZERO, t.border_interactive);
-        }
-        let (ink, text) = match (enabled, on || hot) {
+        let (ink, text) = match (enabled, hot) {
             (false, _) => (t.icon_disabled, t.text_disabled),
             (true, true) => (t.icon_primary, t.text_primary),
             (true, false) => (t.icon_secondary, t.text_secondary),
@@ -931,7 +983,7 @@ pub fn tool_button(
         }
     }
     let label = name.unwrap_or_default();
-    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, on, label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
     response
 }
 
@@ -1102,6 +1154,13 @@ impl Widget for Checkbox<'_> {
     }
 }
 
+/// How wide a checkbox with a label of one line is.
+pub fn checkbox_width(ui: &Ui, text: &str) -> f32 {
+    let font = TextStyle::Body.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    (16.0 + 8.0 + galley.size().x).ceil()
+}
+
 /// A Carbon checkbox for `value`.
 pub fn checkbox(ui: &mut Ui, value: &mut bool, text: impl Into<WidgetText>) -> Response {
     ui.add(Checkbox::new(value, text))
@@ -1175,6 +1234,49 @@ pub fn radio_value<V: PartialEq>(
     let enabled = ui.is_enabled();
     response.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, checked, &label));
     response
+}
+
+/// A Carbon content switcher of icons, for `current`: one of `choices`, each an icon and what it
+/// is called, which is said under the pointer. Where each is.
+pub fn icon_switcher<V: PartialEq + Copy, const N: usize>(
+    ui: &mut Ui,
+    current: &mut V,
+    choices: [(V, Icon, &str); N],
+) -> [Rect; N] {
+    const SIDE: Vec2 = vec2(40.0, 32.0);
+    let (all, _) = ui.allocate_exact_size(vec2(SIDE.x * N as f32, SIDE.y), Sense::hover());
+    let id = ui.scope_id().with(("switcher", choices[0].2));
+    let (t, enabled) = (of(ui), ui.is_enabled());
+    let mut left = all.left();
+    let rects = choices.map(|(choice, icon, name)| {
+        let rect = Rect::from_min_size(Pos2::new(left, all.top()), SIDE);
+        left = rect.right();
+        let mut response = ui.interact(rect, id.with(name), Sense::click());
+        if response.clicked() && *current != choice {
+            *current = choice;
+            response.mark_changed();
+        }
+        let picked = *current == choice;
+        let (ground, ink) = match (enabled, picked) {
+            (true, true) => (t.layer_selected_inverse, t.text_inverse),
+            (true, false) if response.hovered() => (t.layer_hover_01, t.icon_primary),
+            (true, false) => (Color32::TRANSPARENT, t.icon_secondary),
+            (false, true) => (t.layer_selected_01, t.icon_disabled),
+            (false, false) => (Color32::TRANSPARENT, t.icon_disabled),
+        };
+        let p = painter(ui);
+        p.rect_filled(rect, CornerRadius::ZERO, ground);
+        paint_icon(&p, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, ink);
+        if response.has_focus() {
+            focus_ring(&p, t, rect, false);
+        }
+        response.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, picked, name));
+        response.hint(name);
+        rect
+    });
+    let edge = if enabled { t.border_strong_01 } else { t.icon_disabled };
+    painter(ui).rect_stroke(all, CornerRadius::ZERO, Stroke::new(1.0, edge), StrokeKind::Inside);
+    rects
 }
 
 /// The most of the window's width a dropdown's list takes for a long entry.
@@ -1538,6 +1640,18 @@ pub fn menu_item(ui: &mut Ui, text: &str) -> Response {
     menu_row(ui, text, None, false)
 }
 
+/// A colour to pick in a Carbon menu: a dot of it before its name, and a checkmark at the end of
+/// the one that is picked.
+pub fn menu_colour(ui: &mut Ui, name: &str, colour: Color32, picked: bool) -> Response {
+    let response = menu_row(ui, name, Some(colour), false);
+    if picked && ui.is_rect_visible(response.rect) {
+        let at = Pos2::new(response.rect.right() - 16.0, response.rect.center().y);
+        let at = Rect::from_center_size(at, Vec2::splat(16.0));
+        paint_icon(&painter(ui), at, Icon::Checkmark, of(ui).icon_primary);
+    }
+    response
+}
+
 /// An item of a Carbon menu that opens a menu beside it, `swatch` a dot before its text.
 pub fn submenu<R>(
     ui: &mut Ui,
@@ -1664,6 +1778,8 @@ pub struct Accordion {
     title: String,
     id_salt: Id,
     open: bool,
+    shared: bool,
+    line: bool,
 }
 
 /// How far an accordion's row reaches beyond the text around it, under the pointer.
@@ -1673,12 +1789,24 @@ const ACCORDION_ROW: f32 = 32.0;
 
 pub fn accordion(title: impl Into<String>) -> Accordion {
     let title = title.into();
-    Accordion { id_salt: Id::unique(&title), title, open: false }
+    Accordion { id_salt: Id::unique(&title), title, open: false, shared: false, line: true }
 }
 
 impl Accordion {
     pub fn id_salt(mut self, salt: impl std::hash::Hash + std::fmt::Debug) -> Accordion {
         self.id_salt = Id::unique(salt);
+        self
+    }
+
+    /// One and the same wherever it is drawn: opened for one series it is open for the next.
+    pub fn shared(mut self, name: &str) -> Accordion {
+        (self.id_salt, self.shared) = (Id::unique(("shared accordion", name)), true);
+        self
+    }
+
+    /// Without the line above it, where what is above has one.
+    pub fn no_line(mut self) -> Accordion {
+        self.line = false;
         self
     }
 
@@ -1691,7 +1819,7 @@ impl Accordion {
     /// The row, and what `add` made if it is open.
     pub fn show<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> (Response, Option<R>) {
         let t = of(ui);
-        let id = ui.make_persistent_id(self.id_salt);
+        let id = if self.shared { self.id_salt } else { ui.make_persistent_id(self.id_salt) };
         let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
             ui.ctx(),
             id,
@@ -1716,7 +1844,9 @@ impl Accordion {
             } else if response.hovered() {
                 p.rect_filled(ground, CornerRadius::ZERO, t.layer_hover_01);
             }
-            p.hline(rect.x_range(), rect.top() + 0.5, rule);
+            if self.line {
+                p.hline(rect.x_range(), rect.top() + 0.5, rule);
+            }
             let room = (rect.width() - 16.0 - 8.0).max(8.0);
             let galley = WidgetText::from(RichText::new(&self.title).font(sans(BODY))).into_galley(
                 ui,
@@ -2026,20 +2156,23 @@ mod tests {
             Icon::ArrowsHorizontal,
             Icon::CaretDown,
             Icon::CaretRight,
-            Icon::ChartLineData,
             Icon::Checkmark,
             Icon::CheckmarkFilled,
             Icon::ChevronDown,
             Icon::Close,
-            Icon::Distribute,
             Icon::Draggable,
             Icon::Email,
             Icon::ErrorFilled,
             Icon::FitToScreen,
             Icon::FolderOpen,
             Icon::FunctionMath,
+            Icon::HorizontalView,
             Icon::InformationFilled,
             Icon::Launch,
+            Icon::LineVertical,
+            Icon::LineHorizontal,
+            Icon::LineRising,
+            Icon::LineFalling,
             Icon::Maximize,
             Icon::Popup,
             Icon::Reset,

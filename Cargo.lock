@@ -2251,6 +2251,7 @@ dependencies = [
  "dbc",
  "eframe",
  "egui",
+ "harfrust",
  "hdf5-pure",
  "image",
  "libc",
@@ -2262,6 +2263,7 @@ dependencies = [
  "rpc3",
  "serde",
  "serde_json",
+ "skrifa",
  "tsio",
  "tsmodel",
  "winit",
@@ -2884,7 +2886,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plotcore"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=576f1e4#576f1e4e255728e8435f85784c04e769c7be636e"
+source = "git+https://github.com/jonassattler/plotcore?rev=aeedfda#aeedfda9adddf3d2c40189bd9c8a4da9131ccbbe"
 dependencies = [
  "plotcore-sys",
 ]
@@ -2892,7 +2894,7 @@ dependencies = [
 [[package]]
 name = "plotcore-egui"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=576f1e4#576f1e4e255728e8435f85784c04e769c7be636e"
+source = "git+https://github.com/jonassattler/plotcore?rev=aeedfda#aeedfda9adddf3d2c40189bd9c8a4da9131ccbbe"
 dependencies = [
  "egui",
  "plotcore",
@@ -2901,7 +2903,7 @@ dependencies = [
 [[package]]
 name = "plotcore-sys"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=576f1e4#576f1e4e255728e8435f85784c04e769c7be636e"
+source = "git+https://github.com/jonassattler/plotcore?rev=aeedfda#aeedfda9adddf3d2c40189bd9c8a4da9131ccbbe"
 dependencies = [
  "cc",
 ]

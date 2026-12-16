@@ -9,7 +9,9 @@ Embedded in the binary with `include_bytes!` (see `src/carbon.rs`), the scripts 
 - `icons/`: icons of IBM's Carbon Design System, the 32 px artboard of `@carbon/icons`
   11.93.0. Apache License 2.0, see `icons/LICENSE`. The `*--inner.svg` files are the
   `inner-path` of the filled icon of the same name on its own, so that the two can be tinted
-  apart, as Carbon does (a yellow triangle with a dark `!`).
+  apart, as Carbon does (a yellow triangle with a dark `!`). `line--falling.svg`,
+  `line--vertical.svg` and `line--horizontal.svg` are Carbon's `line--thin.svg` mirrored and
+  turned: which way the lines of a watermark run.
 - The colours of plotted series (`CATEGORICAL` in `src/carbon.rs`) are the 14 of the
   categorical palette of `@carbon/charts` 1.27.28. Apache License 2.0 too.
 - `scripts/`: the example scripts for post processing, and the README that says how one is

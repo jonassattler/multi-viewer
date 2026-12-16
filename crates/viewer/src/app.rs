@@ -124,6 +124,9 @@ pub enum Action {
     SetUnit(SeriesKey, Option<Unit>),
     /// What a series' Plot Options set.
     SetStyle(SeriesKey, LineStyle),
+    /// The colour a series is drawn in, or another than it has.
+    SetColour(SeriesKey, LineColour),
+    OtherColour(SeriesKey),
     /// Make a new series of one with a script, by its key, and plot it.
     AddResult(SeriesKey, String),
     /// Set a setting of the script that made a result, or with None all to their defaults.
@@ -206,6 +209,8 @@ pub struct App {
     /// picked is seen. And the image that is painted.
     pub watermark_draft: Option<Watermark>,
     pub picture: watermark::Picture,
+    /// The text of the watermark, as it is drawn.
+    letters: watermark::Letters,
     /// The post processing scripts and what they made of series.
     pub post: Post,
     pub selection: Selection,
@@ -227,7 +232,7 @@ pub struct App {
     next_stamp: u64,
     wanted: Vec<SeriesKey>,
     /// Each series' place in the palette, kept so it keeps its colour.
-    colours: HashMap<SeriesKey, usize>,
+    colours: HashMap<SeriesKey, LineColour>,
     next_colour: usize,
     /// The palette of the settings, for a light and a dark ground.
     palettes: [Vec<Rgba>; 2],
@@ -263,6 +268,7 @@ impl App {
             controls_draft: None,
             watermark_draft: None,
             picture: watermark::Picture::default(),
+            letters: watermark::Letters::default(),
             post: Post::default(),
             selection: Selection::None,
             attributes: None,
@@ -394,12 +400,46 @@ impl App {
 
     /// The colour a series is drawn in; given once and kept, so a series keeps its colour.
     pub fn colour(&mut self, key: SeriesKey) -> Rgba {
-        let next = self.next_colour;
-        let index = *self.colours.entry(key).or_insert(next);
-        if index == next {
-            self.next_colour += 1;
+        if !self.colours.contains_key(&key) {
+            // With many plotted every colour is taken anyway, and asking each of them for its own
+            // once for each of them takes long.
+            let few = self.pane.model.plotted().nth(64).is_none();
+            let next = self.next_colour;
+            let next = if few { self.free_place(key, next) } else { next };
+            self.next_colour = next + 1;
+            self.colours.insert(key, LineColour::Place(next));
         }
-        self.palette_colour(index)
+        self.colour_rgba(key).unwrap_or(Rgba::new(0.0, 0.0, 0.0, 1.0))
+    }
+
+    /// The first place of the palette from `from` on whose colour no other plotted series has,
+    /// nor this one; if there is none, one that is at least another than this one's.
+    fn free_place(&self, key: SeriesKey, from: usize) -> usize {
+        let others = self.pane.model.plotted().filter(|k| *k != key);
+        let taken: Vec<Rgba> = others.filter_map(|k| self.colour_rgba(k)).collect();
+        let own = self.colour_rgba(key);
+        let another = |i: &usize| Some(self.palette_colour(*i)) != own;
+        let n = self.palettes[usize::from(self.dark)].len();
+        let mut places = (from..from + n).filter(another);
+        let free = places.clone().find(|i| !taken.contains(&self.palette_colour(*i)));
+        free.or_else(|| places.next()).unwrap_or(from)
+    }
+
+    /// The colours there are to choose from, those of the palette that is set, by name: Carbon's,
+    /// and for the others what they are.
+    pub fn colour_choices(&self) -> Vec<(String, LineColour, Color32)> {
+        let dark = usize::from(self.dark);
+        let places = self.palettes[dark].iter().map(|c| plotcore_egui::colour(*c)).enumerate();
+        let carbons = places.clone().map(|(_, c)| c).eq(crate::carbon::CATEGORICAL[dark]);
+        places
+            .map(|(i, c)| {
+                let name = match carbons {
+                    true => crate::carbon::CATEGORICAL_NAMES[dark][i].to_owned(),
+                    false => format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()),
+                };
+                (name, LineColour::Place(i), c)
+            })
+            .collect()
     }
 
     fn palette_colour(&self, index: usize) -> Rgba {
@@ -414,7 +454,13 @@ impl App {
     /// A series' colour, as the current theme draws it: plotcore's palettes differ on dark
     /// and light grounds.
     pub fn colour_rgba(&self, key: SeriesKey) -> Option<Rgba> {
-        self.colours.get(&key).map(|&i| self.palette_colour(i))
+        self.colours.get(&key).map(|c| match *c {
+            LineColour::Place(i) => self.palette_colour(i),
+            LineColour::Custom(c) => {
+                let part = |v: u8| f64::from(v) / 255.0;
+                Rgba::new(part(c.r()), part(c.g()), part(c.b()), 1.0)
+            }
+        })
     }
 
     /// How far a file's series move right when files are aligned on their recording start.
@@ -1003,6 +1049,19 @@ impl App {
                     self.styles.insert(key, style);
                 }
             }
+            Action::SetColour(key, colour) => {
+                self.colours.insert(key, colour);
+            }
+            Action::OtherColour(key) => {
+                // From the one it has on, so that one after the other comes up.
+                let from = match self.colours.get(&key) {
+                    Some(LineColour::Place(i)) => i + 1,
+                    _ => self.next_colour,
+                };
+                let place = self.free_place(key, from);
+                let place = place % self.palettes[usize::from(self.dark)].len();
+                self.colours.insert(key, LineColour::Place(place));
+            }
             Action::FitAll => self.pane.fit_all(),
             Action::Equalize => self.pane.equalize(),
             Action::MultiCursor(on) => self.settings.multi_cursor = on,
@@ -1079,8 +1138,10 @@ impl App {
 
         // Carbon's header, then the panels on the theme's ground, a subtle line between them.
         let t = crate::carbon::of(ui);
-        let frame = |x: i8, y: i8| {
-            egui::Frame::new().fill(t.background).inner_margin(egui::Margin::symmetric(x, y))
+        let frame = |x: f32, bottom: f32| {
+            let margin =
+                egui::Margin { left: x as i8, right: x as i8, top: 0, bottom: bottom as i8 };
+            egui::Frame::new().fill(t.background).inner_margin(margin)
         };
         egui::Panel::top("toolbar")
             .frame(egui::Frame::new().fill(crate::carbon::header::BACKGROUND))
@@ -1088,38 +1149,39 @@ impl App {
             .show_separator_line(false)
             .show(ui, |ui| crate::chrome::top_bar(ui, self));
         egui::Panel::bottom("status")
-            .frame(frame(16, 0))
+            .frame(frame(16.0, 0.0))
             .exact_size(24.0)
             .show(ui, |ui| crate::chrome::status_bar(ui, self));
+        // The three start at the same height with a line as tall as one another's, HEAD_H.
         // Neither side panel may take the plots' room: the plots keep a third of the width.
         let width = ui.available_rect_before_wrap().width();
         let side_max = (width / 3.0).max(200.0);
-        let files = egui::Panel::left("files")
-            .frame(frame(8, 8))
+        egui::Panel::left("files")
+            .frame(frame(crate::tree::MARGIN, 8.0))
             .resizable(true)
             .default_size(320.0)
             .min_size(200.0)
             .max_size(side_max)
             .show(ui, |ui| crate::tree::show(ui, self));
-        // Files can be dropped on it as on the plots.
-        crate::pane::file_drop(ui, files.response.rect);
         if self.settings.info_collapsed {
             // Of an id of its own: the panel is as wide as it was once it is open again.
             egui::Panel::right("info collapsed")
-                .frame(frame(0, 8))
+                .frame(frame(0.0, 8.0))
                 .resizable(false)
                 .exact_size(crate::inspector::COLLAPSED_W)
                 .show(ui, |ui| crate::inspector::collapsed(ui, self));
         } else {
             egui::Panel::right("info")
-                .frame(frame(12, 8))
+                .frame(frame(crate::inspector::MARGIN, 8.0))
                 .resizable(true)
                 .default_size(340.0)
                 .min_size(220.0)
                 .max_size(side_max)
                 .show(ui, |ui| crate::inspector::show(ui, self));
         }
-        egui::CentralPanel::default().show(ui, |ui| crate::pane::show(ui, self));
+        egui::CentralPanel::default()
+            .frame(frame(crate::pane::MARGIN, 8.0))
+            .show(ui, |ui| crate::pane::show(ui, self));
 
         // Options ▸ Units Menu: the table of quantities, a dialog over everything else.
         self.chrome.units = None;
@@ -1166,8 +1228,10 @@ impl App {
             self.chrome.watermark = Some(geom);
         }
         crate::chrome::window_edges(ui);
+        // Wherever in the window files are dropped, they are opened: all of it says so.
+        self.chrome.drop = crate::pane::file_drop(ui, ui.ctx().content_rect());
         let mark = self.watermark_draft.as_ref().unwrap_or(&self.settings.watermark);
-        watermark::paint(ui.ctx(), mark, &mut self.picture, &self.jobs);
+        watermark::paint(ui.ctx(), mark, &mut self.picture, &mut self.letters, &self.jobs);
 
         self.apply_actions();
         if self.jobs.busy() > 0 {
@@ -1198,6 +1262,14 @@ fn levels_apart(paths: &[Vec<&str>]) -> usize {
     };
     let best = told(deepest);
     (0..=deepest).find(|&levels| told(levels) == best).unwrap_or(deepest)
+}
+
+/// What a series is drawn in: a place in the palette, whose colour is that of the theme and of the
+/// palette picked in Options, or a colour of the user's own, which stays as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineColour {
+    Place(usize),
+    Custom(Color32),
 }
 
 /// The colours plotted series take, in turn: one of plotcore's palettes, or Carbon's, which is

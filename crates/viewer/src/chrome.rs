@@ -174,7 +174,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
             last.only_seconds = Some(seconds.rect);
             seconds.hint(
                 "Write times as seconds, 3725.5 s. Off, they are written as a clock, \
-                     01:02:05.5, without the hours and minutes while there are none.",
+                     1:02:05.5, and as seconds only under a minute, 5.25 s.",
             );
             ui.add_enabled(starts >= 2, Checkbox::new(align, "Align files by recording start"))
                 .hint(
@@ -232,7 +232,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
             last.watermark_on = Some(on.rect);
         });
         carbon::menu_divider(ui);
-        carbon::submenu(ui, "Plot settings", None, |ui| {
+        let settings = carbon::submenu(ui, "Plot settings", None, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             carbon::in_menu(ui, |ui| {
                 carbon::checkbox(ui, &mut s.auto_fit_other, "Auto Fit Other").hint(
@@ -240,6 +240,11 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
                          time they now show. Off, they keep their y axis. Their time follows \
                          either way, and the plot under the pointer never refits.",
                 )
+            });
+            carbon::in_menu(ui, |ui| {
+                let units = carbon::checkbox(ui, &mut s.units_in_readout, "Show Units in Readout");
+                last.units_in_readout = Some(units.rect);
+                units.hint("Off, the cursors say values without their units");
             });
             carbon::menu_divider(ui);
             menu_heading(ui, "Lines");
@@ -280,6 +285,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
                 });
             }
         });
+        last.plot_settings = Some(settings.rect);
     });
     if s != app.settings {
         app.set_settings(s);
@@ -311,8 +317,13 @@ pub struct Last {
     pub options: Option<egui::Rect>,
     /// Minimise, maximise and close, at the header's right.
     pub window_buttons: [Rect; 3],
+    /// What files held over the window can be dropped on, while there are any.
+    pub drop: Option<Rect>,
     /// Options ▸ Time ▸ Only Seconds.
     pub only_seconds: Option<egui::Rect>,
+    /// The "Plot settings" item, and in its menu the box "Show Units in Readout".
+    pub plot_settings: Option<egui::Rect>,
+    pub units_in_readout: Option<egui::Rect>,
     /// The "Units Menu" item of the open menu, and the table it opens.
     pub units_item: Option<egui::Rect>,
     pub units: Option<units::MenuGeom>,
@@ -332,7 +343,10 @@ impl Default for Last {
         Last {
             options: None,
             window_buttons: [Rect::NOTHING; 3],
+            drop: None,
             only_seconds: None,
+            plot_settings: None,
+            units_in_readout: None,
             units_item: None,
             units: None,
             controls_item: None,

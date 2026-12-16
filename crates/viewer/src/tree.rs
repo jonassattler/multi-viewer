@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Align2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
 use tsmodel::{Dataset, GroupId, GroupKind, SeriesId, SeriesInfo, Unit};
 
 use crate::app::{Action, App, Selection, SeriesData};
@@ -154,6 +154,8 @@ pub struct TreeState {
 /// group's icon, a series' checkbox -- and what a series is called there, its unit after it.
 #[derive(Clone, Debug, Default)]
 pub struct Drawn {
+    /// The first line: the search.
+    pub head: Option<Rect>,
     pub files: Vec<(FileId, Rect)>,
     pub groups: Vec<(FileId, GroupId, Rect)>,
     pub series: Vec<(SeriesKey, Rect, String)>,
@@ -552,6 +554,8 @@ const INDENT: f32 = 16.0;
 const UNIT_GAP: f32 = 8.0;
 /// Before the caret, at the left of a file.
 const PAD: f32 = 8.0;
+/// The panel's margins at the left and the right, which the search reaches over.
+pub const MARGIN: f32 = 8.0;
 /// A caret, and what is between it and the icon.
 const CARET: f32 = 16.0 + 4.0;
 
@@ -571,8 +575,8 @@ fn after(icon: Rect) -> f32 {
 pub fn show(ui: &mut Ui, app: &mut App) {
     app.tree.drawn = Drawn::default();
     search_field(ui, app);
-    ui.add_space(8.0);
-    carbon::accordion("Additional options").id_salt("tree options").show(ui, |ui| options(ui, app));
+    let more = carbon::accordion("Additional options").id_salt("tree options").no_line();
+    more.show(ui, |ui| options(ui, app));
     ui.add_space(4.0);
 
     let plotted: Vec<SeriesKey> = app.pane.model.plotted().collect();
@@ -713,12 +717,21 @@ fn confirm_select_all(ui: &mut Ui, app: &mut App) {
 /// The search: Carbon's search field, the width of the panel and no more -- asked for more
 /// than the panel has, it widened the panel a little with every key typed, until the plots
 /// had no room left.
+/// The search, the panel's first line: from edge to edge of it.
 fn search_field(ui: &mut Ui, app: &mut App) {
-    carbon::search(ui, &mut app.tree.search, "tree search", "Search: eng*temp, speed …", 32.0)
-        .hint(
-            "Wildcards: * any text, ? any one character.\n\
-             Several words: a series must match all of them.",
-        );
+    let row = ui.available_rect_before_wrap();
+    let head = Rect::from_min_size(row.min, Vec2::new(row.width(), carbon::HEAD_H));
+    app.tree.drawn.head = Some(head);
+    let mut ui_head = ui.new_child(UiBuilder::new().max_rect(head.expand2(Vec2::new(MARGIN, 0.0))));
+    let hint = "Search: eng*temp, speed …";
+    carbon::search(&mut ui_head, &mut app.tree.search, "tree search", hint, carbon::HEAD_H).hint(
+        "Wildcards: * any text, ? any one character.\n\
+         Several words: a series must match all of them.",
+    );
+    // What is below it follows without a gap.
+    let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
+    ui.advance_cursor_after_rect(head);
+    ui.spacing_mut().item_spacing.y = gap;
 }
 
 /// A Carbon dropdown with its label over it.

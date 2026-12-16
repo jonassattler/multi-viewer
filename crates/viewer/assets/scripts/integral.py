@@ -19,9 +19,12 @@ def process(series, start, remove_mean):
 
 
 def times(unit, per):
-    """The unit times the one of the time: m/s and s are m, m/s2 and s are (m/s2).s."""
-    if not unit or not per:
-        return unit or per
+    """The unit times the one of the time: m/s and s are m, m/s2 and s are (m/s2).s. None for
+    values in no unit: their integral is in none either."""
+    if not unit:
+        return None
+    if not per:
+        return unit
     if unit.endswith("/" + per):
         return unit[: -len(per) - 1]
     return f"({unit}).{per}" if "/" in unit else f"{unit}.{per}"
