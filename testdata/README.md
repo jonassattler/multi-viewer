@@ -11,6 +11,7 @@ The Rust tests read the same files and must agree, so `cargo test` needs no Pyth
 | `mdf/` | `tools/gen_mdf_fixtures.py` | asammdf 8.8 (LGPL-3.0+), python-can 4.6 (LGPL-3.0) for `can_bus_logging.mf4`, cantools 45 (MIT) for `can_bus_logging.decoded.json` |
 | `rpc3/` | `tools/gen_rpc3_fixtures.py` | rpc3-file 1.0.0rc6 (BSD-2-Clause) |
 | `parquet/` | `tools/gen_parquet_fixtures.py` | pandas 3.1 (BSD-3-Clause), pyarrow 26 (Apache-2.0) |
+| `hdf5/` | `tools/gen_hdf5_fixtures.py` | h5py 3.16 (BSD-3-Clause) with HDF5 2.0 (BSD-3-Clause) |
 | `dbc/` | `tools/gen_dbc_fixtures.py` | cantools 45 (MIT): random signal layouts, and 1000 frames decoded raw and physical |
 
 `mdf/vehicle.dbc` is hand-written for these tests.
@@ -24,6 +25,7 @@ To regenerate, from the repository root, with the reference tools installed in `
 cd tools && .venv/bin/python -I gen_mdf_fixtures.py
 .venv/bin/python -I gen_rpc3_fixtures.py
 .venv/bin/python -I gen_parquet_fixtures.py
+.venv/bin/python -I gen_hdf5_fixtures.py
 .venv/bin/python -I gen_dbc_fixtures.py
 ```
 

@@ -1,15 +1,17 @@
 //! Large files, for checking that opening, reading and plotting stay fast: an MDF 4 file of
 //! many channel groups, an RPC III file and a Parquet file, of thousands of series with
-//! millions of samples each. Written as a stream, so they need no memory of their size.
+//! millions of samples each, and an HDF5 file of hundreds of groups with a thousand datasets
+//! each. Written as a stream, so they need no memory of their size; the HDF5 file does.
 //!
 //! ```text
-//! cargo run --release -p tsio --example gen_large -- DIR [mdf|rpc3|parquet|all]
+//! cargo run --release -p tsio --example gen_large -- DIR [mdf|rpc3|parquet|hdf5|all]
 //!     [--channels N] [--samples M] [--groups G]
 //! ```
 //!
 //! Defaults: MDF 20 groups of 100 int16 channels, 1 000 000 records each (about 4 GB);
 //! RPC III 2000 channels of 1 000 000 samples (4 GB); Parquet 500 float columns of
-//! 2 000 000 rows. `--channels` is the channels of a group for MDF, of the file otherwise.
+//! 2 000 000 rows; HDF5 200 groups of 1000 float datasets with 200 values each. `--channels`
+//! is the channels of a group for MDF and HDF5, of the file otherwise.
 
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -332,11 +334,30 @@ fn write_parquet(path: &Path, columns: usize, rows: usize) -> std::io::Result<()
     Ok(())
 }
 
+fn write_hdf5(path: &Path, groups: usize, channels: usize, samples: usize) -> std::io::Result<()> {
+    let mut file = hdf5_pure::FileBuilder::new();
+    for g in 0..groups {
+        let mut group = file.create_group(&format!("run_{g}"));
+        let time: Vec<f64> = (0..samples).map(|i| i as f64 * 0.01).collect();
+        let time = group.create_dataset("Time").with_f64_data(&time);
+        time.set_attr("Unit", hdf5_pure::AttrValue::String("s".into()));
+        for c in 0..channels {
+            let mut signal = Signal::new(g * channels + c);
+            let values: Vec<f32> =
+                (0..samples).map(|i| signal.at(i as f64 * 0.01) as f32).collect();
+            let data = group.create_dataset(&format!("signal_{c:04}")).with_f32_data(&values);
+            data.set_attr("Unit", hdf5_pure::AttrValue::String(UNITS[c % UNITS.len()].into()));
+        }
+        file.add_group(group.finish());
+    }
+    std::fs::write(path, file.finish().map_err(std::io::Error::other)?)
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(dir) = args.first().map(PathBuf::from) else {
         eprintln!(
-            "usage: gen_large DIR [mdf|rpc3|parquet|all] [--channels N] [--samples M] [--groups G]"
+            "usage: gen_large DIR [mdf|rpc3|parquet|hdf5|all] [--channels N] [--samples M] [--groups G]"
         );
         std::process::exit(2);
     };
@@ -373,6 +394,18 @@ fn main() -> std::io::Result<()> {
         eprintln!("{}: {c} columns, {m} rows", p.display());
         let t = Instant::now();
         write_parquet(&p, c, m)?;
+        eprintln!("  {:.1} s", t.elapsed().as_secs_f64());
+    }
+    if all || what == "hdf5" {
+        let (g, c, m) = (
+            flag("--groups").unwrap_or(200),
+            flag("--channels").unwrap_or(1000),
+            flag("--samples").unwrap_or(200),
+        );
+        let p = dir.join("large.h5");
+        eprintln!("{}: {g} groups of {c} datasets, {m} values", p.display());
+        let t = Instant::now();
+        write_hdf5(&p, g, c, m)?;
         eprintln!("  {:.1} s", t.elapsed().as_secs_f64());
     }
     Ok(())

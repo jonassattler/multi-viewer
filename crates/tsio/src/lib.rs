@@ -1,15 +1,18 @@
 //! Opening files of any supported format as a [`tsmodel::DatasetHandle`].
 //!
 //! The format is recognised from the file's first bytes, not its extension: RPC III files
-//! come as `.rsp`, `.tim`, `.drv`, `.rpc`…, MDF as `.mf4`, `.mdf`, `.dat`….
+//! come as `.rsp`, `.tim`, `.drv`, `.rpc`…, MDF as `.mf4`, `.mdf`, `.dat`…, HDF5 as `.h5`,
+//! `.hdf5`, `.mat`, `.nc`….
 
 pub mod dbc_overlay;
+pub mod hdf5_source;
 pub mod mdf_source;
 pub mod parquet_source;
 pub mod rpc3_source;
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tsmodel::{DatasetHandle, Error, Result};
@@ -22,6 +25,7 @@ pub enum Format {
     Mdf,
     Rpc3,
     Parquet,
+    Hdf5,
 }
 
 impl Format {
@@ -30,6 +34,7 @@ impl Format {
             Format::Mdf => "MDF",
             Format::Rpc3 => "RPC III",
             Format::Parquet => "Parquet",
+            Format::Hdf5 => "HDF5",
         }
     }
 }
@@ -41,6 +46,9 @@ pub fn sniff_bytes(head: &[u8]) -> Option<Format> {
     }
     if head.starts_with(b"PAR1") {
         return Some(Format::Parquet);
+    }
+    if head.starts_with(hdf5_source::SIGNATURE) {
+        return Some(Format::Hdf5);
     }
     if rpc3::Rpc3File::sniff(head) {
         return Some(Format::Rpc3);
@@ -58,7 +66,47 @@ pub fn sniff(path: &Path) -> Result<Option<Format>> {
             k => n += k,
         }
     }
-    Ok(sniff_bytes(&head[..n]))
+    if let Some(format) = sniff_bytes(&head[..n]) {
+        return Ok(Some(format));
+    }
+    // HDF5 may begin further in, at 512 and its doubles: MATLAB puts a text of its own first.
+    let size = f.metadata()?.len();
+    let mut at = 512;
+    while at < size.min(1 << 30) {
+        let mut mark = [0u8; hdf5_source::SIGNATURE.len()];
+        f.seek(SeekFrom::Start(at))?;
+        if f.read_exact(&mut mark).is_ok() && mark == *hdf5_source::SIGNATURE {
+            return Ok(Some(Format::Hdf5));
+        }
+        at *= 2;
+    }
+    Ok(None)
+}
+
+/// How far opening a file is, seen from another thread, and the way to stop it.
+#[derive(Debug, Default)]
+pub struct Progress {
+    found: AtomicUsize,
+    cancelled: AtomicBool,
+}
+
+impl Progress {
+    /// How many datasets were gone through so far; stays 0 for formats that need no search.
+    pub fn found(&self) -> usize {
+        self.found.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    fn add(&self, n: usize) {
+        self.found.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -76,20 +124,33 @@ impl Default for OpenOptions {
 
 /// Open a file: its description now, its samples on request.
 pub fn open(path: &Path, options: &OpenOptions) -> Result<Arc<DatasetHandle>> {
+    open_watched(path, options, &Progress::default())
+}
+
+/// [`open`], with how far it is in `progress`.
+pub fn open_watched(
+    path: &Path,
+    options: &OpenOptions,
+    progress: &Progress,
+) -> Result<Arc<DatasetHandle>> {
     let format = sniff(path)?.ok_or_else(|| {
-        Error::Unsupported(format!("{}: not an MDF, RPC III or Parquet file", path.display()))
+        let formats = "MDF, RPC III, Parquet or HDF5";
+        Error::Unsupported(format!("{}: not an {formats} file", path.display()))
     })?;
     let (dataset, source) = match format {
         Format::Rpc3 => rpc3_source::open(path)?,
         Format::Parquet => parquet_source::open(path, &options.parquet_layout)?,
         Format::Mdf => mdf_source::open(path)?,
+        Format::Hdf5 => hdf5_source::open(path, progress)?,
     };
     Ok(DatasetHandle::new(dataset, source))
 }
 
-/// Whether a file is small enough to read whole up front.
+/// Whether a file is small enough to read whole up front. HDF5 files never are: their
+/// datasets are read one by one, when they are looked at.
 pub fn is_small(handle: &DatasetHandle, options: &OpenOptions) -> bool {
-    handle.dataset().origin.size <= options.eager_bytes
+    let origin = &handle.dataset().origin;
+    origin.format != Format::Hdf5.name() && origin.size <= options.eager_bytes
 }
 
 /// Series that could not be read, with why.

@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::dataset::{Confidence, Dataset, Quantity, SeriesId, TimeBaseId, TimeKind};
 use crate::error::{check_range, Error, Result};
-use crate::source::{Context, Source, TimeData};
+use crate::meta::Metadata;
+use crate::source::{Context, Item, Source, TimeData};
 use crate::ucum::Unit;
 use crate::values::{F64s, Stats, Values};
 
@@ -350,6 +351,17 @@ impl DatasetHandle {
     pub fn time_of(&self, id: SeriesId) -> Result<TimeData> {
         let tb = self.dataset().series(id).ok_or(Error::UnknownSeries(id.0))?.time_base;
         self.time(tb)
+    }
+
+    /// What the file says about a group or a series beyond what the dataset holds of it, read
+    /// now; None where the dataset holds it all.
+    pub fn metadata(&self, of: Item) -> Result<Option<Metadata>> {
+        let source = match of {
+            // An overlay describes its groups whole.
+            Item::Group(_) => 0,
+            Item::Series(id) => self.dataset().series(id).ok_or(Error::UnknownSeries(id.0))?.source,
+        };
+        self.source(source)?.read_metadata(self, of)
     }
 
     /// Replace (or restore) the x of every series sharing `id`.

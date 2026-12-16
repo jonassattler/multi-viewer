@@ -20,9 +20,9 @@ pub use dataset::{
     Confidence, Dataset, Group, GroupId, GroupKind, Origin, Quantity, SeriesId, SeriesInfo,
     TimeBase, TimeBaseId, TimeKind, ValueTable,
 };
-pub use error::{Error, Result};
+pub use error::{check_range, Error, Result};
 pub use handle::{parallel, reader_threads, DatasetHandle, TimeOverride};
 pub use meta::{MetaValue, Metadata};
-pub use source::{Context, Source, TimeData};
+pub use source::{Context, Item, Source, TimeData};
 pub use ucum::{UcumStatus, Unit};
 pub use values::{DType, Data, F64s, Stats, Values, VarArray};

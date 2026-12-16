@@ -5,8 +5,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::dataset::{Dataset, SeriesId, TimeBaseId};
+use crate::dataset::{Dataset, GroupId, SeriesId, TimeBaseId};
 use crate::error::{Error, Result};
+use crate::meta::Metadata;
 use crate::values::{F64s, Values};
 
 /// The x values of a time base, as cheap as the file allows.
@@ -62,6 +63,13 @@ pub trait Context: Sync {
     fn time(&self, id: TimeBaseId) -> Result<TimeData>;
 }
 
+/// What [`Source::read_metadata`] is asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Item {
+    Group(GroupId),
+    Series(SeriesId),
+}
+
 /// Reads the samples of one file (or of an overlay on it).
 ///
 /// Implementations must be cheap to call concurrently: the viewer reads from worker threads.
@@ -97,5 +105,13 @@ pub trait Source: Send + Sync {
     ) -> Result<Vec<f64>> {
         let _ = (ctx, range);
         Err(Error::Unsupported(format!("time base {} has no values of its own", id.0)))
+    }
+
+    /// Metadata the [`Dataset`] leaves out, as keeping it for every series would take more
+    /// memory than the rest of a large file's description (HDF5 attributes). None where the
+    /// dataset has all there is.
+    fn read_metadata(&self, ctx: &dyn Context, of: Item) -> Result<Option<Metadata>> {
+        let _ = (ctx, of);
+        Ok(None)
     }
 }
