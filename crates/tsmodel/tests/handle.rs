@@ -243,3 +243,46 @@ fn length_mismatch_is_an_error() {
     assert!(!h.is_cached(SeriesId(1)));
     assert_eq!(h.load_all().len(), 3);
 }
+
+/// Two series of a dataset that is in no file: one on a time of its own, one evenly spaced.
+fn computed(values: usize, times: usize) -> Result<Arc<DatasetHandle>> {
+    let mut ds = Dataset::new(dataset().origin);
+    let mut tb = TimeBase::uniform(TimeBaseId(0), "computed", 3, 0.0, 1.0);
+    tb.kind = TimeKind::Source;
+    let own = ds.add_time_base(tb);
+    let even = ds.add_time_base(TimeBase::uniform(TimeBaseId(0), "even", 2, 1.0, 0.5));
+    ds.add_series(SeriesInfo::new(SeriesId(0), "a", DType::F64, 3, own));
+    ds.add_series(SeriesInfo::new(SeriesId(0), "b", DType::F64, 2, even));
+    let a = Values::from(Data::F64((0..values).map(|i| i as f64).collect()));
+    let b = Values::from(Data::F64(vec![7.0, f64::NAN]));
+    let time = F64s::from((0..times).map(|i| i as f64 * 0.1).collect::<Vec<_>>());
+    DatasetHandle::in_memory(ds, vec![a, b], vec![Some(time), None])
+}
+
+#[test]
+fn a_dataset_in_memory_reads_as_one_from_a_file() {
+    let h = computed(3, 3).unwrap();
+    assert!(h.is_cached(SeriesId(0)) && h.is_cached(SeriesId(1)));
+    assert_eq!(h.series(SeriesId(0)).unwrap().to_f64().unwrap(), [0.0, 1.0, 2.0]);
+    assert_eq!(h.series_range(SeriesId(0), 1..2).unwrap().len(), 1);
+    assert_eq!(h.stats(SeriesId(1)).map(|s| (s.count, s.valid, s.max)), Some((2, 1, 7.0)));
+    assert_eq!(h.time_of(SeriesId(0)).unwrap().to_vec(), [0.0, 0.1, 0.2]);
+    assert_eq!(h.time_of(SeriesId(1)).unwrap().to_vec(), [1.0, 1.5]);
+    assert_eq!(h.cache_bytes(), 8 * (3 + 2 + 3));
+    assert!(h.load_all().is_empty());
+    // A time set by hand is given back, though no file has it.
+    let tb = TimeBaseId(0);
+    h.set_time_override(tb, TimeOverride::Uniform { start: 0.0, step: 2.0 }).unwrap();
+    assert_eq!(h.time(tb).unwrap().last(), Some(4.0));
+    h.set_time_override(tb, TimeOverride::Reset).unwrap();
+    assert_eq!(h.time(tb).unwrap().last(), Some(0.2));
+}
+
+#[test]
+fn a_dataset_in_memory_needs_samples_that_fit_it() {
+    assert!(computed(2, 3).is_err(), "a series too short");
+    assert!(computed(3, 4).is_err(), "a time too long");
+    let mut ds = Dataset::new(dataset().origin);
+    ds.add_time_base(TimeBase::uniform(TimeBaseId(0), "even", 2, 1.0, 0.5));
+    assert!(DatasetHandle::in_memory(ds, vec![], vec![]).is_err(), "a time base left out");
+}

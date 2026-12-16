@@ -35,6 +35,42 @@ impl Entry {
     }
 }
 
+/// The source of a dataset that is in no file ([`DatasetHandle::in_memory`]): its samples are
+/// in the handle's cache from the start, and only a time that was overridden is asked for
+/// again.
+struct InMemory {
+    times: Vec<Option<F64s>>,
+}
+
+impl Source for InMemory {
+    fn read_series(
+        &self,
+        _ctx: &dyn Context,
+        id: SeriesId,
+        _range: Option<Range<u64>>,
+    ) -> Result<Values> {
+        // Every one was cached when the handle was made, and the cache drops none.
+        Err(Error::UnknownSeries(id.0))
+    }
+
+    fn read_time(
+        &self,
+        _ctx: &dyn Context,
+        id: TimeBaseId,
+        range: Option<Range<u64>>,
+    ) -> Result<Vec<f64>> {
+        let time = self.times.get(id.0 as usize).and_then(Option::as_ref);
+        let time = time.ok_or(Error::UnknownTimeBase(id.0))?;
+        Ok(match range {
+            Some(r) => {
+                check_range(&r, time.len() as u64)?;
+                time[r.start as usize..r.end as usize].to_vec()
+            }
+            None => time.to_vec(),
+        })
+    }
+}
+
 /// What the user can say about a time base the file left unclear.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TimeOverride {
@@ -70,6 +106,43 @@ impl DatasetHandle {
             cache: Mutex::new(HashMap::new()),
             bytes: AtomicUsize::new(0),
         })
+    }
+
+    /// A dataset that is in no file, such as one computed from another: `values` are the
+    /// samples of its series, in their order, and `times` the x of its time bases, in theirs
+    /// -- None for one that is evenly spaced or a series' own values. An x shared with the
+    /// dataset it was computed from stays shared.
+    pub fn in_memory(
+        dataset: Dataset,
+        values: Vec<Values>,
+        times: Vec<Option<F64s>>,
+    ) -> Result<Arc<DatasetHandle>> {
+        dataset.validate().map_err(Error::format)?;
+        if values.len() != dataset.series.len() || times.len() != dataset.time_bases.len() {
+            return Err(Error::format("samples for other series than the dataset lists"));
+        }
+        for (tb, time) in dataset.time_bases.iter().zip(&times) {
+            let given = time.as_ref().map(|t| t.len() as u64);
+            let wanted = (tb.kind == TimeKind::Source).then_some(tb.len);
+            if given != wanted {
+                return Err(Error::format(format!(
+                    "time base {}: {given:?} values given, {wanted:?} expected",
+                    tb.name
+                )));
+            }
+        }
+        let handle = DatasetHandle::new(dataset, Arc::new(InMemory { times: times.clone() }));
+        for (i, v) in values.into_iter().enumerate() {
+            let id = SeriesId(i as u32);
+            handle.check_len(id, &v)?;
+            handle.store(id, v);
+        }
+        for (i, t) in times.into_iter().enumerate() {
+            if let Some(t) = t {
+                handle.insert(Key::Time(TimeBaseId(i as u32)), Entry::Time(t));
+            }
+        }
+        Ok(handle)
     }
 
     /// A snapshot of the dataset; cheap. It changes when an overlay is added or a time base
