@@ -3,11 +3,14 @@
 //! ```text
 //! multi-viewer [FILE…]        open the files and show them
 //! multi-viewer --self-test    open the test files, plot, group, zoom and check, headless
+//! multi-viewer --version      say which version this is
+//! multi-viewer --licenses     print its licence, and those of what it is made of
 //! ```
 
+use std::io::Write;
 use std::path::PathBuf;
 
-use multi_viewer::{app, carbon, self_test, settings};
+use multi_viewer::{about, app, carbon, self_test, settings};
 
 /// The logo, for the window's entry in a task bar: `packaging/multi-viewer.svg` at 256 px.
 const ICON: &[u8] = include_bytes!("../../../packaging/multi-viewer.png");
@@ -15,6 +18,8 @@ const ICON: &[u8] = include_bytes!("../../../packaging/multi-viewer.png");
 const USAGE: &str = "\
 usage: multi-viewer [FILE…]
        multi-viewer --self-test [TESTDATA-DIR]
+       multi-viewer --version
+       multi-viewer --licenses
 
 Opens MDF 3/4, RPC III, Parquet and HDF5 files and plots their time series.
 
@@ -27,6 +32,15 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{USAGE}");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("multi-viewer {}", about::VERSION);
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--licenses") {
+        // Not print!, which panics when a pager is closed before the end.
+        let _ = write!(std::io::stdout(), "{}\n{}", about::LICENSE, about::THIRD_PARTY);
         return Ok(());
     }
     if args.first().is_some_and(|a| a == "--self-test") {

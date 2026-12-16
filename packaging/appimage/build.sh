@@ -8,7 +8,7 @@
 # its icon. gcc-toolset links against the host's libstdc++, plus a static archive for
 # anything newer, so check_floor below holds the C++ runtime to RHEL 8's as well.
 #
-# Usage (from the repository's root, as CI runs it):
+# Usage (from the repository's root; packaging/build-local.sh runs it like this too):
 #   docker run --rm -v "$PWD:/io" -w /io quay.io/pypa/manylinux_2_28_x86_64 \
 #       bash packaging/appimage/build.sh dist
 
@@ -87,8 +87,7 @@ check_floor() {
 echo "multi-viewer $version -> AppImage (Rust $rust_version)"
 
 # --- toolchain -------------------------------------------------------------
-# manylinux has no Rust: install the workspace's rust-version, the toolchain the other
-# CI jobs use too.
+# manylinux has no Rust: install the workspace's rust-version.
 if ! command -v cargo >/dev/null; then
     fetch "$RUSTUP_URL" "$RUSTUP_SHA256" "$tools/rustup-init"
     "$tools/rustup-init" -y -q --no-modify-path --profile minimal \
@@ -125,6 +124,10 @@ install -Dm 644 "$root/packaging/multi-viewer.svg" \
     "$appdir/usr/share/icons/hicolor/scalable/apps/multi-viewer.svg"
 install -m 644 "$root/packaging/multi-viewer.png" "$appdir/multi-viewer.png"
 cp "$root/packaging/multi-viewer.png" "$appdir/.DirIcon"
+
+for text in LICENSE THIRD-PARTY-LICENSES.txt; do
+    install -Dm 644 "$root/$text" "$appdir/usr/share/doc/multi-viewer/$text"
+done
 
 # --- checks on what goes in ------------------------------------------------
 echo "-- the RHEL 8 floor: glibc 2.28, libstdc++ of GCC 8"

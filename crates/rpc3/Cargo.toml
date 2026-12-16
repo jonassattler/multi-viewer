@@ -4,6 +4,9 @@ description = "Reader and writer for MTS RPC III time-history files (.rsp, .tim,
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 memmap2.workspace = true

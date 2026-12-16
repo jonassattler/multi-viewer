@@ -11,8 +11,10 @@
 //! - [`watermark`]: what is over all of it, if it is to be, its text drawn by [`lettering`];
 //! - [`units`]: quantities, the units to convert between, and their menus;
 //! - [`carbon`]: IBM's Carbon Design System -- its colours, IBM Plex, its icons and controls;
+//! - [`about`]: the version, and the licences of what is in the executable;
 //! - [`self_test`]: the headless walk behind `multi-viewer --self-test`.
 
+pub mod about;
 pub mod app;
 pub mod carbon;
 pub mod chrome;

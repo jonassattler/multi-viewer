@@ -894,7 +894,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "dbc"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "proptest",
@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "mdf"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "multi-viewer"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "arboard",
  "dbc",
@@ -3276,7 +3276,7 @@ dependencies = [
 
 [[package]]
 name = "rpc3"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "memmap2",
  "proptest",
@@ -3351,9 +3351,9 @@ dependencies = [
 
 [[package]]
 name = "ruzstd"
-version = "0.8.3"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 dependencies = [
  "twox-hash",
 ]
@@ -3884,7 +3884,7 @@ dependencies = [
 
 [[package]]
 name = "tsio"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -3904,7 +3904,7 @@ dependencies = [
 
 [[package]]
 name = "tsmodel"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",

@@ -64,10 +64,12 @@ fi
 
 echo "multi-viewer $version -> $outdir (cross, Rust $toolchain)"
 
-# The same flags as build.ps1 and CI, but through the per-target variable: build
+# The same flags as build.ps1, but through the per-target variable: build
 # scripts and proc macros, which run on the host, keep the host's flags, and the
-# Linux artifacts in the same target directory stay untouched.
-export "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static -C link-arg=/DELAYLOAD:opengl32.dll -C link-arg=delayimp.lib"
+# Linux artifacts in the same target directory stay untouched. The paths of this machine,
+# which panics name and which have the user's name in them, are remapped.
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+export "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static -C link-arg=/DELAYLOAD:opengl32.dll -C link-arg=delayimp.lib --remap-path-prefix=$root=/multi-viewer --remap-path-prefix=$cargo_home=/cargo"
 
 (cd "$root" && cargo +$toolchain xwin build --release --locked --target "$target" \
     -p multi-viewer --bin multi-viewer)
@@ -112,6 +114,13 @@ else
     [ "$status" -eq 0 ] || { echo "error: the executable imports what a fresh Windows lacks" >&2; exit 1; }
 fi
 
+echo "-- it does not say where it was built"
+if grep -qaF -e "$HOME" "$exe"; then
+    echo "error: $exe has paths under $HOME in it:" >&2
+    strings -n 6 "$exe" | grep -F -e "$HOME" | cut -c1-160 | sort -u | head -5 >&2
+    exit 1
+fi
+
 # --- the self-test ------------------------------------------------------------
 # The same test build.ps1 runs, under wine: it opens the test files and checks
 # the plots headless, so no display and no GPU are involved. The first run
@@ -131,12 +140,8 @@ else
 fi
 
 # --- package ------------------------------------------------------------------
-# The same zip layout as build.ps1: multi-viewer/multi-viewer.exe inside.
-stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
-mkdir "$stage/multi-viewer"
-install -m 755 "$exe" "$stage/multi-viewer/multi-viewer.exe"
-zip="$outdir/multi-viewer-$version-windows-x86_64.zip"
-rm -f "$zip"
-(cd "$stage" && zip -qXr "$zip" multi-viewer)
-echo "wrote $zip ($(du -h "$zip" | cut -f1))"
+# The executable as it is: it needs nothing beside it, and has its licences in it
+# (--licenses).
+packaged="$outdir/multi-viewer-$version.exe"
+install -m 755 "$exe" "$packaged"
+echo "wrote $packaged ($(du -h "$packaged" | cut -f1))"

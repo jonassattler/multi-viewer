@@ -861,7 +861,7 @@ pub fn picker(
                 }
                 Measure::Acceleration => {
                     if let UnitPick::Acceleration(mode, l, t) = pick {
-                        // Units.md's "() [m] / [s]²  () g": the first names itself.
+                        // "() [m] / [s]²  () g": the first names itself.
                         carbon::radio_value(ui, mode, AccelMode::Base, "")
                             .hint("In units of length and time");
                         if *mode == AccelMode::Base {
@@ -981,7 +981,7 @@ const AUTO_W: f32 = 112.0;
 const TABLE_ROW: f32 = 40.0;
 
 /// The table itself: a row per quantity of the set — its name, whether it converts, and
-/// the units — as Units.md sketches it, drawn as Carbon's data table.
+/// the units, drawn as Carbon's data table.
 fn table(ui: &mut Ui, s: &mut UnitsSettings, mut geom: Option<&mut MenuGeom>) {
     let t = carbon::of(ui);
     let width = ui.available_width();

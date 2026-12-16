@@ -50,7 +50,7 @@ type Made = HashMap<SeriesKey, Vec<(SeriesKey, Marks)>>;
 /// So many series of a file are searched by one thread at a time.
 const AT_ONCE: usize = 8192;
 
-/// Up to this many matches, a search opens every file to show them (UI.md).
+/// Up to this many matches, a search opens every file to show them.
 pub const AUTO_OPEN_BELOW: usize = 100;
 
 /// A group opens by itself only if it has no more groups in it than this, and is not one of more

@@ -3,10 +3,13 @@ resolver = "2"
 members = ["crates/tsmodel", "crates/rpc3", "crates/mdf", "crates/dbc", "crates/tsio", "crates/viewer"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Jonas Sattler"]
+license = "BSD-3-Clause"
+repository = "https://github.com/jonassattler/multi-viewer"
+publish = false
 
 [workspace.dependencies]
 tsmodel = { path = "crates/tsmodel" }

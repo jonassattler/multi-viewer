@@ -3,6 +3,9 @@ name = "dbc"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "CAN database (DBC) parser and CAN / CAN FD frame decoder"
 
 [dependencies]

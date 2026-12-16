@@ -1,10 +1,12 @@
 [package]
 name = "multi-viewer"
 description = "A viewer for the time series in MDF, RPC III, Parquet and HDF5 files."
-publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 authors.workspace = true
 
 [lib]
@@ -23,8 +25,7 @@ dbc.workspace = true
 rpc3.workspace = true
 egui = { version = "0.37", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
-# Pinned to a commit: v0.4.0 is not tagged on the remote yet. For work on both at once,
-# uncomment the [patch] in the workspace Cargo.toml.
+# Pinned to a commit, newer than the last tag. For work on both at once, uncomment the [patch] in the workspace Cargo.toml.
 plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "aeedfda" }
 plotcore-egui = { git = "https://github.com/jonassattler/plotcore", rev = "aeedfda" }
 rfd = "0.15"

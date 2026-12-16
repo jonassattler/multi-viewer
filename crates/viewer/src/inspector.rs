@@ -600,7 +600,7 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         if reset.clicked() {
             t.scale = usual.scale;
         }
-        // Units.md's "[] Convert to < >", under Scale and lined up with the fields.
+        // "[] Convert to < >", under Scale and lined up with the fields.
         // Units that have no room beside it get a line, from its start if they need that.
         let room = ui.available_width() - KEY_W - KEY_GAP;
         let mut beside = true;

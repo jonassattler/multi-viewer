@@ -1,0 +1,19 @@
+# What packaging/licenses.sh accepts and where it looks. A licence that is not here stops it.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+# Only what is in the executables.
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+private = { ignore = true }

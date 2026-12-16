@@ -215,6 +215,8 @@ pub struct App {
     pub units_draft: Option<units::UnitsSettings>,
     /// The Controls dialog while it is open, likewise.
     pub controls_draft: Option<Controls>,
+    /// Whether Options ▸ About is open.
+    pub about: bool,
     /// The Watermarking dialog while it is open: this is what is painted then, so that what is
     /// picked is seen. And the image that is painted.
     pub watermark_draft: Option<Watermark>,
@@ -279,6 +281,7 @@ impl App {
             chrome: crate::chrome::Last::default(),
             units_draft: None,
             controls_draft: None,
+            about: false,
             watermark_draft: None,
             picture: watermark::Picture::default(),
             letters: watermark::Letters::default(),
@@ -1263,6 +1266,11 @@ impl App {
                 }
             }
             self.chrome.controls = Some(geom);
+        }
+        // Options ▸ About: the version and the licences.
+        self.chrome.about = None;
+        if self.about {
+            self.about = crate::about::window(ui.ctx(), &mut self.chrome.about);
         }
         // Options ▸ Post Processing: which Python runs the scripts, and where they are.
         post::ui::dialog(ui.ctx(), self);

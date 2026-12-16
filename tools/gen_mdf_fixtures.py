@@ -15,11 +15,15 @@ Rust side calls it through `--dump PATH` to get asammdf's view of a file on dema
 
 import json
 import math
+import os
 from datetime import datetime, timedelta, timezone
 import sys
 from pathlib import Path
 
 import numpy as np
+
+# asammdf writes the login name into MDF 3 files, as their author: not that of this machine.
+os.environ["LOGNAME"] = "Jonas Sattler"
 from asammdf import MDF, Signal
 from asammdf.blocks import v4_constants as v4c
 

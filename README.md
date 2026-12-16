@@ -1,0 +1,107 @@
+# multi-viewer
+
+A viewer for the time series in measurement files. It opens MDF, RPC III, Parquet and
+HDF5 files side by side and plots their series over one time axis, whatever time each
+of them was sampled at.
+
+![Series from an MDF and an RPC III file, plotted below one another over one time axis, with the list of every open file beside them](docs/screenshot.png)
+
+## Features
+
+- **Files of several formats at once.** What a file is, is told from its first bytes, not
+  from its name.
+
+  | Format | What is read |
+  |---|---|
+  | MDF 3.x and 4.x (`.mf4`, `.mdf`, `.dat`) | See [crates/mdf/SPEC_COVERAGE.md](crates/mdf/SPEC_COVERAGE.md) for the parts of the standard that are covered |
+  | RPC III (`.rsp`, `.tim`, `.drv`, `.rpc`) | Time histories |
+  | Parquet (`.parquet`) | Numeric columns; the time is found or chosen |
+  | HDF5 (`.h5`, `.hdf5`) | 1D datasets, with the time found in their group or one above |
+
+- **CAN logs, decoded** with a DBC file, for one log or for all that are open.
+- **Large files.** Series are read when they are looked at, and kept. Lists of hundreds of
+  thousands of series can be searched, with wildcards, and filtered by unit, quantity
+  and file.
+- **No spike is thinned away.** Plots are drawn by
+  [plotcore](https://github.com/jonassattler/plotcore), which keeps every extreme at any zoom.
+- **Plots in groups:** below one another, on one y axis, or with a y axis each in one plot.
+  Plots are ordered and grouped by dragging them.
+- **Units.** They are read as [UCUM](https://ucum.org) where possible and converted to the
+  ones you choose, for each quantity or for a single series.
+- **Shift, offset and scale** of a series, typed or by dragging its plot.
+- **Post processing in Python.** A script in a folder of yours makes one series out of
+  another, with settings the viewer shows. See
+  [how a script is written](crates/viewer/assets/scripts/README.md).
+- **Cursors** in one plot or all of them, which can be pinned.
+- **Plots as pictures:** copied to the clipboard, or saved as PNG, JPG, SVG or PDF.
+
+Files are opened read-only.
+
+## Installing
+
+Download a file from the [releases](https://github.com/jonassattler/multi-viewer/releases).
+Both are for x86-64 and need nothing installed but a graphics driver with OpenGL.
+
+**Linux:** the AppImage, for RHEL 8 (glibc 2.28) and anything newer.
+
+```sh
+chmod +x multi-viewer-<version>-x86_64.AppImage
+./multi-viewer-<version>-x86_64.AppImage
+```
+
+Where there is no FUSE, start it with `APPIMAGE_EXTRACT_AND_RUN=1` set. Under Wayland it
+runs through XWayland if it can, because only there can files be dropped onto its window;
+`MULTI_VIEWER_BACKEND=wayland` runs it natively.
+
+**Windows:** `multi-viewer-<version>.exe`, which runs as it is. It is not code-signed, so
+SmartScreen warns the first time: *More info*, then *Run anyway*.
+
+Post processing needs a Python with numpy, chosen under *Options ▸ Post Processing*.
+
+## Using it
+
+Open files with *Open…*, by dropping them onto the window, or on the command line:
+
+```sh
+multi-viewer drive.mf4 rig.rsp
+```
+
+| Mouse | |
+|---|---|
+| Drag | Move the view |
+| Wheel | Zoom in time |
+| Right drag | Zoom to a region |
+| Double click | Reset the plot |
+| Alt + drag | Move the plot itself: its shift and offset |
+| Alt + wheel | Change the plot's scale |
+
+Ctrl confines a drag or a zoom to the vertical, Shift to the horizontal; with the wheel,
+Shift zooms both. The keys can be changed, and are all listed, under *Options ▸ Controls*.
+
+## Building
+
+Rust 1.95 or newer and a C++20 compiler, for plotcore.
+
+```sh
+cargo run --release -p multi-viewer -- file.mf4
+cargo test --workspace
+```
+
+`packaging/build-local.sh` builds the files of a release on Linux, the Windows one too; what
+that needs is said in `packaging/windows/build-cross.sh`. The test data is described in
+[testdata/README.md](testdata/README.md).
+
+| Crate | What it is |
+|---|---|
+| `mdf` | Reader for ASAM MDF 3.x and 4.x |
+| `rpc3` | Reader and writer for MTS RPC III |
+| `dbc` | DBC parser, and CAN and CAN FD frame decoder |
+| `tsmodel` | The model every format is read into: series, shared time bases, units |
+| `tsio` | Opens files of every format as that model |
+| `viewer` | The application |
+
+## License
+
+BSD 3-Clause, see [LICENSE](LICENSE). What the executables contain of others is listed with
+its licences in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt). The application shows
+both under *Options ▸ About*, and `multi-viewer --licenses` prints them.

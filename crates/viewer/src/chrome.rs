@@ -150,6 +150,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     let mut open_controls = false;
     let mut open_post = false;
     let mut open_watermark = false;
+    let mut open_about = false;
     let dark = app.dark;
     let align = &mut app.pane.align_starts;
     let response = carbon::header_item(ui, "Options", true);
@@ -286,6 +287,14 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
             }
         });
         last.plot_settings = Some(settings.rect);
+        carbon::menu_divider(ui);
+        let about_item = carbon::menu_item(ui, "About")
+            .hint("The version, and the licenses of multi-viewer and of what it is made of");
+        last.about_item = Some(about_item.rect);
+        open_about = about_item.clicked();
+        if open_about {
+            ui.close();
+        }
     });
     if s != app.settings {
         app.set_settings(s);
@@ -303,6 +312,9 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     if open_watermark {
         // On, whatever it was: what is picked in the dialog is to be seen.
         app.watermark_draft = Some(Watermark { enabled: true, ..app.settings.watermark.clone() });
+    }
+    if open_about {
+        app.about = true;
     }
     if load_dbc {
         app.act(Action::DbcDialogAll);
@@ -336,6 +348,9 @@ pub struct Last {
     pub watermark_item: Option<egui::Rect>,
     pub watermark: Option<watermark::Geom>,
     pub watermark_on: Option<egui::Rect>,
+    /// The "About" item, and the dialog it opens.
+    pub about_item: Option<egui::Rect>,
+    pub about: Option<crate::about::Geom>,
     /// The Export window.
     pub export: Option<crate::export::ui::Geom>,
 }
@@ -357,6 +372,8 @@ impl Default for Last {
             watermark_item: None,
             watermark: None,
             watermark_on: None,
+            about_item: None,
+            about: None,
             export: None,
         }
     }

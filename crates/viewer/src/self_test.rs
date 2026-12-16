@@ -2,7 +2,7 @@
 //! on the test files. Every check prints a line; the exit status counts the failures.
 //!
 //! It opens one file of each format, plots series whose time bases differ, and checks what
-//! UI.md asks of the plot pane: that every plot's time axis spans the same pixels and the
+//! is asked of the plot pane: that every plot's time axis spans the same pixels and the
 //! overview lines up with them, that zooming one plot zooms all in time while the plot under
 //! the pointer keeps its y (and the others fit theirs as Auto Fit Other says), that plots
 //! group and ungroup by dragging, that a group's modes are plotcore's, that the right panel's
@@ -18,7 +18,8 @@
 //! -- or, where there is no Python with numpy, that the menu says so; and that the bar over the
 //! plots, the cursors, the Issues of the right panel and the watermark do what they say; and
 //! that plots are copied, saved and exported as the pictures that are asked for, which are read
-//! again from what was written, with the cursors that were pinned in them.
+//! again from what was written, with the cursors that were pinned in them; and that Options ▸
+//! About shows the licences to their end.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -39,8 +40,10 @@ use crate::style::{self, Interp, LineStyle, Marks};
 use crate::tree::Row;
 use crate::units::{self, UnitConvert};
 
+/// The test files, seen from the repository's root. Not from `CARGO_MANIFEST_DIR`, which would
+/// write where it was built into every executable that is released.
 pub fn default_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/generated")
+    PathBuf::from("testdata/generated")
 }
 
 const SIZE: Vec2 = Vec2::new(1500.0, 900.0);
@@ -1043,6 +1046,7 @@ pub fn run(dir: &Path) -> usize {
 
     // --- what the mouse does, as the Controls dialog has it ----------------------------------
     controls_menu(&mut walk);
+    about_menu(&mut walk);
     if let (Some(a), Some(b), Some(c)) =
         (walk.series(rpc, 0), walk.series(rpc, 1), walk.series(mdf, 0))
     {
@@ -1767,6 +1771,55 @@ fn controls_menu(walk: &mut Walk) {
     walk.settle();
     walk.check(walk.app.controls_draft.is_none(), "…and Escape closes it");
     set_controls(walk, Controls::default());
+}
+
+/// Options ▸ About, which is where the licences are read of an executable that comes alone: they
+/// scroll to their end, in the smallest window too, and the button and Escape close it.
+fn about_menu(walk: &mut Walk) {
+    let open = |walk: &mut Walk| {
+        let options = walk.app.chrome.options?;
+        walk.click(options.center(), PointerButton::Primary);
+        let item = walk.app.chrome.about_item?;
+        walk.click(item.center(), PointerButton::Primary);
+        walk.settle();
+        walk.app.chrome.about
+    };
+    let size = walk.size;
+    for (small, at) in [(size, "the window"), (Vec2::new(800.0, 500.0), "the smallest window")] {
+        walk.size = small;
+        walk.settle();
+        let Some(g) = open(walk) else {
+            walk.check(false, &format!("Options > About opens its dialog in {at}"));
+            continue;
+        };
+        let window = Rect::from_min_size(Pos2::ZERO, walk.size);
+        walk.check(
+            window.contains_rect(g.rect) && g.rect.contains_rect(g.close),
+            &format!("Options > About opens its dialog in {at}: {:?}", g.rect),
+        );
+        let delta = Vec2::new(0.0, -1e6);
+        let (unit, phase) = (MouseWheelUnit::Point, egui::TouchPhase::Move);
+        let source = egui::MouseWheelSource::Unknown;
+        walk.frame(vec![
+            Event::PointerMoved(g.text.center()),
+            Event::MouseWheel { unit, delta, phase, source, modifiers: Modifiers::NONE },
+        ]);
+        walk.settle();
+        let [_, last, of] = walk.app.chrome.about.map_or([0; 3], |g| g.lines);
+        walk.check(
+            of > 1000 && last + 1 == of,
+            &format!("…its licences scroll to line {last} of {of}"),
+        );
+        if small == size {
+            walk.click(g.close.center(), PointerButton::Primary);
+        } else {
+            walk.frame(vec![key(egui::Key::Escape)]);
+        }
+        walk.settle();
+        walk.check(!walk.app.about, "…and it closes");
+    }
+    walk.size = size;
+    walk.settle();
 }
 
 /// A series processed with a script, by clicks: the dialog that names the Python and the
@@ -3647,6 +3700,8 @@ fn moved_by_hand(walk: &mut Walk, key: SeriesKey, what: &str, axes: Axes) {
 mod tests {
     #[test]
     fn the_viewer_walks_through_every_feature() {
-        assert_eq!(super::run(&super::default_dir()), 0);
+        // Tests run in the crate's folder.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(super::run(&root.join(super::default_dir())), 0);
     }
 }
