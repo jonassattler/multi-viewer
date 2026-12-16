@@ -3,6 +3,8 @@
 //! for one that has none -- easy to miss on screen, and egui 0.37 moved the symbol fonts
 //! behind a feature.
 
+use std::path::{Path, PathBuf};
+
 use egui::FontId;
 use multi_viewer::carbon;
 
@@ -56,6 +58,18 @@ fn literals(source: &str) -> Vec<String> {
     out
 }
 
+/// The Rust files in a folder and those below it.
+fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            sources(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
 fn every_character_the_ui_writes_has_a_glyph() {
     // In the fonts the app sets -- IBM Plex, egui's own behind it -- which a context has from
@@ -65,11 +79,12 @@ fn every_character_the_ui_writes_has_a_glyph() {
     for _ in 0..2 {
         ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
     }
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    let mut files = Vec::new();
+    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    assert!(files.iter().any(|f| f.ends_with("post/ui.rs")), "folders below are scanned too");
     let mut missing = Vec::new();
     let mut checked = 0;
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
+    for path in files {
         let source = std::fs::read_to_string(&path).unwrap();
         for lit in literals(&source) {
             for c in lit.chars().filter(|c| !c.is_ascii()) {

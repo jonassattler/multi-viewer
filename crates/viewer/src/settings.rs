@@ -98,6 +98,8 @@ pub struct Settings {
     pub units: crate::units::UnitsSettings,
     /// The Controls dialog: the keys held with the mouse, and the wheel.
     pub controls: crate::controls::Controls,
+    /// The Post Processing dialog: the Python that runs the scripts, and their folder.
+    pub post: crate::post::PostSettings,
 }
 
 impl Default for Settings {
@@ -111,6 +113,7 @@ impl Default for Settings {
             only_seconds: false,
             units: crate::units::UnitsSettings::default(),
             controls: crate::controls::Controls::default(),
+            post: crate::post::PostSettings::default(),
         }
     }
 }
@@ -127,7 +130,13 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip_and_fill_in_what_is_missing() {
-        let s = Settings { antialias: false, palette: "tol muted".into(), ..Settings::default() };
+        let python = r"C:\Users\me\.venv".to_owned();
+        let s = Settings {
+            antialias: false,
+            palette: "tol muted".into(),
+            post: crate::post::PostSettings { python, folder: "/home/me/my scripts".into() },
+            ..Settings::default()
+        };
         let text = ron::to_string(&s).unwrap();
         assert_eq!(ron::from_str::<Settings>(&text).unwrap(), s);
         let old: Settings = ron::from_str("(antialias: false)").unwrap();
@@ -138,6 +147,8 @@ mod tests {
         assert_eq!(old.units, crate::units::UnitsSettings::default());
         // ...and one from before the Controls dialog the keys there were.
         assert_eq!(old.controls, crate::controls::Controls::default());
+        // ...and one from before the scripts the usual Python and folder.
+        assert_eq!(old.post, crate::post::PostSettings::default());
     }
 
     #[test]

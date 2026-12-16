@@ -66,9 +66,13 @@ clippy:
     - rustup component add clippy
     - cargo clippy --workspace --all-targets --locked -- -D warnings
 
+# The post processing scripts are run by a real Python with numpy, Debian's; where there is
+# none, as in the Windows job, those tests are skipped.
 test:linux:
   extends: .linux
   stage: test
+  variables:
+    MULTI_VIEWER_PYTHON: /usr/bin/python3
   cache:
     - key:
         prefix: linux
@@ -83,6 +87,9 @@ test:linux:
       paths:
         - target/
       when: always
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends python3-numpy
   script:
     - cargo test --workspace --locked --no-fail-fast
 

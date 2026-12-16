@@ -1,7 +1,7 @@
 //! The right panel: what is selected on the left, in detail. For a series, under its name:
 //! the transform of its plot ("Transform Data": shift, offset, scale), everything known about
-//! it ("Information"), and what is wrong with it ("Issues", only when something is: for now,
-//! a time the file left unclear, and the editor that sets it). For a file, its header, its
+//! it ("Information"), and what is wrong with it ("Issues", only when something is: a time the
+//! file left unclear, and the editor that sets it; why a script made nothing). For a file, its header, its
 //! warnings, DBC decoding and the Parquet layout.
 //!
 //! The name stays at the top whatever the panel's height; what is under it scrolls. A series'
@@ -22,6 +22,7 @@ use tsmodel::{
 use crate::app::{Action, App, Selection, Transform};
 use crate::files::{DbcSource, FileId, OpenFile, SeriesKey, Status};
 use crate::layout::GroupMode;
+use crate::post::{self, Failure};
 use crate::text;
 use crate::units;
 
@@ -259,6 +260,10 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let shown = scroll.show(ui, |ui| {
         information(ui, app, &ds, key, s);
         ui.add_space(4.0);
+        if let Some(failure) = app.result(key.file).and_then(|d| d.failure.clone()) {
+            section(ui, "Issues", |ui| script_issue(ui, app, key.file, &failure));
+            ui.separator();
+        }
         if let Some(tb) = ds.time_base(s.time_base).filter(|t| t.confidence.needs_attention()) {
             let header = section(ui, "Issues", |ui| time_issue(ui, app, &ds, key, tb));
             if ui.ctx().data_mut(|d| d.remove_temp::<bool>(jump_to_issues())).unwrap_or(false) {
@@ -270,9 +275,46 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     app.inspector.information = Some((shown.inner_rect, shown.content_size.y));
 }
 
+/// Why a script made nothing: the error, where in the script it was raised, and another try.
+fn script_issue(ui: &mut Ui, app: &mut App, id: FileId, failure: &Failure) {
+    carbon::notification(ui, Severity::Error, |ui| {
+        ui.label(RichText::new("The script made no series").font(carbon::semibold(VALUE)));
+        ui.add(egui::Label::new(&failure.text).wrap());
+    });
+    if !failure.detail.is_empty() {
+        ui.add_space(4.0);
+        let detail = RichText::new(&failure.detail).font(carbon::mono(carbon::LABEL));
+        ui.add(egui::Label::new(detail).wrap());
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.add(Button::primary("Run again").size(Size::Xs)).clicked() {
+            app.act(Action::RunResult(id));
+        }
+        let reload = ui.add(Button::ghost("Reload scripts").size(Size::Xs));
+        if reload.hint("Read the scripts again, once one was changed").clicked() {
+            app.act(Action::ReloadScripts);
+        }
+    });
+}
+
 /// The time of a series the file leaves unclear: what is known, and the editor that sets it.
 /// Once it is set, the issue is gone, and so is this.
 fn time_issue(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &TimeBase) {
+    if app.result(key.file).is_some() {
+        // It is its source's time, and set there.
+        let root = app.root_series(key);
+        carbon::notification(ui, Severity::Warning, |ui| {
+            ui.label(RichText::new("Unclear time").font(carbon::semibold(VALUE)));
+            ui.label("The time of the series it was made from could not be clearly identified.");
+        });
+        ui.add_space(4.0);
+        let go = ui.add(Button::primary("Go to that series").size(Size::Xs));
+        if go.hint("Its time is checked and set there").clicked() {
+            app.act(Action::Select(Selection::Series(root)));
+        }
+        return;
+    }
     carbon::notification(ui, Severity::Warning, |ui| {
         ui.label(RichText::new("Unclear time").font(carbon::semibold(VALUE)));
         ui.label(format!(
@@ -380,7 +422,11 @@ fn unit_rows(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
     let unit = app.unit_of(key).into_owned();
     row(ui, "Unit", unit.raw.clone().unwrap_or_else(|| "—".into()));
     if unit.status != UcumStatus::None {
-        let note = if assigned { "assigned" } else { ucum_text(unit.status) };
+        let note = match unit.status {
+            _ if assigned => "assigned",
+            UcumStatus::Mapped if app.result(key.file).is_some() => "mapped from the spelling",
+            status => ucum_text(status),
+        };
         row(ui, "UCUM", format!("{} ({})", unit.ucum.as_deref().unwrap_or("—"), note));
     }
     if !s.unit.is_none() {
@@ -425,13 +471,45 @@ fn unit_rows(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
     }
 }
 
+/// What made a result: the script, its settings, and what it was made from.
+fn made_by(ui: &mut Ui, app: &mut App, id: FileId) {
+    let Some(d) = app.result(id) else { return };
+    let (script, source, waits) = (d.name.clone(), d.source, d.keeps_waiting());
+    let declared = app.post.script(&d.script).map(|s| s.settings.as_slice()).unwrap_or_default();
+    let settings: Vec<(String, String)> = declared
+        .iter()
+        .map(|s| (s.title(), post::said(d.settings.get(&s.name).unwrap_or(&s.default))))
+        .collect();
+    let file = format!("{}.py", d.script);
+    let from = app.info(source).map_or_else(String::new, |s| s.name.clone());
+    cells(ui, carbon::key(ui, "Script"), 1.0, |ui| {
+        ui.add(egui::Label::new(script).wrap()).hint(file);
+    });
+    let key = carbon::key(ui, "Made from");
+    if cells(ui, key, 1.0, |ui| ui.link(from)).1.hint("Go to that series").clicked() {
+        app.act(Action::Select(Selection::Series(source)));
+    }
+    for (name, value) in settings {
+        nrow(ui, &name, &value);
+    }
+    if waits {
+        row(ui, "State", "the script is running…");
+    }
+}
+
 fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesInfo) {
-    let handle = app.file(key.file).and_then(|f| f.handle.clone());
+    let handle = app.handle_of(key.file);
     let stats = handle.as_ref().and_then(|h| h.stats(key.series));
+    // There is nothing to say of the samples and the time of a result there is not.
+    let missing = handle.is_none() && app.result(key.file).is_some();
     table(ui, |ui| {
         row(ui, "Name", s.name.as_str());
-        if let Some(f) = app.file(key.file) {
+        if let Some(f) = app.file(app.root(key.file)) {
             row(ui, "File", f.name());
+        }
+        made_by(ui, app, key.file);
+        if missing {
+            return;
         }
         let path = group_path(ds, s.group);
         if !path.is_empty() {
@@ -471,6 +549,9 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
             row(ui, "Parts", names.join(", "));
         }
     });
+    if missing {
+        return;
+    }
     if !s.dtype.is_plottable() {
         if let Some(h) = &handle {
             preview(ui, h, key, s);
@@ -573,6 +654,7 @@ fn time_base(
     tb: &TimeBase,
 ) {
     let unclear = tb.confidence.needs_attention();
+    let made = app.result(key.file).is_some();
     carbon::accordion("Time").id_salt(("time", key)).default_open(true).show(ui, |ui| {
         if unclear {
             let link = ui
@@ -589,7 +671,7 @@ fn time_base(
             }
             ui.add_space(4.0);
         }
-        let handle = app.file(key.file).and_then(|f| f.handle.clone());
+        let handle = app.handle_of(key.file);
         let times = handle.as_ref().and_then(|h| match &tb.kind {
             TimeKind::Uniform { .. } => h.time(tb.id).ok(),
             // Read already, or cheap to: only what is cached is shown.
@@ -618,7 +700,10 @@ fn time_base(
             if !unit.is_empty() {
                 row(ui, "Unit", unit);
             }
-            row(ui, "Certainty", confidence(tb.confidence));
+            if !made {
+                // A result's is its source's, or the script's.
+                row(ui, "Certainty", confidence(tb.confidence));
+            }
             if let Some(n) = &tb.note {
                 row(ui, "Note", text::quoted(n));
             }

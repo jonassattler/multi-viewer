@@ -29,6 +29,8 @@ plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "9b87cae" }
 plotcore-egui = { git = "https://github.com/jonassattler/plotcore", rev = "9b87cae" }
 rfd = "0.15"
 serde.workspace = true
+# What is said to and by the Python that runs the post processing scripts.
+serde_json.workspace = true
 resvg = { version = "0.51", default-features = false }
 
 # To start under XWayland, where winit 0.30 hands files dropped onto the window on.

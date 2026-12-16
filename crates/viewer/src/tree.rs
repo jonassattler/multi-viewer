@@ -1,6 +1,8 @@
 //! The left panel: every opened file and its series, a search over them, and the boxes
 //! that put a series into the plot. A file with CAN frames has a DBC tag beside its name,
-//! green once a DBC decodes them. Drawn as Carbon's tree view, extra small.
+//! green once a DBC decodes them. A series has an icon to process it with a script, and what
+//! scripts made of it ([`crate::post`]) is listed under it. Drawn as Carbon's tree view, extra
+//! small.
 //!
 //! The tree is flattened into rows, rebuilt only when what they depend on changes, and drawn
 //! with `show_rows`, so a file of tens of thousands of channels scrolls as fast as one of
@@ -20,12 +22,20 @@ use crate::carbon::{self, Button, Hint, Icon, Size};
 use crate::chrome;
 use crate::files::{FileId, OpenFile, SeriesKey, Status};
 use crate::layout::Dragged;
+use crate::post::{self, Derived};
 use crate::search::Pattern;
 use crate::text;
 use crate::units::{self, QuantityFilter};
 
-/// The series of one container that matched, with what of their names to highlight.
-type Hits = Vec<(SeriesId, Vec<Range<usize>>)>;
+/// What of a series' name to highlight; None for a series that did not match and is listed
+/// for what was made from it, which did.
+type Marks = Option<Vec<Range<usize>>>;
+
+/// The series of one container to list.
+type Hits = Vec<(SeriesId, Marks)>;
+
+/// The results to list under each series, a file's or another result.
+type Made = HashMap<SeriesKey, Vec<(SeriesKey, Marks)>>;
 
 /// Up to this many matches, a search opens every file to show them (UI.md).
 pub const AUTO_OPEN_BELOW: usize = 100;
@@ -86,6 +96,7 @@ pub enum Row {
         shown: usize,
         open: bool,
     },
+    /// A series of a file, or a result, below what it was made from.
     Series {
         key: SeriesKey,
         depth: usize,
@@ -139,6 +150,7 @@ impl TreeState {
     pub fn refresh(
         &mut self,
         app_files: &[OpenFile],
+        results: &[Derived],
         plotted: &[SeriesKey],
         generation: u64,
         assigned: &HashMap<SeriesKey, Unit>,
@@ -169,12 +181,13 @@ impl TreeState {
             return;
         }
         self.built_for = Some(key);
-        self.build(app_files, plotted, assigned);
+        self.build(app_files, results, plotted, assigned);
     }
 
     fn build(
         &mut self,
         files: &[OpenFile],
+        results: &[Derived],
         plotted: &[SeriesKey],
         assigned: &HashMap<SeriesKey, Unit>,
     ) {
@@ -192,7 +205,37 @@ impl TreeState {
                 *units.entry(unit_key(unit)).or_default() += 1;
             }
         }
+        for d in results {
+            let unit = assigned.get(&d.key()).unwrap_or(&d.dataset.series[0].unit);
+            *units.entry(unit_key(unit)).or_default() += 1;
+        }
         self.units = units.into_iter().collect();
+
+        // What was made by scripts matches as a series does, and then keeps what it was made
+        // from in the list, matching or not. It is found by its name here and by its source's.
+        let mut roots: HashMap<FileId, FileId> = HashMap::new();
+        let mut marks: Vec<Marks> = Vec::new();
+        for d in results {
+            let root = roots.get(&d.source.file).copied().unwrap_or(d.source.file);
+            roots.insert(d.id, root);
+            let s = &d.dataset.series[0];
+            let unit = assigned.get(&d.key()).unwrap_or(&s.unit);
+            let passes = f.file.is_none_or(|id| id == root)
+                && passes(f, &d.dataset, s, d.key(), unit, plotted, d.handle.is_some());
+            let found = passes.then(|| {
+                let whole = || found(&pattern, f, s, &s.name).map(|_| Vec::new());
+                found(&pattern, f, s, &d.label()).or_else(whole)
+            });
+            marks.push(found.flatten());
+        }
+        self.matches = marks.iter().flatten().count();
+        let mut made = Made::new();
+        for (d, marks) in results.iter().zip(marks).rev() {
+            // From the last to the first: what is made from this one is in there by now.
+            if marks.is_some() || made.contains_key(&d.key()) {
+                made.entry(d.source).or_default().insert(0, (d.key(), marks));
+            }
+        }
 
         // What matches, file by file.
         let mut found: Vec<(FileId, Hits)> = Vec::new();
@@ -204,28 +247,30 @@ impl TreeState {
             if let Some(ds) = &file.dataset {
                 for s in &ds.series {
                     let key = SeriesKey { file: file.id, series: s.id };
-                    if let Some(h) =
-                        matches(&pattern, f, ds, s, file.id, assigned.get(&key), plotted)
-                    {
-                        hits.push((s.id, h));
+                    let unit = assigned.get(&key).unwrap_or(&s.unit);
+                    let marks = passes(f, ds, s, key, unit, plotted, true)
+                        .then(|| self::found(&pattern, f, s, &s.name))
+                        .flatten();
+                    if marks.is_some() || made.contains_key(&key) {
+                        hits.push((s.id, marks));
                     }
                 }
             }
             found.push((file.id, hits));
         }
-        self.matches = found.iter().map(|(_, h)| h.len()).sum();
-        self.selectable = found
-            .iter()
-            .filter_map(|(id, hits)| {
-                let ds = files.iter().find(|x| x.id == *id)?.dataset.as_ref()?;
-                Some(hits.iter().filter_map(move |(sid, _)| {
-                    let s = ds.series(*sid)?;
-                    (s.dtype.is_plottable() && !s.is_master)
-                        .then_some(SeriesKey { file: *id, series: *sid })
-                }))
-            })
-            .flatten()
-            .collect();
+        self.matches += found.iter().flat_map(|(_, h)| h).filter(|(_, m)| m.is_some()).count();
+        self.selectable = Vec::new();
+        for (id, hits) in &found {
+            let ds = files.iter().find(|x| x.id == *id).and_then(|x| x.dataset.as_ref());
+            for (sid, marks) in hits {
+                let key = SeriesKey { file: *id, series: *sid };
+                let fits = |s: &SeriesInfo| s.dtype.is_plottable() && !s.is_master;
+                if marks.is_some() && ds.and_then(|d| d.series(*sid)).is_some_and(fits) {
+                    self.selectable.push(key);
+                }
+                select_made(&mut self.selectable, &made, key);
+            }
+        }
         let auto_open = self.matches < AUTO_OPEN_BELOW;
 
         let mut rows = Vec::new();
@@ -257,24 +302,22 @@ impl TreeState {
                 });
             }
             if f.flat || ds.groups.is_empty() {
-                rows.extend(hits.into_iter().map(|(series, hits)| Row::Series {
-                    key: SeriesKey { file: id, series },
-                    depth: 1,
-                    hits,
-                }));
+                series_rows(&mut rows, &made, id, 1, hits);
                 continue;
             }
-            self.group_rows(&mut rows, ds, id, hits, searching, auto_open);
+            self.group_rows(&mut rows, ds, id, hits, &made, searching, auto_open);
         }
         self.rows = rows;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn group_rows(
         &self,
         rows: &mut Vec<Row>,
         ds: &Dataset,
         file: FileId,
         hits: Hits,
+        made: &Made,
         searching: bool,
         auto_open: bool,
     ) {
@@ -316,6 +359,7 @@ impl TreeState {
             depth: usize,
             children: &HashMap<Option<GroupId>, Vec<GroupId>>,
             by_group: &mut HashMap<Option<GroupId>, Hits>,
+            made: &Made,
             memo: &mut HashMap<GroupId, usize>,
             open_default: &dyn Fn(usize) -> bool,
         ) {
@@ -333,14 +377,10 @@ impl TreeState {
                 return;
             }
             if let Some(series) = by_group.remove(&Some(g)) {
-                rows.extend(series.into_iter().map(|(series, hits)| Row::Series {
-                    key: SeriesKey { file, series },
-                    depth: depth + 1,
-                    hits,
-                }));
+                series_rows(rows, made, file, depth + 1, series);
             }
             for &c in children.get(&Some(g)).map(Vec::as_slice).unwrap_or_default() {
-                emit(state, rows, file, c, depth + 1, children, by_group, memo, open_default);
+                emit(state, rows, file, c, depth + 1, children, by_group, made, memo, open_default);
             }
         }
 
@@ -353,32 +393,50 @@ impl TreeState {
         };
         // Series outside any group first, then the groups at the top.
         if let Some(series) = by_group.remove(&None) {
-            rows.extend(series.into_iter().map(|(series, hits)| Row::Series {
-                key: SeriesKey { file, series },
-                depth: 1,
-                hits,
-            }));
+            series_rows(rows, made, file, 1, series);
         }
         for &g in children.get(&None).map(Vec::as_slice).unwrap_or_default() {
-            emit(self, rows, file, g, 1, &children, &mut by_group, &mut memo, &open_default);
+            emit(self, rows, file, g, 1, &children, &mut by_group, made, &mut memo, &open_default);
         }
     }
 }
 
-/// Whether a series passes the search and the filters, and what of its name to highlight.
-/// `assigned`, if given, is the unit set by hand and replaces the file's.
-fn matches(
-    pattern: &Pattern,
+/// The rows of some series of a file, each with what was made from it below it.
+fn series_rows(rows: &mut Vec<Row>, made: &Made, file: FileId, depth: usize, hits: Hits) {
+    fn below(rows: &mut Vec<Row>, made: &Made, key: SeriesKey, depth: usize, marks: &Marks) {
+        rows.push(Row::Series { key, depth, hits: marks.clone().unwrap_or_default() });
+        for (result, marks) in made.get(&key).map(Vec::as_slice).unwrap_or_default() {
+            below(rows, made, *result, depth + 1, marks);
+        }
+    }
+    for (series, marks) in hits {
+        below(rows, made, SeriesKey { file, series }, depth, &marks);
+    }
+}
+
+/// What was made from `key` and matched, for Select All.
+fn select_made(out: &mut Vec<SeriesKey>, made: &Made, key: SeriesKey) {
+    for (result, marks) in made.get(&key).map(Vec::as_slice).unwrap_or_default() {
+        if marks.is_some() {
+            out.push(*result);
+        }
+        select_made(out, made, *result);
+    }
+}
+
+/// Whether a series passes the filters. `unit` is the one in force, the file's or the one set by
+/// hand; `known`, whether its samples are there to be counted.
+fn passes(
     f: &Filters,
     ds: &Dataset,
     s: &SeriesInfo,
-    file: FileId,
-    assigned: Option<&Unit>,
+    key: SeriesKey,
+    unit: &Unit,
     plotted: &[SeriesKey],
-) -> Option<Vec<Range<usize>>> {
-    let unit = assigned.unwrap_or(&s.unit);
+    known: bool,
+) -> bool {
     if f.unit.as_ref().is_some_and(|u| *u != unit_key(unit)) {
-        return None;
+        return false;
     }
     if let Some(q) = &f.quantity {
         let holds = match q {
@@ -386,23 +444,25 @@ fn matches(
             QuantityFilter::Measure(m) => units::classify(unit) == Some(*m),
         };
         if !holds {
-            return None;
+            return false;
         }
     }
     if f.hide_unplottable && !s.dtype.is_plottable() {
-        return None;
+        return false;
     }
-    if f.hide_empty && s.len == 0 {
-        return None;
+    if f.hide_empty && known && s.len == 0 {
+        return false;
     }
     if f.only_unclear && !ds.time_base(s.time_base).is_some_and(|t| t.confidence.needs_attention())
     {
-        return None;
+        return false;
     }
-    if f.only_plotted && !plotted.contains(&SeriesKey { file, series: s.id }) {
-        return None;
-    }
-    if let Some(h) = pattern.find(&s.name) {
+    !f.only_plotted || plotted.contains(&key)
+}
+
+/// Whether the search finds a series under `name`, and what of it to highlight.
+fn found(pattern: &Pattern, f: &Filters, s: &SeriesInfo, name: &str) -> Marks {
+    if let Some(h) = pattern.find(name) {
         return Some(h);
     }
     if f.search_comments {
@@ -428,7 +488,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     ui.add_space(4.0);
 
     let plotted: Vec<SeriesKey> = app.pane.model.plotted().collect();
-    app.tree.refresh(&app.files, &plotted, app.generation, &app.unit_overrides);
+    let results = &app.post.results;
+    app.tree.refresh(&app.files, results, &plotted, app.generation, &app.unit_overrides);
 
     let t = carbon::of(ui);
     egui::Panel::bottom("tree bottom")
@@ -445,6 +506,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     .filter_map(|f| f.dataset.as_ref())
                     .map(|d| d.series.len())
                     .sum();
+                let total = total + app.post.results.len();
                 let text = format!("{} of {} series", app.tree.matches, total);
                 ui.label(carbon::numbers_in(&text, carbon::LABEL, t.text_secondary));
                 ui.add_space(4.0);
@@ -982,37 +1044,77 @@ fn series_row(
         x += 8.0 + 8.0;
     }
 
-    // The warning at the right when its time is a guess.
+    // At the right, in from the edge: for what a script made the ×, below that of its file; the
+    // icon to process it with a script; and its settings, if it has any. They come last, so that
+    // the others are in the same place on every result.
+    let mut right = rect.right();
+    let mut button = || {
+        right -= rect.height();
+        Rect::from_min_size(egui::pos2(right, rect.top()), Vec2::splat(rect.height()))
+    };
+    let made = app.result(key.file).map(|d| {
+        let has_settings = app.post.script(&d.script).is_some_and(|s| !s.settings.is_empty());
+        let failure = d.failure.clone().filter(|_| !d.busy());
+        (d.label(), has_settings, d.keeps_waiting(), failure)
+    });
+    if made.is_some() {
+        post::ui::remove_button(ui, app, button(), key.file);
+    }
+    post::ui::function_button(ui, app, button(), key, plottable);
+    if made.as_ref().is_some_and(|(_, has_settings, ..)| *has_settings) {
+        post::ui::settings_button(ui, app, button(), key.file);
+    }
+    right -= 4.0;
+
+    // Before those what there is to say of it: that its time is a guess, that a script is at
+    // work on it or failed.
     let tb = ds.time_base(s.time_base);
     let unclear = tb.is_some_and(|t| t.confidence.needs_attention());
-    let mut right = rect.right() - 8.0;
     if unclear {
         right = warning(ui, rect, right).left() - 8.0;
     }
+    if let Some((_, _, waits, failure)) = &made {
+        let at =
+            Rect::from_center_size(egui::pos2(right - 8.0, rect.center().y), Vec2::splat(16.0));
+        if *waits {
+            carbon::spinner(ui, 16.0).paint_at(ui, at.shrink(2.0));
+            right = at.left() - 4.0;
+        } else if failure.is_some() {
+            let (colour, icon, inner) = carbon::Severity::Error.look(t);
+            carbon::paint_filled(ui.painter(), at, icon, colour, inner);
+            right = at.left() - 4.0;
+        }
+    }
 
-    // The name with what the search matched highlighted, then the unit.
+    // The name with what the search matched highlighted, then the unit. What a script made is
+    // called after the script here, its source being the row above.
     let font = carbon::sans(carbon::BODY);
-    let text_colour = if plottable { t.text_primary } else { t.text_disabled };
+    let (name, ink) = match &made {
+        Some((label, ..)) => (label.as_str(), t.post_process),
+        None => (s.name.as_str(), t.text_primary),
+    };
+    let text_colour = if plottable { ink } else { t.text_disabled };
+    app.post.last.names.push((key, egui::pos2(x, rect.center().y), text_colour));
     let mut job = LayoutJob::default();
     let mut at = 0;
     for h in hits {
         if h.start > at {
-            job.append(&s.name[at..h.start], 0.0, TextFormat::simple(font.clone(), text_colour));
+            job.append(&name[at..h.start], 0.0, TextFormat::simple(font.clone(), text_colour));
         }
         job.append(
-            &s.name[h.start..h.end],
+            &name[h.start..h.end],
             0.0,
             TextFormat {
                 font_id: font.clone(),
-                color: t.text_primary,
+                color: ink,
                 background: t.highlight,
                 ..Default::default()
             },
         );
         at = h.end;
     }
-    if at < s.name.len() {
-        job.append(&s.name[at..], 0.0, TextFormat::simple(font.clone(), text_colour));
+    if at < name.len() {
+        job.append(&name[at..], 0.0, TextFormat::simple(font.clone(), text_colour));
     }
     // The unit shown is the one in force: the file's, or the one assigned to it here.
     let assigned_unit = app.unit_of(key);
@@ -1038,11 +1140,21 @@ fn series_row(
     }
     if !response.dragged() {
         let unit = app.unit_of(key).label().to_owned();
-        response.clone().hint_ui(|ui| series_tooltip(ui, &ds, s, unclear, &unit));
+        let failure = made.and_then(|(_, _, _, failure)| failure);
+        response.clone().hint_ui(|ui| {
+            series_tooltip(ui, &ds, s, unclear, &unit, failure.as_ref());
+        });
     }
 }
 
-fn series_tooltip(ui: &mut Ui, ds: &Dataset, s: &SeriesInfo, unclear: bool, unit: &str) {
+fn series_tooltip(
+    ui: &mut Ui,
+    ds: &Dataset,
+    s: &SeriesInfo,
+    unclear: bool,
+    unit: &str,
+    failure: Option<&post::Failure>,
+) {
     let t = carbon::of(ui);
     ui.label(RichText::new(&s.name).font(carbon::semibold(carbon::BODY)));
     let mut path = Vec::new();
@@ -1065,6 +1177,9 @@ fn series_tooltip(ui: &mut Ui, ds: &Dataset, s: &SeriesInfo, unclear: bool, unit
     ui.label(carbon::numbers_in(&facts, carbon::BODY, t.text_primary));
     if let Some(c) = &s.comment {
         ui.label(c);
+    }
+    if let Some(failure) = failure {
+        ui.label(RichText::new(&failure.text).color(t.text_error));
     }
     if unclear {
         if let Some(tb) = ds.time_base(s.time_base) {

@@ -2178,6 +2178,7 @@ dependencies = [
  "ron",
  "rpc3",
  "serde",
+ "serde_json",
  "tsio",
  "tsmodel",
  "winit",

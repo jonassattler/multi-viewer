@@ -1,6 +1,7 @@
 # Assets
 
-Embedded in the binary with `include_bytes!` (see `src/carbon.rs`).
+Embedded in the binary with `include_bytes!` (see `src/carbon.rs`), the scripts with
+`include_str!` (see `src/post/mod.rs`).
 
 - `fonts/`: IBM Plex Sans (Regular, SemiBold) and IBM Plex Mono (Regular), from
   <https://github.com/IBM/plex> releases `@ibm/plex-sans@1.3.6` and `@ibm/plex-mono@2.5.0`.
@@ -9,3 +10,5 @@ Embedded in the binary with `include_bytes!` (see `src/carbon.rs`).
   11.93.0. Apache License 2.0, see `icons/LICENSE`. The `*--inner.svg` files are the
   `inner-path` of the filled icon of the same name on its own, so that the two can be tinted
   apart, as Carbon does (a yellow triangle with a dark `!`).
+- `scripts/`: the example scripts for post processing, and the README that says how one is
+  written. "Add example scripts" writes them into the user's scripts folder.

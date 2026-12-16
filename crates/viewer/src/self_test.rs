@@ -13,7 +13,9 @@
 //! and that Options ▸ Units Menu opens in line, ticks and picks without a widget ID clash,
 //! and converts a test file's own speed units to the units it picked; and that the mouse does
 //! what Options ▸ Controls says it does, whatever the keys it sets, a plot moved by hand
-//! staying under the pointer that moves it.
+//! staying under the pointer that moves it; and that a series is post processed from its icon
+//! in the tree, with a script whose settings are set from the result's -- or, where there is
+//! no Python with numpy, that the menu says so.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -62,6 +64,7 @@ impl Walk {
 
     fn idle(&self) -> bool {
         self.app.jobs.busy() == 0
+            && !self.app.post.busy()
             && self
                 .app
                 .files
@@ -978,6 +981,11 @@ pub fn run(dir: &Path) -> usize {
         controls(&mut walk, [a, b, c], many);
     }
 
+    // --- post processing --------------------------------------------------------------------
+    if let Some(key) = walk.series(rpc, 0) {
+        post_processing(&mut walk, key);
+    }
+
     // --- a long series ------------------------------------------------------------------
     // Its lines take longer to make than a frame should: they are made on another thread,
     // the figure shown as it was meanwhile, and made again when the series changes.
@@ -1490,8 +1498,12 @@ fn long_series(walk: &mut Walk) {
     );
     // Moved by hand, it is where the pointer left it once its lines are made, and the view,
     // zoomed in on a part of it, is the one it was moved in.
-    let pane = walk.app.pane.last.rows().next().and_then(|r| r.pane).unwrap_or(Rect::NOTHING);
-    walk.wheel_with(pane.center(), 3.0, Modifiers::SHIFT);
+    let pane = |walk: &Walk| {
+        walk.app.pane.last.rows().next().and_then(|r| r.pane).unwrap_or(Rect::NOTHING)
+    };
+    walk.wheel_with(pane(walk).center(), 3.0, Modifiers::SHIFT);
+    // As wide as the labels of the part leave it.
+    let pane = pane(walk);
     let view = walk.view_of(key);
     let d = Vec2::new(120.0, -30.0);
     walk.drag_with(pane.center(), pane.center() + d, PointerButton::Primary, Modifiers::ALT);
@@ -1636,6 +1648,212 @@ fn controls_menu(walk: &mut Walk) {
     walk.settle();
     walk.check(walk.app.controls_draft.is_none(), "…and Escape closes it");
     set_controls(walk, Controls::default());
+}
+
+/// A series processed with a script, by clicks: the dialog that names the Python and the
+/// folder, the examples written there from the menu of the series' icon, the result listed and
+/// plotted, its settings, a result of the result, and the ×.
+fn post_processing(walk: &mut Walk, source: SeriesKey) {
+    let left = PointerButton::Primary;
+    let folder =
+        std::env::temp_dir().join(format!("multi-viewer self-test {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let python = std::env::var("MULTI_VIEWER_PYTHON").unwrap_or_default();
+
+    // --- the dialog
+    let before = walk.app.settings.clone();
+    if let Some(options) = walk.app.chrome.options {
+        walk.click(options.center(), left);
+    }
+    if let Some(item) = walk.app.chrome.post_item {
+        walk.click(item.center(), left);
+    }
+    let opened = walk.app.post.draft.is_some() && !egui::Popup::is_any_open(&walk.ctx);
+    walk.check(opened, "Options › Post Processing opens its dialog and closes the menu");
+    for (text, python_field) in [(folder.display().to_string(), false), (python.clone(), true)] {
+        let Some(g) = walk.app.post.last.dialog else { continue };
+        walk.click(if python_field { g.python } else { g.folder }.center(), left);
+        walk.frame(vec![Event::Text(text)]);
+        walk.frame(vec![key(egui::Key::Enter)]);
+        walk.settle();
+    }
+    let draft = walk.app.post.draft.as_ref();
+    let answer = draft.and_then(|d| d.answer.clone());
+    walk.check(
+        draft.is_some_and(|d| d.folder == folder.display().to_string() && d.python == python),
+        "…what is written in it is kept",
+    );
+    let said = match &answer {
+        Some(Ok(hello)) => format!("Python {}, numpy {}", hello.python, hello.numpy),
+        Some(Err(failure)) => failure.text.clone(),
+        None => String::new(),
+    };
+    walk.check(!said.is_empty(), &format!("…and it says which Python that is: {said}"));
+    if let Some(g) = walk.app.post.last.dialog {
+        walk.click(g.apply.center(), left);
+    }
+    walk.check(
+        walk.app.post.draft.is_none() && walk.app.settings.post.folder() == folder,
+        "Apply takes both over",
+    );
+
+    // --- the menu of the series
+    walk.app.tree.search = walk.app.info(source).map(|s| s.name.clone()).unwrap_or_default();
+    walk.settle();
+    let function = |walk: &Walk, key: SeriesKey| {
+        walk.app.post.last.functions.iter().find(|(k, _)| *k == key).map(|(_, r)| r.center())
+    };
+    let pick = |walk: &mut Walk, key: SeriesKey, item: &str| {
+        let Some(at) = function(walk, key) else { return false };
+        if walk.app.post.last.items.is_empty() {
+            walk.click(at, left);
+        }
+        let items = walk.app.post.last.items.clone();
+        let Some((_, r)) = items.iter().find(|(text, _)| text == item) else { return false };
+        walk.click(r.center(), left);
+        true
+    };
+    let finish = |walk: &mut Walk| {
+        walk.app.tree.search.clear();
+        walk.app.set_settings(before.clone());
+        walk.settle();
+        let _ = std::fs::remove_dir_all(&folder);
+    };
+    let added = pick(walk, source, "Add example scripts");
+    if !matches!(answer, Some(Ok(_))) {
+        let says = walk.app.post.last.says.clone().unwrap_or_default();
+        walk.check(
+            !added && says == said,
+            &format!("without a Python to run them the menu of scripts says why: {says}"),
+        );
+        walk.frame(vec![key(egui::Key::Escape)]);
+        return finish(walk);
+    }
+    let names: Vec<String> = walk.app.post.scripts().iter().map(|s| s.name.clone()).collect();
+    let listed = names.iter().all(|n| walk.app.post.last.items.iter().any(|(i, _)| i == n));
+    walk.check(
+        added && names.len() == crate::post::EXAMPLES.len() - 1 && listed,
+        &format!("the examples are added from the icon's menu, which lists them: {names:?}"),
+    );
+
+    // --- a result
+    pick(walk, source, "Moving average");
+    let Some(id) = walk.app.post.results.first().map(|d| d.id) else {
+        walk.check(false, "a script picked from the menu makes a result");
+        return finish(walk);
+    };
+    let result = SeriesKey { file: id, series: tsmodel::SeriesId(0) };
+    let at = |walk: &Walk, key: SeriesKey| {
+        walk.app.post.last.names.iter().find(|(k, ..)| *k == key).copied()
+    };
+    let teal = crate::carbon::tokens(walk.app.dark).post_process;
+    let below = match (at(walk, source), at(walk, result)) {
+        (Some((_, above, ink)), Some((_, below, result_ink))) => {
+            below.x > above.x && below.y > above.y && result_ink == teal && ink != teal
+        }
+        _ => false,
+    };
+    walk.check(
+        below && !egui::Popup::is_any_open(&walk.ctx),
+        "a script picked from the menu makes a result, listed in teal under its series, in from it",
+    );
+    let samples = |walk: &Walk, key: SeriesKey| match walk.app.data.get(&key) {
+        Some(SeriesData::Ready(p)) => p.y().to_vec(),
+        _ => Vec::new(),
+    };
+    let (first, colour) = (samples(walk, result), walk.app.colour_of(result));
+    walk.check(
+        walk.drawn(result).is_some()
+            && Some(first.len() as u64) == walk.app.info(source).map(|s| s.len)
+            && colour.is_some_and(|c| c != teal),
+        "…and plotted over the same samples, in a colour of the palette",
+    );
+
+    // --- its settings
+    let gear = walk.app.post.last.gears.iter().find(|(i, _)| *i == id).map(|(_, r)| r.center());
+    if let Some(gear) = gear {
+        walk.click(gear, left);
+    }
+    let field = |walk: &Walk, name: &str| {
+        walk.app.post.last.fields.iter().find(|(n, _)| n == name).map(|(_, r)| r.center())
+    };
+    walk.check(
+        field(walk, "window").is_some() && field(walk, "ends").is_some(),
+        "its settings icon opens the fields its script declares",
+    );
+    if let Some(window) = field(walk, "window") {
+        walk.click(window, left);
+        walk.frame(vec![
+            Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            },
+            Event::Text("5".into()),
+        ]);
+        walk.frame(vec![key(egui::Key::Enter)]);
+        walk.settle();
+    }
+    let label = walk.app.result(id).map(|d| d.label()).unwrap_or_default();
+    walk.check(
+        label == "Moving average (window = 5)" && samples(walk, result) != first,
+        &format!("a setting written there makes it anew: {label}"),
+    );
+    if let Some(ends) = field(walk, "ends") {
+        // Its list hangs below the field: the second of two.
+        walk.click(ends, left);
+        walk.click(ends + Vec2::new(0.0, 12.0 + 24.0 * 1.5), left);
+    }
+    let label = walk.app.result(id).map(|d| d.label()).unwrap_or_default();
+    walk.check(
+        label.contains("ends = cut") && field(walk, "window").is_some(),
+        &format!("one is picked from its list, and the menu stays open: {label}"),
+    );
+    if let Some(reset) = walk.app.post.last.reset {
+        walk.click(reset.center(), left);
+    }
+    let label = walk.app.result(id).map(|d| d.label()).unwrap_or_default();
+    walk.check(
+        label == "Moving average" && samples(walk, result) == first,
+        "Reset to defaults makes it what it was",
+    );
+    walk.click(Pos2::new(walk.size.x * 0.5, walk.size.y * 0.5), left);
+    walk.check(field(walk, "window").is_none(), "a click beside the menu closes it");
+
+    // --- a result of it, and the end of both
+    pick(walk, result, "Derivative");
+    let second = walk.app.post.results.get(1).map(|d| d.key());
+    let deeper = match (at(walk, result), second.and_then(|k| at(walk, k))) {
+        (Some((_, a, _)), Some((_, b, _))) => b.x > a.x && b.y > a.y,
+        _ => false,
+    };
+    walk.check(
+        deeper && walk.app.pane.model.plotted().count() == 2,
+        "a result can be processed too, and is listed one deeper",
+    );
+    let last = &walk.app.post.last;
+    let close = last.closes.iter().find(|(i, _)| *i == id).map(|(_, r)| *r);
+    let gear = last.gears.iter().find(|(i, _)| *i == id).map(|(_, r)| *r);
+    let of = |key: SeriesKey| last.functions.iter().find(|(k, _)| *k == key).map(|(_, r)| *r);
+    let placed = match (close, of(result), gear, of(source)) {
+        (Some(close), Some(function), Some(gear), Some(above)) => {
+            close.right() == above.right()
+                && function.right() <= close.left()
+                && gear.right() <= function.left()
+        }
+        _ => false,
+    };
+    walk.check(placed, "its × is the last icon of its row, at the right edge");
+    if let Some(close) = close {
+        walk.click(close.center(), left);
+    }
+    walk.check(
+        walk.app.post.results.is_empty() && walk.app.pane.model.is_empty(),
+        "its × removes it, what was made from it, and their plots",
+    );
+    finish(walk);
 }
 
 fn set_controls(walk: &mut Walk, controls: Controls) {

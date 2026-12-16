@@ -250,6 +250,22 @@ pub enum Msg {
         name: String,
         result: Result<tsio::DbcReport, String>,
     },
+    /// What is known of the post processing scripts, for request `stamp`.
+    Scripts {
+        stamp: u64,
+        result: Result<Vec<crate::post::Script>, crate::post::Failure>,
+    },
+    /// What a script made, for request `stamp` of the result `id`.
+    Post {
+        id: FileId,
+        stamp: u64,
+        result: Result<Arc<DatasetHandle>, crate::post::Failure>,
+    },
+    /// Which Python the setting `python` names.
+    Python {
+        python: String,
+        result: Result<crate::post::Hello, crate::post::Failure>,
+    },
     /// Files chosen in a dialog, and what for.
     Picked {
         paths: Vec<PathBuf>,
@@ -266,11 +282,24 @@ pub enum Pick {
     Dbc(FileId),
     /// A DBC file, to decode the CAN frames of every open file that holds them.
     DbcAll,
+    /// A Python interpreter, for the Post Processing dialog.
+    Interpreter,
+    /// The folder of a Python environment, likewise.
+    Environment,
+    /// The folder of the scripts, likewise.
+    Scripts,
 }
 
 impl Pick {
-    fn is_dbc(self) -> bool {
-        self != Pick::Open
+    fn title(self) -> &'static str {
+        match self {
+            Pick::Open => "Open measurement files",
+            Pick::Dbc(_) => "Load DBC",
+            Pick::DbcAll => "Load DBC for all files",
+            Pick::Interpreter => "Python interpreter",
+            Pick::Environment => "Folder of a Python environment",
+            Pick::Scripts => "Folder of the post processing scripts",
+        }
     }
 }
 
@@ -459,23 +488,26 @@ pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
         if let Some(dir) = &start {
             dialog = dialog.set_directory(dir);
         }
-        dialog = if purpose.is_dbc() {
-            let title = if purpose == Pick::DbcAll { "Load DBC for all files" } else { "Load DBC" };
-            dialog.set_title(title).add_filter("DBC files", &["dbc", "DBC"])
-        } else {
-            dialog.set_title("Open measurement files").add_filter(
-                "Measurement files",
-                &[
+        dialog = dialog.set_title(purpose.title());
+        let all = |d: rfd::FileDialog| d.add_filter("All files", &["*"]);
+        let one = |picked: Option<PathBuf>| picked.into_iter().collect();
+        let paths = match purpose {
+            Pick::Open => {
+                let formats = [
                     "mf4", "MF4", "mdf", "MDF", "dat", "rsp", "tim", "drv", "rpc", "rpc3",
                     "parquet", "pq",
-                ],
-            )
-        };
-        let dialog = dialog.add_filter("All files", &["*"]);
-        let paths = if purpose.is_dbc() {
-            dialog.pick_file().into_iter().collect()
-        } else {
-            dialog.pick_files().unwrap_or_default()
+                ];
+                let dialog = all(dialog.add_filter("Measurement files", &formats));
+                dialog.pick_files().unwrap_or_default()
+            }
+            Pick::Dbc(_) | Pick::DbcAll => {
+                one(all(dialog.add_filter("DBC files", &["dbc", "DBC"])).pick_file())
+            }
+            Pick::Interpreter if cfg!(windows) => {
+                one(all(dialog.add_filter("Programs", &["exe"])).pick_file())
+            }
+            Pick::Interpreter => one(dialog.pick_file()),
+            Pick::Environment | Pick::Scripts => one(dialog.pick_folder()),
         };
         Msg::Picked { paths, purpose }
     };

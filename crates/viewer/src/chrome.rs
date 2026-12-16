@@ -147,6 +147,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     let mut load_dbc = false;
     let mut open_units = false;
     let mut open_controls = false;
+    let mut open_post = false;
     let dark = app.dark;
     let align = &mut app.pane.align_starts;
     let response = carbon::header_item(ui, "Options", true);
@@ -210,6 +211,13 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         if open_controls {
             ui.close();
         }
+        let post_item = carbon::menu_item(ui, "Post Processing")
+            .hint("The Python that runs your post processing scripts, and where they are");
+        last.post_item = Some(post_item.rect);
+        open_post = post_item.clicked();
+        if open_post {
+            ui.close();
+        }
         carbon::submenu(ui, "Plot settings", None, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             carbon::in_menu(ui, |ui| {
@@ -269,6 +277,9 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     if open_controls {
         app.controls_draft = Some(app.settings.controls);
     }
+    if open_post {
+        app.act(Action::PostDialog);
+    }
     if load_dbc {
         app.act(Action::DbcDialogAll);
     }
@@ -290,6 +301,8 @@ pub struct Last {
     /// The "Controls" item, and the dialog it opens.
     pub controls_item: Option<egui::Rect>,
     pub controls: Option<controls::Geom>,
+    /// The "Post Processing" item; its dialog is in [`crate::post::ui::Last`].
+    pub post_item: Option<egui::Rect>,
 }
 
 impl Default for Last {
@@ -302,6 +315,7 @@ impl Default for Last {
             units: None,
             controls_item: None,
             controls: None,
+            post_item: None,
         }
     }
 }
@@ -347,14 +361,23 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
             .filter(|f| matches!(f.status, Status::Opening | Status::Loading) || f.dbc_busy)
             .map(|f| f.name())
             .collect();
+        let running = app.python_does();
         if busy > 0 {
             ui.add(carbon::spinner(ui, 12.0));
-            let text = if opening.is_empty() {
-                "Reading…".to_owned()
-            } else {
-                format!("Reading {}…", opening.join(", "))
+            let text = match &running {
+                _ if !opening.is_empty() => format!("Reading {}…", opening.join(", ")),
+                Some(text) => text.clone(),
+                None => "Reading…".to_owned(),
             };
             ui.label(RichText::new(text).size(carbon::LABEL).color(t.text_secondary));
+            if running.is_some() {
+                // A link: a button is as tall as this line, and would move the plots.
+                let stop = ui.link(RichText::new("Stop").size(carbon::LABEL));
+                app.post.last.stop = Some(stop.rect);
+                if stop.hint("Stop the post processing script that runs").clicked() {
+                    app.act(Action::StopScripts);
+                }
+            }
             ui.add_space(12.0);
         }
         if let Some(last) = app.notices.last().cloned() {
@@ -368,8 +391,14 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let cached: usize =
-                app.files.iter().filter_map(|f| f.handle.as_ref()).map(|h| h.cache_bytes()).sum();
+            let made = app.post.results.iter().filter_map(|d| d.handle.as_ref());
+            let cached: usize = app
+                .files
+                .iter()
+                .filter_map(|f| f.handle.as_ref())
+                .chain(made)
+                .map(|h| h.cache_bytes())
+                .sum();
             let counts = format!(
                 "{} {} · {} plotted · {} cached",
                 app.files.len(),
@@ -394,14 +423,14 @@ pub fn badge(kind: Option<FileKind>) -> (&'static str, &'static str) {
     }
 }
 
-/// The Carbon tag colour of a format's badge: each format its own.
+/// The Carbon tag colour of a format's badge: each format its own, and none of them teal, which
+/// is post processing's.
 pub fn badge_tag(t: &Tokens, kind: Option<FileKind>) -> Tag {
     match kind {
         Some(FileKind::Mdf) => t.tag_blue,
         Some(FileKind::Rpc3) => t.tag_purple,
-        Some(FileKind::Parquet) => t.tag_teal,
-        Some(FileKind::Other) => t.tag_magenta,
-        None => t.tag_gray,
+        Some(FileKind::Parquet) => t.tag_magenta,
+        Some(FileKind::Other) | None => t.tag_gray,
     }
 }
 

@@ -6,13 +6,13 @@
 //! self-test drive the app the same way a click does.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use egui::{Color32, Ui};
 use plotcore::Rgba;
-use tsmodel::{Dataset, GroupId, SeriesInfo, TimeBaseId, TimeOverride, Unit};
+use tsmodel::{Dataset, DatasetHandle, GroupId, SeriesInfo, TimeBaseId, TimeOverride, Unit};
 
 use crate::controls::{self, Controls};
 use crate::files::{
@@ -21,6 +21,7 @@ use crate::files::{
 };
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
 use crate::pane::PaneState;
+use crate::post::{self, Post};
 use crate::settings::Settings;
 use crate::style::LineStyle;
 use crate::tree::TreeState;
@@ -111,6 +112,26 @@ pub enum Action {
     SetUnit(SeriesKey, Option<Unit>),
     /// What a series' Plot Options set.
     SetStyle(SeriesKey, LineStyle),
+    /// Make a new series of one with a script, by its key, and plot it.
+    AddResult(SeriesKey, String),
+    /// Set a setting of the script that made a result, or with None all to their defaults.
+    SetResult(FileId, Option<(String, serde_json::Value)>),
+    /// Make a result again.
+    RunResult(FileId),
+    /// Take a result away, and what was made from it.
+    RemoveResult(FileId),
+    /// Read the scripts again and make every result anew.
+    ReloadScripts,
+    /// Stop the script that runs.
+    StopScripts,
+    /// Write the scripts that come with the viewer into the scripts folder.
+    AddExamples,
+    /// Show the scripts folder in the file manager.
+    OpenScripts,
+    /// Options ▸ Post Processing.
+    PostDialog,
+    /// Ask for a file or a folder for that dialog.
+    PickPost(Pick),
     FitAll,
 }
 
@@ -157,6 +178,8 @@ pub struct App {
     pub units_draft: Option<units::UnitsSettings>,
     /// The Controls dialog while it is open, likewise.
     pub controls_draft: Option<Controls>,
+    /// The post processing scripts and what they made of series.
+    pub post: Post,
     pub selection: Selection,
     pub transforms: HashMap<SeriesKey, Transform>,
     /// Units assigned by hand to series the file left without one.
@@ -205,6 +228,7 @@ impl App {
             chrome: crate::chrome::Last::default(),
             units_draft: None,
             controls_draft: None,
+            post: Post::default(),
             selection: Selection::None,
             transforms: HashMap::new(),
             unit_overrides: HashMap::new(),
@@ -236,7 +260,11 @@ impl App {
         if settings.palette != self.settings.palette {
             self.palettes = [palette(&settings.palette, false), palette(&settings.palette, true)];
         }
+        let other_scripts = settings.post != self.settings.post;
         self.settings = settings;
+        if other_scripts {
+            self.post_settings_changed();
+        }
     }
 
     pub fn act(&mut self, action: Action) {
@@ -251,8 +279,20 @@ impl App {
         self.files.iter_mut().find(|f| f.id == id)
     }
 
+    /// The dataset of a file, or of what a script made.
     pub fn dataset(&self, file: FileId) -> Option<&Arc<Dataset>> {
-        self.file(file).and_then(|f| f.dataset.as_ref())
+        match self.file(file) {
+            Some(f) => f.dataset.as_ref(),
+            None => self.result(file).map(|d| &d.dataset),
+        }
+    }
+
+    /// What reads the samples of a file, or has those a script made.
+    pub fn handle_of(&self, file: FileId) -> Option<Arc<DatasetHandle>> {
+        match self.file(file) {
+            Some(f) => f.handle.clone(),
+            None => self.result(file).and_then(|d| d.handle.clone()),
+        }
     }
 
     pub fn info(&self, key: SeriesKey) -> Option<&SeriesInfo> {
@@ -354,6 +394,12 @@ impl App {
         for (id, s) in starts {
             out.insert(id, (s - first) as f64 * 1e-9);
         }
+        // What was made from a file's series moves with it.
+        for d in &self.post.results {
+            if let Some(&offset) = out.get(&d.source.file) {
+                out.insert(d.id, offset);
+            }
+        }
         out
     }
 
@@ -376,8 +422,7 @@ impl App {
             self.notify(format!("{} is open already", f.name()), false);
             return id;
         }
-        let id = self.next_file;
-        self.next_file += 1;
+        let id = self.new_id();
         let options = self.options.clone();
         self.files.push(OpenFile::new(id, path.clone(), options.clone()));
         open_job(&self.jobs, id, path, options);
@@ -385,30 +430,53 @@ impl App {
         id
     }
 
-    fn close(&mut self, id: FileId) {
-        self.pane.model.remove_file(id);
-        self.data.retain(|k, _| k.file != id);
-        self.transforms.retain(|k, _| k.file != id);
-        self.unit_overrides.retain(|k, _| k.file != id);
-        self.unit_picks.retain(|k, _| k.file != id);
-        self.styles.retain(|k, _| k.file != id);
-        self.stamps.retain(|k, _| k.file != id);
-        self.colours.retain(|k, _| k.file != id);
-        if self.assign.as_ref().is_some_and(|(k, _)| k.file == id) {
+    /// The next id of a file, or of what a script makes.
+    pub(crate) fn new_id(&mut self) -> FileId {
+        let id = self.next_file;
+        self.next_file += 1;
+        id
+    }
+
+    /// Forget everything there is of the series of these files and results: their plots and
+    /// what was set for them, and the results themselves.
+    fn forget(&mut self, ids: &HashSet<FileId>) {
+        for &id in ids {
+            self.pane.model.remove_file(id);
+        }
+        let stays = |k: &SeriesKey| !ids.contains(&k.file);
+        self.data.retain(|k, _| stays(k));
+        self.transforms.retain(|k, _| stays(k));
+        self.unit_overrides.retain(|k, _| stays(k));
+        self.unit_picks.retain(|k, _| stays(k));
+        self.styles.retain(|k, _| stays(k));
+        self.stamps.retain(|k, _| stays(k));
+        self.colours.retain(|k, _| stays(k));
+        if self.assign.as_ref().is_some_and(|(k, _)| !stays(k)) {
             self.assign = None;
         }
+        if match self.selection {
+            Selection::Group(f, _) => ids.contains(&f),
+            Selection::Series(k) => !stays(&k),
+            Selection::File(_) | Selection::None => false,
+        } {
+            self.selection = Selection::None;
+        }
+        let results = std::mem::take(&mut self.post.results).into_iter();
+        let (gone, stay): (Vec<_>, Vec<_>) = results.partition(|d| ids.contains(&d.id));
+        self.post.results = stay;
+        let_go(gone);
+        self.generation += 1;
+    }
+
+    fn close(&mut self, id: FileId) {
+        self.forget(&self.with_results(id));
         if let Some(at) = self.files.iter().position(|f| f.id == id) {
             // Its cache goes when the last plot of it has let go of its samples too.
             let_go(self.files.remove(at));
         }
-        if match self.selection {
-            Selection::File(f) | Selection::Group(f, _) => f == id,
-            Selection::Series(k) => k.file == id,
-            Selection::None => false,
-        } {
+        if self.selection == Selection::File(id) {
             self.selection = Selection::None;
         }
-        self.generation += 1;
     }
 
     // --- messages from jobs -----------------------------------------------------------
@@ -492,20 +560,32 @@ impl App {
                 }
                 self.generation += 1;
             }
+            Msg::Scripts { stamp, result } => self.scripts_read(stamp, result),
+            Msg::Post { id, stamp, result } => self.made(id, Some(stamp), result),
+            Msg::Python { python, result } => {
+                if let Some(draft) = &mut self.post.draft {
+                    draft.checked(&python, result);
+                }
+            }
             Msg::Picked { paths, purpose } => {
                 for p in paths {
-                    if purpose == Pick::Open {
-                        self.open(p);
-                        continue;
-                    }
                     let name = p
                         .file_name()
                         .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into());
-                    let source = DbcSource::Path(p);
-                    self.act(match purpose {
-                        Pick::Dbc(file) => Action::ApplyDbc(file, name, source),
-                        _ => Action::ApplyDbcAll(name, source),
-                    });
+                    match purpose {
+                        Pick::Open => {
+                            self.open(p);
+                        }
+                        Pick::Dbc(file) => {
+                            self.act(Action::ApplyDbc(file, name, DbcSource::Path(p)));
+                        }
+                        Pick::DbcAll => self.act(Action::ApplyDbcAll(name, DbcSource::Path(p))),
+                        Pick::Interpreter | Pick::Environment | Pick::Scripts => {
+                            if let Some(draft) = &mut self.post.draft {
+                                draft.picked(purpose, &p);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -515,6 +595,15 @@ impl App {
 
     /// Make sure the samples of a plotted series are there or on their way.
     fn want(&mut self, key: SeriesKey) {
+        // What a script makes is not there yet, or not to be had.
+        if let Some(d) = self.result(key.file).filter(|d| d.handle.is_none()) {
+            let state = match &d.failure {
+                Some(failure) if !d.busy() => SeriesData::Failed(failure.text.clone()),
+                _ => SeriesData::Loading,
+            };
+            self.data.insert(key, state);
+            return;
+        }
         if matches!(self.data.get(&key), Some(SeriesData::Ready(_) | SeriesData::Loading)) {
             return;
         }
@@ -522,7 +611,7 @@ impl App {
     }
 
     /// Read a series (again); `show_loading` replaces what is drawn by a spinner meanwhile.
-    fn request(&mut self, key: SeriesKey, show_loading: bool) {
+    pub(crate) fn request(&mut self, key: SeriesKey, show_loading: bool) {
         self.next_stamp += 1;
         self.stamps.insert(key, self.next_stamp);
         if show_loading || !self.data.contains_key(&key) {
@@ -542,7 +631,7 @@ impl App {
         for (file, mut wanted) in by_file {
             wanted.sort();
             wanted.dedup_by_key(|(id, _)| *id);
-            match self.file(file).and_then(|f| f.handle.clone()) {
+            match self.handle_of(file) {
                 Some(handle) => series_job(&self.jobs, handle, file, wanted),
                 None => {
                     for (id, _) in wanted {
@@ -563,6 +652,7 @@ impl App {
                 self.apply(action);
             }
         }
+        self.make_results();
         // Whatever is plotted needs its samples.
         let plotted: Vec<SeriesKey> = self.pane.model.plotted().collect();
         for &key in &plotted {
@@ -682,6 +772,9 @@ impl App {
                         for key in again {
                             self.request(key, false);
                         }
+                        self.spoil_results(|k| {
+                            k.file == file && ds.series(k.series).is_some_and(|s| s.time_base == tb)
+                        });
                         self.generation += 1;
                     }
                     Err(e) => self.notify(e.to_string(), true),
@@ -692,23 +785,15 @@ impl App {
                 let path = f.path.clone();
                 let mut options = f.options.clone();
                 options.parquet_layout = layout;
-                // The series are new: what was plotted of the file goes.
+                // The series are new: what was plotted of the file goes, and what was made of
+                // them.
                 *f = OpenFile::new(file, path.clone(), options.clone());
-                self.pane.model.remove_file(file);
-                self.transforms.retain(|k, _| k.file != file);
-                self.unit_overrides.retain(|k, _| k.file != file);
-                self.unit_picks.retain(|k, _| k.file != file);
-                self.styles.retain(|k, _| k.file != file);
-                if self.assign.as_ref().is_some_and(|(k, _)| k.file == file) {
-                    self.assign = None;
-                }
-                if matches!(self.selection, Selection::Series(k) if k.file == file)
-                    || matches!(self.selection, Selection::Group(f, _) if f == file)
-                {
+                let selected = self.selection;
+                self.forget(&self.with_results(file));
+                if self.selection != selected {
                     self.selection = Selection::File(file);
                 }
                 open_job(&self.jobs, file, path, options);
-                self.generation += 1;
             }
             Action::Drop(dragged, target) => {
                 if let Dragged::Series(key) = dragged {
@@ -771,6 +856,8 @@ impl App {
                 // Its quantity changed, so the derived conversion may have too.
                 self.unit_picks.remove(&key);
                 self.assign = None;
+                // A script is told the unit.
+                self.spoil_results(|k| k == key);
             }
             Action::SetStyle(key, style) => {
                 if style == self.default_style(key) {
@@ -780,6 +867,39 @@ impl App {
                 }
             }
             Action::FitAll => self.pane.fit_all(),
+            Action::AddResult(source, script) => {
+                if let Some(key) = self.add_result(source, &script) {
+                    self.pane.reveal = Some(self.pane.model.add(key));
+                }
+            }
+            Action::SetResult(id, change) => self.set_result(id, change),
+            Action::RunResult(id) => self.run_result(id),
+            Action::RemoveResult(id) => {
+                if self.result(id).is_some() {
+                    self.forget(&self.with_results(id));
+                }
+            }
+            Action::ReloadScripts => self.read_scripts(),
+            Action::StopScripts => self.stop_scripts(),
+            Action::AddExamples => {
+                let folder = self.settings.post.folder();
+                match post::add_examples(&folder) {
+                    Ok(()) => self.read_scripts(),
+                    Err(e) => self.notify(format!("{}: {e}", folder.display()), true),
+                }
+            }
+            Action::OpenScripts => {
+                if let Err(e) = post::open_folder(&self.settings.post.folder()) {
+                    self.notify(e, true);
+                }
+            }
+            Action::PostDialog => {
+                self.post.draft = Some(post::ui::Draft::new(&self.settings.post));
+            }
+            Action::PickPost(purpose) => {
+                let start = self.post.draft.as_ref().and_then(|d| d.start(purpose));
+                pick_job(&self.jobs, purpose, start.as_deref());
+            }
         }
     }
 
@@ -794,6 +914,7 @@ impl App {
         }
         self.dark = ui.visuals().dark_mode;
         controls::hear_x(ui.ctx());
+        self.post.last = post::ui::Last::default();
         self.poll();
         let dropped: Vec<PathBuf> = ui.input(|i| {
             i.raw
@@ -870,6 +991,8 @@ impl App {
             }
             self.chrome.controls = Some(geom);
         }
+        // Options ▸ Post Processing: which Python runs the scripts, and where they are.
+        post::ui::dialog(ui.ctx(), self);
         crate::chrome::window_edges(ui);
 
         self.apply_actions();
@@ -897,5 +1020,10 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, crate::settings::KEY, &self.settings);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A script that never ends would go on without the viewer.
+        self.stop_scripts();
     }
 }

@@ -71,6 +71,10 @@ pub struct Tokens {
     /// Not a Carbon token: warning text, which Carbon has none for. IBM's Yellow 60 on
     /// white, where its Yellow 30 cannot be read; Yellow 30 on Gray 100.
     pub text_warning: Color32,
+    /// Not a Carbon token: post processing, its icon and the names of what it makes. IBM's
+    /// Teal 70 on white and Teal 30 on Gray 100, the first of the teals on either that can
+    /// still be read on a row that is selected.
+    pub post_process: Color32,
     pub link_primary: Color32,
     pub link_primary_hover: Color32,
     pub icon_primary: Color32,
@@ -162,6 +166,7 @@ pub const WHITE: Tokens = Tokens {
     text_error: hex(0xda1e28),
     text_inverse: hex(0xffffff),
     text_warning: hex(0x8e6a00),
+    post_process: hex(0x005d5d),
     link_primary: hex(0x0f62fe),
     link_primary_hover: hex(0x0043ce),
     icon_primary: hex(0x161616),
@@ -232,6 +237,7 @@ pub const G100: Tokens = Tokens {
     text_error: hex(0xff8389),
     text_inverse: hex(0x161616),
     text_warning: hex(0xf1c21b),
+    post_process: hex(0x3ddbd9),
     link_primary: hex(0x78a9ff),
     link_primary_hover: hex(0xa6c8ff),
     icon_primary: hex(0xf4f4f4),
@@ -486,6 +492,8 @@ pub enum Icon {
     Email,
     ErrorFilled,
     FolderOpen,
+    /// A function of x: post processing.
+    FunctionMath,
     InformationFilled,
     /// An arrow out of a box: what takes something out to stand on its own.
     Launch,
@@ -520,6 +528,7 @@ impl Icon {
             Icon::Email => icon!("email"),
             Icon::ErrorFilled => icon!("error--filled"),
             Icon::FolderOpen => icon!("folder--open"),
+            Icon::FunctionMath => icon!("function-math"),
             Icon::InformationFilled => icon!("information--filled"),
             Icon::Launch => icon!("launch"),
             Icon::Maximize => icon!("maximize"),
@@ -1210,6 +1219,28 @@ pub fn menu(button: &Response) -> egui::Popup<'_> {
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 }
 
+/// A menu with fields in it, beside the button that opens it: it stays open, `open`, while they
+/// are used, the list of a dropdown among them too, until a click beside it or Escape.
+pub fn field_menu(button: &Response, open: &mut bool, add: impl FnOnce(&mut Ui)) {
+    if button.clicked() {
+        *open = !*open;
+    }
+    // egui keeps one menu open at a time, which is the list's while that is open. This one is
+    // kept by `open` instead, and a click beside it closes the list first.
+    let list_open = egui::Popup::is_any_open(&button.ctx);
+    let shown = egui::Popup::menu(button)
+        .style(menu_style)
+        .open_bool(open)
+        .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+        .show(|ui| {
+            on_layer(ui);
+            add(ui);
+        });
+    if shown.is_some_and(|s| s.response.clicked_elsewhere()) && !button.clicked() && !list_open {
+        *open = false;
+    }
+}
+
 /// The menu a right click on `of` opens.
 pub fn context_menu(of: &Response) -> egui::Popup<'_> {
     egui::Popup::context_menu(of)
@@ -1385,6 +1416,42 @@ pub fn search(ui: &mut Ui, text: &mut String, id_salt: &str, hint: &str, height:
             response.request_focus();
         }
     }
+    if response.has_focus() {
+        focus_ring(ui.painter(), t, rect, false);
+    } else {
+        underline(ui, rect);
+    }
+    response
+}
+
+/// Carbon's text input, `size` large, without its label: the text, or `hint` in its place
+/// while there is none; a line under it, or the focus around it. The text edit is given
+/// `id_salt`, so that what is around it cannot change its id and take its focus.
+pub fn text_field(
+    ui: &mut Ui,
+    text: &mut String,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    hint: &str,
+    size: Vec2,
+) -> Response {
+    let t = of(ui);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let widgets = &ui.visuals().widgets;
+    let fill = if ui.is_enabled() && ui.rect_contains_pointer(rect) {
+        widgets.hovered.bg_fill
+    } else {
+        widgets.inactive.bg_fill
+    };
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+    let inner = rect.shrink2(vec2(if size.y < 32.0 { 8.0 } else { 16.0 }, 0.0));
+    let edit = egui::TextEdit::singleline(text)
+        .id_salt(id_salt)
+        .frame(egui::Frame::NONE)
+        .hint_text(RichText::new(hint).color(t.text_placeholder))
+        .align(egui::Align2::LEFT_CENTER)
+        .min_size(vec2(0.0, size.y))
+        .desired_width(inner.width());
+    let response = ui.put(inner, edit);
     if response.has_focus() {
         focus_ring(ui.painter(), t, rect, false);
     } else {
@@ -1784,6 +1851,7 @@ mod tests {
             Icon::Email,
             Icon::ErrorFilled,
             Icon::FolderOpen,
+            Icon::FunctionMath,
             Icon::InformationFilled,
             Icon::Launch,
             Icon::Maximize,
@@ -1802,6 +1870,36 @@ mod tests {
                 assert!(rasterise(inner, 16).is_some_and(|i| i.pixels.iter().any(|p| p.a() > 0)));
             }
         }
+    }
+
+    /// How much lighter one colour is than the other, as WCAG has it.
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let light = |c: Color32| {
+            let [r, g, b, _] = egui::Rgba::from(c).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        let (a, b) = (light(a), light(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn post_processing_can_be_read_on_every_row() {
+        for t in [&WHITE, &G100] {
+            let grounds = [
+                t.background,
+                t.layer_01,
+                t.layer_hover_01,
+                t.layer_selected_01,
+                t.layer_selected_hover_01,
+            ];
+            for ground in grounds {
+                let c = contrast(t.post_process, ground);
+                assert!(c >= 4.5, "{:?} on {ground:?}: {c:.2}", t.post_process);
+            }
+        }
+        // The teal next to each cannot.
+        assert!(contrast(hex(0x007d79), WHITE.layer_selected_hover_01) < 4.5);
+        assert!(contrast(hex(0x08bdba), G100.layer_selected_hover_01) < 4.5);
     }
 
     #[test]

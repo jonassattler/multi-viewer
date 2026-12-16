@@ -1742,7 +1742,7 @@ impl PaneState {
             // After the chip: where the series comes from.
             let key = item.members[0];
             let mut rest =
-                app.file(key.file).map(|f| format!("· {}", f.name())).unwrap_or_default();
+                app.file(app.root(key.file)).map(|f| format!("· {}", f.name())).unwrap_or_default();
             if !app.transform(key).is_identity() {
                 rest.push_str("  (transformed)");
             }

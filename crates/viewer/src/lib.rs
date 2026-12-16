@@ -6,6 +6,7 @@
 //! - [`files`]: opened files and the jobs that read them;
 //! - [`settings`]: what the Options menu sets, [`controls`]: what the mouse does on a plot,
 //!   [`style`]: what a plot's Plot Options set;
+//! - [`post`]: series made from others by the user's Python scripts;
 //! - [`units`]: quantities, the units to convert between, and their menus;
 //! - [`carbon`]: IBM's Carbon Design System -- its colours, IBM Plex, its icons and controls;
 //! - [`self_test`]: the headless walk behind `multi-viewer --self-test`.
@@ -18,6 +19,7 @@ pub mod files;
 pub mod inspector;
 pub mod layout;
 pub mod pane;
+pub mod post;
 pub mod search;
 pub mod self_test;
 pub mod settings;
