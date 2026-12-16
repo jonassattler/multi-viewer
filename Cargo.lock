@@ -745,6 +745,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
+
+[[package]]
 name = "combine"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1504,6 +1510,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "gl_generator"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1811,6 +1827,18 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+dependencies = [
+ "byteorder-lite",
+ "quick-error 2.0.1",
 ]
 
 [[package]]
@@ -2170,6 +2198,7 @@ dependencies = [
  "dbc",
  "eframe",
  "egui",
+ "image",
  "libc",
  "plotcore",
  "plotcore-egui",
@@ -2801,7 +2830,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plotcore"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=9b87cae#9b87caebb47dec3e07d75c1eb03524e7a26c313a"
+source = "git+https://github.com/jonassattler/plotcore?rev=576f1e4#576f1e4e255728e8435f85784c04e769c7be636e"
 dependencies = [
  "plotcore-sys",
 ]
@@ -2809,7 +2838,7 @@ dependencies = [
 [[package]]
 name = "plotcore-egui"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=9b87cae#9b87caebb47dec3e07d75c1eb03524e7a26c313a"
+source = "git+https://github.com/jonassattler/plotcore?rev=576f1e4#576f1e4e255728e8435f85784c04e769c7be636e"
 dependencies = [
  "egui",
  "plotcore",
@@ -2818,7 +2847,7 @@ dependencies = [
 [[package]]
 name = "plotcore-sys"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=9b87cae#9b87caebb47dec3e07d75c1eb03524e7a26c313a"
+source = "git+https://github.com/jonassattler/plotcore?rev=576f1e4#576f1e4e255728e8435f85784c04e769c7be636e"
 dependencies = [
  "cc",
 ]
@@ -3107,12 +3136,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "30b1d5d388d99fc4d575e4bb7c649638990e4468b1f4ac17ac6a92f974f96851"
 dependencies = [
  "filtra",
+ "gif",
+ "image-webp",
  "log",
  "pico-args",
  "rgb",
  "svgtypes",
  "tiny-skia",
  "usvg",
+ "zune-jpeg",
 ]
 
 [[package]]

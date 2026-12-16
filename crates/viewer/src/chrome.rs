@@ -11,6 +11,7 @@ use crate::files::{FileKind, Status};
 use crate::settings::{LineMode, Theme};
 use crate::text;
 use crate::units;
+use crate::watermark::{self, Watermark};
 
 /// The header: the product's name, Open… and Options at the left, the window's own buttons at
 /// the right. The window has no title bar but this: dragged by what is free of it, it moves
@@ -148,6 +149,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     let mut open_units = false;
     let mut open_controls = false;
     let mut open_post = false;
+    let mut open_watermark = false;
     let dark = app.dark;
     let align = &mut app.pane.align_starts;
     let response = carbon::header_item(ui, "Options", true);
@@ -218,6 +220,18 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         if open_post {
             ui.close();
         }
+        let watermark_item = carbon::menu_item(ui, "Watermarking")
+            .hint("A text or an image over the whole application, and lines under it");
+        last.watermark_item = Some(watermark_item.rect);
+        open_watermark = watermark_item.clicked();
+        if open_watermark {
+            ui.close();
+        }
+        carbon::in_menu(ui, |ui| {
+            let on = carbon::checkbox(ui, &mut s.watermark.enabled, "Show watermark");
+            last.watermark_on = Some(on.rect);
+        });
+        carbon::menu_divider(ui);
         carbon::submenu(ui, "Plot settings", None, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             carbon::in_menu(ui, |ui| {
@@ -243,7 +257,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
             });
             carbon::menu_divider(ui);
             menu_heading(ui, "Colours");
-            for name in plotcore::palette_names() {
+            for name in crate::app::palette_names() {
                 let colours = crate::app::palette(&name, dark);
                 carbon::in_menu(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -280,6 +294,10 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     if open_post {
         app.act(Action::PostDialog);
     }
+    if open_watermark {
+        // On, whatever it was: what is picked in the dialog is to be seen.
+        app.watermark_draft = Some(Watermark { enabled: true, ..app.settings.watermark.clone() });
+    }
     if load_dbc {
         app.act(Action::DbcDialogAll);
     }
@@ -303,6 +321,10 @@ pub struct Last {
     pub controls: Option<controls::Geom>,
     /// The "Post Processing" item; its dialog is in [`crate::post::ui::Last`].
     pub post_item: Option<egui::Rect>,
+    /// The "Watermarking" item, the dialog it opens, and the box that switches it.
+    pub watermark_item: Option<egui::Rect>,
+    pub watermark: Option<watermark::Geom>,
+    pub watermark_on: Option<egui::Rect>,
 }
 
 impl Default for Last {
@@ -316,6 +338,9 @@ impl Default for Last {
             controls_item: None,
             controls: None,
             post_item: None,
+            watermark_item: None,
+            watermark: None,
+            watermark_on: None,
         }
     }
 }
@@ -325,6 +350,7 @@ impl Default for Last {
 fn palette_label(name: &str) -> String {
     match name {
         "safe" => "Safe (colour-blind, both themes)".to_owned(),
+        "carbon" => "Carbon (default)".to_owned(),
         "okabe-ito" => "Okabe-Ito".to_owned(),
         _ => {
             let mut c = name.chars();

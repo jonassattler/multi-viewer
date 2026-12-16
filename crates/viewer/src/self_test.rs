@@ -14,8 +14,9 @@
 //! and converts a test file's own speed units to the units it picked; and that the mouse does
 //! what Options ▸ Controls says it does, whatever the keys it sets, a plot moved by hand
 //! staying under the pointer that moves it; and that a series is post processed from its icon
-//! in the tree, with a script whose settings are set from the result's -- or, where there is
-//! no Python with numpy, that the menu says so.
+//! in the tree or its chip over a plot, with a script whose settings are set from the result's
+//! -- or, where there is no Python with numpy, that the menu says so; and that the bar over the
+//! plots, the cursors, the Issues of the right panel and the watermark do what they say.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -944,7 +945,7 @@ pub fn run(dir: &Path) -> usize {
     );
     let key = walk.app.pane.model.items[0].members[0];
     let before = walk.app.colour_of(key);
-    let other = plotcore::palette_names().into_iter().find(|n| n != "safe").unwrap();
+    let other = plotcore::palette_names().into_iter().next().unwrap();
     let mut s = walk.app.settings.clone();
     s.palette = other.clone();
     walk.app.set_settings(s);
@@ -981,9 +982,24 @@ pub fn run(dir: &Path) -> usize {
         controls(&mut walk, [a, b, c], many);
     }
 
-    // --- post processing --------------------------------------------------------------------
+    // --- the bar over the plots, and what is said of the samples under the pointer ----------
+    if let (Some(a), Some(b), Some(c)) =
+        (walk.series(rpc, 0), walk.series(rpc, 1), walk.series(rpc, 2))
+    {
+        central_bar(&mut walk, [a, b, c]);
+    }
+
+    // --- the left panel's rows ----------------------------------------------------------------
+    tree_rows(&mut walk, [rpc, mdf, can, many]);
+
+    // --- the watermark ------------------------------------------------------------------------
     if let Some(key) = walk.series(rpc, 0) {
-        post_processing(&mut walk, key);
+        watermark(&mut walk, key);
+    }
+
+    // --- post processing --------------------------------------------------------------------
+    if let (Some(key), Some(other)) = (walk.series(rpc, 0), walk.series(rpc, 1)) {
+        post_processing(&mut walk, key, other);
     }
 
     // --- a long series ------------------------------------------------------------------
@@ -994,6 +1010,11 @@ pub fn run(dir: &Path) -> usize {
     // --- the right panel, in a window short and shorter -----------------------------------
     if let Some(key) = walk.series(rpc, 0) {
         right_panel(&mut walk, key);
+        let unit = |k: &SeriesKey| walk.app.unit_of(*k).is_none();
+        match (0..20).filter_map(|n| walk.series(wide, n)).find(unit) {
+            Some(bare) => right_panel_sets(&mut walk, key, bare),
+            None => walk.check(false, "a test file has a series without a unit"),
+        }
     }
 
     // --- closing ------------------------------------------------------------------------
@@ -1502,24 +1523,31 @@ fn long_series(walk: &mut Walk) {
         walk.app.pane.last.rows().next().and_then(|r| r.pane).unwrap_or(Rect::NOTHING)
     };
     walk.wheel_with(pane(walk).center(), 3.0, Modifiers::SHIFT);
-    // As wide as the labels of the part leave it.
-    let pane = pane(walk);
     let view = walk.view_of(key);
-    let d = Vec2::new(120.0, -30.0);
-    walk.drag_with(pane.center(), pane.center() + d, PointerButton::Primary, Modifiers::ALT);
+    // What is at a place in a pane, which may be another size by the end of the drag: the
+    // series is selected by it, and its details can widen the right panel.
+    let at = |pane: Rect, p: Pos2| {
+        let part = (p - pane.min) / pane.size();
+        [
+            view[0] + f64::from(part.x) * (view[1] - view[0]),
+            view[3] - f64::from(part.y) * (view[3] - view[2]),
+        ]
+    };
+    let from = pane(walk).center();
+    let to = from + Vec2::new(120.0, -30.0);
+    let held = at(pane(walk), from);
+    walk.drag_with(from, to, PointerButton::Primary, Modifiers::ALT);
     let t = walk.app.transform(key);
-    let pixel = [
-        (view[1] - view[0]) / f64::from(pane.width()),
-        (view[3] - view[2]) / f64::from(pane.height()),
-    ];
+    let (pane, there) = (pane(walk), at(pane(walk), to));
     let off = [
-        (t.shift / pixel[0] - f64::from(d.x)).abs(),
-        ((t.offset - 5.0) / pixel[1] + f64::from(d.y)).abs(),
-    ];
+        (held[0] + t.shift - there[0]) / (view[1] - view[0]) * f64::from(pane.width()),
+        (held[1] + t.offset - 5.0 - there[1]) / (view[3] - view[2]) * f64::from(pane.height()),
+    ]
+    .map(f64::abs);
     let hi = line(walk).map_or(f64::NAN, |(_, (_, hi))| hi);
     walk.check(
         off[0] < 0.1 && off[1] < 0.1 && (hi - 9.99 - t.offset).abs() < 1e-5,
-        &format!("…and moved by hand it goes as far as the pointer, off by {off:?} px: {t:?}"),
+        &format!("…and moved by hand it stays under the pointer, off by {off:?} px: {t:?}"),
     );
     let now = walk.view_of(key);
     walk.check(
@@ -1653,7 +1681,7 @@ fn controls_menu(walk: &mut Walk) {
 /// A series processed with a script, by clicks: the dialog that names the Python and the
 /// folder, the examples written there from the menu of the series' icon, the result listed and
 /// plotted, its settings, a result of the result, and the ×.
-fn post_processing(walk: &mut Walk, source: SeriesKey) {
+fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let left = PointerButton::Primary;
     let folder =
         std::env::temp_dir().join(format!("multi-viewer self-test {}", std::process::id()));
@@ -1853,7 +1881,451 @@ fn post_processing(walk: &mut Walk, source: SeriesKey) {
         walk.app.post.results.is_empty() && walk.app.pane.model.is_empty(),
         "its × removes it, what was made from it, and their plots",
     );
+
+    // --- from the chip over a plot: the result below that plot, or below its group
+    walk.app.tree.search.clear();
+    walk.settle();
+    let from_chip = |walk: &mut Walk, key: SeriesKey, path: &[&str]| {
+        let chips = walk.app.pane.last.items.iter().flat_map(|i| i.chips.clone());
+        let Some((_, chip)) = chips.into_iter().find(|(k, _)| *k == key) else { return false };
+        walk.click(chip.center(), PointerButton::Secondary);
+        for (n, name) in path.iter().enumerate() {
+            let menu = walk.app.pane.last.menu.clone();
+            let Some((_, at)) = menu.iter().find(|(text, _)| text == name) else { return false };
+            if n + 1 == path.len() {
+                walk.click(at.center(), left);
+            } else {
+                // A submenu opens under the pointer; along its item, or others would.
+                walk.frame(vec![Event::PointerMoved(at.center())]);
+                walk.settle();
+                walk.frame(vec![Event::PointerMoved(at.right_center() - Vec2::new(4.0, 0.0))]);
+                walk.settle();
+            }
+        }
+        true
+    };
+    walk.act(Action::Plot(source));
+    walk.act(Action::Plot(other));
+    let members = |walk: &Walk| -> Vec<Vec<SeriesKey>> {
+        walk.app.pane.model.items.iter().map(|i| i.members.clone()).collect()
+    };
+    let name = walk.app.info(source).map(units::series_label).unwrap_or_default();
+    let ran = from_chip(walk, source, &["Post Processing", "Clip"]);
+    let made = walk.app.post.results.last().map(|d| d.key()).unwrap_or(source);
+    walk.check(
+        ran && members(walk) == [vec![source], vec![made], vec![other]] && made != source,
+        "a script picked from a chip's menu makes a result, plotted right below that plot",
+    );
+    walk.act(Action::RemoveAll);
+    walk.act(Action::PlotGroup(vec![source, other], GroupMode::Shared));
+    walk.act(Action::Plot(made));
+    walk.act(Action::AddResult(other, "derivative".into()));
+    let second = walk.app.post.results.last().map(|d| d.key()).unwrap_or(source);
+    walk.check(
+        members(walk) == [vec![source, other], vec![second], vec![made]],
+        "…and what is made of a plot in a group is below that group",
+    );
+    // Over the group's plot the series are asked for first.
+    let pane = walk.drawn(source).map(|(pane, _)| pane.center());
+    if let Some(at) = pane {
+        walk.click(at, PointerButton::Secondary);
+        let menu = walk.app.pane.last.menu.clone();
+        if let Some((_, r)) = menu.iter().find(|(text, _)| text == "Post Processing") {
+            walk.frame(vec![Event::PointerMoved(r.center())]);
+            walk.settle();
+        }
+    }
+    let listed = walk.app.pane.last.menu.iter().any(|(text, _)| *text == name);
+    walk.check(listed, &format!("the menu of a group's plot lists its series: {name}"));
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+
+    // --- what made it, in the right panel, and its source
+    let (full, size) = (Vec2::new(SIZE.x, 1600.0), walk.size);
+    walk.size = full;
+    walk.act(Action::Select(Selection::Series(made)));
+    let shown = walk.app.post.source.text().map(str::to_owned);
+    walk.check(
+        walk.app.inspector.source.is_some() && shown.is_ok_and(|s| s.contains("def process")),
+        "the details of a result show the script that made it",
+    );
+    walk.act(Action::Select(Selection::None));
+    walk.size = size;
+    walk.settle();
+
+    // --- the scripts in the dialog
+    walk.act(Action::PostDialog);
+    let of = |walk: &Walk| {
+        let draft = walk.app.post.draft.as_ref()?;
+        Some((draft.script.clone(), draft.source.text().ok()?.to_owned()))
+    };
+    let first = of(walk);
+    walk.check(
+        first.as_ref().is_some_and(|(name, text)| name == "clip.py" && text.contains("upper")),
+        &format!("the dialog shows the first script of its folder: {:?}", first.map(|f| f.0)),
+    );
+    if let Some(g) = walk.app.post.last.dialog {
+        walk.click(g.script.center(), left);
+        // The second of its list, which hangs below the field.
+        walk.click(g.script.center_bottom() + Vec2::new(0.0, 32.0 * 1.5), left);
+    }
+    let second = of(walk);
+    walk.check(
+        second.as_ref().is_some_and(|(name, text)| name == "derivative.py" && !text.is_empty()),
+        &format!("…and another once it is picked: {:?}", second.map(|s| s.0)),
+    );
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+    walk.act(Action::RemoveAll);
+    let results: Vec<FileId> = walk.app.post.results.iter().map(|d| d.id).collect();
+    for id in results {
+        walk.act(Action::RemoveResult(id));
+    }
     finish(walk);
+}
+
+/// The bar over the plots: Fit, Equalize and Multi Cursor; what the cursors say; and a group's
+/// y, fitted again when its axes are others.
+fn central_bar(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
+    let left = PointerButton::Primary;
+    walk.act(Action::RemoveAll);
+    walk.act(Action::Plot(a));
+    walk.act(Action::PlotGroup(vec![b, c], GroupMode::Same));
+    let [fit, equalize, multi] = walk.app.pane.last.bar;
+
+    // Fit.
+    walk.act(Action::FitAll);
+    let whole = [walk.view_of(a), walk.view_of(b)];
+    if let Some((pane, _)) = walk.drawn(a) {
+        let at = |x: f32, y: f32| pane.min + pane.size() * Vec2::new(x, y);
+        walk.drag_with(at(0.3, 0.2), at(0.6, 0.7), PointerButton::Secondary, Modifiers::NONE);
+    }
+    let zoomed = changed(whole[0], walk.view_of(a)) == [true, true];
+    walk.click(fit.center(), left);
+    let back = changed(whole[0], walk.view_of(a)) == [false, false]
+        && changed(whole[1], walk.view_of(b)) == [false, false];
+    walk.check(zoomed && back, "Fit shows everything in every plot again");
+
+    // Equalize, after the line between two plots was dragged.
+    let heights = |walk: &Walk| -> Vec<f32> {
+        walk.app.pane.last.rows().map(|r| r.column.height()).collect()
+    };
+    let between = walk.app.pane.last.items[0].rect.bottom() + 1.0;
+    let from = Pos2::new(walk.app.pane.last.items[0].rect.center().x, between);
+    walk.drag(from, from + Vec2::new(0.0, 120.0));
+    let uneven = heights(walk);
+    walk.click(equalize.center(), left);
+    let even = heights(walk);
+    walk.check(
+        (uneven[0] - uneven[1]).abs() > 50.0 && (even[0] - even[1]).abs() < 1.0,
+        &format!("Equalize makes the plots as high as one another: {uneven:?} then {even:?}"),
+    );
+
+    // The axes of a group: each kind shows all there is, also once it was zoomed.
+    let group = walk.app.pane.model.items[1].id;
+    for mode in [GroupMode::Shared, GroupMode::Same] {
+        // Only y: what is fitted is what the time shown has in it.
+        let before = walk.view_of(b);
+        if let Some((pane, _)) = walk.drawn(b) {
+            let upright = held(&walk.app.settings.controls, &[Role::Vertical]);
+            walk.wheel_with(pane.center(), 5.0, upright);
+        }
+        let zoomed = changed(before, walk.view_of(b)) == [false, true];
+        walk.act(Action::SetMode(group, mode));
+        let switched = walk.view_of(b);
+        walk.act(Action::FitAll);
+        let fitted = walk.view_of(b);
+        walk.check(
+            zoomed && !changed(switched, fitted)[1],
+            &format!("switched to {}, a group fits its y axes again", mode.label()),
+        );
+    }
+
+    // The readouts. The pointer a third along the first plot.
+    let over = |walk: &mut Walk, key: SeriesKey| -> Option<f64> {
+        let (pane, _) = walk.drawn(key)?;
+        let at = pane.min + pane.size() * Vec2::new(0.33, 0.5);
+        walk.frame(vec![Event::PointerMoved(at)]);
+        walk.frame(vec![]);
+        let v = walk.view_of(key);
+        Some(v[0] + f64::from((at.x - pane.left()) / pane.width()) * (v[1] - v[0]))
+    };
+    let said = |walk: &Walk, key: SeriesKey, time: f64| -> String {
+        let Some(SeriesData::Ready(p)) = walk.app.data.get(&key) else { return String::new() };
+        let Some(i) = p.nearest(time) else { return String::new() };
+        let unit = units::shown(walk.app.unit_of(key).label());
+        format!("{} {unit}", crate::text::reading(p.y_at(i))).trim().to_owned()
+    };
+    over(walk, b);
+    let last = &walk.app.pane.last;
+    let colours: Vec<_> =
+        last.readout.iter().flat_map(|(_, r)| &r.lines).filter_map(|l| l.colour).collect();
+    let both = [b, c].map(|k| walk.app.colour_of(k).unwrap_or_default());
+    walk.check(
+        colours == both && last.beside.is_empty(),
+        "a group's readout has a line for each of its series, in their colours",
+    );
+    walk.click(multi.center(), left);
+    walk.check(walk.app.settings.multi_cursor, "Multi Cursor is switched on in the bar");
+    let time = over(walk, a).unwrap_or_default();
+    let last = walk.app.pane.last.clone();
+    let beside: Vec<&str> = last
+        .beside
+        .iter()
+        .flat_map(|(_, boxes)| boxes)
+        .flat_map(|b| &b.lines)
+        .map(|l| l.text.as_str())
+        .collect();
+    let want = [said(walk, b, time), said(walk, c, time)];
+    let ok = beside.len() == 2
+        && want.iter().all(|w| beside.iter().any(|b| b.split("   ").next() == Some(w)));
+    walk.check(
+        ok && last.readout.as_ref().is_some_and(|(_, r)| r.lines.len() == 1),
+        &format!("…then the other plots say what they are at that time: {beside:?}, want {want:?}"),
+    );
+    let inside = last.beside.iter().all(|(id, boxes)| {
+        let pane = last.rows().find(|r| r.id == *id).and_then(|r| r.pane);
+        let apart = |(n, b): (usize, &crate::cursor::Readout)| {
+            boxes[n + 1..].iter().all(|o| !o.rect.intersects(b.rect))
+        };
+        pane.is_some_and(|p| boxes.iter().all(|b| p.contains_rect(b.rect)))
+            && boxes.iter().enumerate().all(apart)
+    });
+    walk.check(inside, "…in boxes inside their plots that do not lie on one another");
+    walk.click(multi.center(), left);
+    over(walk, a);
+    walk.check(
+        walk.app.pane.last.beside.is_empty() && walk.app.pane.last.readout.is_some(),
+        "…and off again, only the plot under the pointer says something",
+    );
+    walk.act(Action::RemoveAll);
+}
+
+/// The rows of the left panel: one column for badges, icons and boxes, units that stay in
+/// sight, and a file with many series closed until it is opened.
+fn tree_rows(walk: &mut Walk, [rpc, mdf, can, many]: [FileId; 4]) {
+    let total = walk.app.dataset(many).map_or(0, |d| d.series.len());
+    let open = walk.app.tree.rows.iter().find_map(|r| match r {
+        Row::File { file, open, .. } if *file == many => Some(*open),
+        _ => None,
+    });
+    walk.check(
+        open == Some(total <= crate::tree::AUTO_OPEN_BELOW),
+        &format!("a file is listed open unless it has many series: {total}, {open:?}"),
+    );
+
+    walk.app.tree.filters.file = Some(rpc);
+    walk.settle();
+    let drawn = walk.app.tree.drawn.clone();
+    let badge = drawn.files.first().map(|(_, r)| *r);
+    let under = badge.is_some_and(|b| {
+        !drawn.series.is_empty()
+            && drawn.series.iter().all(|(_, r, _)| r.left() == b.left() && r.size() == b.size())
+    });
+    walk.check(
+        under,
+        "a file's badge and the boxes below it are one column, as large as each other",
+    );
+    walk.app.tree.filters.file = Some(can);
+    walk.settle();
+    let drawn = walk.app.tree.drawn.clone();
+    // Each series is right below another, or below the icon of its group.
+    let icons: Vec<Rect> = drawn.groups.iter().map(|(.., r)| *r).collect();
+    let first = |icon: &Rect| {
+        let below = |r: &Rect| (r.top() - icon.top() - 24.0).abs() < 0.5;
+        drawn.series.iter().map(|(_, r, _)| *r).find(below)
+    };
+    let pairs: Vec<(Rect, Rect)> = icons.iter().filter_map(|i| Some((*i, first(i)?))).collect();
+    walk.check(
+        !pairs.is_empty()
+            && pairs.iter().all(|(i, b)| i.left() == b.left() && i.size() == b.size()),
+        &format!("so are the icon of a group and the boxes in it: {} groups", pairs.len()),
+    );
+
+    // As narrow as the panel gets.
+    walk.app.tree.filters.file = Some(mdf);
+    let size = std::mem::replace(&mut walk.size, Vec2::new(600.0, SIZE.y));
+    walk.settle();
+    walk.settle();
+    let rows = walk.app.tree.drawn.series.clone();
+    let whole = rows
+        .iter()
+        .all(|(key, _, text)| text.ends_with(&units::shown(walk.app.unit_of(*key).label())));
+    let widest = rows.iter().map(|(_, _, text)| text.as_str()).max_by_key(|t| t.len());
+    walk.check(!rows.is_empty() && whole, &format!("a narrow panel keeps the units: {widest:?}"));
+    walk.size = size;
+    walk.app.tree.filters.file = None;
+    walk.settle();
+}
+
+/// The right panel: collapsed and opened; Shift, Offset and Scale set back one by one; and
+/// `bare`, which has no unit, not converted until it is given one in the Issues.
+fn right_panel_sets(walk: &mut Walk, key: SeriesKey, bare: SeriesKey) {
+    let left = PointerButton::Primary;
+    let stack = walk.app.pane.last.stack;
+    for open in [false, true] {
+        if let Some(button) = walk.app.inspector.collapse {
+            walk.click(button.center(), left);
+        }
+        walk.settle();
+        let now = walk.app.pane.last.stack;
+        let wider = now.width() > stack.width() + 100.0;
+        walk.check(
+            walk.app.settings.info_collapsed != open && wider != open,
+            &format!("its button {} the right panel", if open { "opens" } else { "collapses" }),
+        );
+    }
+
+    walk.size = Vec2::new(SIZE.x, 1600.0);
+    walk.act(Action::Select(Selection::Series(key)));
+    let moved = Transform { shift: 2.0, offset: 3.0, scale: 4.0 };
+    walk.act(Action::SetTransform(key, moved));
+    let mut want = moved;
+    for n in 0..3 {
+        let ready = walk.app.inspector.resets[n].filter(|(_, on)| *on);
+        if let Some((button, _)) = ready {
+            walk.click(button.center(), left);
+        }
+        match n {
+            0 => want.shift = 0.0,
+            1 => want.offset = 0.0,
+            _ => want.scale = 1.0,
+        }
+        let off = walk.app.inspector.resets[n].is_some_and(|(_, on)| !on);
+        let what = ["Shift", "Offset", "Scale"][n];
+        walk.check(
+            ready.is_some() && off && walk.app.transform(key) == want,
+            &format!("the button beside {what} sets it back, and nothing else"),
+        );
+    }
+    let nothing = walk.app.inspector.assign.is_none();
+    walk.check(nothing, "a series with a unit is asked for none");
+
+    walk.act(Action::Select(Selection::Series(bare)));
+    let tick = walk.app.inspector.convert;
+    if let Some((tick, _)) = tick {
+        walk.click(tick.center(), left);
+    }
+    walk.check(
+        tick.is_some_and(|(_, can)| !can) && !walk.app.conversion_of(bare).enabled,
+        "a series without a unit cannot be converted",
+    );
+    let pick = units::UnitPick::default_for(units::Measure::Speed);
+    if let Some((of, draft)) = &mut walk.app.assign {
+        assert_eq!(*of, bare);
+        (draft.measure, draft.pick) = (Some(units::Measure::Speed), pick.clone());
+    }
+    walk.settle();
+    if let Some((_, button)) = walk.app.inspector.assign {
+        walk.click(button.center(), left);
+    }
+    let unit = walk.app.unit_of(bare).label().to_owned();
+    let d = walk.app.inspector;
+    walk.check(
+        unit == pick.label() && d.convert.is_some_and(|(_, can)| can) && d.assign.is_none(),
+        &format!("its Issues assign it one, {unit}, and then it can"),
+    );
+    walk.act(Action::SetUnit(bare, None));
+    walk.act(Action::Select(Selection::None));
+    walk.size = SIZE;
+    walk.settle();
+}
+
+/// Options ▸ Watermarking: off until it is switched on, seen while it is being set, thrown away
+/// or kept; and what is under it answers to the mouse.
+fn watermark(walk: &mut Walk, key: SeriesKey) {
+    use crate::watermark::{Direction, Ink, Watermark};
+    let left = PointerButton::Primary;
+    walk.act(Action::RemoveAll);
+    walk.check(
+        walk.app.settings.watermark == Watermark::default() && !walk.app.settings.watermark.enabled,
+        "there is no watermark until one is asked for",
+    );
+    let open = |walk: &mut Walk| {
+        if let Some(options) = walk.app.chrome.options {
+            walk.click(options.center(), left);
+        }
+        if let Some(item) = walk.app.chrome.watermark_item {
+            walk.click(item.center(), left);
+        }
+        walk.settle();
+        walk.app.watermark_draft.is_some() && !egui::Popup::is_any_open(&walk.ctx)
+    };
+    let shown = open(walk);
+    let draft = |walk: &Walk| walk.app.watermark_draft.clone().unwrap_or_default();
+    walk.check(
+        shown && draft(walk) == Watermark { enabled: true, ..Watermark::default() },
+        "Options › Watermarking opens its dialog, and what is set there is seen",
+    );
+    let set = |walk: &mut Walk| {
+        let Some(g) = walk.app.chrome.watermark else { return };
+        walk.click(g.inks[3].center(), left);
+        walk.click(g.directions[2].left_center() + Vec2::new(8.0, 0.0), left);
+        walk.click(g.opacity.right_center() - Vec2::new(8.0, 0.0), left);
+        walk.click(g.density.left_center() + Vec2::new(8.0, 0.0), left);
+    };
+    set(walk);
+    let want = Watermark {
+        enabled: true,
+        ink: Ink::Blue,
+        direction: Direction::Rising,
+        opacity: 100,
+        density: 1,
+        ..Watermark::default()
+    };
+    let got = draft(walk);
+    walk.check(got == want, &format!("a colour, a direction and two sliders: {got:?}"));
+    walk.frame(vec![crate::self_test::key(egui::Key::Escape)]);
+    walk.settle();
+    walk.check(
+        walk.app.watermark_draft.is_none() && !walk.app.settings.watermark.enabled,
+        "Escape throws it away",
+    );
+    open(walk);
+    set(walk);
+    if let Some(g) = walk.app.chrome.watermark {
+        walk.click(g.apply.center(), left);
+    }
+    walk.check(walk.app.settings.watermark == want, "Apply keeps it");
+
+    // Over everything, and under no click.
+    let tick = walk.app.tree.drawn.series.iter().find(|(k, ..)| *k == key).map(|(_, r, _)| *r);
+    if let Some(tick) = tick {
+        walk.click(tick.center(), left);
+    }
+    walk.check(walk.app.pane.model.contains(key), "with it on, a series is ticked as ever");
+    // Written here, as a packaged app has no source tree to read one from.
+    let logo =
+        std::env::temp_dir().join(format!("multi-viewer self-test {}.png", std::process::id()));
+    let written = std::fs::write(&logo, include_bytes!("../../../packaging/multi-viewer.png"));
+    walk.check(written.is_ok(), &format!("an image is written: {written:?}"));
+    for there in [true, false] {
+        let kind = crate::watermark::Kind::Image;
+        let image = if there { logo.clone() } else { logo.with_extension("none.png") };
+        let notices = walk.app.notices.len();
+        let watermark = Watermark { kind, image: image.display().to_string(), ..want.clone() };
+        let s = crate::settings::Settings { watermark, ..walk.app.settings.clone() };
+        walk.app.set_settings(s);
+        walk.settle();
+        walk.settle();
+        let said = walk.app.notices.len() > notices;
+        walk.check(
+            said != there,
+            &format!("an image {}", if there { "is read" } else { "that is not there is said" }),
+        );
+    }
+    let _ = std::fs::remove_file(&logo);
+    if let Some(options) = walk.app.chrome.options {
+        walk.click(options.center(), left);
+    }
+    if let Some(on) = walk.app.chrome.watermark_on {
+        walk.click(on.center(), left);
+    }
+    walk.check(!walk.app.settings.watermark.enabled, "the Options menu switches it off");
+    walk.frame(vec![crate::self_test::key(egui::Key::Escape)]);
+    walk.app.set_settings(crate::settings::Settings::default());
+    walk.act(Action::RemoveAll);
 }
 
 fn set_controls(walk: &mut Walk, controls: Controls) {

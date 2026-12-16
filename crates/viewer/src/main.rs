@@ -60,7 +60,7 @@ fn main() -> eframe::Result {
             carbon::install(&cc.egui_ctx);
             let mut app = app::App::new();
             if let Some(s) = cc.storage.and_then(|s| eframe::get_value(s, settings::KEY)) {
-                app.set_settings(s);
+                app.set_settings(settings::Settings::updated(s));
             }
             app.jobs.set_repaint(cc.egui_ctx.clone());
             for p in paths {

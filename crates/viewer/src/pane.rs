@@ -32,9 +32,14 @@
 //! moving and scaling a plot by hand sets its series' shift, offset and scale here, and the
 //! view holds still under it meanwhile: what moves on the screen is the line.
 //!
-//! A plot keeps plotcore's colours but for its grounds: behind its numbers it is what it is
+//! A plot keeps plotcore's colours but for its grounds -- behind its numbers it is what it is
 //! on, the panel or the tile of its group, and behind its lines the panel's ground, on which
-//! they stand out the most.
+//! they stand out the most -- and for the band a zoom is drawn with, which is in Carbon's
+//! interactive blue. It is set in IBM Plex, its numbers in Plex Mono, as large as those of the
+//! overview. What it says of the sample under the pointer is drawn here ([`crate::cursor`]).
+//!
+//! Over the stack is a bar with what is done to all of it: fit, equalize, a cursor in every
+//! plot.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -44,7 +49,7 @@ use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, Vec2,
 };
-use plotcore::{Axis, Figure};
+use plotcore::{Axis, Figure, TextRole};
 use plotcore_egui::{PlotView, Strokes};
 use tsmodel::TimeData;
 
@@ -52,12 +57,18 @@ use crate::app::{Action, App, Selection, SeriesData, Transform};
 use crate::carbon::{self, Dropdown, Hint, Icon};
 use crate::chrome;
 use crate::controls::{self, Axes};
+use crate::cursor::{self, Line, Note, Readout};
 use crate::files::{FileId, Prepared, SeriesKey};
 use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
+use crate::post;
 use crate::settings::LineMode;
 use crate::style::{self, Interp, Marks};
 use crate::text;
+use crate::units;
 
+/// The bar over the stack, and the room under it.
+const BAR_H: f32 = 32.0;
+const BAR_GAP: f32 = 4.0;
 /// The chips above a plot or a group: Carbon's medium tags, and 2 px around them.
 const HEADER_H: f32 = 28.0;
 /// The buttons at its right, and what is between them: the options are apart from the two
@@ -67,8 +78,8 @@ const BUTTON_GAP: f32 = 8.0;
 const BUTTONS_APART: f32 = 20.0;
 /// The grip right of a plot.
 const HANDLE_W: f32 = 12.0;
-/// The icon at the end of a group's chip.
-const DETACH_W: f32 = 18.0;
+/// The button that is the end of a group's chip, its icon in the middle of it.
+const DETACH_W: f32 = 26.0;
 /// Between two plots or groups: the line that resizes them.
 const SEP: f32 = 6.0;
 /// Between the plots of a group drawn apart.
@@ -82,7 +93,9 @@ const SCROLL_W: f32 = 10.0;
 /// plotcore's gutter right of a pane (its `s9`, 24 by default): the handle sits close.
 const RIGHT_GUTTER: f32 = 14.0;
 /// What a figure's gutters are taken to be before it has drawn.
-const GUTTERS: [f32; 2] = [56.0, RIGHT_GUTTER];
+const GUTTERS: [f32; 2] = [NUMBERS_W + 18.0, RIGHT_GUTTER];
+/// The room for the numbers of a y axis, and the gap to the pane.
+const NUMBERS_W: f32 = 52.0;
 /// The least a figure is given: room for some data and its x numbers.
 const ROW_MIN: f32 = 72.0;
 const SHARED_ROW_MIN: f32 = 104.0;
@@ -120,6 +133,14 @@ pub struct Geometry {
     pub shown: Option<[String; 2]>,
     /// Items not shown because the stack is paged.
     pub hidden: usize,
+    /// The bar's buttons: Fit, Equalize, Multi Cursor.
+    pub bar: [Rect; 3],
+    /// What is said of the samples under the pointer in the corner of its plot, and beside
+    /// those at its time in the others.
+    pub readout: Option<(RowId, Readout)>,
+    pub beside: Beside,
+    /// The items of a plot's context menu while it is open, its submenus' among them.
+    pub menu: Vec<(String, Rect)>,
 }
 
 impl Default for Geometry {
@@ -132,6 +153,10 @@ impl Default for Geometry {
             steps: Vec::new(),
             shown: None,
             hidden: 0,
+            bar: [Rect::NOTHING; 3],
+            readout: None,
+            beside: Vec::new(),
+            menu: Vec::new(),
         }
     }
 }
@@ -161,6 +186,9 @@ pub struct ItemRects {
     pub detach: Vec<(SeriesKey, Rect)>,
     pub rows: Vec<RowRects>,
 }
+
+/// What is said beside the samples of each plot that is not under the pointer.
+pub type Beside = Vec<(RowId, Vec<Readout>)>;
 
 /// A figure as drawn.
 #[derive(Clone, Debug)]
@@ -308,6 +336,8 @@ pub struct PaneState {
     grab: Option<OverviewGrab>,
     /// Where the left button went down for a drag that plotcore is to have.
     pressed: Option<Pos2>,
+    /// The x window as that drag began.
+    dragged_from: Option<[f64; 2]>,
     /// The plot being moved by hand.
     hand: Option<Hand>,
     /// The series last scaled by the wheel and where the pointer was: it goes on being the
@@ -460,6 +490,11 @@ impl PaneState {
         self.last.rows().any(|r| r.figure.contains(p))
     }
 
+    /// As much height for every figure, whatever the lines between them were dragged to.
+    pub fn equalize(&mut self) {
+        self.weights = self.model.items.iter().flat_map(figures_of).map(|row| (row, 1.0)).collect();
+    }
+
     /// Every figure back to the whole range.
     pub fn fit_all(&mut self) {
         self.x_view = self.extent;
@@ -593,12 +628,39 @@ fn base_figure() -> Figure {
     // Every figure shows the window it is given, however far past its own data that is.
     let _ = figure.set_bool("viewAsStated", true);
     let _ = figure.set_style("s9", f64::from(RIGHT_GUTTER));
+    // What is read off it is said by `cursors`.
+    let _ = figure.set_bool("readout", false);
+    // Its numbers as large as the overview's, and its names; an exponent a little smaller.
+    for role in TextRole::ALL {
+        let size = if role == TextRole::TickMinor { EXPONENT } else { carbon::LABEL };
+        let _ = figure.set_style(role.style_name(), f64::from(size));
+    }
+    // Room for numbers of six characters, so that the pane stays where it is while they change.
+    let _ = figure.set_style("labelMargin", f64::from(NUMBERS_W));
+    // Carbon's corners are square.
+    let _ = figure.set_style("radius", 0.0);
     figure
+}
+
+/// The exponent of a number written as a power, beside its base of [`carbon::LABEL`].
+const EXPONENT: f32 = 10.0;
+
+/// A figure as it is shown: numbers in Plex Mono, names in Plex Sans.
+fn view_of(figure: Figure) -> PlotView {
+    let mut view = PlotView::new(figure);
+    for role in TextRole::ALL {
+        let font = match role {
+            TextRole::Tick | TextRole::TickMinor => carbon::mono(carbon::LABEL),
+            _ => carbon::sans(carbon::LABEL),
+        };
+        view.set_family(role, font.family);
+    }
+    view
 }
 
 fn new_fig(label: &str) -> Fig {
     Fig {
-        view: PlotView::new(base_figure()).with_label(label),
+        view: view_of(base_figure()).with_label(label),
         built: None,
         lines: Vec::new(),
         gutters: None,
@@ -743,6 +805,13 @@ struct LineRecipe {
     stairs: bool,
 }
 
+/// The unit a series' values are drawn in: a conversion replaces the file's with what the
+/// values become.
+fn unit_shown(app: &App, key: SeriesKey) -> String {
+    let converted = app.conversion(key).map(|c| c.label);
+    units::shown(&converted.unwrap_or_else(|| app.unit_of(key).label().to_owned()))
+}
+
 fn recipe(
     app: &App,
     members: &[SeriesKey],
@@ -755,19 +824,13 @@ fn recipe(
             let Some(SeriesData::Ready(p)) = app.data.get(&key) else { return None };
             let info = app.info(key)?;
             let transform = app.transform(key);
-            // A unit conversion replaces the file's unit with what the values become.
-            let conversion = app.conversion(key);
-            let unit = match &conversion {
-                Some(c) => c.label.clone(),
-                None => app.unit_of(key).label().to_owned(),
-            };
             Some(LineRecipe {
                 key,
-                label: info.label(),
-                unit,
+                label: units::series_label(info),
+                unit: unit_shown(app, key),
                 prepared: p.clone(),
                 transform,
-                factor: conversion.map_or(1.0, |c| c.factor),
+                factor: app.conversion(key).map_or(1.0, |c| c.factor),
                 shift: transform.shift + offsets.get(&key.file).copied().unwrap_or(0.0),
                 stairs: app.style(key).line == Interp::Staircase,
             })
@@ -841,15 +904,50 @@ impl Paint {
         let _ = f.set_bool("dark", self.dark);
         let _ = f.set_text("drawing", self.drawing.name());
         let _ = f.set_bool("xClock", self.clock);
-        let _ = f.set_colour("groundColour", rgba(self.ground));
-        let _ = f.set_colour("paneColour", rgba(self.pane));
+        let _ = f.set_colour("groundColour", rgba(self.ground, 1.0));
+        let _ = f.set_colour("paneColour", rgba(self.pane, 1.0));
+        // The band of a zoom, along one axis or both, as whatever a drag selects here is
+        // drawn, and its numbers in the box the readouts are in.
+        let t = carbon::tokens(self.dark);
+        let (ground, ink) = cursor::inverse(t);
+        let _ = f.set_colour("bandFillColour", rgba(t.interactive, f64::from(SELECTS)));
+        let _ = f.set_colour("bandEdgeColour", rgba(t.interactive, 1.0));
+        let _ = f.set_colour("readoutGroundColour", rgba(ground, 1.0));
+        let _ = f.set_colour("readoutInkColour", rgba(ink, 1.0));
     }
 }
 
-/// An opaque colour as plotcore has them.
-fn rgba(c: Color32) -> plotcore::Rgba {
+/// An opaque colour as plotcore has them, at `alpha`.
+fn rgba(c: Color32, alpha: f64) -> plotcore::Rgba {
     let part = |v: u8| f64::from(v) / 255.0;
-    plotcore::Rgba::new(part(c.r()), part(c.g()), part(c.b()), 1.0)
+    plotcore::Rgba::new(part(c.r()), part(c.g()), part(c.b()), alpha)
+}
+
+/// How much of the interactive blue is over what a drag would select or drop into.
+const SELECTS: f32 = 0.12;
+
+/// `rect` as where a drag would drop what it holds.
+fn paint_target(p: &egui::Painter, t: &carbon::Tokens, rect: Rect) {
+    let fill = t.interactive.gamma_multiply(SELECTS);
+    let edge = Stroke::new(2.0, t.interactive);
+    p.rect(rect, CornerRadius::ZERO, fill, edge, StrokeKind::Inside);
+}
+
+/// A panel files can be dropped on, `rect`, while some are held over the window: wherever in
+/// it they are dropped, they are opened.
+pub fn file_drop(ui: &Ui, rect: Rect) {
+    if ui.input(|i| i.raw.hovered_files.is_empty()) {
+        return;
+    }
+    let t = carbon::of(ui);
+    let p = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::unique("file drop")));
+    paint_target(&p, t, rect);
+    // On a ground of its own: there can be anything under it.
+    let font = carbon::sans(carbon::BODY);
+    let says = p.layout_no_wrap("Drop to open".to_owned(), font, t.text_on_color);
+    let ground = Rect::from_center_size(rect.center(), says.size() + Vec2::new(32.0, 14.0));
+    p.rect_filled(ground, CornerRadius::ZERO, t.button_primary);
+    p.galley(ground.center() - says.size() / 2.0, says, t.text_on_color);
 }
 
 /// How a figure is to look, given to one made on another thread so that it is ready to be
@@ -906,11 +1004,64 @@ const INLINE_NS: u64 = 6_000_000;
 pub fn show(ui: &mut Ui, app: &mut App) {
     let mut pane = std::mem::take(&mut app.pane);
     let mut acts = Vec::new();
-    pane.frame(ui, app, &mut acts);
+    let full = ui.available_rect_before_wrap();
+    let bar = Rect::from_min_size(full.min, Vec2::new(full.width(), BAR_H));
+    pane.last.bar = top_bar(ui, app, bar, pane.model.is_empty(), &mut acts);
+    let stack = full.with_min_y(bar.bottom() + BAR_GAP);
+    let mut below = ui.new_child(UiBuilder::new().max_rect(stack).id_salt("stack"));
+    pane.frame(&mut below, app, &mut acts);
+    ui.advance_cursor_after_rect(full);
     app.pane = pane;
     for a in acts {
         app.act(a);
     }
+    file_drop(ui, full);
+}
+
+/// What is done to every plot at once, over them all: Fit, Equalize, and Multi Cursor, which
+/// stays on. Icons alone where their names have no room.
+fn top_bar(ui: &mut Ui, app: &App, bar: Rect, empty: bool, acts: &mut Vec<Action>) -> [Rect; 3] {
+    let t = carbon::of(ui);
+    ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, t.border_subtle_00));
+    let multi = app.settings.multi_cursor;
+    let buttons = [
+        (Icon::FitToScreen, "Fit", "Show everything in every plot, as a double click does", false),
+        (Icon::Distribute, "Equalize", "Give every plot the same height", false),
+        (
+            Icon::ChartLineData,
+            "Multi Cursor",
+            "A cursor in every plot, on the samples nearest to the pointer's time",
+            multi,
+        ),
+    ];
+    let widths = buttons.map(|(_, name, ..)| carbon::tool_width(ui, name));
+    let named = widths.iter().sum::<f32>() <= bar.width();
+    let mut x = bar.left();
+    let mut rects = [Rect::NOTHING; 3];
+    let mut clicked = [false; 3];
+    for (i, (icon, name, hint, on)) in buttons.into_iter().enumerate() {
+        let width = if named { widths[i] } else { BAR_H };
+        let rect = Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(width, BAR_H));
+        x += width;
+        let hint = if named { hint.to_owned() } else { format!("{name}: {hint}") };
+        // Multi Cursor can be set before there is a plot; the others have nothing to do.
+        let enabled = i == 2 || !empty;
+        let id = Id::unique(("plot tool", i));
+        let response = carbon::tool_button(ui, rect, id, icon, named.then_some(name), on, enabled);
+        rects[i] = rect;
+        clicked[i] = enabled && response.clicked();
+        response.hint(hint);
+    }
+    if clicked[0] {
+        acts.push(Action::FitAll);
+    }
+    if clicked[1] {
+        acts.push(Action::Equalize);
+    }
+    if clicked[2] {
+        acts.push(Action::MultiCursor(!multi));
+    }
+    rects
 }
 
 /// The colours of the stack, Carbon's: a plot alone on the panel's ground, a group a tile
@@ -1032,19 +1183,22 @@ impl PaneState {
         let under = under.map(|r| r.id);
         let auto_fit = app.settings.auto_fit_other;
         // A figure made again of the series it drew keeps its y where it would not fit it to
-        // a new x; one that draws other series now is fitted to them.
+        // a new x; one that draws other series now, or these on other axes, is fitted to them.
         let held = &self.held;
-        let keeps_y = |row: RowId, before: &[(SeriesKey, i32)], now: &[(SeriesKey, i32)]| {
-            (under == Some(row) || !auto_fit || held.contains(&row)) && same_series(before, now)
+        let keeps_y = |row: RowId, fig: &Fig, now: &[(SeriesKey, i32)], built: &Built| {
+            (under == Some(row) || !auto_fit || held.contains(&row))
+                && same_series(&fig.lines, now)
+                && fig.built.as_ref().is_some_and(|b| b.shared == built.shared)
         };
         // Figures made on other threads take the place of those shown. One whose series
         // changed meanwhile is shown all the same, and made again from there.
         while let Ok(made) = self.makers.rx.try_recv() {
             self.makers.running.remove(&made.row);
             let Some(fig) = self.figs.get_mut(&made.row) else { continue };
-            let kept = keeps_y(made.row, &fig.lines, &made.lines).then(|| fig.view.figure.view());
+            let kept =
+                keeps_y(made.row, fig, &made.lines, &made.built).then(|| fig.view.figure.view());
             // A view of its own: the old one's memory of what it painted is of the old figure.
-            let old = std::mem::replace(&mut fig.view, PlotView::new(made.figure));
+            let old = std::mem::replace(&mut fig.view, view_of(made.figure));
             crate::app::let_go(old);
             fig.lines = made.lines;
             fig.built = Some(made.built);
@@ -1079,7 +1233,7 @@ impl PaneState {
             let paint = paint(item);
             let label = members
                 .iter()
-                .filter_map(|&k| app.info(k).map(|s| s.label()))
+                .filter_map(|&k| app.info(k).map(units::series_label))
                 .collect::<Vec<_>>()
                 .join(", ");
             let fig = self.figs.entry(row).or_insert_with(|| new_fig(&label));
@@ -1144,7 +1298,7 @@ impl PaneState {
                     let view = fig.view.figure.view();
                     let lines =
                         make(&mut fig.view.figure, &recipe(app, &members, shared, &offsets));
-                    let keep = keeps_y(row, &fig.lines, &lines);
+                    let keep = keeps_y(row, fig, &lines, &sig);
                     fig.lines = lines;
                     fig.built = Some(sig);
                     fig.colours.clear();
@@ -1335,8 +1489,15 @@ impl PaneState {
         // The figures' events: what is held means to plotcore what Controls says it does.
         let controls = app.settings.controls;
         let x_key = controls::x_held(ui.ctx());
+        let was_pressed = self.pressed.is_some();
         let (mut events, mut keys) =
             ui.input(|i| controls.translate(&i.events, i.modifiers, x_key, &mut self.pressed));
+        // A drag up and down leaves x as it was, though the plot itself can move sideways under
+        // the pointer, its numbers on the left becoming longer or shorter.
+        let dragging = was_pressed || self.pressed.is_some();
+        self.dragged_from = self.dragged_from.filter(|_| was_pressed).or(self.x_view);
+        let upright = dragging && ui.input(|i| controls.axes(i.modifiers)) == Axes::Y;
+        let keep_x = self.dragged_from.filter(|_| upright);
         let scaling = ui.input(|i| controls.scaling(&i.events, x_key));
         // A double click ends with the button let go of: what was held then.
         let double = ui.input(|i| {
@@ -1355,6 +1516,7 @@ impl PaneState {
         // The items: their grounds and headers, then their figures.
         let mut moved: Option<[f64; 2]> = None;
         let mut regauged = false;
+        self.last.menu.clear();
         for it in &mut items {
             let Some(item) = self.model.item(it.id).cloned() else { continue };
             if item.is_group() {
@@ -1430,6 +1592,10 @@ impl PaneState {
                 translate();
                 let response = fig.view.show(&mut child);
                 translate();
+                if let Some([a, b]) = keep_x.filter(|_| fig.view.changed()) {
+                    let v = fig.view.figure.view();
+                    let _ = fig.view.figure.set_view(a, b, v[2], v[3]);
+                }
                 if ours.is_some() {
                     let _ = fig.view.figure.set_bool("viewGestures", true);
                 }
@@ -1447,7 +1613,7 @@ impl PaneState {
                     ui.ctx().request_repaint();
                 }
                 let members = row_members(&item, row.id);
-                plot_menu(&response, app, &members, acts);
+                plot_menu(&response, app, &members, acts, &mut self.last.menu);
                 if fig.view.changed() || reset.is_some() {
                     let v = fig.view.figure.view();
                     if self.x_view.is_none_or(|x| !same_window([v[0], v[1]], x)) {
@@ -1483,6 +1649,7 @@ impl PaneState {
                 overlay(ui, app, &members, row);
             }
         }
+        let (readout, beside) = self.cursors(ui, app, &items, &offsets);
         self.move_by_hand(ui, app, &items, acts);
         self.dividers(ui, &items, &ink);
         if regauged {
@@ -1519,30 +1686,101 @@ impl PaneState {
             items,
             pane_x,
             hidden: n - shown.len(),
-            // The overview set its own.
+            readout,
+            beside,
+            // The overview set its own, and the bar and the menus theirs.
             ..std::mem::take(&mut self.last)
         };
         self.drag_and_drop(ui, acts);
+    }
 
-        if ui.input(|i| !i.raw.hovered_files.is_empty()) {
-            let t = carbon::of(ui);
-            let p =
-                ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::unique("file drop")));
-            p.rect(
-                full,
-                CornerRadius::ZERO,
-                t.interactive.gamma_multiply(0.12),
-                Stroke::new(2.0, t.interactive),
-                StrokeKind::Inside,
-            );
-            p.text(
-                full.center(),
-                Align2::CENTER_CENTER,
-                "Drop to open",
-                carbon::sans(carbon::HEADING),
-                t.text_primary,
-            );
+    /// What the plots say of the samples under the pointer: the one it is on in its corner,
+    /// and with Multi Cursor the others beside theirs.
+    fn cursors(
+        &mut self,
+        ui: &Ui,
+        app: &App,
+        items: &[ItemRects],
+        offsets: &HashMap<FileId, f64>,
+    ) -> (Option<(RowId, Readout)>, Beside) {
+        let t = carbon::of(ui);
+        let rows = || items.iter().flat_map(|i| &i.rows).filter_map(|r| Some((r, r.pane?)));
+        // The plot the pointer is on, with nothing over it, and the time it is at there.
+        let pointer = ui.input(|i| i.pointer.latest_pos()).filter(|&p| {
+            ui.is_enabled() && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
+        });
+        let Some((on, pane, at)) =
+            pointer.and_then(|p| rows().find(|(_, r)| r.contains(p)).map(|(row, r)| (row, r, p)))
+        else {
+            return (None, Vec::new());
+        };
+        let Some(fig) = self.figs.get_mut(&on.id) else { return (None, Vec::new()) };
+        let [x0, x1, ..] = fig.view.figure.view();
+        let per_px = (x1 - x0) / f64::from(pane.width().max(1.0));
+        let time = x0 + f64::from(at.x - pane.left()) * per_px;
+        let only_seconds = app.settings.only_seconds;
+        let say_x = |x: f64| format!("x {}", text::time(x, only_seconds));
+        let say_y = |key: SeriesKey, y: f64| match unit_shown(app, key).as_str() {
+            "" => text::reading(y),
+            unit => format!("{} {unit}", text::reading(y)),
+        };
+        // The sample plotcore has its crosshair on.
+        let taken = fig.view.last_scene().and_then(|s| s.reading.clone());
+        let taken = taken.map(|r| (r.line, r.x, r.y));
+        // Another time to the eye than that one's, which is said.
+        let apart = |x: f64| taken.is_none_or(|(_, x0, _)| (x - x0).abs() > per_px);
+
+        let mut lines = Vec::new();
+        if let Some((line, x, y)) = taken {
+            if let [(key, _)] = fig.lines[..] {
+                let text = format!("{}   y {}", say_x(x), say_y(key, y));
+                lines.push(Line { colour: None, text });
+            } else {
+                lines.push(Line { colour: None, text: say_x(x) });
+                for (key, own) in fig.lines.clone() {
+                    let read = if own == line {
+                        Some((x, y))
+                    } else {
+                        read_at(app, fig, key, own, time, offsets).map(|r| (r.x, r.y))
+                    };
+                    let Some((x, y)) = read else { continue };
+                    let mut text = say_y(key, y);
+                    if apart(x) {
+                        text = format!("{text}   {}", say_x(x));
+                    }
+                    lines.push(Line { colour: app.colour_of(key), text });
+                }
+            }
         }
+        let clip = |pane: Rect| ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
+        let readout = cursor::corner(&clip(pane), t, pane, lines).map(|r| (on.id, r));
+
+        let mut beside = Vec::new();
+        // While a button is down a plot is being moved, or a band drawn in it.
+        if app.settings.multi_cursor && !ui.input(|i| i.pointer.any_down()) {
+            for (row, pane) in rows().filter(|(r, _)| r.id != on.id) {
+                let Some(fig) = self.figs.get_mut(&row.id) else { continue };
+                let mut notes = Vec::new();
+                for (key, line) in fig.lines.clone() {
+                    let Some(read) = read_at(app, fig, key, line, time, offsets) else { continue };
+                    // Off the plot there is nothing to stand beside.
+                    let Some(v) = read.at else { continue };
+                    let mut text = say_y(key, read.y);
+                    if apart(read.x) {
+                        text = format!("{text}   {}", say_x(read.x));
+                    }
+                    let line = Line { colour: app.colour_of(key), text };
+                    notes.push(Note { at: row.figure.min + v, line });
+                }
+                let rule = fig
+                    .view
+                    .last_scene()
+                    .map_or(t.border_strong_01, |s| plotcore_egui::colour(s.chrome.axis_rule));
+                let x = pane.left() + ((time - x0) / per_px) as f32;
+                beside.push((row.id, cursor::beside_samples(&clip(pane), t, pane, x, rule, notes)));
+            }
+        }
+        (readout, beside)
     }
 
     /// The plot being moved by hand, where the pointer has it now: its series' shift and
@@ -1786,10 +2024,10 @@ impl PaneState {
         let more_w = if n > 1 { 30.0 } else { 0.0 };
         let max_w = ((right - x - more_w) / n as f32).clamp(90.0, 320.0);
         // The grip, the colour, and the end: the button, or the tag's padding.
-        let fixed = 6.0 + 12.0 + 4.0 + 8.0 + 6.0 + if group { 6.0 + DETACH_W + 2.0 } else { 10.0 };
+        let fixed = 6.0 + 12.0 + 4.0 + 8.0 + 6.0 + if group { 4.0 + DETACH_W } else { 10.0 };
         for (index, &key) in item.members.iter().enumerate() {
             let Some(info) = app.info(key) else { continue };
-            let name = info.label();
+            let name = units::series_label(info);
             let unclear = app
                 .dataset(key.file)
                 .and_then(|d| d.time_base(info.time_base))
@@ -1807,7 +2045,7 @@ impl PaneState {
             if x + w > right - if last { 0.0 } else { more_w } {
                 let hidden: Vec<String> = item.members[index..]
                     .iter()
-                    .filter_map(|&k| app.info(k).map(|s| s.label()))
+                    .filter_map(|&k| app.info(k).map(units::series_label))
                     .collect();
                 let r = Rect::from_min_size(
                     Pos2::new(x, row.top() + 2.0),
@@ -1835,10 +2073,7 @@ impl PaneState {
             // The button at its end, over the chip: it takes presses, drags too, for itself,
             // so that a hand that moves a little while it clicks does not drag the chip.
             let detach = group.then(|| {
-                let r = Rect::from_center_size(
-                    Pos2::new(chip.right() - 2.0 - DETACH_W / 2.0, chip.center().y),
-                    Vec2::splat(DETACH_W),
-                );
+                let r = chip.with_min_x(chip.right() - DETACH_W);
                 ui.interact(r, Id::unique(("detach", item.id, key)), Sense::click_and_drag())
             });
             let on_button = detach.as_ref().is_some_and(|d| d.hovered() || d.dragged());
@@ -1862,7 +2097,7 @@ impl PaneState {
             carbon::paint_centred(ui.painter(), text_x, cy, galley, carbon::LABEL, ink);
             let mut hint = format!(
                 "{name}\nClick to transform it or see its details; right click for its Plot \
-                 Settings"
+                 Settings and Post Processing"
             );
             if unclear {
                 let at = Pos2::new(text_x + name_w + 4.0 + 6.0, cy);
@@ -1889,7 +2124,7 @@ impl PaneState {
             } else {
                 "\nDrag it to move the plot, or onto another plot to group them"
             });
-            plot_menu(&response, app, &[key], acts);
+            plot_menu(&response, app, &[key], acts, &mut self.last.menu);
             it.chips.push((key, chip));
             if let Some(detach) = detach {
                 let t = carbon::of(ui);
@@ -1900,8 +2135,13 @@ impl PaneState {
                     (false, true) => (t.button_primary, t.text_on_color),
                     (false, false) => (Color32::TRANSPARENT, ink),
                 };
-                ui.painter().circle_filled(r.center(), DETACH_W / 2.0, ground);
-                let at = Rect::from_center_size(r.center(), Vec2::splat(14.0));
+                // The chip's own end: as round as it at the right, and straight at the left.
+                let round = (r.height() / 2.0).round() as u8;
+                let end = CornerRadius { nw: 0, sw: 0, ne: round, se: round };
+                ui.painter().rect_filled(r, end, ground);
+                // A hair left of its middle, which the round end makes look right of it.
+                let middle = r.center() - Vec2::new(1.0, 0.0);
+                let at = Rect::from_center_size(middle, Vec2::splat(14.0));
                 carbon::paint_icon(ui.painter(), at, Icon::Launch, icon);
                 it.detach.push((key, r));
                 if detach.clicked() {
@@ -1923,7 +2163,7 @@ impl PaneState {
             (format!("{} plots", item.members.len()), None)
         } else {
             let key = item.members[0];
-            (app.info(key).map_or_else(String::new, |s| s.label()), app.colour_of(key))
+            (app.info(key).map_or_else(String::new, units::series_label), app.colour_of(key))
         };
         self.start_drag(Dragged::Item(item.id), label, colour);
     }
@@ -2166,19 +2406,35 @@ impl PaneState {
             let x = to_px(*value).clamp(left + 0.5, right - 0.5);
             p.vline(x, ys.clone(), Stroke::new(1.0, t.border_strong_01));
         }
-        // A bracket at `x`, opening to the right with `way` 1 and to the left with -1.
-        let bracket = |x: f32, way: f32, stroke: Stroke| {
+        // A bracket at `x`, opening to the right with `way` 1 and to the left with -1, its arms
+        // `arm` long.
+        let bracket = |x: f32, way: f32, arm: f32, stroke: Stroke| {
             let half = stroke.width / 2.0;
-            let x = x + way * half;
-            p.vline(x, track.y_range(), stroke);
+            p.vline(x + way * half, track.y_range(), stroke);
             for y in [track.top() + half, track.bottom() - half] {
-                p.hline(egui::Rangef::new(x.min(x + way * 5.0), x.max(x + way * 5.0)), y, stroke);
+                p.hline(egui::Rangef::new(x.min(x + way * arm), x.max(x + way * arm)), y, stroke);
             }
         };
-        bracket(track.left(), 1.0, Stroke::new(1.0, t.icon_secondary));
-        bracket(track.right(), -1.0, Stroke::new(1.0, t.icon_secondary));
-        bracket(window.left(), 1.0, Stroke::new(2.0, t.interactive));
-        bracket(window.right(), -1.0, Stroke::new(2.0, t.interactive));
+        // The window's brackets merge as they near one another: their arms meet in a frame, and
+        // with no room in that they are one bar. An end of the track that one of them is at, or
+        // over, is told by it.
+        let rest = Stroke::new(1.0, t.icon_secondary);
+        for (x, way) in [(track.left(), 1.0), (track.right(), -1.0)] {
+            let clear = [window.left(), window.right()].iter().all(|w| (w - x).abs() > ARM + 2.0);
+            if clear {
+                bracket(x, way, ARM, rest);
+            }
+        }
+        match merged(window.width()) {
+            Brackets::Bar => {
+                p.rect_filled(window, CornerRadius::ZERO, t.interactive);
+            }
+            Brackets::Arms(arm) => {
+                let stroke = Stroke::new(2.0, t.interactive);
+                bracket(window.left(), 1.0, arm, stroke);
+                bracket(window.right(), -1.0, arm, stroke);
+            }
+        }
 
         let galley = |s: &str, ink: Color32| {
             ui.fonts_mut(|f| f.layout_job(carbon::numbers_in(s, carbon::LABEL, ink)))
@@ -2336,13 +2592,7 @@ impl PaneState {
             }
             Some(Target::Join(id)) => {
                 if let Some(c) = self.last.items.iter().find(|c| c.id == id) {
-                    painter.rect(
-                        c.rect,
-                        CornerRadius::ZERO,
-                        accent.gamma_multiply(0.12),
-                        Stroke::new(2.0, accent),
-                        StrokeKind::Inside,
-                    );
+                    paint_target(&painter, t, c.rect);
                     let text = if matches!(drag.what, Dragged::Item(src) if src == id) {
                         ""
                     } else {
@@ -2423,27 +2673,111 @@ fn group_options(ui: &mut Ui, app: &App, members: &[SeriesKey], acts: &mut Vec<A
     ui.spacing_mut().item_spacing.y = 0.0;
     carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
     for &key in members {
-        let name = app.info(key).map_or_else(String::new, |s| s.label());
+        let name = app.info(key).map_or_else(String::new, units::series_label);
         let colour = app.colour_of(key).unwrap_or(ui.visuals().text_color());
         carbon::submenu(ui, &name, Some(colour), |ui| plot_options(ui, app, key, acts));
     }
 }
 
-/// The menu a right click on a plot or its chip opens: its Plot Settings.
-fn plot_menu(response: &egui::Response, app: &App, members: &[SeriesKey], acts: &mut Vec<Action>) {
+/// The menu a right click on a plot or its chip opens: its Plot Settings, and the scripts that
+/// make another series of one of its. Where its items are goes into `seen`.
+fn plot_menu(
+    response: &egui::Response,
+    app: &App,
+    members: &[SeriesKey],
+    acts: &mut Vec<Action>,
+    seen: &mut Vec<(String, Rect)>,
+) {
     carbon::context_menu(response).show(|ui| {
-        carbon::submenu(ui, "Plot Settings", None, |ui| match members {
+        let settings = carbon::submenu(ui, "Plot Settings", None, |ui| match members {
             [key] => plot_options(ui, app, *key, acts),
             _ => group_options(ui, app, members, acts),
         });
+        seen.push(("Plot Settings".to_owned(), settings.rect));
+        let scripts = carbon::submenu(ui, "Post Processing", None, |ui| {
+            // Python is started, or the folder looked at, once the menu is opened.
+            let id = Id::unique("scripts of a plot asked for");
+            let now = ui.ctx().cumulative_frame_nr();
+            let before = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(id), now));
+            if before + 1 < now {
+                acts.push(Action::WantScripts);
+            }
+            if let [key] = *members {
+                seen.extend(post::ui::script_menu(ui, app, key, acts).items);
+                return;
+            }
+            ui.spacing_mut().item_spacing.y = 0.0;
+            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
+            for &key in members {
+                let name = app.info(key).map_or_else(String::new, units::series_label);
+                let of = carbon::submenu(ui, &name, app.colour_of(key), |ui| {
+                    seen.extend(post::ui::script_menu(ui, app, key, acts).items);
+                });
+                seen.push((name, of.rect));
+            }
+        });
+        seen.push(("Post Processing".to_owned(), scripts.rect));
         // One plot: what its group's chip has no button for.
         if let [key] = *members {
-            if carbon::menu_item(ui, "Remove Plot").clicked() {
+            let remove = carbon::menu_item(ui, "Remove Plot");
+            seen.push(("Remove Plot".to_owned(), remove.rect));
+            if remove.clicked() {
                 acts.push(Action::Unplot(key));
                 ui.close();
             }
         }
     });
+}
+
+/// A sample of a series: its time and its value as they are drawn, and where that is, from the
+/// figure's corner, if it is in the time the figure shows.
+struct Read {
+    x: f64,
+    y: f64,
+    at: Option<Vec2>,
+}
+
+/// The sample of a figure's line nearest to `time`.
+fn read_at(
+    app: &App,
+    fig: &mut Fig,
+    key: SeriesKey,
+    line: i32,
+    time: f64,
+    offsets: &HashMap<FileId, f64>,
+) -> Option<Read> {
+    let Some(SeriesData::Ready(p)) = app.data.get(&key) else { return None };
+    let t = app.transform(key);
+    let factor = app.conversion(key).map_or(1.0, |c| c.factor);
+    let shift = t.shift + offsets.get(&key.file).copied().unwrap_or(0.0);
+    let i = p.nearest(time - shift)?;
+    let at = mark_points(&mut fig.view.figure, line, p, t, factor, shift, i..i + 1);
+    Some(Read { x: p.x_at(i) + shift, y: t.y(p.y_at(i)) * factor, at: at.first().copied() })
+}
+
+/// The arms of the overview's brackets.
+const ARM: f32 = 5.0;
+
+/// The brackets of a window on the overview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Brackets {
+    /// Two, their arms this long.
+    Arms(f32),
+    /// One bar, the window itself.
+    Bar,
+}
+
+/// The brackets of a window `width` wide: apart while there is room between their arms, else a
+/// frame, and a bar where a frame would have nothing in it.
+fn merged(width: f32) -> Brackets {
+    // Two uprights of 2 px, and as much between them as tells them apart.
+    if width < 2.0 + 2.0 + 3.0 {
+        Brackets::Bar
+    } else if width < 2.0 * ARM + 3.0 {
+        Brackets::Arms(width / 2.0)
+    } else {
+        Brackets::Arms(ARM)
+    }
 }
 
 /// The marks on a figure's samples, line by line as their Plot Options say, painted over it
@@ -2612,6 +2946,17 @@ fn take_hold(ui: &Ui, app: &App, fig: &mut Fig, row: &RowRects, x: bool) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_brackets_of_a_narrow_window_are_one() {
+        assert_eq!(merged(200.0), Brackets::Arms(ARM));
+        assert_eq!(merged(13.0), Brackets::Arms(ARM));
+        // Their arms meet, and never cross.
+        for w in [7.0, 9.0, 12.9] {
+            assert_eq!(merged(w), Brackets::Arms(w / 2.0));
+        }
+        assert_eq!(merged(3.0), Brackets::Bar);
+    }
 
     #[test]
     fn heights_go_by_weight_and_none_is_under_its_least() {

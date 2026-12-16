@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::derived::check_job;
 use super::python::Stopper;
+use super::source::{scripts_in, Source};
 use super::{
     default_folder, default_python, said, Config, Failure, Hello, Kind, PostSettings, Registry,
     Setting,
@@ -47,6 +48,9 @@ pub struct Last {
 pub struct Geom {
     pub python: Rect,
     pub folder: Rect,
+    /// The scripts in the folder, and the text of the one that is picked.
+    pub script: Rect,
+    pub source: Rect,
     pub discard: Rect,
     pub apply: Rect,
 }
@@ -88,7 +92,15 @@ pub fn function_button(ui: &mut Ui, app: &mut App, rect: Rect, key: SeriesKey, p
         app.want_scripts();
     }
     let response = response.hint("Post processing: make another series of this one");
-    carbon::menu(&response).show(|ui| script_menu(ui, app, key));
+    let mut acts = Vec::new();
+    let shown = carbon::menu(&response).show(|ui| script_menu(ui, app, key, &mut acts));
+    if let Some(menu) = shown {
+        app.post.last.items = menu.inner.items;
+        app.post.last.says = menu.inner.says;
+    }
+    for a in acts {
+        app.act(a);
+    }
 }
 
 /// A sentence in a menu, which would space its words to fill the line as it makes its items
@@ -102,9 +114,16 @@ const MENU_W: f32 = 320.0;
 /// How tall its list of scripts is before it scrolls.
 const LIST_H: f32 = 384.0;
 
-fn script_menu(ui: &mut Ui, app: &mut App, key: SeriesKey) {
+/// Where a menu of scripts drew its items, and what it said where it has none.
+pub struct ScriptMenu {
+    pub items: Vec<(String, Rect)>,
+    pub says: Option<String>,
+}
+
+/// The scripts, each of which makes another series of `key`, and what is done with them.
+pub fn script_menu(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action>) -> ScriptMenu {
     ui.spacing_mut().item_spacing.y = 0.0;
-    let registry = app.post.registry.clone();
+    let registry = &app.post.registry;
     let mut items = Vec::new();
     let mut item = |ui: &mut Ui, text: &str| {
         let response = carbon::menu_item(ui, text);
@@ -120,7 +139,7 @@ fn script_menu(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, text)));
     };
     heading(ui, "Post Processing");
-    match &registry {
+    match registry {
         Registry::Unknown | Registry::Loading => carbon::in_menu(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add(carbon::spinner(ui, 16.0));
@@ -137,7 +156,7 @@ fn script_menu(ui: &mut Ui, app: &mut App, key: SeriesKey) {
                 .hint(format!("Into {}", app.settings.post.folder().display()))
                 .clicked()
             {
-                app.act(Action::AddExamples);
+                acts.push(Action::AddExamples);
             }
         }
         Registry::Loaded(scripts) => {
@@ -157,7 +176,7 @@ fn script_menu(ui: &mut Ui, app: &mut App, key: SeriesKey) {
                                 text => response.hint(text),
                             };
                             if response.clicked() {
-                                app.act(Action::AddResult(key, s.key.clone()));
+                                acts.push(Action::AddResult(key, s.key.clone()));
                                 ui.close();
                             }
                         }
@@ -174,24 +193,23 @@ fn script_menu(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         .hint("Read the scripts again, and make anew what they made")
         .clicked()
     {
-        app.act(Action::ReloadScripts);
+        acts.push(Action::ReloadScripts);
     }
     if item(ui, "Open scripts folder")
         .hint(app.settings.post.folder().display().to_string())
         .clicked()
     {
-        app.act(Action::OpenScripts);
+        acts.push(Action::OpenScripts);
         ui.close();
     }
     if item(ui, "Python and folder…")
         .hint("Options › Post Processing: which Python runs the scripts, and where they are")
         .clicked()
     {
-        app.act(Action::PostDialog);
+        acts.push(Action::PostDialog);
         ui.close();
     }
-    app.post.last.items = items;
-    app.post.last.says = says;
+    ScriptMenu { items, says }
 }
 
 /// The settings icon of a result, and the menu of its script's settings it opens.
@@ -343,6 +361,12 @@ pub struct Draft {
     asked: Option<String>,
     pub answer: Option<Result<Hello, Failure>>,
     stopper: Stopper,
+    /// The folder whose scripts are listed, its scripts or why there are none to list, and the
+    /// one of them that is shown.
+    listed: Option<PathBuf>,
+    scripts: Result<Vec<String>, String>,
+    pub script: String,
+    pub source: Source,
 }
 
 impl Drop for Draft {
@@ -360,6 +384,34 @@ impl Draft {
             asked: None,
             answer: None,
             stopper: Stopper::default(),
+            listed: None,
+            scripts: Ok(Vec::new()),
+            script: String::new(),
+            source: Source::default(),
+        }
+    }
+
+    /// List the scripts of the folder that is named, if it is another than the one listed, and
+    /// have the text of the one that is picked: the first, until another is.
+    fn look(&mut self) {
+        let folder = self.settings().folder();
+        if self.listed.as_ref() != Some(&folder) {
+            self.scripts = match scripts_in(&folder) {
+                Ok(scripts) if scripts.is_empty() => {
+                    Err("There are no scripts in this folder.".to_owned())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err("There is no such folder yet.".to_owned())
+                }
+                other => other.map_err(|e| format!("The folder cannot be read: {e}")),
+            };
+            self.listed = Some(folder.clone());
+        }
+        if let Ok(scripts) = &self.scripts {
+            if !scripts.contains(&self.script) {
+                self.script = scripts.first().cloned().unwrap_or_default();
+            }
+            self.source.read(&folder.join(&self.script), 0);
         }
     }
 
@@ -399,6 +451,10 @@ impl Draft {
 const MODAL_W: f32 = 640.0;
 /// The two buttons beside each field.
 const BUTTON_W: f32 = 120.0;
+/// The text of a script: how tall at the most and at the least, and how much of the window's
+/// height the rest of the dialog needs.
+const SOURCE_H: std::ops::RangeInclusive<f32> = 72.0..=240.0;
+const REST_H: f32 = 440.0;
 
 /// Options ▸ Post Processing, if it is open: a dialog over everything else.
 pub fn dialog(ctx: &egui::Context, app: &mut App) {
@@ -409,6 +465,8 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     let mut geom = Geom {
         python: Rect::NOTHING,
         folder: Rect::NOTHING,
+        script: Rect::NOTHING,
+        source: Rect::NOTHING,
         discard: Rect::NOTHING,
         apply: Rect::NOTHING,
     };
@@ -450,6 +508,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             let (field, [choose, show]) =
                 line(ui, &mut draft.folder, "post folder", &usual, ["Choose…", "Open"]);
             geom.folder = field.rect;
+            let naming = field.has_focus();
             if choose {
                 app.act(Action::PickPost(Pick::Scripts));
             }
@@ -466,6 +525,37 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
                 .size(carbon::LABEL)
                 .color(t.text_helper),
             );
+
+            // Once a folder is written: what is in it.
+            if !naming {
+                draft.look();
+            }
+            ui.add_space(8.0);
+            ui.label(carbon::key(ui, "Scripts in this folder"));
+            let scripts = draft.scripts.as_deref().unwrap_or_default();
+            let shown = if scripts.is_empty() { "No scripts" } else { &draft.script };
+            let mut picked = draft.script.clone();
+            let width = ui.available_width();
+            let field = ui.add_enabled_ui(!scripts.is_empty(), |ui| {
+                let list = carbon::Dropdown::new("post script", shown);
+                list.width(width).height(32.0).pad(16.0).show(ui, |ui| {
+                    for s in scripts {
+                        carbon::option(ui, &mut picked, s.clone(), s.as_str());
+                    }
+                })
+            });
+            geom.script = field.inner.rect;
+            let height = ui.ctx().content_rect().height() - REST_H;
+            let height = height.clamp(*SOURCE_H.start(), *SOURCE_H.end());
+            match &draft.scripts {
+                Ok(_) => {
+                    geom.source = draft.source.show(ui, "post source", height, false).rect;
+                }
+                Err(why) => {
+                    ui.label(RichText::new(why).size(carbon::LABEL).color(t.text_helper));
+                }
+            }
+            draft.script = picked;
         });
         let [discard, apply] = carbon::modal_buttons(ui, MODAL_W, "Discard", "Apply");
         if discard.clicked() {

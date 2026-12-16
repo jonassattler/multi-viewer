@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{Color32, Ui};
@@ -26,6 +26,7 @@ use crate::settings::Settings;
 use crate::style::LineStyle;
 use crate::tree::TreeState;
 use crate::units::{self, UnitConvert};
+use crate::watermark::{self, Watermark};
 
 /// Shift, offset and scale of one series, as the right panel sets them: x' = t + shift,
 /// y' = (y + offset) * scale -- shift first, then offset, then scale.
@@ -132,7 +133,17 @@ pub enum Action {
     PostDialog,
     /// Ask for a file or a folder for that dialog.
     PickPost(Pick),
+    /// Ask for an image for the Watermarking dialog.
+    PickWatermark,
+    /// A menu of the scripts was opened: read them, if they are not those in the folder.
+    WantScripts,
     FitAll,
+    /// Give every plot the same height.
+    Equalize,
+    /// A cursor in every plot, or only in the one under the pointer.
+    MultiCursor(bool),
+    /// The right panel down to a bar, or open again.
+    CollapseInfo(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,6 +189,10 @@ pub struct App {
     pub units_draft: Option<units::UnitsSettings>,
     /// The Controls dialog while it is open, likewise.
     pub controls_draft: Option<Controls>,
+    /// The Watermarking dialog while it is open: this is what is painted then, so that what is
+    /// picked is seen. And the image that is painted.
+    pub watermark_draft: Option<Watermark>,
+    pub picture: watermark::Picture,
     /// The post processing scripts and what they made of series.
     pub post: Post,
     pub selection: Selection,
@@ -186,7 +201,7 @@ pub struct App {
     pub unit_overrides: HashMap<SeriesKey, Unit>,
     /// "Convert to" set per series; a series not in here uses what the Units menu says.
     pub unit_picks: HashMap<SeriesKey, UnitConvert>,
-    /// The unit assignment dialog open in the Information, and what was drafted in it.
+    /// The unit being picked in the Issues for the series that is selected and has none.
     pub assign: Option<(SeriesKey, units::AssignDraft)>,
     /// Plot Options changed from a series' defaults.
     pub styles: HashMap<SeriesKey, LineStyle>,
@@ -228,6 +243,8 @@ impl App {
             chrome: crate::chrome::Last::default(),
             units_draft: None,
             controls_draft: None,
+            watermark_draft: None,
+            picture: watermark::Picture::default(),
             post: Post::default(),
             selection: Selection::None,
             transforms: HashMap::new(),
@@ -567,6 +584,13 @@ impl App {
                     draft.checked(&python, result);
                 }
             }
+            Msg::Watermark { path, result } => {
+                let failure = self.picture.read(&path, result);
+                // The dialog says it itself.
+                if let Some(why) = failure.filter(|_| self.watermark_draft.is_none()) {
+                    self.notify(format!("The watermark cannot be read from {path}: {why}"), true);
+                }
+            }
             Msg::Picked { paths, purpose } => {
                 for p in paths {
                     let name = p
@@ -583,6 +607,11 @@ impl App {
                         Pick::Interpreter | Pick::Environment | Pick::Scripts => {
                             if let Some(draft) = &mut self.post.draft {
                                 draft.picked(purpose, &p);
+                            }
+                        }
+                        Pick::Watermark => {
+                            if let Some(draft) = &mut self.watermark_draft {
+                                draft.image = p.display().to_string();
                             }
                         }
                     }
@@ -867,9 +896,13 @@ impl App {
                 }
             }
             Action::FitAll => self.pane.fit_all(),
+            Action::Equalize => self.pane.equalize(),
+            Action::MultiCursor(on) => self.settings.multi_cursor = on,
+            Action::CollapseInfo(yes) => self.settings.info_collapsed = yes,
+            Action::WantScripts => self.want_scripts(),
             Action::AddResult(source, script) => {
                 if let Some(key) = self.add_result(source, &script) {
-                    self.pane.reveal = Some(self.pane.model.add(key));
+                    self.pane.reveal = Some(self.pane.model.add_below(key, source));
                 }
             }
             Action::SetResult(id, change) => self.set_result(id, change),
@@ -899,6 +932,11 @@ impl App {
             Action::PickPost(purpose) => {
                 let start = self.post.draft.as_ref().and_then(|d| d.start(purpose));
                 pick_job(&self.jobs, purpose, start.as_deref());
+            }
+            Action::PickWatermark => {
+                let image = self.watermark_draft.as_ref().map(|d| PathBuf::from(d.image.trim()));
+                let start = image.as_deref().and_then(Path::parent).filter(|p| p.is_dir());
+                pick_job(&self.jobs, Pick::Watermark, start);
             }
         }
     }
@@ -948,20 +986,31 @@ impl App {
         // Neither side panel may take the plots' room: the plots keep a third of the width.
         let width = ui.available_rect_before_wrap().width();
         let side_max = (width / 3.0).max(200.0);
-        egui::Panel::left("files")
+        let files = egui::Panel::left("files")
             .frame(frame(8, 8))
             .resizable(true)
             .default_size(320.0)
             .min_size(200.0)
             .max_size(side_max)
             .show(ui, |ui| crate::tree::show(ui, self));
-        egui::Panel::right("info")
-            .frame(frame(12, 8))
-            .resizable(true)
-            .default_size(340.0)
-            .min_size(220.0)
-            .max_size(side_max)
-            .show(ui, |ui| crate::inspector::show(ui, self));
+        // Files can be dropped on it as on the plots.
+        crate::pane::file_drop(ui, files.response.rect);
+        if self.settings.info_collapsed {
+            // Of an id of its own: the panel is as wide as it was once it is open again.
+            egui::Panel::right("info collapsed")
+                .frame(frame(0, 8))
+                .resizable(false)
+                .exact_size(crate::inspector::COLLAPSED_W)
+                .show(ui, |ui| crate::inspector::collapsed(ui, self));
+        } else {
+            egui::Panel::right("info")
+                .frame(frame(12, 8))
+                .resizable(true)
+                .default_size(340.0)
+                .min_size(220.0)
+                .max_size(side_max)
+                .show(ui, |ui| crate::inspector::show(ui, self));
+        }
         egui::CentralPanel::default().show(ui, |ui| crate::pane::show(ui, self));
 
         // Options ▸ Units Menu: the table of quantities, a dialog over everything else.
@@ -993,7 +1042,24 @@ impl App {
         }
         // Options ▸ Post Processing: which Python runs the scripts, and where they are.
         post::ui::dialog(ui.ctx(), self);
+        // Options ▸ Watermarking: what is over all of this.
+        self.chrome.watermark = None;
+        if let Some(mut draft) = self.watermark_draft.take() {
+            let mut geom = watermark::Geom::default();
+            let answer = watermark::window(ui.ctx(), &mut draft, &self.picture, &mut geom);
+            if answer == Some(watermark::Answer::Apply) {
+                self.set_settings(Settings { watermark: draft, ..self.settings.clone() });
+            } else if answer != Some(watermark::Answer::Discard) {
+                self.watermark_draft = Some(draft);
+            }
+            if answer == Some(watermark::Answer::Choose) {
+                self.act(Action::PickWatermark);
+            }
+            self.chrome.watermark = Some(geom);
+        }
         crate::chrome::window_edges(ui);
+        let mark = self.watermark_draft.as_ref().unwrap_or(&self.settings.watermark);
+        watermark::paint(ui.ctx(), mark, &mut self.picture, &self.jobs);
 
         self.apply_actions();
         if self.jobs.busy() > 0 {
@@ -1003,14 +1069,23 @@ impl App {
     }
 }
 
-/// The colours plotted series take, in turn, from one of plotcore's palettes; by default
-/// `safe`, solved for both a dark and a light ground and for colour-blind readers.
+/// The colours plotted series take, in turn: one of plotcore's palettes, or Carbon's, which is
+/// the default and what a name nobody knows stands for.
 pub fn palette(name: &str, dark: bool) -> Vec<Rgba> {
-    plotcore::palette(name, dark)
-        .or_else(|| plotcore::palette(crate::settings::DEFAULT_PALETTE, dark))
-        .or_else(|| plotcore::palette_names().first().and_then(|n| plotcore::palette(n, dark)))
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| vec![Rgba::new(0.0, 0.53, 0.8, 1.0), Rgba::new(0.7, 0.45, 0.0, 1.0)])
+    let carbon = || {
+        let part = |v: u8| f64::from(v) / 255.0;
+        crate::carbon::CATEGORICAL[usize::from(dark)]
+            .map(|c| Rgba::new(part(c.r()), part(c.g()), part(c.b()), 1.0))
+            .to_vec()
+    };
+    plotcore::palette(name, dark).filter(|p| !p.is_empty()).unwrap_or_else(carbon)
+}
+
+/// The palettes there are, the default first.
+pub fn palette_names() -> Vec<String> {
+    let mut names = vec![crate::settings::DEFAULT_PALETTE.to_owned()];
+    names.extend(plotcore::palette_names());
+    names
 }
 
 impl eframe::App for App {

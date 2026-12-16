@@ -136,6 +136,10 @@ pub struct Prepared {
     sorted: bool,
 }
 
+/// How many samples without a value [`Prepared::nearest`] goes past: it is asked in every
+/// frame the pointer moves in, of every series plotted.
+const NEAREST_REACH: usize = 100_000;
+
 impl Prepared {
     /// The samples as f64, NaN where invalid.
     pub fn y(&self) -> F64s {
@@ -181,6 +185,51 @@ impl Prepared {
                 Some(first..end.max(first))
             }
         }
+    }
+
+    /// The sample with a value whose x is nearest to `x`; the earlier of two as near. None
+    /// where none has one, or none within [`NEAREST_REACH`] samples.
+    pub fn nearest(&self, x: f64) -> Option<usize> {
+        let n = self.len();
+        if n == 0 || !x.is_finite() {
+            return None;
+        }
+        // The first sample at or past `x`, where x is in order, either way.
+        let at = match &self.time {
+            TimeData::Uniform { start, step, .. } if *step != 0.0 => {
+                ((x - start) / step).ceil().clamp(0.0, n as f64) as usize
+            }
+            TimeData::Uniform { .. } => 0,
+            TimeData::Explicit(v) if self.sorted => v[..n.min(v.len())].partition_point(|&t| t < x),
+            TimeData::Explicit(_) => {
+                let off = |i: &usize| (self.x_at(*i) - x).abs();
+                return (0..n)
+                    .filter(|i| off(i).is_finite() && self.y_at(*i).is_finite())
+                    .min_by(|a, b| off(a).total_cmp(&off(b)));
+            }
+        };
+        // Outwards from there, the nearer of the two sides first.
+        let (mut before, mut after) = (at, at);
+        for _ in 0..NEAREST_REACH {
+            let left = before.checked_sub(1);
+            let right = (after < n).then_some(after);
+            let off = |i: usize| (self.x_at(i) - x).abs();
+            let i = match (left, right) {
+                (Some(l), Some(r)) if off(r) < off(l) => r,
+                (Some(l), _) => l,
+                (None, Some(r)) => r,
+                (None, None) => return None,
+            };
+            if self.y_at(i).is_finite() {
+                return Some(i);
+            }
+            if Some(i) == left {
+                before = i;
+            } else {
+                after = i + 1;
+            }
+        }
+        None
     }
 
     pub fn dtype(&self) -> tsmodel::DType {
@@ -266,6 +315,11 @@ pub enum Msg {
         python: String,
         result: Result<crate::post::Hello, crate::post::Failure>,
     },
+    /// The image of the watermark.
+    Watermark {
+        path: String,
+        result: Result<egui::ColorImage, String>,
+    },
     /// Files chosen in a dialog, and what for.
     Picked {
         paths: Vec<PathBuf>,
@@ -288,6 +342,8 @@ pub enum Pick {
     Environment,
     /// The folder of the scripts, likewise.
     Scripts,
+    /// An image, for the Watermarking dialog.
+    Watermark,
 }
 
 impl Pick {
@@ -299,6 +355,7 @@ impl Pick {
             Pick::Interpreter => "Python interpreter",
             Pick::Environment => "Folder of a Python environment",
             Pick::Scripts => "Folder of the post processing scripts",
+            Pick::Watermark => "Image of the watermark",
         }
     }
 }
@@ -503,6 +560,10 @@ pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
             Pick::Dbc(_) | Pick::DbcAll => {
                 one(all(dialog.add_filter("DBC files", &["dbc", "DBC"])).pick_file())
             }
+            Pick::Watermark => {
+                let formats = ["png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "svg", "SVG"];
+                one(all(dialog.add_filter("Images", &formats)).pick_file())
+            }
             Pick::Interpreter if cfg!(windows) => {
                 one(all(dialog.add_filter("Programs", &["exe"])).pick_file())
             }
@@ -547,5 +608,42 @@ mod tests {
         assert_eq!(p.within(0.2, 0.3), Some(3..3));
         let p = prepared(TimeData::Explicit(F64s::from(vec![0.0, 2.0, 1.0])), 3);
         assert_eq!(p.within(0.0, 1.0), None, "x out of order cannot be halved");
+    }
+
+    #[test]
+    fn the_sample_nearest_to_an_x_is_found() {
+        let p = prepared(TimeData::Uniform { start: 1.0, step: 0.5, len: 10 }, 10);
+        // x: 1.0, 1.5, … 5.5
+        for (x, i) in [(-9.0, 0), (1.0, 0), (1.2, 0), (1.3, 1), (2.75, 3), (5.5, 9), (99.0, 9)] {
+            assert_eq!(p.nearest(x), Some(i), "{x}");
+        }
+        assert_eq!(p.nearest(f64::NAN), None);
+        assert_eq!(prepared(TimeData::Explicit(F64s::from(Vec::new())), 0).nearest(1.0), None);
+
+        let explicit = |x: &[f64]| prepared(TimeData::Explicit(F64s::from(x.to_vec())), x.len());
+        let p = explicit(&[0.0, 0.1, 0.1, 0.4, 1.0]);
+        for (x, i) in [(-1.0, 0), (0.04, 0), (0.3, 3), (0.6, 3), (0.8, 4), (7.0, 4)] {
+            assert_eq!(p.nearest(x), Some(i), "{x}");
+        }
+        // Out of order, it is looked for among them all.
+        assert_eq!(explicit(&[0.0, 2.0, 1.0]).nearest(1.2), Some(2));
+        // Backwards.
+        let p = prepared(TimeData::Uniform { start: 5.0, step: -1.0, len: 5 }, 5);
+        assert_eq!(p.nearest(3.9), Some(1));
+        assert_eq!(p.nearest(-3.0), Some(4));
+    }
+
+    #[test]
+    fn the_nearest_sample_is_one_with_a_value() {
+        let nan = f64::NAN;
+        let y = |y: Vec<f64>| {
+            let time = TimeData::Uniform { start: 0.0, step: 1.0, len: y.len() as u64 };
+            Prepared::new(Arc::new(tsmodel::Values::from(tsmodel::Data::F64(y))), time)
+        };
+        let p = y(vec![7.0, nan, nan, nan, 9.0, nan]);
+        for (x, i) in [(1.0, 0), (1.9, 0), (2.1, 4), (3.0, 4), (5.0, 4), (0.0, 0)] {
+            assert_eq!(p.nearest(x), Some(i), "{x}");
+        }
+        assert_eq!(y(vec![nan; 4]).nearest(2.0), None);
     }
 }

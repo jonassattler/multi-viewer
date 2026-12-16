@@ -1,0 +1,736 @@
+//! The watermark: a text or an image over the whole application, and lines under it, for what
+//! is not to be shown around without a mark on it. Set in Options ▸ Watermarking, and switched
+//! on and off in the menu itself.
+//!
+//! It is painted last and above everything, dialogs and menus too, and takes no click: there
+//! is nothing in its layer but shapes.
+
+use std::path::Path;
+
+use egui::emath::{Rot2, TSTransform};
+use egui::{
+    pos2, vec2, Color32, ColorImage, Context, Id, LayerId, Mesh, Order, Painter, Pos2, Rangef,
+    Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::carbon::{self, Button, Hint, Severity};
+use crate::files::{Jobs, Msg};
+
+// --- what is set -----------------------------------------------------------------------------
+
+/// What is over the application.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    Text,
+    Image,
+}
+
+/// The colour of the text: some of Carbon's, each in the shade that is read on the theme's
+/// ground.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ink {
+    #[default]
+    Red,
+    Magenta,
+    Purple,
+    Blue,
+    Teal,
+    Green,
+    Gray,
+}
+
+impl Ink {
+    pub const ALL: [Ink; 7] =
+        [Ink::Red, Ink::Magenta, Ink::Purple, Ink::Blue, Ink::Teal, Ink::Green, Ink::Gray];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Ink::Red => "Red",
+            Ink::Magenta => "Magenta",
+            Ink::Purple => "Purple",
+            Ink::Blue => "Blue",
+            Ink::Teal => "Teal",
+            Ink::Green => "Green",
+            Ink::Gray => "Gray",
+        }
+    }
+
+    /// Carbon's shade 60 on a light ground, and 50 on a dark one.
+    pub fn colour(self, dark: bool) -> Color32 {
+        let [light, dim] = match self {
+            Ink::Red => [0xda1e28, 0xfa4d56],
+            Ink::Magenta => [0xd02670, 0xee5396],
+            Ink::Purple => [0x8a3ffc, 0xa56eff],
+            Ink::Blue => [0x0f62fe, 0x4589ff],
+            Ink::Teal => [0x007d79, 0x009d9a],
+            Ink::Green => [0x198038, 0x24a148],
+            Ink::Gray => [0x6f6f6f, 0x8d8d8d],
+        };
+        let [_, r, g, b] = u32::to_be_bytes(if dark { dim } else { light });
+        Color32::from_rgb(r, g, b)
+    }
+}
+
+/// Which way the lines run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Direction {
+    #[default]
+    Vertical,
+    Horizontal,
+    /// Up to the right, as the text does.
+    Rising,
+    /// Down to the right, across the text.
+    Falling,
+}
+
+impl Direction {
+    pub const ALL: [Direction; 4] =
+        [Direction::Vertical, Direction::Horizontal, Direction::Rising, Direction::Falling];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Direction::Vertical => "Vertical",
+            Direction::Horizontal => "Horizontal",
+            Direction::Rising => "Diagonal /",
+            Direction::Falling => "Diagonal \\",
+        }
+    }
+}
+
+/// Options ▸ Watermarking. How opaque something is, and how dense the lines are, in percent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Watermark {
+    pub enabled: bool,
+    pub kind: Kind,
+    pub text: String,
+    pub ink: Ink,
+    /// Where the image is.
+    pub image: String,
+    pub opacity: u8,
+    pub lines: bool,
+    pub direction: Direction,
+    pub density: u8,
+    pub lines_opacity: u8,
+}
+
+impl Default for Watermark {
+    fn default() -> Self {
+        Watermark {
+            enabled: false,
+            kind: Kind::Text,
+            text: "CONFIDENTIAL".to_owned(),
+            ink: Ink::Red,
+            image: String::new(),
+            opacity: 30,
+            lines: true,
+            direction: Direction::Vertical,
+            density: 80,
+            lines_opacity: 10,
+        }
+    }
+}
+
+/// How far apart the lines are, from the fewest to the most of them.
+const SPACING: [f32; 2] = [64.0, 4.0];
+
+impl Watermark {
+    /// From one line to the next, in points: each step of the density takes as large a part of
+    /// it away.
+    fn spacing(&self) -> f32 {
+        let [far, near] = SPACING;
+        far * (near / far).powf(f32::from(self.density.min(100)) / 100.0)
+    }
+
+    /// The image it needs, if it needs one.
+    fn wants_image(&self) -> Option<&str> {
+        let path = self.image.trim();
+        (self.enabled && self.kind == Kind::Image && !path.is_empty()).then_some(path)
+    }
+}
+
+fn part(percent: u8) -> f32 {
+    f32::from(percent.min(100)) / 100.0
+}
+
+// --- the image -------------------------------------------------------------------------------
+
+/// The image over the application: read on a thread of its own, once another is named.
+#[derive(Default)]
+pub struct Picture {
+    path: String,
+    state: State,
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Reading,
+    /// Read, and not painted yet.
+    Read(ColorImage),
+    Shown(TextureHandle),
+    Failed(String),
+}
+
+/// The longer side of an image, in pixels, beyond which it is made smaller.
+const IMAGE_MOST: u32 = 2048;
+
+impl Picture {
+    /// Have the image at `path`.
+    fn want(&mut self, jobs: &Jobs, path: &str) {
+        if self.path == path {
+            return;
+        }
+        self.path = path.to_owned();
+        self.state = State::Reading;
+        let path = path.to_owned();
+        jobs.spawn(move |send| {
+            let result = read_image(Path::new(&path));
+            send(Msg::Watermark { path: path.clone(), result });
+        });
+    }
+
+    /// What a thread read; why it could not, if it is still wanted.
+    pub fn read(&mut self, path: &str, result: Result<ColorImage, String>) -> Option<String> {
+        if self.path != path {
+            return None;
+        }
+        let failure = result.as_ref().err().cloned();
+        self.state = result.map_or_else(State::Failed, State::Read);
+        failure
+    }
+
+    /// The image, once it is read.
+    fn texture(&mut self, ctx: &Context) -> Option<&TextureHandle> {
+        if let State::Read(image) = &mut self.state {
+            let image = std::mem::take(image);
+            let options = egui::TextureOptions::LINEAR;
+            self.state = State::Shown(ctx.load_texture("watermark", image, options));
+        }
+        match &self.state {
+            State::Shown(texture) => Some(texture),
+            _ => None,
+        }
+    }
+
+    /// Why the image at `path` is not there.
+    fn failure(&self, path: &str) -> Option<&str> {
+        match &self.state {
+            State::Failed(why) if self.path == path => Some(why),
+            _ => None,
+        }
+    }
+}
+
+/// An image file as pixels, one that is larger than needed made smaller.
+fn read_image(path: &Path) -> Result<ColorImage, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let svg = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("svg"));
+    if svg {
+        read_svg(&bytes)
+    } else {
+        read_pixels(&bytes)
+    }
+}
+
+fn read_svg(bytes: &[u8]) -> Result<ColorImage, String> {
+    use resvg::{tiny_skia, usvg};
+    let options = usvg::Options::default();
+    let tree = usvg::Tree::from_data(bytes, &options, &usvg::Resolvers::default())
+        .map_err(|e| e.to_string())?;
+    // It is drawn without fonts, and a logo without its name is worse than none.
+    if bytes.windows(5).any(|w| w == b"<text") {
+        return Err("it has text in it, which cannot be drawn: turn it into paths, or take a PNG \
+                    of it"
+            .to_owned());
+    }
+    let size = tree.size();
+    let scale = IMAGE_MOST as f32 / size.width().max(size.height());
+    let pixels = |side: f32| (side * scale).round().clamp(1.0, IMAGE_MOST as f32) as u32;
+    let (w, h) = (pixels(size.width()), pixels(size.height()));
+    let mut map = tiny_skia::Pixmap::new(w, h).ok_or("it has no size")?;
+    let scale = tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, scale, &mut map.as_mut());
+    Ok(ColorImage::from_rgba_premultiplied([w as usize, h as usize], map.data()))
+}
+
+fn read_pixels(bytes: &[u8]) -> Result<ColorImage, String> {
+    let image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let image = if image.width().max(image.height()) > IMAGE_MOST {
+        image.resize(IMAGE_MOST, IMAGE_MOST, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let image = image.into_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    Ok(ColorImage::from_rgba_unmultiplied(size, image.as_raw()))
+}
+
+// --- the painting ----------------------------------------------------------------------------
+
+/// How much of the window the text and the image take at the most.
+const TEXT_PART: f32 = 0.9;
+const IMAGE_PART: f32 = 0.7;
+/// The height of the largest letters that are drawn, in pixels; larger ones are these scaled
+/// up. All glyphs are in one texture, which has no room for a few that are as tall as a screen.
+const GLYPH_MOST: f32 = 256.0;
+
+/// Paint it over the whole window, if it is on.
+pub fn paint(ctx: &Context, mark: &Watermark, picture: &mut Picture, jobs: &Jobs) {
+    if !mark.enabled {
+        return;
+    }
+    let window = ctx.content_rect();
+    // Over menus and tooltips too. A layer with no area in it is under no pointer.
+    let p = ctx.layer_painter(LayerId::new(Order::Debug, Id::unique("watermark")));
+    let dark = ctx.global_style().visuals.dark_mode;
+    if mark.lines {
+        let ink = carbon::tokens(dark).text_primary.gamma_multiply(part(mark.lines_opacity));
+        p.add(lines(window, mark.direction, mark.spacing(), ctx.pixels_per_point(), ink));
+    }
+    match mark.kind {
+        Kind::Text => {
+            let ink = mark.ink.colour(dark).gamma_multiply(part(mark.opacity));
+            paint_text(&p, window, mark.text.trim(), ink);
+        }
+        Kind::Image => {
+            let Some(path) = mark.wants_image() else { return };
+            picture.want(jobs, path);
+            if let Some(texture) = picture.texture(ctx) {
+                let rect = fitted(window, texture.size_vec2());
+                let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+                p.image(
+                    texture.id(),
+                    rect,
+                    whole,
+                    Color32::WHITE.gamma_multiply(part(mark.opacity)),
+                );
+            }
+        }
+    }
+}
+
+/// Lines a pixel wide, `spacing` apart whichever way they run, over the whole window.
+fn lines(window: Rect, direction: Direction, spacing: f32, ppp: f32, ink: Color32) -> Shape {
+    match direction {
+        Direction::Vertical => {
+            let bars = bars(window.x_range(), spacing, ppp);
+            mesh(bars.map(|x| Rect::from_x_y_ranges(x, window.y_range())), ink)
+        }
+        Direction::Horizontal => {
+            let bars = bars(window.y_range(), spacing, ppp);
+            mesh(bars.map(|y| Rect::from_x_y_ranges(window.x_range(), y)), ink)
+        }
+        Direction::Rising | Direction::Falling => {
+            let ends = diagonals(window, direction == Direction::Rising, spacing, ppp);
+            let stroke = Stroke::new(1.0 / ppp, ink);
+            Shape::Vec(ends.map(|ends| Shape::line_segment(ends, stroke)).collect())
+        }
+    }
+}
+
+/// Rectangles as one mesh: there can be a thousand of them.
+fn mesh(rects: impl Iterator<Item = Rect>, ink: Color32) -> Shape {
+    let mut mesh = Mesh::default();
+    rects.for_each(|rect| mesh.add_colored_rect(rect, ink));
+    Shape::mesh(mesh)
+}
+
+/// Where the lines across `range` are: on whole pixels, so that each is as wide and as strong
+/// as the others.
+fn bars(range: Rangef, spacing: f32, ppp: f32) -> impl Iterator<Item = Rangef> {
+    let step = (spacing * ppp).round().max(2.0);
+    let first = (range.min * ppp).round() + (step / 2.0).floor();
+    let count = ((range.max * ppp - first) / step).ceil().max(0.0) as usize;
+    (0..count).map(move |i| {
+        let at = first + i as f32 * step;
+        Rangef::new(at / ppp, (at + 1.0) / ppp)
+    })
+}
+
+/// The ends of the lines at 45 degrees, `rising` to the right or falling, each from the top of
+/// the window to its bottom: those at its sides reach beyond it.
+fn diagonals(
+    window: Rect,
+    rising: bool,
+    spacing: f32,
+    ppp: f32,
+) -> impl Iterator<Item = [Pos2; 2]> {
+    // Along the top they are further apart than they are across. A whole number of pixels, so
+    // that all of them are smoothed alike.
+    let step = (spacing * std::f32::consts::SQRT_2 * ppp).round().max(2.0) / ppp;
+    let height = window.height();
+    let count = ((window.width() + height) / step).ceil() as usize;
+    let (left, over) =
+        if rising { (window.left(), -height) } else { (window.left() - height, height) };
+    (0..=count).map(move |i| {
+        let x = left + i as f32 * step;
+        [pos2(x, window.top()), pos2(x + over, window.bottom())]
+    })
+}
+
+/// How a text of `size` is laid along the diagonal of `window`: what it is scaled by to fit,
+/// and its angle, up to the right.
+fn diagonal(window: Vec2, size: Vec2) -> (f32, f32) {
+    let angle = window.y.atan2(window.x);
+    let (sin, cos) = angle.sin_cos();
+    // The upright box around the turned text fits the window.
+    let wide = window.x / (size.x * cos + size.y * sin).max(1.0);
+    let tall = window.y / (size.x * sin + size.y * cos).max(1.0);
+    (TEXT_PART * wide.min(tall), -angle)
+}
+
+fn paint_text(p: &Painter, window: Rect, text: &str, ink: Color32) {
+    if text.is_empty() || ink == Color32::TRANSPARENT {
+        return;
+    }
+    let lay = |size: f32| p.layout_no_wrap(text.to_owned(), carbon::semibold(size), ink);
+    // Measured at one size, laid out at the one that fits.
+    const TRIAL: f32 = 32.0;
+    let (scale, angle) = diagonal(window.size(), lay(TRIAL).size());
+    let wanted = TRIAL * scale;
+    let drawn = wanted.min(GLYPH_MOST / p.pixels_per_point()).max(1.0).round();
+    let galley = lay(drawn);
+    let size = galley.size();
+    // Turned about its middle, which is then put in the middle of the window.
+    let centre = Rot2::from_angle(angle) * (size / 2.0);
+    let mut shape =
+        egui::epaint::TextShape::new(Pos2::ZERO - centre, galley, ink).with_angle(angle);
+    shape.transform(TSTransform::new(window.center().to_vec2(), wanted / drawn));
+    p.add(Shape::Text(shape));
+}
+
+/// Where an image of `size` goes: in the middle, as large as it may be, in its own shape.
+fn fitted(window: Rect, size: Vec2) -> Rect {
+    let scale = (window.width() / size.x.max(1.0)).min(window.height() / size.y.max(1.0));
+    Rect::from_center_size(window.center(), size * scale * IMAGE_PART)
+}
+
+// --- the dialog ------------------------------------------------------------------------------
+
+/// Where the dialog drew its widgets last frame, for the self-test.
+#[derive(Clone, Copy, Debug)]
+pub struct Geom {
+    pub rect: Rect,
+    pub enabled: Rect,
+    pub kinds: [Rect; 2],
+    /// The text, or the path of the image.
+    pub field: Rect,
+    pub inks: [Rect; Ink::ALL.len()],
+    pub opacity: Rect,
+    pub lines: Rect,
+    pub directions: [Rect; Direction::ALL.len()],
+    pub density: Rect,
+    pub lines_opacity: Rect,
+    pub discard: Rect,
+    pub apply: Rect,
+}
+
+impl Default for Geom {
+    fn default() -> Geom {
+        let none = Rect::NOTHING;
+        Geom {
+            rect: none,
+            enabled: none,
+            kinds: [none; 2],
+            field: none,
+            inks: [none; Ink::ALL.len()],
+            opacity: none,
+            lines: none,
+            directions: [none; Direction::ALL.len()],
+            density: none,
+            lines_opacity: none,
+            discard: none,
+            apply: none,
+        }
+    }
+}
+
+/// What the dialog was closed with, or what it wants done while it stays open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Apply,
+    Discard,
+    /// An image is to be picked in the system's dialog.
+    Choose,
+}
+
+const MODAL_W: f32 = 480.0;
+/// The button beside the field of the image.
+const CHOOSE_W: f32 = 120.0;
+/// A colour to pick, and what is between two.
+const SWATCH: f32 = 32.0;
+const SWATCH_GAP: f32 = 8.0;
+
+/// Options ▸ Watermarking: a dialog over everything else. What is picked in `draft` is seen at
+/// once, over the dialog too; Apply keeps it, and Discard, or Escape, has it as it was.
+pub fn window(
+    ctx: &Context,
+    draft: &mut Watermark,
+    picture: &Picture,
+    geom: &mut Geom,
+) -> Option<Answer> {
+    let mut answer = None;
+    let modal = carbon::modal(ctx, "watermarking", MODAL_W, |ui| {
+        carbon::modal_body(ui, "Watermarking", |ui| {
+            let enabled = carbon::checkbox(ui, &mut draft.enabled, "Show the watermark");
+            geom.enabled = enabled.rect;
+            enabled.hint("Over the whole application. The Options menu switches it too");
+            ui.add_space(4.0);
+
+            ui.label(carbon::key(ui, "Watermark"));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let kinds = [(Kind::Text, "Text"), (Kind::Image, "Image")];
+                geom.kinds = kinds
+                    .map(|(kind, name)| carbon::radio_value(ui, &mut draft.kind, kind, name).rect);
+            });
+            let width = ui.available_width();
+            match draft.kind {
+                Kind::Text => {
+                    let hint = "CONFIDENTIAL";
+                    let size = vec2(width, 32.0);
+                    let field =
+                        carbon::text_field(ui, &mut draft.text, "watermark text", hint, size);
+                    geom.field = field.rect;
+                }
+                Kind::Image => {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        let size = vec2(width - CHOOSE_W - 1.0, 32.0);
+                        let hint = "A PNG, JPEG or SVG file";
+                        let field =
+                            carbon::text_field(ui, &mut draft.image, "watermark image", hint, size);
+                        geom.field = field.rect;
+                        if ui.add(Button::secondary("Choose…").width(CHOOSE_W)).clicked() {
+                            answer = Some(Answer::Choose);
+                        }
+                    });
+                    if let Some(why) = draft.wants_image().and_then(|path| picture.failure(path)) {
+                        carbon::notification(ui, Severity::Error, |ui| {
+                            ui.add(egui::Label::new(format!("It cannot be read: {why}")).wrap())
+                        });
+                    }
+                }
+            }
+            ui.add_space(4.0);
+
+            ui.label(carbon::key(ui, "Colour"));
+            let text = draft.kind == Kind::Text;
+            ui.add_enabled_ui(text, |ui| geom.inks = swatches(ui, &mut draft.ink));
+            ui.add_space(4.0);
+            geom.opacity = percent(ui, "Opacity", &mut draft.opacity, true);
+
+            ui.add_space(8.0);
+            let lines = carbon::checkbox(ui, &mut draft.lines, "Lines");
+            geom.lines = lines.rect;
+            lines.hint("Below the text or the image, over all the rest");
+            ui.add_enabled_ui(draft.lines, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    geom.directions = Direction::ALL
+                        .map(|d| carbon::radio_value(ui, &mut draft.direction, d, d.label()).rect);
+                });
+            });
+            geom.density = percent(ui, "Density", &mut draft.density, draft.lines);
+            geom.lines_opacity =
+                percent(ui, "Opacity of the lines", &mut draft.lines_opacity, draft.lines);
+        });
+        let [discard, apply] = carbon::modal_buttons(ui, MODAL_W, "Discard", "Apply");
+        if discard.clicked() {
+            answer = Some(Answer::Discard);
+        }
+        if apply.clicked() {
+            answer = Some(Answer::Apply);
+        }
+        (geom.discard, geom.apply) = (discard.rect, apply.rect);
+    });
+    if answer.is_none()
+        && modal.is_top_modal
+        && !modal.any_popup_open
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        answer = Some(Answer::Discard);
+    }
+    geom.rect = modal.response.rect;
+    answer
+}
+
+/// The colours there are, the one that is picked in a frame, as a selected tile of Carbon's.
+fn swatches(ui: &mut Ui, ink: &mut Ink) -> [Rect; Ink::ALL.len()] {
+    let t = carbon::of(ui);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = SWATCH_GAP;
+        Ink::ALL.map(|one| {
+            let (rect, response) = ui.allocate_exact_size(Vec2::splat(SWATCH), Sense::click());
+            let enabled = ui.is_enabled();
+            let colour = one.colour(t.dark);
+            let colour = if enabled { colour } else { colour.gamma_multiply(0.3) };
+            let p = ui.painter();
+            if enabled && *ink == one {
+                p.rect_filled(rect.shrink(5.0), 0.0, colour);
+                p.rect_stroke(rect, 0.0, Stroke::new(2.0, t.icon_primary), StrokeKind::Inside);
+            } else if enabled && (response.hovered() || response.has_focus()) {
+                let edge = if response.has_focus() { t.focus } else { t.border_strong_01 };
+                p.rect_filled(rect.shrink(5.0), 0.0, colour);
+                p.rect_stroke(rect, 0.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+            } else {
+                p.rect_filled(rect.shrink(3.0), 0.0, colour);
+            }
+            if response.clicked() {
+                *ink = one;
+            }
+            let picked = *ink == one;
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, picked, one.label())
+            });
+            response.hint(one.label()).hint_disabled("An image keeps its own colours");
+            rect
+        })
+    })
+    .inner
+}
+
+/// A share in percent under its name: a slider, and the number beside it. Where the slider is.
+fn percent(ui: &mut Ui, name: &str, value: &mut u8, enabled: bool) -> Rect {
+    const NUMBER_W: f32 = 64.0;
+    ui.label(carbon::key(ui, name));
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            let width = ui.available_width() - NUMBER_W - 16.0;
+            let slider = carbon::slider(ui, value, 1..=100, width, name);
+            let number = egui::DragValue::new(value).range(1..=100).suffix(" %");
+            let number = ui.add_sized([NUMBER_W, 24.0], number);
+            carbon::underline(ui, number.rect);
+            slider.rect
+        })
+        .inner
+    })
+    .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_is_off_until_it_is_switched_on_and_ready_then() {
+        let w = Watermark::default();
+        assert!(!w.enabled && w.lines && w.density > 50);
+        assert_eq!(w.direction, Direction::Vertical);
+        assert_eq!((w.kind, w.text.as_str(), w.ink), (Kind::Text, "CONFIDENTIAL", Ink::Red));
+        assert_eq!(w.wants_image(), None);
+        let image = Watermark { kind: Kind::Image, image: " a.png ".into(), ..w.clone() };
+        assert_eq!(image.wants_image(), None, "nothing is read for one that is off");
+        assert_eq!(Watermark { enabled: true, ..image }.wants_image(), Some("a.png"));
+    }
+
+    #[test]
+    fn denser_lines_are_closer() {
+        let at = |density| Watermark { density, ..Watermark::default() }.spacing();
+        assert!((at(0) - SPACING[0]).abs() < 1e-3 && (at(100) - SPACING[1]).abs() < 1e-3);
+        assert!((1..=100).all(|d| at(d) < at(d - 1)));
+        assert_eq!(at(255), at(100));
+    }
+
+    #[test]
+    fn the_lines_are_a_pixel_wide_and_on_whole_pixels() {
+        for ppp in [1.0, 1.25, 2.0] {
+            let all: Vec<Rangef> = bars(Rangef::new(0.0, 100.0), 8.0, ppp).collect();
+            assert!((all.len() as f32 - 100.0 / 8.0).abs() <= 1.0, "{}", all.len());
+            for line in all {
+                let left = line.min * ppp;
+                assert!((left - left.round()).abs() < 1e-3);
+                assert!((line.span() * ppp - 1.0).abs() < 1e-3 && line.max <= 100.0);
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_lines_are_as_far_apart_and_cover_the_window() {
+        let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 120.0));
+        for (rising, ppp) in [(true, 1.0), (false, 1.0), (true, 1.5), (false, 2.0)] {
+            let all: Vec<[Pos2; 2]> = diagonals(window, rising, 10.0, ppp).collect();
+            for [top, bottom] in &all {
+                let down = *bottom - *top;
+                assert_eq!((down.x.abs(), down.y), (120.0, 120.0), "at 45 degrees");
+                assert_eq!(down.x < 0.0, rising);
+            }
+            let apart = (all[1][0].x - all[0][0].x) / std::f32::consts::SQRT_2;
+            assert!((apart - 10.0).abs() < 0.5, "{apart}");
+            // No corner is further from a line than the lines are from one another.
+            for corner in
+                [window.left_top(), window.right_top(), window.left_bottom(), window.right_bottom()]
+            {
+                let across = |[top, bottom]: &[Pos2; 2]| {
+                    let x = top.x + (corner.y - top.y) * (bottom.x - top.x) / (bottom.y - top.y);
+                    (corner.x - x).abs()
+                };
+                let nearest = all.iter().map(across).fold(f32::MAX, f32::min);
+                assert!(nearest <= 10.5 * std::f32::consts::SQRT_2, "{corner:?}: {nearest}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_text_fits_the_window_on_its_diagonal() {
+        for window in [vec2(1500.0, 900.0), vec2(500.0, 1600.0), vec2(800.0, 800.0)] {
+            for size in [vec2(780.0, 130.0), vec2(40.0, 130.0), vec2(9000.0, 130.0)] {
+                let (scale, angle) = diagonal(window, size);
+                let corners = [vec2(0.0, 0.0), vec2(size.x, 0.0), vec2(0.0, size.y), size]
+                    .map(|c| Rot2::from_angle(angle) * (c * scale));
+                let span = |of: fn(&Vec2) -> f32| {
+                    let v = corners.iter().map(of);
+                    v.clone().fold(f32::MIN, f32::max) - v.fold(f32::MAX, f32::min)
+                };
+                let (w, h) = (span(|c| c.x) / window.x, span(|c| c.y) / window.y);
+                assert!(angle < 0.0, "up to the right");
+                assert!(w <= TEXT_PART + 1e-3 && h <= TEXT_PART + 1e-3, "{w} {h}");
+                assert!(w.max(h) > TEXT_PART - 1e-3, "as large as it may be: {w} {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn images_are_read_and_made_small_enough() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+            <rect width="10" height="10" fill="red"/></svg>"#;
+        let image = read_svg(svg).unwrap();
+        assert_eq!(image.size, [IMAGE_MOST as usize, IMAGE_MOST as usize / 2]);
+        assert_eq!(image.pixels[0], Color32::from_rgb(255, 0, 0));
+        assert_eq!(image.pixels.last(), Some(&Color32::TRANSPARENT));
+        assert!(read_svg(b"<svg").is_err());
+        let text = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+            <text>ACME</text></svg>"#;
+        assert!(read_svg(text).is_err_and(|why| why.contains("paths")));
+        // The logo has a picture in it, its ground.
+        let logo = read_svg(include_bytes!("../../../packaging/multi-viewer.svg")).unwrap();
+        let (w, n) = (logo.size[0], logo.pixels.len());
+        assert_ne!(logo.pixels[n / 2 + w / 8], Color32::TRANSPARENT);
+
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let png = image::RgbaImage::from_pixel(3000, 30, image::Rgba([0, 0, 255, 128]));
+        png.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let image = read_pixels(bytes.get_ref()).unwrap();
+        assert_eq!(image.size, [2048, 20]);
+        assert_eq!(image.pixels[0], Color32::from_rgba_unmultiplied(0, 0, 255, 128));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let jpeg = image::RgbImage::from_pixel(8, 8, image::Rgb([255, 255, 255]));
+        jpeg.write_to(&mut bytes, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(read_pixels(bytes.get_ref()).unwrap().size, [8, 8]);
+        assert!(read_pixels(b"no image").is_err());
+        assert!(read_image(Path::new("/there/is/none.png")).is_err());
+    }
+
+    #[test]
+    fn an_image_keeps_its_shape_in_the_middle() {
+        let window = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 500.0));
+        let rect = fitted(window, vec2(100.0, 100.0));
+        assert_eq!((rect.center(), rect.size()), (window.center(), vec2(350.0, 350.0)));
+        let rect = fitted(window, vec2(4000.0, 100.0));
+        assert!((rect.width() - 700.0).abs() < 1e-3 && (rect.height() - 17.5).abs() < 1e-3);
+    }
+}

@@ -128,6 +128,17 @@ impl Pane {
         id
     }
 
+    /// Plot a series right below the plot of another, or below the group that is in; at the
+    /// bottom while the other is not plotted. The item it is in.
+    pub fn add_below(&mut self, key: SeriesKey, other: SeriesKey) -> ItemId {
+        let below = self.item_of(other).and_then(|id| self.index_of(id));
+        let (Some(at), None) = (below, self.item_of(key)) else { return self.add(key) };
+        let item = self.new_item(vec![key]);
+        let id = item.id;
+        self.items.insert(at + 1, item);
+        id
+    }
+
     /// Plot several series as one group at the bottom.
     pub fn add_group(&mut self, keys: &[SeriesKey], mode: GroupMode) -> Option<ItemId> {
         let keys: Vec<SeriesKey> = keys.iter().copied().filter(|&k| !self.contains(k)).collect();
@@ -308,6 +319,21 @@ mod tests {
         let id = p.item_of(key(1)).unwrap();
         assert_eq!(p.add(key(1)), id);
         assert_eq!(shape(&p), [vec![0], vec![1]]);
+    }
+
+    #[test]
+    fn a_series_is_plotted_below_another_or_its_group() {
+        let mut p = pane(3);
+        let id = p.add_below(key(7), key(0));
+        assert_eq!(shape(&p), [vec![0], vec![7], vec![1], vec![2]]);
+        assert_eq!(p.add_below(key(7), key(2)), id, "it is plotted already, and stays");
+        let last = p.item_of(key(2)).unwrap();
+        let first = p.item_of(key(0)).unwrap();
+        assert!(p.drop(Dragged::Item(last), Target::Join(first)));
+        p.add_below(key(8), key(2));
+        assert_eq!(shape(&p), [vec![0, 2], vec![8], vec![7], vec![1]]);
+        p.add_below(key(9), key(5));
+        assert_eq!(shape(&p).last(), Some(&vec![9]), "below nothing: at the bottom");
     }
 
     #[test]

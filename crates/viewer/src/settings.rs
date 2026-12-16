@@ -82,11 +82,14 @@ impl LineMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Which [`Settings::updated`] last saw them; 0 in those from before there was one.
+    #[serde(default)]
+    pub version: u32,
     pub theme: Theme,
     pub line_mode: LineMode,
     /// Lines feathered by egui (smooth edges) rather than plotcore's triangles.
     pub antialias: bool,
-    /// The plotcore palette plotted series take their colours from.
+    /// The palette plotted series take their colours from: Carbon's, or one of plotcore's.
     pub palette: String,
     /// When one plot's time window moves, the others fit their y to what they now show;
     /// off, they keep their y. Their time follows either way, and the plot under the
@@ -94,6 +97,12 @@ pub struct Settings {
     pub auto_fit_other: bool,
     /// Times as seconds, with their unit; off, as a clock, `hh:mm:ss.fraction`.
     pub only_seconds: bool,
+    /// Every plot has a cursor at the pointer's time, not only the one under the pointer.
+    pub multi_cursor: bool,
+    /// The right panel is a bar with a button that opens it.
+    pub info_collapsed: bool,
+    /// What is over the whole application, from the Watermarking dialog.
+    pub watermark: crate::watermark::Watermark,
     /// The Units menu: which quantities convert to which units.
     pub units: crate::units::UnitsSettings,
     /// The Controls dialog: the keys held with the mouse, and the wheel.
@@ -105,12 +114,16 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            version: VERSION,
             theme: Theme::System,
             line_mode: LineMode::default(),
             antialias: true,
             palette: DEFAULT_PALETTE.to_owned(),
             auto_fit_other: true,
             only_seconds: false,
+            multi_cursor: false,
+            info_collapsed: false,
+            watermark: crate::watermark::Watermark::default(),
             units: crate::units::UnitsSettings::default(),
             controls: crate::controls::Controls::default(),
             post: crate::post::PostSettings::default(),
@@ -118,8 +131,24 @@ impl Default for Settings {
     }
 }
 
-/// plotcore's palette solved for dark and light grounds and for colour-blind readers.
-pub const DEFAULT_PALETTE: &str = "safe";
+impl Settings {
+    /// Settings of an earlier run as this version has them.
+    pub fn updated(mut self) -> Settings {
+        // plotcore's `safe` was the default before Carbon's palette was, and is in every
+        // settings file from then, chosen or not.
+        if self.version < 1 && self.palette == "safe" {
+            self.palette = DEFAULT_PALETTE.to_owned();
+        }
+        self.version = VERSION;
+        self
+    }
+}
+
+/// What [`Settings::updated`] makes of older settings.
+const VERSION: u32 = 1;
+
+/// Carbon's categorical palette ([`crate::carbon::CATEGORICAL`]).
+pub const DEFAULT_PALETTE: &str = "carbon";
 
 /// Where eframe keeps them.
 pub const KEY: &str = "multi-viewer settings";
@@ -149,10 +178,30 @@ mod tests {
         assert_eq!(old.controls, crate::controls::Controls::default());
         // ...and one from before the scripts the usual Python and folder.
         assert_eq!(old.post, crate::post::PostSettings::default());
+        // ...and one from before the watermark none, with one ready to be switched on.
+        assert_eq!(old.watermark, crate::watermark::Watermark::default());
     }
 
     #[test]
-    fn the_default_palette_is_one_plotcore_has() {
-        assert!(plotcore::palette_names().iter().any(|n| n == DEFAULT_PALETTE));
+    fn the_old_default_palette_gives_way_to_the_new_once() {
+        // As 0.3.0 wrote them.
+        let old: Settings = ron::from_str("(palette: \"safe\", antialias: true)").unwrap();
+        assert_eq!(old.version, 0);
+        let now = old.updated();
+        assert_eq!((now.palette.as_str(), now.version), (DEFAULT_PALETTE, VERSION));
+        // Another palette was chosen, and so is `safe` from now on.
+        let other: Settings = ron::from_str("(palette: \"okabe-ito\")").unwrap();
+        assert_eq!(other.updated().palette, "okabe-ito");
+        let text = ron::to_string(&Settings { palette: "safe".into(), ..now }).unwrap();
+        assert_eq!(ron::from_str::<Settings>(&text).unwrap().updated().palette, "safe");
+    }
+
+    #[test]
+    fn the_default_palette_is_one_there_is() {
+        let names = crate::app::palette_names();
+        assert_eq!(names.first().map(String::as_str), Some(DEFAULT_PALETTE));
+        let [light, dark] = [false, true].map(|dark| crate::app::palette(DEFAULT_PALETTE, dark));
+        assert_eq!((light.len(), dark.len()), (14, 14));
+        assert_ne!(light, dark);
     }
 }

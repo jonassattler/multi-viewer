@@ -127,6 +127,17 @@ pub struct TreeState {
     /// Series Select All waits to plot until the user says yes.
     pub confirm: Option<Vec<SeriesKey>>,
     pub units: Vec<(String, usize)>,
+    /// Where the rows in sight were drawn last frame, for the tests.
+    pub drawn: Drawn,
+}
+
+/// Where the rows in sight have what is at the left of their names -- a file's badge, a
+/// group's icon, a series' checkbox -- and what a series is called there, its unit after it.
+#[derive(Clone, Debug, Default)]
+pub struct Drawn {
+    pub files: Vec<(FileId, Rect)>,
+    pub groups: Vec<(FileId, GroupId, Rect)>,
+    pub series: Vec<(SeriesKey, Rect, String)>,
 }
 
 /// What a unit is filtered by: its UCUM code, so `km/h` and `kph` are one entry.
@@ -274,17 +285,13 @@ impl TreeState {
         let auto_open = self.matches < AUTO_OPEN_BELOW;
 
         let mut rows = Vec::new();
-        let single = files.len() == 1;
         for (id, hits) in found {
             let file = files.iter().find(|x| x.id == id).expect("listed above");
             let total = file.dataset.as_ref().map_or(0, |d| d.series.len());
             // A file stays listed when nothing in it matches; it opens by itself only when
-            // there is something in it to show.
-            let default = if searching {
-                auto_open && !hits.is_empty()
-            } else {
-                single || total <= AUTO_OPEN_BELOW
-            };
+            // there is something in it to show, and not so much that it is all one sees.
+            let default =
+                if searching { auto_open && !hits.is_empty() } else { total <= AUTO_OPEN_BELOW };
             let open = self.expanded.get(&Node::File(id)).copied().unwrap_or(default);
             rows.push(Row::File { file: id, shown: hits.len(), total, open });
             let Some(ds) = &file.dataset else { continue };
@@ -480,8 +487,28 @@ fn found(pattern: &Pattern, f: &Filters, s: &SeriesInfo, name: &str) -> Marks {
 const ROW_H: f32 = 24.0;
 /// What each level of the tree is indented by.
 const INDENT: f32 = 16.0;
+/// Between a series' name and its unit.
+const UNIT_GAP: f32 = 8.0;
+/// Before the caret, at the left of a file.
+const PAD: f32 = 8.0;
+/// A caret, and what is between it and the icon.
+const CARET: f32 = 16.0 + 4.0;
+
+/// Where the icons of a level are: 16 px, in the middle of the row. The badge of a file and
+/// the checkboxes of the series right below it are in one column, and so are the icon of a
+/// group and the checkboxes in it.
+fn icon_rect(row: Rect, level: usize) -> Rect {
+    let x = row.left() + PAD + CARET + level as f32 * INDENT;
+    Rect::from_min_size(egui::pos2(x, row.center().y - 8.0), Vec2::splat(16.0))
+}
+
+/// Where a row's name begins, after its icon.
+fn after(icon: Rect) -> f32 {
+    icon.right() + 8.0
+}
 
 pub fn show(ui: &mut Ui, app: &mut App) {
+    app.tree.drawn = Drawn::default();
     search_field(ui, app);
     ui.add_space(8.0);
     carbon::accordion("Additional options").id_salt("tree options").show(ui, |ui| options(ui, app));
@@ -734,6 +761,27 @@ fn arrow(ui: &mut Ui, rect: Rect, open: bool, id: egui::Id) -> bool {
     response.clicked()
 }
 
+/// Where the caret before `icon` is clicked, as tall as its row.
+fn arrow_rect(icon: Rect, row: Rect) -> Rect {
+    let left = icon.left() - CARET - 4.0;
+    Rect::from_min_size(egui::pos2(left, row.top()), Vec2::new(24.0, row.height()))
+}
+
+/// A name cut in the middle to fit `room`, and what of it is marked then.
+fn fitted(
+    ui: &Ui,
+    name: &str,
+    marks: &[Range<usize>],
+    font: &egui::FontId,
+    room: f32,
+) -> (String, Vec<Range<usize>>) {
+    ui.fonts_mut(|f| {
+        text::ellipsize_marked(name, marks, room, |s| {
+            f.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE).size().x
+        })
+    })
+}
+
 /// The warning beside what has a time that was guessed, at `right`; where it begins.
 fn warning(ui: &Ui, rect: Rect, right: f32) -> Rect {
     let r = Rect::from_center_size(egui::pos2(right - 8.0, rect.center().y), Vec2::splat(16.0));
@@ -761,7 +809,7 @@ fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, row_h: f32) {
                 "No time series in this file"
             };
             ui.painter().text(
-                egui::pos2(rect.left() + 8.0 + 16.0 + 4.0 + 16.0 + 8.0, rect.center().y),
+                egui::pos2(after(icon_rect(rect, 0)), rect.center().y),
                 Align2::LEFT_CENTER,
                 text,
                 carbon::sans(carbon::LABEL),
@@ -782,16 +830,15 @@ fn file_row(
     total: usize,
     open: bool,
 ) {
+    let badge_rect = icon_rect(rect, 0);
+    app.tree.drawn.files.push((id, badge_rect));
     let Some(file) = app.file(id) else { return };
     let t = carbon::of(ui);
     let selected = app.selection == Selection::File(id);
     row_background(ui, rect, selected, response.hovered());
     let h = rect.height();
-    let mut x = rect.left() + 8.0;
-    let arrow_rect = Rect::from_min_size(egui::pos2(x - 4.0, rect.top()), Vec2::new(24.0, h));
-    x += 16.0 + 4.0;
-    let badge_rect = Rect::from_min_size(egui::pos2(x, rect.center().y - 8.0), Vec2::splat(16.0));
-    x += 16.0 + 8.0;
+    let arrow_rect = arrow_rect(badge_rect, rect);
+    let x = after(badge_rect);
 
     // Right side, from the right edge in.
     let mut right = rect.right();
@@ -951,19 +998,19 @@ fn group_row(
     let t = carbon::of(ui);
     let selected = app.selection == Selection::Group(file, group);
     row_background(ui, rect, selected, response.hovered());
-    let mut x = rect.left() + 8.0 + depth as f32 * INDENT;
-    let arrow_rect =
-        Rect::from_min_size(egui::pos2(x - 4.0, rect.top()), Vec2::new(24.0, rect.height()));
-    x += 16.0 + 4.0;
+    // Without an icon, its name begins where that would be.
+    let icon_rect = icon_rect(rect, depth);
+    let arrow_rect = arrow_rect(icon_rect, rect);
+    let mut x = icon_rect.left();
     let icon = match g.kind {
         GroupKind::Bus => Some(Icon::ArrowsHorizontal),
         GroupKind::Message => Some(Icon::Email),
         _ => None,
     };
     if let Some(icon) = icon {
-        let r = Rect::from_min_size(egui::pos2(x, rect.center().y - 8.0), Vec2::splat(16.0));
-        carbon::paint_icon(ui.painter(), r, icon, t.icon_secondary);
-        x += 16.0 + 8.0;
+        carbon::paint_icon(ui.painter(), icon_rect, icon, t.icon_secondary);
+        app.tree.drawn.groups.push((file, group, icon_rect));
+        x = after(icon_rect);
     }
     let count = shown.to_string();
     let count_galley =
@@ -974,14 +1021,11 @@ fn group_row(
         count_galley,
         t.text_secondary,
     );
-    let mut job = LayoutJob::single_section(
-        g.name.clone(),
-        TextFormat::simple(carbon::sans(carbon::BODY), t.text_primary),
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width((right - x - 8.0).max(10.0));
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let at = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
-    ui.painter().galley(at, galley, t.text_primary);
+    let room = (right - x - 8.0).max(10.0);
+    let (name, _) = fitted(ui, &g.name, &[], &carbon::sans(carbon::BODY), room);
+    let font = carbon::sans(carbon::BODY);
+    let at = egui::pos2(x, rect.center().y);
+    ui.painter().text(at, Align2::LEFT_CENTER, name, font, t.text_primary);
     if arrow(ui, arrow_rect, open, ui.scope_id().with(("group arrow", file, group.0))) {
         app.tree.toggle(Node::Group(file, group), open);
         return;
@@ -1012,10 +1056,9 @@ fn series_row(
     let plottable = s.dtype.is_plottable();
     let selected = app.selection == Selection::Series(key);
     row_background(ui, rect, selected, response.hovered());
-    let mut x = rect.left() + 8.0 + depth as f32 * INDENT;
 
-    // The tick box: Carbon's checkbox.
-    let box_rect = Rect::from_min_size(egui::pos2(x, rect.center().y - 8.0), Vec2::splat(16.0));
+    // The tick box: Carbon's checkbox, below the icon of what the series is in.
+    let box_rect = icon_rect(rect, depth.saturating_sub(1));
     let tick = ui.interact(
         box_rect.expand(4.0),
         ui.scope_id().with(("tick", key.file, key.series.0)),
@@ -1034,7 +1077,7 @@ fn series_row(
         tick.hint(format!("{} values cannot be plotted", s.dtype))
     };
     let _ = tick;
-    x += 16.0 + 8.0;
+    let mut x = after(box_rect);
 
     // The colour it is drawn in, while it is.
     if plotted {
@@ -1095,9 +1138,24 @@ fn series_row(
     };
     let text_colour = if plottable { ink } else { t.text_disabled };
     app.post.last.names.push((key, egui::pos2(x, rect.center().y), text_colour));
+    // The unit shown is the one in force: the file's, or the one assigned to it here. It stays
+    // whole, and the name is cut to what it leaves, unless it is so long that it would take
+    // more than half of the row.
+    let room = (right - x).max(10.0);
+    let unit = units::shown(app.unit_of(key).label());
+    let (unit, unit_w) = match unit.as_str() {
+        "" => (unit, 0.0),
+        _ => {
+            let font = carbon::sans(carbon::LABEL);
+            let (unit, _) = fitted(ui, &unit, &[], &font, (room - UNIT_GAP) / 2.0);
+            let galley = ui.painter().layout_no_wrap(unit.clone(), font, text_colour);
+            (unit, UNIT_GAP + galley.size().x.ceil())
+        }
+    };
+    let (name, hits) = fitted(ui, name, hits, &font, (room - unit_w).max(10.0));
     let mut job = LayoutJob::default();
     let mut at = 0;
-    for h in hits {
+    for h in &hits {
         if h.start > at {
             job.append(&name[at..h.start], 0.0, TextFormat::simple(font.clone(), text_colour));
         }
@@ -1116,14 +1174,12 @@ fn series_row(
     if at < name.len() {
         job.append(&name[at..], 0.0, TextFormat::simple(font.clone(), text_colour));
     }
-    // The unit shown is the one in force: the file's, or the one assigned to it here.
-    let assigned_unit = app.unit_of(key);
-    let unit = assigned_unit.label();
     if !unit.is_empty() {
-        job.append(unit, 8.0, TextFormat::simple(carbon::sans(carbon::LABEL), t.text_secondary));
+        let format = TextFormat::simple(carbon::sans(carbon::LABEL), t.text_secondary);
+        job.append(&unit, UNIT_GAP, format);
     }
-    job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(10.0));
     let galley = ui.fonts_mut(|f| f.layout_job(job));
+    app.tree.drawn.series.push((key, box_rect, galley.text().to_owned()));
     ui.painter().galley(
         egui::pos2(x, rect.center().y - galley.size().y / 2.0),
         galley,
@@ -1136,10 +1192,10 @@ fn series_row(
         app.act(Action::Select(Selection::Series(key)));
     }
     if response.drag_started() && plottable {
-        app.pane.start_drag(Dragged::Series(key), s.label(), app.colour_of(key));
+        app.pane.start_drag(Dragged::Series(key), units::series_label(s), app.colour_of(key));
     }
     if !response.dragged() {
-        let unit = app.unit_of(key).label().to_owned();
+        let unit = units::shown(app.unit_of(key).label());
         let failure = made.and_then(|(_, _, _, failure)| failure);
         response.clone().hint_ui(|ui| {
             series_tooltip(ui, &ds, s, unclear, &unit, failure.as_ref());

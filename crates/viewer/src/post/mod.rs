@@ -12,6 +12,7 @@
 
 pub mod derived;
 pub mod python;
+pub mod source;
 pub mod ui;
 
 use std::collections::hash_map::DefaultHasher;
@@ -167,6 +168,8 @@ pub struct Post {
     pub open: Option<FileId>,
     /// The dialog of Options ▸ Post Processing, while it is open.
     pub draft: Option<ui::Draft>,
+    /// The script the right panel shows.
+    pub source: source::Source,
     /// Where its widgets were drawn last frame, for the self-test.
     pub last: ui::Last,
 }
@@ -189,6 +192,11 @@ impl Post {
             Registry::Loaded(scripts) => scripts,
             _ => &[],
         }
+    }
+
+    /// Have the text of a script to show: as it was when the scripts were last read.
+    pub fn read_source(&mut self, path: &Path) {
+        self.source.read(path, self.seen);
     }
 
     /// What a script declares, or while they are read again what it did: what a result's row

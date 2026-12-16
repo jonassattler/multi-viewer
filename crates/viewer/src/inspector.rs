@@ -1,8 +1,11 @@
 //! The right panel: what is selected on the left, in detail. For a series, under its name:
 //! the transform of its plot ("Transform Data": shift, offset, scale), everything known about
-//! it ("Information"), and what is wrong with it ("Issues", only when something is: a time the
-//! file left unclear, and the editor that sets it; why a script made nothing). For a file, its header, its
-//! warnings, DBC decoding and the Parquet layout.
+//! it ("Information"), and what is wrong with it or missing ("Issues", only when something is:
+//! a time the file left unclear, and the editor that sets it; why a script made nothing; the
+//! unit the file does not give, to be assigned). For a file, its header, its warnings, DBC
+//! decoding and the Parquet layout.
+//!
+//! The button in the line of the name collapses the panel to a bar with one that opens it.
 //!
 //! The name stays at the top whatever the panel's height; what is under it scrolls. A series'
 //! Transform Data and Information scroll apart: when they do not fit, the Information gives
@@ -13,7 +16,7 @@ use std::sync::Arc;
 
 use egui::{RichText, Ui, WidgetText};
 
-use crate::carbon::{self, Button, Hint, Severity, Size};
+use crate::carbon::{self, Button, Hint, Icon, Severity, Size};
 use tsmodel::{
     meta::format_utc_ns, Confidence, Dataset, GroupId, MetaValue, Metadata, Quantity, SeriesInfo,
     TimeBase, TimeKind, TimeOverride, UcumStatus, Values,
@@ -59,6 +62,64 @@ pub struct Drawn {
     pub title: Option<egui::Rect>,
     pub transform: Option<(egui::Rect, f32)>,
     pub information: Option<(egui::Rect, f32)>,
+    /// The button that collapses the panel, or opens it again.
+    pub collapse: Option<egui::Rect>,
+    /// What sets Shift, Offset and Scale back, and whether there is something to set back.
+    pub resets: [Option<(egui::Rect, bool)>; 3],
+    /// The tick of "Convert to", and whether it can be set.
+    pub convert: Option<(egui::Rect, bool)>,
+    /// The Issues' assignment of a unit: the quantity, and the button that assigns it.
+    pub assign: Option<(egui::Rect, egui::Rect)>,
+    /// The Python source of what a script made.
+    pub source: Option<egui::Rect>,
+}
+
+/// The panel while it is collapsed: how wide, and the button on it.
+pub const COLLAPSED_W: f32 = 40.0;
+const COLLAPSE: f32 = 24.0;
+
+/// The panel collapsed: a bar with the button that opens it.
+pub fn collapsed(ui: &mut Ui, app: &mut App) {
+    app.inspector = Drawn::default();
+    let bar = ui.available_rect_before_wrap();
+    let at = egui::pos2(bar.center().x - COLLAPSE / 2.0, bar.top());
+    collapse_button(ui, app, egui::Rect::from_min_size(at, egui::Vec2::splat(COLLAPSE)), false);
+}
+
+/// The button at `rect` that collapses the panel while it is `open`, and opens it while not.
+fn collapse_button(ui: &mut Ui, app: &mut App, rect: egui::Rect, open: bool) {
+    let (icon, hint) = match open {
+        true => (Icon::RightPanelClose, "Collapse this panel"),
+        false => (Icon::RightPanelOpen, "Show the details of what is selected"),
+    };
+    let button = carbon::icon_button_at(ui, rect, egui::Id::unique("collapse the panel"), icon);
+    app.inspector.collapse = Some(rect);
+    if button.hint(hint).clicked() {
+        app.act(Action::CollapseInfo(open));
+    }
+}
+
+/// The panel's first line: what is selected, and at its right the button that collapses it.
+fn title(ui: &mut Ui, app: &mut App, text: &str) -> egui::Response {
+    let row = ui.available_rect_before_wrap();
+    let at = egui::pos2(row.right() - COLLAPSE, row.top());
+    collapse_button(ui, app, egui::Rect::from_min_size(at, egui::Vec2::splat(COLLAPSE)), true);
+    let name = ui
+        .horizontal_top(|ui| {
+            ui.set_min_height(COLLAPSE);
+            let top_down = egui::Layout::top_down(egui::Align::Min);
+            let width = (row.width() - COLLAPSE - 8.0).max(40.0);
+            ui.allocate_ui_with_layout(egui::vec2(width, 0.0), top_down, |ui| {
+                ui.set_width(width);
+                // A name of one line is in the middle of the button's height.
+                ui.add_space(1.0);
+                heading(ui, text)
+            })
+            .inner
+        })
+        .inner;
+    app.inspector.title = Some(name.rect);
+    name
 }
 
 pub fn show(ui: &mut Ui, app: &mut App) {
@@ -76,8 +137,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     styles.insert(egui::TextStyle::Button, carbon::sans(VALUE));
     match app.selection {
         Selection::None => {
-            ui.add_space(8.0);
-            ui.label(RichText::new("Nothing selected").font(carbon::semibold(VALUE)));
+            title(ui, app, "Nothing selected");
             ui.add_space(2.0);
             ui.label(
                 RichText::new(
@@ -194,6 +254,27 @@ fn number(ui: &mut Ui, value: egui::DragValue<'_>) -> egui::Response {
     response
 }
 
+/// A number to set, and beside it the button that sets it back, which is there for one that
+/// was `changed`. The button.
+fn resettable(
+    ui: &mut Ui,
+    value: egui::DragValue<'_>,
+    changed: bool,
+    hint: &str,
+) -> egui::Response {
+    const BUTTON: f32 = 24.0;
+    const GAP: f32 = 4.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        let width = (ui.available_width() - GAP - BUTTON).max(96.0);
+        ui.allocate_ui(egui::vec2(width.min(180.0), BUTTON), |ui| number(ui, value));
+        ui.add_enabled_ui(changed, |ui| carbon::icon_button(ui, Icon::Reset, BUTTON))
+            .inner
+            .hint(hint)
+    })
+    .inner
+}
+
 /// Text that helps with what is above it: Carbon's `helper-text-01`.
 fn helper(ui: &mut Ui, text: impl Into<String>) {
     ui.label(RichText::new(text).size(carbon::LABEL).color(carbon::of(ui).text_helper));
@@ -220,8 +301,7 @@ fn dropdown<V: PartialEq + Clone>(
 fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let Some(ds) = app.dataset(key.file).cloned() else { return };
     let Some(s) = ds.series(key.series) else { return };
-    let title = heading(ui, &s.name);
-    app.inspector.title = Some(title.rect);
+    let title = title(ui, app, &s.name);
     if s.dtype.is_plottable() {
         // A right click on the name, as on its plot: its Plot Settings.
         let title = title.interact(egui::Sense::click());
@@ -260,19 +340,83 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let shown = scroll.show(ui, |ui| {
         information(ui, app, &ds, key, s);
         ui.add_space(4.0);
-        if let Some(failure) = app.result(key.file).and_then(|d| d.failure.clone()) {
-            section(ui, "Issues", |ui| script_issue(ui, app, key.file, &failure));
-            ui.separator();
-        }
-        if let Some(tb) = ds.time_base(s.time_base).filter(|t| t.confidence.needs_attention()) {
-            let header = section(ui, "Issues", |ui| time_issue(ui, app, &ds, key, tb));
-            if ui.ctx().data_mut(|d| d.remove_temp::<bool>(jump_to_issues())).unwrap_or(false) {
-                header.scroll_to_me(Some(egui::Align::Min));
-            }
-            ui.separator();
-        }
+        issues(ui, app, &ds, key, s);
     });
     app.inspector.information = Some((shown.inner_rect, shown.content_size.y));
+}
+
+/// What is wrong with a series, or missing, and how it is set right. Nothing, if nothing is.
+fn issues(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesInfo) {
+    let failure = app.result(key.file).and_then(|d| d.failure.clone());
+    let unclear = ds.time_base(s.time_base).filter(|t| t.confidence.needs_attention());
+    let no_unit = lacks_unit(app, key, s);
+    if failure.is_none() && unclear.is_none() && !no_unit {
+        return;
+    }
+    let header = section(ui, "Issues", |ui| {
+        if let Some(failure) = &failure {
+            script_issue(ui, app, key.file, failure);
+            ui.add_space(8.0);
+        }
+        if let Some(tb) = unclear {
+            time_issue(ui, app, ds, key, tb);
+            ui.add_space(8.0);
+        }
+        if no_unit {
+            unit_issue(ui, app, key);
+        }
+    });
+    if ui.ctx().data_mut(|d| d.remove_temp::<bool>(jump_to_issues())).unwrap_or(false) {
+        header.scroll_to_me(Some(egui::Align::Min));
+    }
+    ui.separator();
+}
+
+/// Whether a series is of numbers and nobody says what of: neither its file nor the user. What
+/// a script has not made yet has nothing a unit could be missing from.
+fn lacks_unit(app: &App, key: SeriesKey, s: &SeriesInfo) -> bool {
+    let there = app.handle_of(key.file).is_some() || app.result(key.file).is_none();
+    there && s.dtype.is_plottable() && app.unit_of(key).is_none()
+}
+
+/// A link to the Issues, which can be out of sight below.
+fn issues_link(ui: &mut Ui, text: &str) {
+    if ui.link(text).hint("Go to the Issues").clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(jump_to_issues(), true));
+    }
+}
+
+/// The unit of a series that has none: the quantity, then a unit of it.
+fn unit_issue(ui: &mut Ui, app: &mut App, key: SeriesKey) {
+    // No fault of the series, and nothing is drawn wrong for it: it is not marked in the tree.
+    carbon::notification(ui, Severity::Info, |ui| {
+        ui.label(RichText::new("No unit").font(carbon::semibold(VALUE)));
+        ui.label("Assign one to label the axis with it and to convert the values.");
+    });
+    ui.add_space(4.0);
+    if app.assign.as_ref().is_none_or(|(k, _)| *k != key) {
+        app.assign = Some((key, units::AssignDraft::new()));
+    }
+    let Some((_, draft)) = app.assign.as_mut() else { return };
+    let mut assign = None;
+    let mut button = egui::Rect::NOTHING;
+    let quantity = ui.scope(|ui| {
+        let quantity = units::assign_ui(ui, draft);
+        // A unit that can be read: one that cannot would leave the series as unknown as it
+        // was, under another name.
+        let unit = units::unit_for(&draft.pick);
+        let ready = draft.measure.is_some() && !unit.is_none();
+        let go = ui.add_enabled(ready, Button::primary("Assign").size(Size::Xs));
+        button = go.rect;
+        if go.clicked() {
+            assign = Some(unit);
+        }
+        quantity.rect
+    });
+    app.inspector.assign = Some((quantity.inner, button));
+    if let Some(unit) = assign {
+        app.act(Action::SetUnit(key, Some(unit)));
+    }
 }
 
 /// Why a script made nothing: the error, where in the script it was raised, and another try.
@@ -332,32 +476,66 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let before = t;
     // The offset is added before the unit conversion, so it is in the series' own unit —
     // the one assigned to it, if the file did not give one.
-    let unit = app.unit_of(key).label().to_owned();
+    let src = app.unit_of(key).into_owned();
+    let unit = units::shown(src.label());
     let mut conv = app.conversion_of(key);
     let conv_before = conv.clone();
     let measure = app.measure(key);
-    let src = app.unit_of(key).into_owned();
+    // Values in no unit are in none to convert from.
+    let has_unit = !src.is_none();
+    let mut resets = [None; 3];
+    let mut convert = None;
     table(ui, |ui| {
+        let usual = Transform::default();
         let shift = egui::DragValue::new(&mut t.shift).speed(0.01).suffix(" s").max_decimals(9);
-        cells(ui, carbon::key(ui, "Shift"), FIELD, |ui| number(ui, shift))
-            .0
-            .hint("Moves the series along the time axis: t' = t + shift");
+        let changed = before.shift != usual.shift;
+        let (shift_key, reset) = cells(ui, carbon::key(ui, "Shift"), FIELD, |ui| {
+            resettable(ui, shift, changed, "Back to no shift")
+        });
+        shift_key.hint("Moves the series along the time axis: t' = t + shift");
+        resets[0] = Some((reset.rect, changed));
+        if reset.clicked() {
+            t.shift = usual.shift;
+        }
         let suffix = if unit.is_empty() { String::new() } else { format!(" {unit}") };
         let offset = egui::DragValue::new(&mut t.offset).speed(0.01).suffix(suffix).max_decimals(9);
-        cells(ui, carbon::key(ui, "Offset"), FIELD, |ui| number(ui, offset))
-            .0
-            .hint("Moves the series up and down, before scaling: y' = (y + offset) · scale");
+        let changed = before.offset != usual.offset;
+        let (offset_key, reset) = cells(ui, carbon::key(ui, "Offset"), FIELD, |ui| {
+            resettable(ui, offset, changed, "Back to no offset")
+        });
+        offset_key.hint("Moves the series up and down, before scaling: y' = (y + offset) · scale");
+        resets[1] = Some((reset.rect, changed));
+        if reset.clicked() {
+            t.offset = usual.offset;
+        }
         let scale = egui::DragValue::new(&mut t.scale).speed(0.001).max_decimals(9);
-        cells(ui, carbon::key(ui, "Scale"), FIELD, |ui| number(ui, scale))
-            .0
-            .hint("Multiplies the values, after the offset: y' = (y + offset) · scale");
+        let changed = before.scale != usual.scale;
+        let (scale_key, reset) = cells(ui, carbon::key(ui, "Scale"), FIELD, |ui| {
+            resettable(ui, scale, changed, "Back to a scale of 1")
+        });
+        scale_key.hint("Multiplies the values, after the offset: y' = (y + offset) · scale");
+        resets[2] = Some((reset.rect, changed));
+        if reset.clicked() {
+            t.scale = usual.scale;
+        }
         // Units.md's "[] Convert to < >", under Scale and lined up with the fields.
         // The units of an acceleration are too many to go beside it: they get a line.
         let mut beside = true;
         ui.horizontal(|ui| {
             ui.add_space(KEY_W + KEY_GAP);
-            carbon::checkbox(ui, &mut conv.enabled, "Convert to")
+            if !has_unit {
+                let mut off = false;
+                let tick = carbon::Checkbox::new(&mut off, "Convert to");
+                let tick = ui.add_enabled(false, tick).hint_disabled(
+                    "This series has no unit to convert from: one needs to be assigned to it \
+                     first, in the Issues below",
+                );
+                convert = Some((tick.rect, false));
+                return;
+            }
+            let tick = carbon::checkbox(ui, &mut conv.enabled, "Convert to")
                 .hint("Show this series in another unit, after the scale");
+            convert = Some((tick.rect, true));
             beside = ui.available_width() >= units::convert_width(measure);
             if beside {
                 units::convert_to(ui, measure, &src, &mut conv);
@@ -370,10 +548,12 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
             });
         }
     });
+    (app.inspector.resets, app.inspector.convert) = (resets, convert);
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        let reset = Button::ghost("Reset").size(Size::Xs);
-        if ui.add_enabled(!t.is_identity() || conv.enabled, reset).clicked() {
+        let reset = Button::ghost("Reset all").size(Size::Xs);
+        let converts = conv.enabled && has_unit;
+        if ui.add_enabled(!t.is_identity() || converts, reset).clicked() {
             t = Transform::default();
             conv.enabled = false;
         }
@@ -387,9 +567,6 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     }
     if conv != conv_before {
         app.act(Action::SetConvert(key, conv));
-    }
-    if !app.pane.model.contains(key) {
-        helper(ui, "Takes effect when the series is plotted.");
     }
 }
 
@@ -415,12 +592,16 @@ fn ucum_text(status: UcumStatus) -> &'static str {
     }
 }
 
-/// The Unit and UCUM rows of a series, and — for a series the file left without a unit —
-/// the assignment of one: the quantity, then a unit of it, in the Information's own space.
+/// The Unit and UCUM rows of a series. One the file left without a unit gets it in the Issues,
+/// and it can be taken away again here.
 fn unit_rows(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
     let assigned = app.unit_overrides.contains_key(&key);
     let unit = app.unit_of(key).into_owned();
-    row(ui, "Unit", unit.raw.clone().unwrap_or_else(|| "—".into()));
+    if lacks_unit(app, key, s) {
+        cells(ui, carbon::key(ui, "Unit"), 1.0, |ui| issues_link(ui, "None: see Issues below"));
+    } else {
+        row(ui, "Unit", unit.raw.as_deref().map_or_else(|| "—".into(), units::shown));
+    }
     if unit.status != UcumStatus::None {
         let note = match unit.status {
             _ if assigned => "assigned",
@@ -429,62 +610,38 @@ fn unit_rows(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
         };
         row(ui, "UCUM", format!("{} ({})", unit.ucum.as_deref().unwrap_or("—"), note));
     }
-    if !s.unit.is_none() {
-        return; // a unit the file gives needs no assignment
-    }
-    if assigned {
-        if ui.add(Button::ghost("Remove unit").size(Size::Xs)).clicked() {
-            app.act(Action::SetUnit(key, None));
-        }
-        return;
-    }
-    let open = app.assign.as_ref().is_some_and(|(k, _)| *k == key);
-    if !open {
-        if ui.add(Button::ghost("Assign unit").size(Size::Xs)).clicked() {
-            app.assign = Some((key, units::AssignDraft::new()));
-        }
-        return;
-    }
-    let Some((_, draft)) = app.assign.as_mut() else { return };
-    let mut assign = None;
-    let mut done = false;
-    ui.scope(|ui| {
-        units::assign_ui(ui, draft);
-        ui.horizontal(|ui| {
-            // A unit that can be read: one that cannot would leave the series as unknown as
-            // it was, under another name.
-            let unit = units::unit_for(&draft.pick);
-            let ready = draft.measure.is_some() && !unit.is_none();
-            if ui.add_enabled(ready, Button::primary("Assign").size(Size::Xs)).clicked() {
-                assign = Some(unit);
-                done = true;
-            }
-            if ui.add(Button::ghost("Cancel").size(Size::Xs)).clicked() {
-                done = true;
-            }
-        });
-    });
-    if let Some(unit) = assign {
-        app.act(Action::SetUnit(key, Some(unit)));
-    } else if done {
-        app.assign = None;
+    if assigned && ui.add(Button::ghost("Remove unit").size(Size::Xs)).clicked() {
+        app.act(Action::SetUnit(key, None));
     }
 }
 
-/// What made a result: the script, its settings, and what it was made from.
+/// How tall the source of a script is in the panel before it scrolls.
+const SOURCE_H: f32 = 240.0;
+
+/// What made a result: the script, its settings, what it was made from, and the script itself.
 fn made_by(ui: &mut Ui, app: &mut App, id: FileId) {
+    if app.result(id).is_none() {
+        return;
+    }
+    let accordion = carbon::accordion("Post processing").id_salt(("made by", id));
+    accordion.default_open(true).show(ui, |ui| table(ui, |ui| made_by_rows(ui, app, id)));
+}
+
+fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
     let Some(d) = app.result(id) else { return };
     let (script, source, waits) = (d.name.clone(), d.source, d.keeps_waiting());
+    let description = app.post.script(&d.script).map(|s| s.description.clone());
     let declared = app.post.script(&d.script).map(|s| s.settings.as_slice()).unwrap_or_default();
     let settings: Vec<(String, String)> = declared
         .iter()
         .map(|s| (s.title(), post::said(d.settings.get(&s.name).unwrap_or(&s.default))))
         .collect();
-    let file = format!("{}.py", d.script);
+    let file = app.settings.post.folder().join(format!("{}.py", d.script));
     let from = app.info(source).map_or_else(String::new, |s| s.name.clone());
-    cells(ui, carbon::key(ui, "Script"), 1.0, |ui| {
-        ui.add(egui::Label::new(script).wrap()).hint(file);
-    });
+    row(ui, "Script", script);
+    if let Some(text) = description.filter(|d| !d.is_empty()) {
+        row(ui, "Description", text);
+    }
     let key = carbon::key(ui, "Made from");
     if cells(ui, key, 1.0, |ui| ui.link(from)).1.hint("Go to that series").clicked() {
         app.act(Action::Select(Selection::Series(source)));
@@ -495,6 +652,11 @@ fn made_by(ui: &mut Ui, app: &mut App, id: FileId) {
     if waits {
         row(ui, "State", "the script is running…");
     }
+    row(ui, "File", file.display().to_string());
+    ui.add_space(4.0);
+    app.post.read_source(&file);
+    let shown = app.post.source.show(ui, "made by source", SOURCE_H, true);
+    app.inspector.source = Some(shown.rect);
 }
 
 fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesInfo) {
@@ -507,7 +669,6 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
         if let Some(f) = app.file(app.root(key.file)) {
             row(ui, "File", f.name());
         }
-        made_by(ui, app, key.file);
         if missing {
             return;
         }
@@ -549,6 +710,8 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
             row(ui, "Parts", names.join(", "));
         }
     });
+    ui.add_space(2.0);
+    made_by(ui, app, key.file);
     if missing {
         return;
     }
@@ -558,7 +721,6 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
         }
     }
 
-    ui.add_space(2.0);
     if let Some(tb) = ds.time_base(s.time_base) {
         time_base(ui, app, ds, key, s, tb);
     }
@@ -657,18 +819,12 @@ fn time_base(
     let made = app.result(key.file).is_some();
     carbon::accordion("Time").id_salt(("time", key)).default_open(true).show(ui, |ui| {
         if unclear {
-            let link = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (r, _) =
-                        ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-                    carbon::paint_warning(ui.painter(), r, carbon::of(ui));
-                    ui.link("Unclear: see Issues below")
-                })
-                .inner;
-            if link.hint("Go to the Issues").clicked() {
-                ui.ctx().data_mut(|d| d.insert_temp(jump_to_issues(), true));
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+                carbon::paint_warning(ui.painter(), r, carbon::of(ui));
+                issues_link(ui, "Unclear: see Issues below");
+            });
             ui.add_space(4.0);
         }
         let handle = app.handle_of(key.file);
@@ -696,7 +852,7 @@ fn time_base(
                 TimeKind::Source => row(ui, "From", "time stamps read with the series"),
             }
             row(ui, "Measures", quantity(tb.quantity));
-            let unit = tb.unit.label();
+            let unit = units::shown(tb.unit.label());
             if !unit.is_empty() {
                 row(ui, "Unit", unit);
             }
@@ -796,7 +952,7 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
     });
     if !edit.uniform {
         let label = edit.series.and_then(|id| ds.series(id)).map_or("—", |s| s.name.as_str());
-        let values = candidates.iter().map(|c| (Some(c.id), c.label()));
+        let values = candidates.iter().map(|c| (Some(c.id), units::series_label(c)));
         let width = ui.available_width().min(260.0);
         dropdown(ui, ("time series", key), &mut edit.series, label.to_owned(), values, width);
     }
@@ -847,7 +1003,8 @@ fn short(v: &MetaValue) -> String {
 
 fn file(ui: &mut Ui, app: &mut App, id: FileId) {
     let Some(f) = app.file(id) else { return };
-    heading(ui, &f.name());
+    let name = f.name();
+    title(ui, app, &name);
     below_heading(ui, ("file", id), |ui| file_details(ui, app, id));
 }
 
@@ -1132,7 +1289,7 @@ fn initial_layout(f: &OpenFile, columns: &[String]) -> LayoutEdit {
 fn group(ui: &mut Ui, app: &mut App, file: FileId, gid: GroupId) {
     let Some(ds) = app.dataset(file).cloned() else { return };
     let Some(g) = ds.group(gid) else { return };
-    heading(ui, &g.name);
+    title(ui, app, &g.name);
     below_heading(ui, ("group", file, gid.0), |ui| group_details(ui, app, &ds, file, gid));
 }
 

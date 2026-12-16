@@ -1,7 +1,7 @@
-//! Every character the UI writes has a glyph in the fonts it ships with: IBM Plex, egui's own
-//! fonts behind it, and egui's own alone, which the plots write in. egui draws a box
-//! for one that has none -- easy to miss on screen, and egui 0.37 moved the symbol fonts
-//! behind a feature.
+//! Every character the UI writes has a glyph in the fonts it ships with: IBM Plex, which the
+//! plots are set in too, with egui's own fonts behind it -- and in egui's own alone, for
+//! whatever is written in no font of Carbon's. egui draws a box for one that has none -- easy
+//! to miss on screen, and egui 0.37 moved the symbol fonts behind a feature.
 
 use std::path::{Path, PathBuf};
 

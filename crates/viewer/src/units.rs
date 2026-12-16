@@ -391,7 +391,7 @@ impl UnitPick {
             UnitPick::Speed(l, t) => format!("{}/{}", l.label(), t.label()),
             UnitPick::Acceleration(AccelMode::G, ..) => "g".to_owned(),
             UnitPick::Acceleration(AccelMode::Base, l, t) => {
-                format!("{}/{}²", l.label(), t.label())
+                format!("{}/{}^2", l.label(), t.label())
             }
             UnitPick::Force(f) => f.label().to_owned(),
             UnitPick::Torque(f, l) => format!("{}·{}", f.label(), l.label()),
@@ -492,6 +492,35 @@ pub fn catalog(m: Measure) -> &'static [(&'static str, &'static str)] {
         Measure::Time => &[("s", "s"), ("h", "h"), ("min", "min")],
         Measure::Voltage => &[("V", "V"), ("mV", "mV"), ("kV", "kV")],
         _ => &[],
+    }
+}
+
+/// A unit as the app writes it: what is raised, after a caret -- `m/s^2`, where a file has
+/// `m/s²`. At the size of a label a raised 2 and a raised 3 look the same.
+pub fn shown(unit: &str) -> String {
+    const RAISED: &str = "⁰¹²³⁴⁵⁶⁷⁸⁹";
+    let mut out = String::with_capacity(unit.len());
+    let mut raised = false;
+    for c in unit.chars() {
+        let plain = match c {
+            '\u{207b}' => Some('-'),
+            '\u{207a}' => Some('+'),
+            _ => RAISED.chars().zip('0'..='9').find(|(r, _)| *r == c).map(|(_, d)| d),
+        };
+        if plain.is_some() && !raised {
+            out.push('^');
+        }
+        raised = plain.is_some();
+        out.push(plain.unwrap_or(c));
+    }
+    out
+}
+
+/// A series' name with its unit, as a legend shows it.
+pub fn series_label(s: &tsmodel::SeriesInfo) -> String {
+    match s.unit.label() {
+        "" => s.name.clone(),
+        unit => format!("{} [{}]", s.name, shown(unit)),
     }
 }
 
@@ -835,10 +864,10 @@ pub fn picker(
                             length_menu(ui, "len", l, geom.as_deref_mut().map(next));
                             ui.label("/");
                             time_menu(ui, "time", t, geom.as_deref_mut().map(next));
-                            ui.label("²");
+                            ui.label("^2");
                         }
                         carbon::radio_value(ui, mode, AccelMode::G, "g")
-                            .hint("In multiples of standard gravity, 9.80665 m/s²");
+                            .hint("In multiples of standard gravity, 9.80665 m/s^2");
                     }
                 }
                 Measure::Force => {
@@ -1090,13 +1119,14 @@ fn custom_fields(ui: &mut Ui, conv: &mut UnitConvert) {
 // --- the unit assignment --------------------------------------------------------------------
 
 /// The unit assignment for a series the file left without one: first the quantity — found
-/// by typing — then a unit of it; `unit_for` makes of the pick what the app then keeps.
-pub fn assign_ui(ui: &mut Ui, draft: &mut AssignDraft) {
+/// by typing — then a unit of it; `unit_for` makes of the pick what the app then keeps. The field
+/// of the quantity.
+pub fn assign_ui(ui: &mut Ui, draft: &mut AssignDraft) -> egui::Response {
     ui.spacing_mut().item_spacing.y = 6.0;
     // The quantity, as a search-like menu: a field on top of the list it filters.
     let selected = draft.measure.map_or_else(|| "Quantity".to_owned(), |m| m.label().to_owned());
     let mut picked: Option<QuantityFilter> = None;
-    Dropdown::new("assign quantity", selected).width(176.0).show(ui, |ui| {
+    let quantity = Dropdown::new("assign quantity", selected).width(176.0).show(ui, |ui| {
         ui.set_min_width(240.0);
         carbon::search(ui, &mut draft.query, "assign query", "Search quantities", 32.0);
         let pat = Pattern::new(&draft.query, false);
@@ -1130,16 +1160,18 @@ pub fn assign_ui(ui: &mut Ui, draft: &mut AssignDraft) {
             if !matches!(draft.pick, UnitPick::Custom { .. }) {
                 draft.pick = UnitPick::default();
             }
-            let UnitPick::Custom { label, .. } = &mut draft.pick else { return };
-            let width = ui.available_width().clamp(96.0, 150.0);
-            let edit = egui::TextEdit::singleline(label)
-                .id_salt("assign unit")
-                .hint_text("unit")
-                .desired_width(width);
-            let r = ui.add_sized([width, 24.0], edit);
-            carbon::underline(ui, r.rect);
+            if let UnitPick::Custom { label, .. } = &mut draft.pick {
+                let width = ui.available_width().clamp(96.0, 150.0);
+                let edit = egui::TextEdit::singleline(label)
+                    .id_salt("assign unit")
+                    .hint_text("unit")
+                    .desired_width(width);
+                let r = ui.add_sized([width, 24.0], edit);
+                carbon::underline(ui, r.rect);
+            }
         }
     }
+    quantity
 }
 
 // --- tests --------------------------------------------------------------------------------
@@ -1169,6 +1201,23 @@ mod tests {
         }
         // "g" alone is a gram; "N" is a newton and "N.m" a torque.
         assert_eq!(classify(&u("g")), Some(Measure::Mass));
+    }
+
+    #[test]
+    fn what_is_raised_is_shown_after_a_caret() {
+        for (raw, text) in [
+            ("m/s²", "m/s^2"),
+            ("m³/h", "m^3/h"),
+            ("m·s\u{207b}²", "m·s^-2"),
+            ("m/s^2", "m/s^2"),
+            ("kg", "kg"),
+            ("", ""),
+        ] {
+            assert_eq!(shown(raw), text);
+            // Only how it is written: it is still the same unit.
+            assert_eq!(u(text).ucum, u(raw).ucum, "{raw}");
+        }
+        assert_eq!(shown("s\u{207b}¹⁰"), "s^-10", "one caret for all of it");
     }
 
     #[test]
@@ -1298,11 +1347,11 @@ mod tests {
         assert_eq!(UnitPick::Speed(LengthUnit::M, TimeUnit::Min).label(), "m/min");
         assert_eq!(
             UnitPick::Acceleration(AccelMode::Base, LengthUnit::M, TimeUnit::Min).label(),
-            "m/min²"
+            "m/min^2"
         );
         assert_eq!(
             UnitPick::Acceleration(AccelMode::Base, LengthUnit::M, TimeUnit::H).label(),
-            "m/h²"
+            "m/h^2"
         );
         assert_eq!(UnitPick::Acceleration(AccelMode::G, LengthUnit::M, TimeUnit::S).label(), "g");
         assert_eq!(UnitPick::Torque(ForceUnit::kN, LengthUnit::M).label(), "kN·m");

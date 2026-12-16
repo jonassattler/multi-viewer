@@ -10,5 +10,7 @@ Embedded in the binary with `include_bytes!` (see `src/carbon.rs`), the scripts 
   11.93.0. Apache License 2.0, see `icons/LICENSE`. The `*--inner.svg` files are the
   `inner-path` of the filled icon of the same name on its own, so that the two can be tinted
   apart, as Carbon does (a yellow triangle with a dark `!`).
+- The colours of plotted series (`CATEGORICAL` in `src/carbon.rs`) are the 14 of the
+  categorical palette of `@carbon/charts` 1.27.28. Apache License 2.0 too.
 - `scripts/`: the example scripts for post processing, and the README that says how one is
   written. "Add example scripts" writes them into the user's scripts folder.

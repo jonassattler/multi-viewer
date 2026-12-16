@@ -3,14 +3,14 @@
 //! controls egui does not draw the Carbon way by itself -- buttons, checkboxes, radio buttons,
 //! tags, the header of the UI shell, inline notifications -- painted here.
 //!
-//! [`install`] sets the fonts and the egui style of both themes, once -- Plex as families
-//! of its own, so that the plots keep egui's fonts; what is drawn asks
+//! [`install`] sets the fonts and the egui style of both themes, once; what is drawn asks
 //! [`of`] for the tokens of the theme it is drawn in. The colours are Carbon's tokens as
 //! `@carbon/themes` 11.87 has them; the icons are the 32 px artboards of `@carbon/icons`
 //! 11.93, rasterised for the pixels they are shown at (see `assets/README.md`).
 //!
-//! The plots keep their fonts and plotcore's colours: only their ground is the ground behind
-//! them.
+//! The plots are set in Plex too, and their series take the colours of Carbon's palette for
+//! charts ([`CATEGORICAL`]) unless another is picked. Their grid and their crosshair keep
+//! plotcore's colours (see `pane.rs`).
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -301,6 +301,44 @@ pub mod header {
     pub const DANGER_ACTIVE: Color32 = hex(0x750e13);
 }
 
+/// The colours of plotted series: Carbon's categorical palette for charts, its 14 colours in
+/// the order Carbon gives them, as `@carbon/charts` 1.27 has them for a light ground and for a
+/// dark one.
+pub const CATEGORICAL: [[Color32; 14]; 2] = [
+    [
+        hex(0x6929c4),
+        hex(0x1192e8),
+        hex(0x005d5d),
+        hex(0x9f1853),
+        hex(0xfa4d56),
+        hex(0x520408),
+        hex(0x198038),
+        hex(0x002d9c),
+        hex(0xee5396),
+        hex(0xb28600),
+        hex(0x009d9a),
+        hex(0x012749),
+        hex(0x8a3800),
+        hex(0xa56eff),
+    ],
+    [
+        hex(0x8a3ffc),
+        hex(0x33b1ff),
+        hex(0x007d79),
+        hex(0xff7eb6),
+        hex(0xfa4d56),
+        hex(0xfff1f1),
+        hex(0x6fdc8c),
+        hex(0x4589ff),
+        hex(0xd02670),
+        hex(0xd2a106),
+        hex(0x08bdba),
+        hex(0xbae6ff),
+        hex(0xba4e00),
+        hex(0xd4bbff),
+    ],
+];
+
 /// The tokens of a theme.
 pub fn tokens(dark: bool) -> &'static Tokens {
     if dark {
@@ -330,8 +368,8 @@ const SANS: &str = "IBM Plex Sans";
 const SEMIBOLD: &str = "IBM Plex Sans SemiBold";
 const MONO: &str = "IBM Plex Mono";
 
-/// IBM Plex Sans. Not egui's proportional family, which keeps egui's own fonts: the plots
-/// write in that, and keep their fonts.
+/// IBM Plex Sans: a family of its own, and not egui's proportional one, which keeps egui's
+/// fonts.
 pub fn sans(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SANS.into()))
 }
@@ -340,7 +378,7 @@ pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
 }
 
-/// IBM Plex Mono; egui's monospace family keeps egui's own font, as the proportional one does.
+/// IBM Plex Mono: a family of its own, as [`sans`] is.
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(MONO.into()))
 }
@@ -356,8 +394,7 @@ pub fn key(ui: &Ui, text: impl Into<String>) -> RichText {
 }
 
 /// IBM Plex, as families of its own, with egui's fonts behind it for the few characters it
-/// has not. egui's proportional and monospace families are left as they are: the plots
-/// (plotcore-egui) write in the proportional one, and their fonts are not changed.
+/// has not.
 pub fn fonts() -> FontDefinitions {
     let mut f = FontDefinitions::default();
     let faces: [(&str, &'static [u8]); 3] = [
@@ -484,13 +521,18 @@ pub enum Icon {
     ArrowsHorizontal,
     CaretDown,
     CaretRight,
+    /// A line through its samples: a cursor on every plot.
+    ChartLineData,
     Checkmark,
     CheckmarkFilled,
     ChevronDown,
     Close,
+    /// Two bars on one axis each: as much room for every plot.
+    Distribute,
     Draggable,
     Email,
     ErrorFilled,
+    FitToScreen,
     FolderOpen,
     /// A function of x: post processing.
     FunctionMath,
@@ -500,6 +542,11 @@ pub enum Icon {
     Maximize,
     /// Two windows, one over the other: a maximised window back to its size.
     Popup,
+    /// An arrow in a circle: back to what it was.
+    Reset,
+    /// The panel at the right, closed or opened.
+    RightPanelClose,
+    RightPanelOpen,
     Search,
     Settings,
     /// Carbon's empty checkbox: a window's outline, for maximising it.
@@ -520,19 +567,25 @@ impl Icon {
             Icon::ArrowsHorizontal => icon!("arrows--horizontal"),
             Icon::CaretDown => icon!("caret--down"),
             Icon::CaretRight => icon!("caret--right"),
+            Icon::ChartLineData => icon!("chart--line--data"),
             Icon::Checkmark => icon!("checkmark"),
             Icon::CheckmarkFilled => icon!("checkmark--filled"),
             Icon::ChevronDown => icon!("chevron--down"),
             Icon::Close => icon!("close"),
+            Icon::Distribute => icon!("distribute--vertical-center"),
             Icon::Draggable => icon!("draggable"),
             Icon::Email => icon!("email"),
             Icon::ErrorFilled => icon!("error--filled"),
+            Icon::FitToScreen => icon!("fit-to-screen"),
             Icon::FolderOpen => icon!("folder--open"),
             Icon::FunctionMath => icon!("function-math"),
             Icon::InformationFilled => icon!("information--filled"),
             Icon::Launch => icon!("launch"),
             Icon::Maximize => icon!("maximize"),
             Icon::Popup => icon!("popup"),
+            Icon::Reset => icon!("reset"),
+            Icon::RightPanelClose => icon!("right-panel--close"),
+            Icon::RightPanelOpen => icon!("right-panel--open"),
             Icon::Search => icon!("search"),
             Icon::Settings => icon!("settings"),
             Icon::Square => icon!("checkbox"),
@@ -821,6 +874,67 @@ pub fn icon_button_at(ui: &mut Ui, rect: Rect, id: Id, icon: Icon) -> Response {
     response
 }
 
+/// The inset of a tool's icon and its name, and what is between them.
+const TOOL_PAD: f32 = 12.0;
+const TOOL_GAP: f32 = 8.0;
+
+/// How wide a tool with a name is.
+pub fn tool_width(ui: &Ui, name: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(name.to_owned(), sans(BODY), Color32::WHITE);
+    (2.0 * TOOL_PAD + 16.0 + TOOL_GAP + galley.size().x).ceil()
+}
+
+/// A button of a toolbar, at `rect`: ghost, its icon before its name, if it has the room for
+/// one. One that stays `on` is on a selected ground, with the line of a selected tab under it.
+pub fn tool_button(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    icon: Icon,
+    name: Option<&str>,
+    on: bool,
+    enabled: bool,
+) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let response = ui.interact(rect, id, sense);
+    if ui.is_rect_visible(rect) {
+        let t = of(ui);
+        let p = ui.painter();
+        let hot = enabled && response.hovered();
+        let fill = match (enabled && response.is_pointer_button_down_on(), on, hot) {
+            (true, ..) => t.background_active,
+            (_, true, true) => t.layer_selected_hover_01,
+            (_, true, false) => t.layer_selected_01,
+            (_, false, true) => t.background_hover,
+            (_, false, false) => Color32::TRANSPARENT,
+        };
+        p.rect_filled(rect, CornerRadius::ZERO, fill);
+        if on {
+            let line = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 2.0), rect.max);
+            p.rect_filled(line, CornerRadius::ZERO, t.border_interactive);
+        }
+        let (ink, text) = match (enabled, on || hot) {
+            (false, _) => (t.icon_disabled, t.text_disabled),
+            (true, true) => (t.icon_primary, t.text_primary),
+            (true, false) => (t.icon_secondary, t.text_secondary),
+        };
+        let x = if name.is_some() { rect.left() + TOOL_PAD + 8.0 } else { rect.center().x };
+        let centre = Pos2::new(x, rect.center().y);
+        paint_icon(p, Rect::from_center_size(centre, Vec2::splat(16.0)), icon, ink);
+        if let Some(name) = name {
+            let galley = p.layout_no_wrap(name.to_owned(), sans(BODY), text);
+            let at = Pos2::new(x + 8.0 + TOOL_GAP, rect.center().y - galley.size().y / 2.0);
+            p.galley(at, galley, text);
+        }
+        if response.has_focus() {
+            focus_ring(p, t, rect, false);
+        }
+    }
+    let label = name.unwrap_or_default();
+    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, on, label));
+    response
+}
+
 /// An icon-only button at `rect` that removes something: Carbon's danger, ghost -- red at
 /// rest, and white on red under the pointer, so that what a click does is said before it.
 pub fn danger_icon_button_at(ui: &mut Ui, rect: Rect, id: Id, icon: Icon) -> Response {
@@ -991,6 +1105,56 @@ impl Widget for Checkbox<'_> {
 /// A Carbon checkbox for `value`.
 pub fn checkbox(ui: &mut Ui, value: &mut bool, text: impl Into<WidgetText>) -> Response {
     ui.add(Checkbox::new(value, text))
+}
+
+/// A Carbon slider over `range`, `width` wide: a thin track, filled up to a round handle. It is
+/// dragged, clicked, or moved by the arrow keys.
+pub fn slider(
+    ui: &mut Ui,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+    width: f32,
+    name: &str,
+) -> Response {
+    const HANDLE: f32 = 7.0;
+    let (rect, mut response) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click_and_drag());
+    let (least, most) = (f32::from(*range.start()), f32::from(*range.end()));
+    let track = rect.x_range().shrink(HANDLE);
+    let before = *value;
+    if let Some(at) = response.interact_pointer_pos() {
+        let share = ((at.x - track.min) / track.span()).clamp(0.0, 1.0);
+        *value = (least + share * (most - least)).round() as u8;
+    }
+    if response.has_focus() {
+        // Or the arrows would take the focus to what is beside it.
+        let keys = egui::EventFilter { horizontal_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(response.id, keys));
+        let pressed = |key| ui.input(|i| i.num_presses(key)).min(255) as u8;
+        let more = value.saturating_add(pressed(egui::Key::ArrowRight));
+        *value = more.saturating_sub(pressed(egui::Key::ArrowLeft));
+    }
+    *value = (*value).clamp(*range.start(), *range.end());
+    if *value != before {
+        response.mark_changed();
+    }
+    let enabled = ui.is_enabled();
+    if ui.is_rect_visible(rect) {
+        let t = of(ui);
+        let p = painter(ui);
+        let ink = if enabled { t.icon_primary } else { t.icon_disabled };
+        let share = (f32::from(*value) - least) / (most - least);
+        let at = Pos2::new(track.min + share * track.span(), rect.center().y);
+        p.hline(track, at.y, Stroke::new(2.0, t.border_subtle_01));
+        p.hline(track.min..=at.x, at.y, Stroke::new(2.0, ink));
+        let held = response.hovered() || response.dragged();
+        p.circle_filled(at, if enabled && held { HANDLE + 2.0 } else { HANDLE }, ink);
+        if response.has_focus() {
+            p.circle_stroke(at, HANDLE + 3.0, Stroke::new(2.0, t.focus));
+        }
+    }
+    let now = f64::from(*value);
+    response.widget_info(|| WidgetInfo::slider(enabled, now, name));
+    response
 }
 
 /// A Carbon radio button that sets `current` to `alternative`.
@@ -1452,6 +1616,8 @@ pub fn text_field(
         .min_size(vec2(0.0, size.y))
         .desired_width(inner.width());
     let response = ui.put(inner, edit);
+    // What comes next is beside the field, not beside the text in it.
+    ui.advance_cursor_after_rect(rect);
     if response.has_focus() {
         focus_ring(ui.painter(), t, rect, false);
     } else {
@@ -1843,19 +2009,25 @@ mod tests {
             Icon::ArrowsHorizontal,
             Icon::CaretDown,
             Icon::CaretRight,
+            Icon::ChartLineData,
             Icon::Checkmark,
             Icon::CheckmarkFilled,
             Icon::ChevronDown,
             Icon::Close,
+            Icon::Distribute,
             Icon::Draggable,
             Icon::Email,
             Icon::ErrorFilled,
+            Icon::FitToScreen,
             Icon::FolderOpen,
             Icon::FunctionMath,
             Icon::InformationFilled,
             Icon::Launch,
             Icon::Maximize,
             Icon::Popup,
+            Icon::Reset,
+            Icon::RightPanelClose,
+            Icon::RightPanelOpen,
             Icon::Search,
             Icon::Settings,
             Icon::Square,
