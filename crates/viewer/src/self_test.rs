@@ -297,6 +297,7 @@ pub fn run(dir: &Path) -> usize {
         "parquet/pyarrow_types.parquet",
         "mdf/can_bus_logging.mf4",
         "rpc3/many_channels.rsp",
+        "hdf5/runs.h5",
     ];
     let ids: Vec<FileId> = names.iter().map(|n| walk.app.open(dir.join(n))).collect();
     walk.settle();
@@ -308,9 +309,16 @@ pub fn run(dir: &Path) -> usize {
         }
         return walk.failed;
     }
-    let [rpc, mdf, wide, types, can, many] = ids[..] else { unreachable!() };
+    let [rpc, mdf, wide, types, can, many, hdf5] = ids[..] else { unreachable!() };
     let file_rows = walk.app.tree.rows.iter().filter(|r| matches!(r, Row::File { .. })).count();
     walk.check(file_rows == names.len(), "the tree lists every file");
+
+    // An HDF5 file's datasets are read when they are looked at, however small it is.
+    let cached = |walk: &Walk, id| walk.app.handle_of(id).map_or(0, |h| h.cache_bytes());
+    walk.check(
+        cached(&walk, hdf5) == 0 && cached(&walk, rpc) > 0,
+        "a small file is read whole, an HDF5 file only as it is plotted",
+    );
 
     // --- search -------------------------------------------------------------------------
     let some = walk.series(rpc, 0).expect("an RPC III channel");

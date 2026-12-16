@@ -1,4 +1,4 @@
-//! multi-viewer: time series from MDF, RPC III and Parquet files, plotted together.
+//! multi-viewer: time series from MDF, RPC III, Parquet and HDF5 files, plotted together.
 //!
 //! ```text
 //! multi-viewer [FILE…]        open the files and show them
@@ -16,7 +16,7 @@ const USAGE: &str = "\
 usage: multi-viewer [FILE…]
        multi-viewer --self-test [TESTDATA-DIR]
 
-Opens MDF 3/4, RPC III and Parquet files and plots their time series.
+Opens MDF 3/4, RPC III, Parquet and HDF5 files and plots their time series.
 
 On Linux under Wayland it runs through XWayland when there is one, because only there
 can files be dropped onto its window. MULTI_VIEWER_BACKEND=wayland runs it natively

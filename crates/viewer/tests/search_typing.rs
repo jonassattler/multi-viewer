@@ -26,7 +26,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
             files(&p, out);
         } else if p.extension().is_some_and(|x| {
             let x = x.to_string_lossy().to_lowercase();
-            ["mf4", "mdf", "rsp", "parquet"].contains(&x.as_str())
+            ["mf4", "mdf", "rsp", "parquet", "h5"].contains(&x.as_str())
         }) {
             out.push(p);
         }

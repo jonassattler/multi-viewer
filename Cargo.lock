@@ -2251,6 +2251,7 @@ dependencies = [
  "dbc",
  "eframe",
  "egui",
+ "hdf5-pure",
  "image",
  "libc",
  "plotcore",

@@ -1357,6 +1357,23 @@ impl Dropdown {
     }
 }
 
+/// The `n` entries of a long list in a [`Dropdown`]: `add` makes those in sight, each as tall
+/// as an entry is, and the rest only take their room.
+pub fn long_list(ui: &mut Ui, n: usize, mut add: impl FnMut(&mut Ui, usize)) {
+    let height = ui.spacing().interact_size.y;
+    let top = ui.cursor().top();
+    let clip = ui.clip_rect();
+    let at = |y: f32| ((y - top) / height).clamp(0.0, n as f32);
+    let (first, end) = (at(clip.top()).floor() as usize, at(clip.bottom()).ceil() as usize);
+    ui.add_space(first as f32 * height);
+    // An entry is known by its place in the list, in sight or not.
+    ui.skip_ahead_auto_ids(first);
+    for i in first..end.min(n) {
+        add(ui, i);
+    }
+    ui.add_space((n - end.min(n)) as f32 * height);
+}
+
 /// Room `natural` wide, or as wide as what it is in: in a menu or a list, all items are as
 /// wide as the widest. The first time one is shown egui only measures it, offering a width
 /// of its own choosing, which nothing is to take.

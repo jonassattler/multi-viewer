@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, Vec2};
 use multi_viewer::app::{Action, App, Selection, SeriesData};
 use multi_viewer::files::{SeriesKey, Status};
+use multi_viewer::tree::{Node, Row};
 
 const SIZE: Vec2 = Vec2::new(1600.0, 1000.0);
 
@@ -140,6 +141,29 @@ fn main() {
         println!("  frames with a search typed in: {}", stats(held));
         b.app.tree.search.clear();
         b.frame(vec![]);
+
+        // Opening the file in the list, and a group of it.
+        let group = b.app.dataset(id).unwrap().groups.first().map(|g| g.id);
+        let open = b.app.tree.rows.iter().any(|r| matches!(r, Row::File { open: true, .. }));
+        if !open {
+            b.app.tree.toggle(Node::File(id), false);
+        }
+        let listed = b.frame(vec![]);
+        println!(
+            "  opening it in the list, {} rows: {}",
+            b.app.tree.rows.len(),
+            stats(vec![listed])
+        );
+        if let Some(group) = group {
+            b.app.tree.toggle(Node::Group(id, group), false);
+            let opened = b.frame(vec![]);
+            let rows = b.app.tree.rows.len();
+            println!("  opening a group of it, {rows} rows: {}", stats(vec![opened]));
+            b.app.act(Action::Select(Selection::Group(id, group)));
+            b.frame(vec![]);
+            let shown: Vec<Duration> = (0..20).map(|_| b.frame(vec![])).collect();
+            println!("  frames with the group selected: {}", stats(shown));
+        }
 
         // Plot series spread over the file.
         let ds = b.app.dataset(id).unwrap().clone();

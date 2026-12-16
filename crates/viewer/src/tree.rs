@@ -9,15 +9,16 @@
 //! ten.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use tsmodel::{Dataset, GroupId, GroupKind, SeriesId, SeriesInfo, Unit};
 
-use crate::app::{Action, App, Selection};
+use crate::app::{Action, App, Selection, SeriesData};
 use crate::carbon::{self, Button, Hint, Icon, Size};
 use crate::chrome;
 use crate::files::{FileId, OpenFile, SeriesKey, Status};
@@ -27,18 +28,34 @@ use crate::search::Pattern;
 use crate::text;
 use crate::units::{self, QuantityFilter};
 
-/// What of a series' name to highlight; None for a series that did not match and is listed
-/// for what was made from it, which did.
+/// What of a result's name to highlight; None for one that did not match and is listed for what
+/// was made from it, which did.
 type Marks = Option<Vec<Range<usize>>>;
 
-/// The series of one container to list.
-type Hits = Vec<(SeriesId, Marks)>;
+/// A series to list.
+#[derive(Clone, Copy)]
+struct Hit {
+    series: SeriesId,
+    /// Not so where it is listed for what was made from it.
+    matched: bool,
+    /// Whether Select All takes it.
+    selectable: bool,
+}
+
+type Hits = Vec<Hit>;
 
 /// The results to list under each series, a file's or another result.
 type Made = HashMap<SeriesKey, Vec<(SeriesKey, Marks)>>;
 
+/// So many series of a file are searched by one thread at a time.
+const AT_ONCE: usize = 8192;
+
 /// Up to this many matches, a search opens every file to show them (UI.md).
 pub const AUTO_OPEN_BELOW: usize = 100;
+
+/// A group opens by itself only if it has no more groups in it than this, and is not one of more
+/// than this: what is opened is to be seen at a glance.
+pub const AUTO_OPEN_GROUPS: usize = 8;
 
 /// Select All asks first before it plots more than this many series.
 pub const SELECT_ALL_ASK: usize = 100;
@@ -127,6 +144,8 @@ pub struct TreeState {
     /// Series Select All waits to plot until the user says yes.
     pub confirm: Option<Vec<SeriesKey>>,
     pub units: Vec<(String, usize)>,
+    /// What `units` were counted for: the files' state and the units set by hand.
+    units_for: Option<u64>,
     /// Where the rows in sight were drawn last frame, for the tests.
     pub drawn: Drawn,
 }
@@ -142,7 +161,11 @@ pub struct Drawn {
 
 /// What a unit is filtered by: its UCUM code, so `km/h` and `kph` are one entry.
 pub fn unit_key(unit: &Unit) -> String {
-    unit.ucum.clone().or_else(|| unit.raw.clone()).unwrap_or_default()
+    unit_text(unit).to_owned()
+}
+
+fn unit_text(unit: &Unit) -> &str {
+    unit.ucum.as_deref().or(unit.raw.as_deref()).unwrap_or_default()
 }
 
 impl TreeState {
@@ -171,27 +194,30 @@ impl TreeState {
             self.expanded.clear();
             self.last_query = Some(query);
         }
+        // Assigned units can change what is counted of the units, and what the two filters of
+        // units pick out; sorted, so that only the contents of the map decide.
+        let mut by_hand: Vec<(&SeriesKey, &str)> =
+            assigned.iter().map(|(k, u)| (k, unit_text(u))).collect();
+        by_hand.sort_unstable();
         let mut h = DefaultHasher::new();
         generation.hash(&mut h);
+        by_hand.hash(&mut h);
+        let units_for = Some(h.finish());
         self.search.hash(&mut h);
         self.filters.hash(&mut h);
         self.expanded_version.hash(&mut h);
         if self.filters.only_plotted {
             plotted.hash(&mut h);
         }
-        if self.filters.quantity.is_some() || self.filters.unit.is_some() {
-            // Assigned units can change what the two filters pick out; sorted, so that
-            // only the contents of the map decide.
-            let mut assigned: Vec<(&SeriesKey, String)> =
-                assigned.iter().map(|(k, u)| (k, unit_key(u))).collect();
-            assigned.sort_by_key(|(k, _)| (k.file, k.series));
-            assigned.hash(&mut h);
-        }
         let key = h.finish();
         if self.built_for == Some(key) {
             return;
         }
         self.built_for = Some(key);
+        if self.units_for != units_for {
+            self.units_for = units_for;
+            self.units = count_units(app_files, results, assigned);
+        }
         self.build(app_files, results, plotted, assigned);
     }
 
@@ -205,22 +231,6 @@ impl TreeState {
         let pattern = Pattern::new(&self.search, self.filters.case_sensitive);
         let searching = !pattern.is_empty() || self.filters.narrows();
         let f = &self.filters;
-
-        // Units over every file, for the filter's list; assigned units count as the file's.
-        let mut units: BTreeMap<String, usize> = BTreeMap::new();
-        for file in files {
-            let Some(ds) = &file.dataset else { continue };
-            for s in &ds.series {
-                let key = SeriesKey { file: file.id, series: s.id };
-                let unit = assigned.get(&key).unwrap_or(&s.unit);
-                *units.entry(unit_key(unit)).or_default() += 1;
-            }
-        }
-        for d in results {
-            let unit = assigned.get(&d.key()).unwrap_or(&d.dataset.series[0].unit);
-            *units.entry(unit_key(unit)).or_default() += 1;
-        }
-        self.units = units.into_iter().collect();
 
         // What was made by scripts matches as a series does, and then keeps what it was made
         // from in the list, matching or not. It is found by its name here and by its source's.
@@ -254,29 +264,37 @@ impl TreeState {
             if f.file.is_some_and(|id| id != file.id) {
                 continue;
             }
-            let mut hits = Vec::new();
-            if let Some(ds) = &file.dataset {
-                for s in &ds.series {
+            let Some(ds) = &file.dataset else {
+                found.push((file.id, Vec::new()));
+                continue;
+            };
+            // In parallel where there are many: a file may hold hundreds of thousands, and
+            // they are gone through with every key typed.
+            let parts: Vec<(&[SeriesInfo], OnceLock<Hits>)> =
+                ds.series.chunks(AT_ONCE).map(|part| (part, OnceLock::new())).collect();
+            tsmodel::parallel(&parts, |(part, out)| {
+                let mut hits = Vec::new();
+                for s in *part {
                     let key = SeriesKey { file: file.id, series: s.id };
                     let unit = assigned.get(&key).unwrap_or(&s.unit);
-                    let marks = passes(f, ds, s, key, unit, plotted, true)
-                        .then(|| self::found(&pattern, f, s, &s.name))
-                        .flatten();
-                    if marks.is_some() || made.contains_key(&key) {
-                        hits.push((s.id, marks));
+                    let matched = passes(f, ds, s, key, unit, plotted, true)
+                        && (pattern.matches(&s.name) || besides(&pattern, f, s));
+                    if matched || made.contains_key(&key) {
+                        let selectable = matched && s.dtype.is_plottable() && !s.is_master;
+                        hits.push(Hit { series: s.id, matched, selectable });
                     }
                 }
-            }
-            found.push((file.id, hits));
+                let _ = out.set(hits);
+            });
+            let hits = parts.into_iter().filter_map(|(_, out)| out.into_inner()).flatten();
+            found.push((file.id, hits.collect()));
         }
-        self.matches += found.iter().flat_map(|(_, h)| h).filter(|(_, m)| m.is_some()).count();
+        self.matches += found.iter().flat_map(|(_, h)| h).filter(|h| h.matched).count();
         self.selectable = Vec::new();
-        for (id, hits) in &found {
-            let ds = files.iter().find(|x| x.id == *id).and_then(|x| x.dataset.as_ref());
-            for (sid, marks) in hits {
-                let key = SeriesKey { file: *id, series: *sid };
-                let fits = |s: &SeriesInfo| s.dtype.is_plottable() && !s.is_master;
-                if marks.is_some() && ds.and_then(|d| d.series(*sid)).is_some_and(fits) {
+        for (file, hits) in &found {
+            for hit in hits {
+                let key = SeriesKey { file: *file, series: hit.series };
+                if hit.selectable {
                     self.selectable.push(key);
                 }
                 select_made(&mut self.selectable, &made, key);
@@ -304,34 +322,33 @@ impl TreeState {
             }
             let mut hits = hits;
             if f.sort_by_name {
-                hits.sort_by_cached_key(|(sid, _)| {
-                    ds.series(*sid).map(|s| s.name.to_lowercase()).unwrap_or_default()
+                hits.sort_by_cached_key(|hit| {
+                    ds.series(hit.series).map(|s| s.name.to_lowercase()).unwrap_or_default()
                 });
             }
+            let list = Listing { ds, file: id, made: &made, pattern: &pattern };
             if f.flat || ds.groups.is_empty() {
-                series_rows(&mut rows, &made, id, 1, hits);
+                list.series(&mut rows, 1, hits);
                 continue;
             }
-            self.group_rows(&mut rows, ds, id, hits, &made, searching, auto_open);
+            self.group_rows(&mut rows, &list, hits, searching, auto_open);
         }
         self.rows = rows;
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn group_rows(
         &self,
         rows: &mut Vec<Row>,
-        ds: &Dataset,
-        file: FileId,
+        list: &Listing<'_>,
         hits: Hits,
-        made: &Made,
         searching: bool,
         auto_open: bool,
     ) {
+        let ds = list.ds;
         let mut by_group: HashMap<Option<GroupId>, Hits> = HashMap::new();
-        for (sid, h) in hits {
-            let g = ds.series(sid).and_then(|s| s.group);
-            by_group.entry(g).or_default().push((sid, h));
+        for hit in hits {
+            let g = ds.series(hit.series).and_then(|s| s.group);
+            by_group.entry(g).or_default().push(hit);
         }
         let mut children: HashMap<Option<GroupId>, Vec<GroupId>> = HashMap::new();
         for g in &ds.groups {
@@ -355,69 +372,116 @@ impl TreeState {
             own + sub
         }
         let mut memo = HashMap::new();
-        let many_groups = ds.groups.len() > 8;
 
         #[allow(clippy::too_many_arguments)]
         fn emit(
             state: &TreeState,
             rows: &mut Vec<Row>,
-            file: FileId,
+            list: &Listing<'_>,
             g: GroupId,
             depth: usize,
             children: &HashMap<Option<GroupId>, Vec<GroupId>>,
             by_group: &mut HashMap<Option<GroupId>, Hits>,
-            made: &Made,
             memo: &mut HashMap<GroupId, usize>,
-            open_default: &dyn Fn(usize) -> bool,
+            beside: usize,
+            open_default: &dyn Fn(usize, usize) -> bool,
         ) {
             let shown = count(g, children, by_group, memo);
             if shown == 0 {
                 return;
             }
+            let within = children.get(&Some(g)).map(Vec::as_slice).unwrap_or_default();
+            let groups = within.iter().filter(|&&c| count(c, children, by_group, memo) > 0).count();
+            let file = list.file;
             let open = state
                 .expanded
                 .get(&Node::Group(file, g))
                 .copied()
-                .unwrap_or_else(|| open_default(shown));
+                .unwrap_or_else(|| open_default(shown, groups.max(beside)));
             rows.push(Row::Group { file, group: g, depth, shown, open });
             if !open {
                 return;
             }
             if let Some(series) = by_group.remove(&Some(g)) {
-                series_rows(rows, made, file, depth + 1, series);
+                list.series(rows, depth + 1, series);
             }
-            for &c in children.get(&Some(g)).map(Vec::as_slice).unwrap_or_default() {
-                emit(state, rows, file, c, depth + 1, children, by_group, made, memo, open_default);
+            for &c in within {
+                let depth = depth + 1;
+                emit(state, rows, list, c, depth, children, by_group, memo, groups, open_default);
             }
         }
 
-        let open_default = |shown: usize| {
+        // `groups`: in the group, or beside it, whichever is more.
+        let open_default = |shown: usize, groups: usize| {
             if searching {
                 auto_open
             } else {
-                !many_groups && shown <= AUTO_OPEN_BELOW
+                shown <= AUTO_OPEN_BELOW && groups <= AUTO_OPEN_GROUPS
             }
         };
         // Series outside any group first, then the groups at the top.
         if let Some(series) = by_group.remove(&None) {
-            series_rows(rows, made, file, 1, series);
+            list.series(rows, 1, series);
         }
-        for &g in children.get(&None).map(Vec::as_slice).unwrap_or_default() {
-            emit(self, rows, file, g, 1, &children, &mut by_group, made, &mut memo, &open_default);
+        let top = children.get(&None).map(Vec::as_slice).unwrap_or_default();
+        let beside = top.iter().filter(|&&g| count(g, &children, &by_group, &mut memo) > 0).count();
+        for &g in top {
+            let (groups, memo) = (&mut by_group, &mut memo);
+            emit(self, rows, list, g, 1, &children, groups, memo, beside, &open_default);
         }
     }
 }
 
-/// The rows of some series of a file, each with what was made from it below it.
-fn series_rows(rows: &mut Vec<Row>, made: &Made, file: FileId, depth: usize, hits: Hits) {
-    fn below(rows: &mut Vec<Row>, made: &Made, key: SeriesKey, depth: usize, marks: &Marks) {
-        rows.push(Row::Series { key, depth, hits: marks.clone().unwrap_or_default() });
-        for (result, marks) in made.get(&key).map(Vec::as_slice).unwrap_or_default() {
-            below(rows, made, *result, depth + 1, marks);
+/// How many series there are of each unit, over every file, for the filter's list; units set by
+/// hand count as the file's.
+fn count_units(
+    files: &[OpenFile],
+    results: &[Derived],
+    assigned: &HashMap<SeriesKey, Unit>,
+) -> Vec<(String, usize)> {
+    let mut units: HashMap<&str, usize> = HashMap::new();
+    for file in files {
+        let Some(ds) = &file.dataset else { continue };
+        for s in &ds.series {
+            let key = SeriesKey { file: file.id, series: s.id };
+            *units.entry(unit_text(assigned.get(&key).unwrap_or(&s.unit))).or_default() += 1;
         }
     }
-    for (series, marks) in hits {
-        below(rows, made, SeriesKey { file, series }, depth, &marks);
+    for d in results {
+        let unit = assigned.get(&d.key()).unwrap_or(&d.dataset.series[0].unit);
+        *units.entry(unit_text(unit)).or_default() += 1;
+    }
+    let mut units: Vec<_> = units.into_iter().map(|(u, n)| (u.to_owned(), n)).collect();
+    units.sort();
+    units
+}
+
+/// What the rows of a file are made of.
+struct Listing<'a> {
+    ds: &'a Dataset,
+    file: FileId,
+    made: &'a Made,
+    pattern: &'a Pattern,
+}
+
+impl Listing<'_> {
+    /// The rows of some series of the file, each with what was made from it below it.
+    fn series(&self, rows: &mut Vec<Row>, depth: usize, hits: Hits) {
+        for Hit { series, matched, .. } in hits {
+            // What of its name matched is made out only now, for those that are listed.
+            let name = self.ds.series(series).filter(|_| matched && !self.pattern.is_empty());
+            let hits = name.and_then(|s| self.pattern.find(&s.name)).unwrap_or_default();
+            let key = SeriesKey { file: self.file, series };
+            rows.push(Row::Series { key, depth, hits });
+            self.results(rows, depth + 1, key);
+        }
+    }
+
+    fn results(&self, rows: &mut Vec<Row>, depth: usize, of: SeriesKey) {
+        for (key, marks) in self.made.get(&of).map(Vec::as_slice).unwrap_or_default() {
+            rows.push(Row::Series { key: *key, depth, hits: marks.clone().unwrap_or_default() });
+            self.results(rows, depth + 1, *key);
+        }
     }
 }
 
@@ -469,16 +533,13 @@ fn passes(
 
 /// Whether the search finds a series under `name`, and what of it to highlight.
 fn found(pattern: &Pattern, f: &Filters, s: &SeriesInfo, name: &str) -> Marks {
-    if let Some(h) = pattern.find(name) {
-        return Some(h);
-    }
-    if f.search_comments {
-        let extra = [s.comment.as_deref(), s.unit.raw.as_deref(), s.unit.ucum.as_deref()];
-        if extra.into_iter().flatten().any(|t| pattern.matches(t)) {
-            return Some(Vec::new());
-        }
-    }
-    None
+    pattern.find(name).or_else(|| besides(pattern, f, s).then(Vec::new))
+}
+
+/// Whether the search finds a series by what else it looks at: its comment and its unit.
+fn besides(pattern: &Pattern, f: &Filters, s: &SeriesInfo) -> bool {
+    let extra = [s.comment.as_deref(), s.unit.raw.as_deref(), s.unit.ucum.as_deref()];
+    f.search_comments && extra.into_iter().flatten().any(|t| pattern.matches(t))
 }
 
 // --- drawing --------------------------------------------------------------------------------
@@ -585,8 +646,10 @@ fn empty(ui: &mut Ui, app: &mut App) {
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.label(RichText::new("No files open").font(carbon::semibold(carbon::BODY)));
         ui.label(
-            RichText::new("Open MDF, RPC III or Parquet files, or drop them onto the window.")
-                .color(t.text_secondary),
+            RichText::new(
+                "Open MDF, RPC III, Parquet or HDF5 files, or drop them onto the window.",
+            )
+            .color(t.text_secondary),
         );
         ui.add_space(8.0);
         if ui.add(Button::primary("Open files").icon(Icon::FolderOpen)).clicked() {
@@ -846,7 +909,13 @@ fn file_row(
         Rect::from_min_max(egui::pos2(right - h, rect.top()), egui::pos2(right, rect.bottom()));
     right -= h + 4.0;
     let (tail, tail_colour) = match &file.status {
-        Status::Opening => ("opening…".to_owned(), t.text_secondary),
+        Status::Opening => {
+            let tail = match file.progress.found() {
+                0 => "opening…".to_owned(),
+                found => format!("{found} datasets…"),
+            };
+            (tail, t.text_secondary)
+        }
         Status::Loading => ("reading…".to_owned(), t.text_secondary),
         Status::Failed(_) => ("failed".to_owned(), t.text_error),
         Status::Ready if app.tree.searching() => (format!("{shown}/{total}"), t.text_secondary),
@@ -902,7 +971,11 @@ fn file_row(
 
     let kind = file.format();
     let version = file.dataset.as_ref().and_then(|d| d.origin.format_version.clone());
-    chrome::paint_badge(ui, badge_rect, kind);
+    if file.status == Status::Opening {
+        carbon::spinner(ui, 16.0).paint_at(ui, badge_rect.shrink(2.0));
+    } else {
+        chrome::paint_badge(ui, badge_rect, kind);
+    }
     let (_, format_name) = chrome::badge(kind);
     let tooltip = {
         let mut t = format!("{}\n{}", file.path.display(), format_name);
@@ -1116,9 +1189,12 @@ fn series_row(
     if unclear {
         right = warning(ui, rect, right).left() - 8.0;
     }
-    if let Some((_, _, waits, failure)) = &made {
-        let at =
-            Rect::from_center_size(egui::pos2(right - 8.0, rect.center().y), Vec2::splat(16.0));
+    let at = Rect::from_center_size(egui::pos2(right - 8.0, rect.center().y), Vec2::splat(16.0));
+    if matches!(app.data.get(&key), Some(SeriesData::Loading)) {
+        // Its samples, or those of what it is made from, are being read.
+        carbon::spinner(ui, 16.0).paint_at(ui, at.shrink(2.0));
+        right = at.left() - 4.0;
+    } else if let Some((_, _, waits, failure)) = &made {
         if *waits {
             carbon::spinner(ui, 16.0).paint_at(ui, at.shrink(2.0));
             right = at.left() - 4.0;
@@ -1192,7 +1268,7 @@ fn series_row(
         app.act(Action::Select(Selection::Series(key)));
     }
     if response.drag_started() && plottable {
-        app.pane.start_drag(Dragged::Series(key), units::series_label(s), app.colour_of(key));
+        app.pane.start_drag(Dragged::Series(key), app.label(key), app.colour_of(key));
     }
     if !response.dragged() {
         let unit = units::shown(app.unit_of(key).label());

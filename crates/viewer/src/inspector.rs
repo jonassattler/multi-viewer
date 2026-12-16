@@ -18,11 +18,11 @@ use egui::{RichText, Ui, WidgetText};
 
 use crate::carbon::{self, Button, Hint, Icon, Severity, Size};
 use tsmodel::{
-    meta::format_utc_ns, Confidence, Dataset, GroupId, MetaValue, Metadata, Quantity, SeriesInfo,
-    TimeBase, TimeKind, TimeOverride, UcumStatus, Values,
+    meta::format_utc_ns, Confidence, Dataset, GroupId, Item, MetaValue, Metadata, Quantity,
+    SeriesId, SeriesInfo, TimeBase, TimeKind, TimeOverride, UcumStatus, Values,
 };
 
-use crate::app::{Action, App, Selection, Transform};
+use crate::app::{groups_to, Action, App, Selection, Transform};
 use crate::files::{DbcSource, FileId, OpenFile, SeriesKey, Status};
 use crate::layout::GroupMode;
 use crate::post::{self, Failure};
@@ -72,6 +72,47 @@ pub struct Drawn {
     pub assign: Option<(egui::Rect, egui::Rect)>,
     /// The Python source of what a script made.
     pub source: Option<egui::Rect>,
+}
+
+/// What is counted over every series of a file for what is selected. Kept until something else
+/// is, or the file changes: there may be hundreds of thousands, too many for every frame.
+#[derive(Default)]
+pub struct Counted {
+    of: Option<(Selection, u64)>,
+    /// Of a group, the series in it, and those of them that can be plotted and are not a time.
+    series: usize,
+    members: Arc<Vec<SeriesKey>>,
+    /// Of a series, how many share its time, and those that could be that time.
+    sharing: usize,
+    candidates: Arc<Vec<SeriesId>>,
+}
+
+/// Count again if what is selected, or any file, is not what it was.
+fn count(app: &mut App) {
+    let now = Some((app.selection, app.generation));
+    if app.counted.of == now {
+        return;
+    }
+    let mut counted = Counted { of: now, ..Counted::default() };
+    match app.selection {
+        Selection::Group(file, group) => {
+            let Some(ds) = app.dataset(file) else { return };
+            let within = || ds.series.iter().filter(|s| s.group == Some(group));
+            counted.series = within().count();
+            let members = within().filter(|s| s.dtype.is_plottable() && !s.is_master);
+            counted.members = Arc::new(members.map(|s| SeriesKey { file, series: s.id }).collect());
+        }
+        Selection::Series(key) => {
+            let Some(ds) = app.dataset(key.file) else { return };
+            let Some(s) = ds.series(key.series) else { return };
+            counted.sharing = ds.users_of(s.time_base);
+            let candidates = ds.time_candidates(s.time_base).into_iter();
+            let candidates = candidates.filter(|c| *c != key.series || counted.sharing > 1);
+            counted.candidates = Arc::new(candidates.collect());
+        }
+        Selection::File(_) | Selection::None => {}
+    }
+    app.counted = counted;
 }
 
 /// The panel while it is collapsed: how wide, and the button on it.
@@ -124,6 +165,7 @@ fn title(ui: &mut Ui, app: &mut App, text: &str) -> egui::Response {
 
 pub fn show(ui: &mut Ui, app: &mut App) {
     app.inspector = Drawn::default();
+    count(app);
     // The panel is as wide as what is in it was last frame: what is in it takes the width.
     ui.set_min_width(ui.available_width());
     // Dense: rows close together, controls 20 to 24 px tall, text a size smaller.
@@ -571,15 +613,7 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
 }
 
 fn group_path(ds: &Dataset, g: Option<GroupId>) -> String {
-    let mut path = Vec::new();
-    let mut g = g;
-    while let Some(id) = g {
-        let Some(group) = ds.group(id) else { break };
-        path.push(group.name.clone());
-        g = group.parent;
-    }
-    path.reverse();
-    path.join(" › ")
+    groups_to(ds, g).join(" › ")
 }
 
 fn ucum_text(status: UcumStatus) -> &'static str {
@@ -745,12 +779,36 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
                 });
             });
     }
-    if !s.metadata.is_empty() {
-        carbon::accordion(format!("Metadata ({})", s.metadata.len()))
-            .id_salt(("meta", key))
-            .default_open(true)
-            .show(ui, |ui| metadata(ui, &s.metadata));
+    metadata_of(ui, app, key.file, Item::Series(key.series), &s.metadata);
+}
+
+/// The metadata of a group or a series: what was read of it when its file was opened, and what
+/// is read now that it is selected.
+fn metadata_of(ui: &mut Ui, app: &App, file: FileId, of: Item, known: &Metadata) {
+    let asked = app.attributes_of(file, of).map(|a| a.found.as_ref());
+    let (more, reading, failure) = match asked {
+        None => (None, false, None),
+        Some(None) => (None, true, None),
+        Some(Some(Ok(m))) => (Some(m), false, None),
+        Some(Some(Err(e))) => (None, false, Some(e)),
+    };
+    let n = known.len() + more.map_or(0, Metadata::len);
+    if n == 0 && asked.is_none() {
+        return;
     }
+    let title = if reading { "Metadata".to_owned() } else { format!("Metadata ({n})") };
+    carbon::accordion(title).id_salt(("meta", file, of)).default_open(true).show(ui, |ui| {
+        metadata(ui, known.iter().chain(more.into_iter().flatten()));
+        if reading {
+            ui.horizontal(|ui| {
+                ui.add(carbon::spinner(ui, 16.0));
+                helper(ui, "reading…");
+            });
+        }
+        if let Some(e) = failure {
+            ui.colored_label(carbon::of(ui).text_error, e);
+        }
+    });
 }
 
 /// The first samples of a series that cannot be drawn (text, bytes).
@@ -881,7 +939,7 @@ fn time_base(
                     }
                 }
             }
-            let users = ds.users_of(tb.id);
+            let users = app.counted.sharing;
             if users > 1 {
                 nrow(ui, "Shared by", &format!("{users} series"));
             }
@@ -903,12 +961,7 @@ fn time_base(
 
 fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &TimeBase) {
     let id = ui.scope_id().with(("time editor", key.file, tb.id.0));
-    let candidates: Vec<&SeriesInfo> = ds
-        .time_candidates(tb.id)
-        .into_iter()
-        .filter_map(|c| ds.series(c))
-        .filter(|c| c.id != key.series || ds.users_of(tb.id) > 1)
-        .collect();
+    let candidates = app.counted.candidates.clone();
     let mut edit = ui.data_mut(|d| d.get_temp::<TimeEdit>(id)).unwrap_or_else(|| {
         let (start, step) = match tb.kind {
             TimeKind::Uniform { start, step } if tb.quantity == Quantity::Time => (start, step),
@@ -918,10 +971,10 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
             uniform: candidates.is_empty() || matches!(tb.kind, TimeKind::Uniform { .. }),
             start,
             step,
-            series: candidates.first().map(|c| c.id),
+            series: candidates.first().copied(),
         }
     });
-    helper(ui, format!("Applies to all {} series that share this time.", ds.users_of(tb.id)));
+    helper(ui, format!("Applies to all {} series that share this time.", app.counted.sharing));
     carbon::radio_value(ui, &mut edit.uniform, true, "Evenly spaced");
     ui.add_enabled_ui(edit.uniform, |ui| {
         table(ui, |ui| {
@@ -952,9 +1005,14 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
     });
     if !edit.uniform {
         let label = edit.series.and_then(|id| ds.series(id)).map_or("—", |s| s.name.as_str());
-        let values = candidates.iter().map(|c| (Some(c.id), units::series_label(c)));
         let width = ui.available_width().min(260.0);
-        dropdown(ui, ("time series", key), &mut edit.series, label.to_owned(), values, width);
+        let list = carbon::Dropdown::new(("time series", key), label).width(width).font(VALUE);
+        list.show(ui, |ui| {
+            carbon::long_list(ui, candidates.len(), |ui, i| {
+                let text = ds.series(candidates[i]).map_or_else(String::new, units::series_label);
+                carbon::option(ui, &mut edit.series, Some(candidates[i]), text);
+            });
+        });
     }
     ui.horizontal(|ui| {
         let change = if edit.uniform {
@@ -972,7 +1030,7 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
     ui.data_mut(|d| d.insert_temp(id, edit));
 }
 
-fn metadata(ui: &mut Ui, meta: &Metadata) {
+fn metadata<'a>(ui: &mut Ui, meta: impl IntoIterator<Item = (&'a String, &'a MetaValue)>) {
     table(ui, |ui| {
         for (k, v) in meta {
             match v {
@@ -1295,19 +1353,14 @@ fn group(ui: &mut Ui, app: &mut App, file: FileId, gid: GroupId) {
 
 fn group_details(ui: &mut Ui, app: &mut App, ds: &Dataset, file: FileId, gid: GroupId) {
     let Some(g) = ds.group(gid) else { return };
-    let members: Vec<SeriesKey> = ds
-        .series
-        .iter()
-        .filter(|s| s.group == Some(gid) && s.dtype.is_plottable() && !s.is_master)
-        .map(|s| SeriesKey { file, series: s.id })
-        .collect();
+    let members = app.counted.members.clone();
     table(ui, |ui| {
         let path = group_path(ds, g.parent);
         if !path.is_empty() {
             row(ui, "In", path);
         }
         row(ui, "Kind", format!("{:?}", g.kind).to_lowercase());
-        nrow(ui, "Series", &ds.series.iter().filter(|s| s.group == Some(gid)).count().to_string());
+        nrow(ui, "Series", &app.counted.series.to_string());
         if let Some(c) = &g.comment {
             row(ui, "Comment", c.as_str());
         }
@@ -1323,19 +1376,15 @@ fn group_details(ui: &mut Ui, app: &mut App, ds: &Dataset, file: FileId, gid: Gr
                 .hint("One plot of all its plottable series, each against a y axis of its own")
                 .clicked()
             {
-                app.act(Action::PlotGroup(members.clone(), GroupMode::Shared));
+                app.act(Action::PlotGroup(members.to_vec(), GroupMode::Shared));
             }
             let each = ui.add(Button::secondary("Plot each").size(Size::Xs));
             if each.hint("A plot for every plottable series").clicked() {
-                for k in &members {
+                for k in members.iter() {
                     app.act(Action::Plot(*k));
                 }
             }
         });
     }
-    if !g.metadata.is_empty() {
-        carbon::accordion(format!("Metadata ({})", g.metadata.len()))
-            .default_open(true)
-            .show(ui, |ui| metadata(ui, &g.metadata));
-    }
+    metadata_of(ui, app, file, Item::Group(gid), &g.metadata);
 }

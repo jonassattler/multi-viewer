@@ -69,7 +69,9 @@ impl Pattern {
             text.char_indices().map(|(i, c)| (i, fold(c, self.case_sensitive))).collect();
         let mut hits: Vec<usize> = Vec::new();
         for term in &self.terms {
-            hits.extend(match_term(term, &chars)?);
+            if !match_term(term, chars.len(), &|i| chars[i].1, &mut hits) {
+                return None;
+            }
         }
         hits.sort_unstable();
         hits.dedup();
@@ -85,53 +87,102 @@ impl Pattern {
         Some(ranges)
     }
 
+    /// Whether `text` matches; without its parts, several times as fast as [`Pattern::find`].
     pub fn matches(&self, text: &str) -> bool {
-        self.find(text).is_some()
+        if !text.is_ascii() {
+            return self.find(text).is_some();
+        }
+        let bytes = text.as_bytes();
+        let at = |i: usize| match self.case_sensitive {
+            true => char::from(bytes[i]),
+            false => char::from(bytes[i].to_ascii_lowercase()),
+        };
+        self.terms.iter().all(|term| match_term(term, bytes.len(), &at, &mut ()))
     }
 }
 
-/// The leftmost match of one term anywhere in `text`: the indices of the characters its
-/// literal and `?` tokens took. The term is matched as `*term*` with lazy stars, the
-/// classic two-pointer wildcard match with one backtracking point.
-fn match_term(term: &[Token], text: &[(usize, char)]) -> Option<Vec<usize>> {
+/// What keeps the characters a term took, or, where only whether it matches is asked, nothing.
+trait Taken {
+    fn take(&mut self, index: usize);
+    fn count(&self) -> usize;
+    fn back_to(&mut self, count: usize);
+}
+
+impl Taken for Vec<usize> {
+    fn take(&mut self, index: usize) {
+        self.push(index);
+    }
+    fn count(&self) -> usize {
+        self.len()
+    }
+    fn back_to(&mut self, count: usize) {
+        self.truncate(count);
+    }
+}
+
+impl Taken for () {
+    fn take(&mut self, _: usize) {}
+    fn count(&self) -> usize {
+        0
+    }
+    fn back_to(&mut self, _: usize) {}
+}
+
+/// The leftmost match of one term anywhere in a text of `len` characters, `at` each of them:
+/// whether there is one; `taken` is given the indices of the characters its literal and `?`
+/// tokens took. The term is matched as `*term*` with lazy stars, the classic two-pointer
+/// wildcard match with one backtracking point.
+fn match_term(
+    term: &[Token],
+    len: usize,
+    at: &impl Fn(usize) -> char,
+    taken: &mut impl Taken,
+) -> bool {
+    let before = taken.count();
     // Leading implicit star: try each start, leftmost first. Within a start, the
     // two-pointer algorithm handles the term's own stars.
-    for start in 0..=text.len() {
-        if let Some(hits) = match_from(term, text, start) {
-            return Some(hits);
+    for start in 0..=len {
+        if match_from(term, len, at, start, taken) {
+            return true;
         }
+        taken.back_to(before);
         // Without a leading literal the first start is as good as any.
         if matches!(term.first(), Some(Token::Star)) {
             break;
         }
     }
-    None
+    false
 }
 
-fn match_from(term: &[Token], text: &[(usize, char)], start: usize) -> Option<Vec<usize>> {
+fn match_from(
+    term: &[Token],
+    len: usize,
+    at: &impl Fn(usize) -> char,
+    start: usize,
+    taken: &mut impl Taken,
+) -> bool {
     let (mut p, mut t) = (0, start);
-    let mut hits: Vec<usize> = Vec::new();
-    // (token after the star, text position it is tried at, hits kept)
+    // (token after the star, text position it is tried at, characters taken then)
     let mut star: Option<(usize, usize, usize)> = None;
     loop {
         if p == term.len() {
             // A trailing implicit star takes the rest of the text.
-            return Some(hits);
+            return true;
         }
         match term[p] {
             Token::Star => {
-                star = Some((p + 1, t, hits.len()));
+                star = Some((p + 1, t, taken.count()));
                 p += 1;
                 continue;
             }
-            Token::Any if t < text.len() => {
-                hits.push(t);
+            Token::Any if t < len => {
+                taken.take(t);
                 p += 1;
                 t += 1;
                 continue;
             }
-            Token::Char(c) if t < text.len() && text[t].1 == c => {
-                hits.push(t);
+            Token::Char(c) if t < len && at(t) == c => {
+                taken.take(t);
                 p += 1;
                 t += 1;
                 continue;
@@ -139,13 +190,13 @@ fn match_from(term: &[Token], text: &[(usize, char)], start: usize) -> Option<Ve
             _ => {}
         }
         // Mismatch: let the last star take one more character, or give up on this start.
-        let (after, at, kept) = star?;
-        if at >= text.len() {
-            return None;
+        let Some((after, tried, kept)) = star else { return false };
+        if tried >= len {
+            return false;
         }
-        hits.truncate(kept);
+        taken.back_to(kept);
         p = after;
-        t = at + 1;
+        t = tried + 1;
         star = Some((after, t, kept));
     }
 }
@@ -157,7 +208,9 @@ mod tests {
     fn spans(pattern: &str, text: &str) -> Option<Vec<&'static str>> {
         let p = Pattern::new(pattern, false);
         let text: &'static str = Box::leak(text.to_owned().into_boxed_str());
-        p.find(text).map(|r| r.into_iter().map(|r| &text[r]).collect())
+        let found = p.find(text);
+        assert_eq!(p.matches(text), found.is_some(), "{pattern} in {text}");
+        found.map(|r| r.into_iter().map(|r| &text[r]).collect())
     }
 
     #[test]

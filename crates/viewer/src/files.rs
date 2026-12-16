@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-use tsmodel::{Dataset, DatasetHandle, F64s, SeriesId, TimeData, TimeKind};
+use tsmodel::{
+    Dataset, DatasetHandle, F64s, Item, Metadata, SeriesId, TimeBaseId, TimeData, TimeKind,
+};
 
 pub type FileId = u32;
 
@@ -51,6 +53,8 @@ pub struct OpenFile {
     pub dbcs: Vec<DbcApplied>,
     pub dbc_busy: bool,
     pub options: tsio::OpenOptions,
+    /// How far opening it is.
+    pub progress: Arc<tsio::Progress>,
     /// How many of its series have a time that was guessed or is missing; counted when the
     /// dataset changes rather than in every frame, as a file may hold thousands.
     pub unclear: usize,
@@ -70,6 +74,7 @@ impl OpenFile {
             dbcs: Vec::new(),
             dbc_busy: false,
             options,
+            progress: Arc::default(),
             unclear: 0,
         }
     }
@@ -103,12 +108,20 @@ impl OpenFile {
     }
 }
 
+impl Drop for OpenFile {
+    /// Closed while it is being opened, it is not looked through to its end.
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
+}
+
 /// The formats, for the badge in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
     Mdf,
     Rpc3,
     Parquet,
+    Hdf5,
     Other,
 }
 
@@ -118,6 +131,7 @@ impl FileKind {
             "MDF" => FileKind::Mdf,
             "RPC III" => FileKind::Rpc3,
             "Parquet" => FileKind::Parquet,
+            "HDF5" => FileKind::Hdf5,
             _ => FileKind::Other,
         }
     }
@@ -294,6 +308,12 @@ pub enum Msg {
         stamp: u64,
         result: Result<Arc<Prepared>, String>,
     },
+    /// What a file says about one of its groups or series.
+    Attributes {
+        file: FileId,
+        of: Item,
+        result: Result<Metadata, String>,
+    },
     Dbc {
         file: FileId,
         name: String,
@@ -417,12 +437,22 @@ impl Jobs {
 }
 
 /// Open a file and, when it is small, read it whole: two messages.
-pub fn open_job(jobs: &Jobs, file: FileId, path: PathBuf, options: tsio::OpenOptions) {
+pub fn open_job(
+    jobs: &Jobs,
+    file: FileId,
+    path: PathBuf,
+    options: tsio::OpenOptions,
+    progress: Arc<tsio::Progress>,
+) {
     jobs.spawn(move |send| {
-        let handle = match tsio::open(&path, &options) {
+        let open = || tsio::open_watched(&path, &options, &progress).map_err(|e| e.to_string());
+        // A panic is a bug, but must not leave the file "opening" for ever.
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open))
+            .unwrap_or_else(|_| Err("the reader failed on it (a bug)".to_owned()));
+        let handle = match opened {
             Ok(h) => h,
             Err(e) => {
-                send(Msg::Opened { file, result: Err(e.to_string()) });
+                send(Msg::Opened { file, result: Err(e) });
                 return;
             }
         };
@@ -484,6 +514,21 @@ pub fn series_job(
             handle.load_many(batch);
         });
         batches.extend(ids.iter().filter(|&&id| handle.is_cached(id)).map(|&id| vec![id]));
+        // So with a time the file's reader makes of one of its datasets.
+        if ds.origin.format == tsio::Format::Hdf5.name() {
+            let mut times: Vec<TimeBaseId> = wanted
+                .iter()
+                .filter_map(|(id, _)| ds.time_base(ds.series(*id)?.time_base))
+                .filter(|tb| matches!(tb.kind, TimeKind::Source))
+                .map(|tb| tb.id)
+                .collect();
+            times.sort_unstable();
+            times.dedup();
+            tsmodel::parallel(&times, |&tb| {
+                // It is cached, or fails again for each of its series, which then say so.
+                let _ = handle.time(tb);
+            });
+        }
         tsmodel::parallel(&batches, |batch| {
             let failed = handle.load_many(batch);
             for &id in batch {
@@ -506,6 +551,14 @@ fn prepare(handle: &DatasetHandle, id: SeriesId) -> Result<Arc<Prepared>, String
     }
     let time = handle.time_of(id).map_err(|e| e.to_string())?;
     Ok(Arc::new(Prepared::new(values, time)))
+}
+
+/// Read what a file says about one of its groups or series.
+pub fn attributes_job(jobs: &Jobs, handle: Arc<DatasetHandle>, file: FileId, of: Item) {
+    jobs.spawn(move |send| {
+        let result = handle.metadata(of).map(Option::unwrap_or_default).map_err(|e| e.to_string());
+        send(Msg::Attributes { file, of, result });
+    });
 }
 
 /// Decode a file's CAN frames with a DBC file, given by path or by its bytes.
@@ -552,7 +605,7 @@ pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
             Pick::Open => {
                 let formats = [
                     "mf4", "MF4", "mdf", "MDF", "dat", "rsp", "tim", "drv", "rpc", "rpc3",
-                    "parquet", "pq",
+                    "parquet", "pq", "h5", "H5", "hdf5", "hdf", "he5", "nc", "mat",
                 ];
                 let dialog = all(dialog.add_filter("Measurement files", &formats));
                 dialog.pick_files().unwrap_or_default()

@@ -4,7 +4,7 @@
 
 use egui::{CornerRadius, Rect, RichText, Sense, Ui, Vec2, ViewportCommand};
 
-use crate::app::{Action, App};
+use crate::app::{Action, App, SeriesData};
 use crate::carbon::{self, Checkbox, Hint, Icon, Severity, Tag, Tokens};
 use crate::controls;
 use crate::files::{FileKind, Status};
@@ -32,7 +32,7 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
     ui.horizontal(|ui| {
         carbon::header_name(ui, "multi-viewer");
         if carbon::header_item(ui, "Open…", false)
-            .hint("Open MDF, RPC III or Parquet files (Ctrl+O)")
+            .hint("Open MDF, RPC III, Parquet or HDF5 files (Ctrl+O)")
             .clicked()
         {
             app.act(Action::OpenDialog);
@@ -387,12 +387,27 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
             .filter(|f| matches!(f.status, Status::Opening | Status::Loading) || f.dbc_busy)
             .map(|f| f.name())
             .collect();
+        let found: usize = app
+            .files
+            .iter()
+            .filter(|f| f.status == Status::Opening)
+            .map(|f| f.progress.found())
+            .sum();
+        let reading = app.data.values().filter(|d| matches!(d, SeriesData::Loading)).count();
         let running = app.python_does();
         if busy > 0 {
             ui.add(carbon::spinner(ui, 12.0));
             let text = match &running {
-                _ if !opening.is_empty() => format!("Reading {}…", opening.join(", ")),
+                _ if !opening.is_empty() => {
+                    let found = match found {
+                        0 => String::new(),
+                        n => format!(" {n} datasets so far"),
+                    };
+                    format!("Reading {}…{found}", opening.join(", "))
+                }
                 Some(text) => text.clone(),
+                None if reading == 1 => "Reading a time series…".to_owned(),
+                None if reading > 1 => format!("Reading {reading} time series…"),
                 None => "Reading…".to_owned(),
             };
             ui.label(RichText::new(text).size(carbon::LABEL).color(t.text_secondary));
@@ -444,6 +459,7 @@ pub fn badge(kind: Option<FileKind>) -> (&'static str, &'static str) {
         Some(FileKind::Mdf) => ("M", "MDF"),
         Some(FileKind::Rpc3) => ("R", "RPC III"),
         Some(FileKind::Parquet) => ("P", "Parquet"),
+        Some(FileKind::Hdf5) => ("H", "HDF5"),
         Some(FileKind::Other) => ("?", "other"),
         None => ("…", "not open yet"),
     }
@@ -456,6 +472,7 @@ pub fn badge_tag(t: &Tokens, kind: Option<FileKind>) -> Tag {
         Some(FileKind::Mdf) => t.tag_blue,
         Some(FileKind::Rpc3) => t.tag_purple,
         Some(FileKind::Parquet) => t.tag_magenta,
+        Some(FileKind::Hdf5) => t.tag_green,
         Some(FileKind::Other) | None => t.tag_gray,
     }
 }

@@ -822,11 +822,11 @@ fn recipe(
         .iter()
         .filter_map(|&key| {
             let Some(SeriesData::Ready(p)) = app.data.get(&key) else { return None };
-            let info = app.info(key)?;
+            app.info(key)?;
             let transform = app.transform(key);
             Some(LineRecipe {
                 key,
-                label: units::series_label(info),
+                label: app.label(key),
                 unit: unit_shown(app, key),
                 prepared: p.clone(),
                 transform,
@@ -1231,11 +1231,7 @@ impl PaneState {
             let members = row_members(item, row);
             let shared = row_shared(item, row);
             let paint = paint(item);
-            let label = members
-                .iter()
-                .filter_map(|&k| app.info(k).map(units::series_label))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let label = members.iter().map(|&k| app.label(k)).collect::<Vec<_>>().join(", ");
             let fig = self.figs.entry(row).or_insert_with(|| new_fig(&label));
             fig.view.set_label(Some(label));
             fig.view.strokes = strokes;
@@ -2027,7 +2023,7 @@ impl PaneState {
         let fixed = 6.0 + 12.0 + 4.0 + 8.0 + 6.0 + if group { 4.0 + DETACH_W } else { 10.0 };
         for (index, &key) in item.members.iter().enumerate() {
             let Some(info) = app.info(key) else { continue };
-            let name = units::series_label(info);
+            let name = app.label(key);
             let unclear = app
                 .dataset(key.file)
                 .and_then(|d| d.time_base(info.time_base))
@@ -2043,10 +2039,8 @@ impl PaneState {
             let w = galley.size().x + fixed + warn_w;
             let last = index + 1 == n;
             if x + w > right - if last { 0.0 } else { more_w } {
-                let hidden: Vec<String> = item.members[index..]
-                    .iter()
-                    .filter_map(|&k| app.info(k).map(units::series_label))
-                    .collect();
+                let hidden: Vec<String> =
+                    item.members[index..].iter().map(|&k| app.label(k)).collect();
                 let r = Rect::from_min_size(
                     Pos2::new(x, row.top() + 2.0),
                     Vec2::new(more_w, row.height() - 4.0),
@@ -2163,7 +2157,7 @@ impl PaneState {
             (format!("{} plots", item.members.len()), None)
         } else {
             let key = item.members[0];
-            (app.info(key).map_or_else(String::new, units::series_label), app.colour_of(key))
+            (app.label(key), app.colour_of(key))
         };
         self.start_drag(Dragged::Item(item.id), label, colour);
     }
@@ -2673,7 +2667,7 @@ fn group_options(ui: &mut Ui, app: &App, members: &[SeriesKey], acts: &mut Vec<A
     ui.spacing_mut().item_spacing.y = 0.0;
     carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
     for &key in members {
-        let name = app.info(key).map_or_else(String::new, units::series_label);
+        let name = app.label(key);
         let colour = app.colour_of(key).unwrap_or(ui.visuals().text_color());
         carbon::submenu(ui, &name, Some(colour), |ui| plot_options(ui, app, key, acts));
     }
@@ -2709,7 +2703,7 @@ fn plot_menu(
             ui.spacing_mut().item_spacing.y = 0.0;
             carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
             for &key in members {
-                let name = app.info(key).map_or_else(String::new, units::series_label);
+                let name = app.label(key);
                 let of = carbon::submenu(ui, &name, app.colour_of(key), |ui| {
                     seen.extend(post::ui::script_menu(ui, app, key, acts).items);
                 });

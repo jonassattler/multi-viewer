@@ -12,12 +12,14 @@ use std::sync::Arc;
 
 use egui::{Color32, Ui};
 use plotcore::Rgba;
-use tsmodel::{Dataset, DatasetHandle, GroupId, SeriesInfo, TimeBaseId, TimeOverride, Unit};
+use tsmodel::{
+    Dataset, DatasetHandle, GroupId, Item, Metadata, SeriesInfo, TimeBaseId, TimeOverride, Unit,
+};
 
 use crate::controls::{self, Controls};
 use crate::files::{
-    dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId, Jobs, Msg, OpenFile,
-    Pick, Prepared, SeriesKey, Status,
+    attributes_job, dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId,
+    FileKind, Jobs, Msg, OpenFile, Pick, Prepared, SeriesKey, Status,
 };
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
 use crate::pane::PaneState;
@@ -66,6 +68,15 @@ pub enum SeriesData {
     Loading,
     Ready(Arc<Prepared>),
     Failed(String),
+}
+
+/// What a file says about the group or the series that is selected, where it says more than is
+/// read when it is opened.
+pub struct Attributes {
+    pub file: FileId,
+    pub of: Item,
+    /// None while they are being read.
+    pub found: Option<Result<Metadata, String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -182,6 +193,8 @@ pub struct App {
     pub pane: PaneState,
     /// Where the right panel drew a series' parts last frame.
     pub inspector: crate::inspector::Drawn,
+    /// What it counted of what is selected.
+    pub counted: crate::inspector::Counted,
     /// Where the Options menu and the Units window drew their widgets, for the self-test.
     pub chrome: crate::chrome::Last,
     /// The Units dialog while it is open, and what was picked in it so far: nothing of it
@@ -196,6 +209,7 @@ pub struct App {
     /// The post processing scripts and what they made of series.
     pub post: Post,
     pub selection: Selection,
+    pub attributes: Option<Attributes>,
     pub transforms: HashMap<SeriesKey, Transform>,
     /// Units assigned by hand to series the file left without one.
     pub unit_overrides: HashMap<SeriesKey, Unit>,
@@ -206,6 +220,9 @@ pub struct App {
     /// Plot Options changed from a series' defaults.
     pub styles: HashMap<SeriesKey, LineStyle>,
     pub data: HashMap<SeriesKey, SeriesData>,
+    /// The groups put before the names of plotted series that share theirs with another.
+    within: HashMap<SeriesKey, String>,
+    within_for: (u64, Vec<SeriesKey>),
     stamps: HashMap<SeriesKey, u64>,
     next_stamp: u64,
     wanted: Vec<SeriesKey>,
@@ -240,6 +257,7 @@ impl App {
             tree: TreeState::default(),
             pane: PaneState::default(),
             inspector: crate::inspector::Drawn::default(),
+            counted: crate::inspector::Counted::default(),
             chrome: crate::chrome::Last::default(),
             units_draft: None,
             controls_draft: None,
@@ -247,12 +265,15 @@ impl App {
             picture: watermark::Picture::default(),
             post: Post::default(),
             selection: Selection::None,
+            attributes: None,
             transforms: HashMap::new(),
             unit_overrides: HashMap::new(),
             unit_picks: HashMap::new(),
             assign: None,
             styles: HashMap::new(),
             data: HashMap::new(),
+            within: HashMap::new(),
+            within_for: (0, Vec::new()),
             stamps: HashMap::new(),
             next_stamp: 0,
             wanted: Vec::new(),
@@ -441,8 +462,9 @@ impl App {
         }
         let id = self.new_id();
         let options = self.options.clone();
-        self.files.push(OpenFile::new(id, path.clone(), options.clone()));
-        open_job(&self.jobs, id, path, options);
+        let file = OpenFile::new(id, path.clone(), options.clone());
+        open_job(&self.jobs, id, path, options, file.progress.clone());
+        self.files.push(file);
         self.generation += 1;
         id
     }
@@ -560,6 +582,13 @@ impl App {
                     }
                 }
             }
+            Msg::Attributes { file, of, result } => {
+                if let Some(a) = &mut self.attributes {
+                    if (a.file, a.of) == (file, of) {
+                        a.found = Some(result);
+                    }
+                }
+            }
             Msg::Dbc { file, name, result } => {
                 let Some(f) = self.file_mut(file) else { return };
                 f.dbc_busy = false;
@@ -633,8 +662,12 @@ impl App {
             self.data.insert(key, state);
             return;
         }
-        if matches!(self.data.get(&key), Some(SeriesData::Ready(_) | SeriesData::Loading)) {
-            return;
+        match self.data.get(&key) {
+            Some(SeriesData::Ready(_) | SeriesData::Loading) => return,
+            // What a file could not give once it is not asked for in every frame: only when it
+            // is plotted anew. What a script makes may be there by now.
+            Some(SeriesData::Failed(_)) if self.file(key.file).is_some() => return,
+            _ => {}
         }
         self.request(key, true);
     }
@@ -693,6 +726,80 @@ impl App {
         self.data.retain(|k, _| plotted.contains(k));
         self.stamps.retain(|k, _| plotted.contains(k));
         self.flush_wanted();
+        if self.within_for.0 != self.generation || self.within_for.1 != plotted {
+            self.within = self.groups_of_namesakes(&plotted);
+            self.within_for = (self.generation, plotted);
+        }
+        self.want_attributes();
+    }
+
+    /// Have the attributes of what is selected read, if its file reads them one by one.
+    fn want_attributes(&mut self) {
+        let (file, of) = match self.selection {
+            Selection::Group(file, group) => (file, Item::Group(group)),
+            Selection::Series(key) => (key.file, Item::Series(key.series)),
+            Selection::File(_) | Selection::None => {
+                self.attributes = None;
+                return;
+            }
+        };
+        if self.attributes.as_ref().is_some_and(|a| (a.file, a.of) == (file, of)) {
+            return;
+        }
+        self.attributes = None;
+        let Some(f) = self.file(file).filter(|f| f.format() == Some(FileKind::Hdf5)) else {
+            return;
+        };
+        if let Some(handle) = f.handle.clone() {
+            attributes_job(&self.jobs, handle, file, of);
+            self.attributes = Some(Attributes { file, of, found: None });
+        }
+    }
+
+    /// The attributes of a group or a series, if it is selected and has any of its own.
+    pub fn attributes_of(&self, file: FileId, of: Item) -> Option<&Attributes> {
+        self.attributes.as_ref().filter(|a| (a.file, a.of) == (file, of))
+    }
+
+    /// A series' name with its unit, as the plots and their legends show it: after the groups
+    /// that tell it from another plotted series of that name.
+    pub fn label(&self, key: SeriesKey) -> String {
+        let label = self.info(key).map_or_else(String::new, units::series_label);
+        match self.within.get(&key) {
+            Some(groups) => format!("{groups} › {label}"),
+            None => label,
+        }
+    }
+
+    /// For the series of `keys` that share their name, the groups they are in: as many, from
+    /// the innermost out, as it takes to tell them apart.
+    fn groups_of_namesakes(&self, keys: &[SeriesKey]) -> HashMap<SeriesKey, String> {
+        let mut by_name: HashMap<&str, Vec<SeriesKey>> = HashMap::new();
+        for &key in keys {
+            if let Some(info) = self.info(key) {
+                by_name.entry(&info.name).or_default().push(key);
+            }
+        }
+        let mut out = HashMap::new();
+        for (_, keys) in by_name.into_iter().filter(|(_, keys)| keys.len() > 1) {
+            // What a script made is in the group of what it was made from.
+            let paths: Vec<Vec<&str>> = keys
+                .iter()
+                .map(|&key| {
+                    let of = self.root_series(key);
+                    let group = self.info(of).and_then(|s| s.group);
+                    self.dataset(of.file).map_or_else(Vec::new, |ds| groups_to(ds, group))
+                })
+                .collect();
+            let levels = levels_apart(&paths);
+            for (key, path) in keys.into_iter().zip(&paths) {
+                let path = &path[path.len().saturating_sub(levels)..];
+                if !path.is_empty() {
+                    out.insert(key, path.join(" › "));
+                }
+            }
+        }
+        out
     }
 
     fn plottable(&self, key: SeriesKey) -> bool {
@@ -817,12 +924,13 @@ impl App {
                 // The series are new: what was plotted of the file goes, and what was made of
                 // them.
                 *f = OpenFile::new(file, path.clone(), options.clone());
+                let progress = f.progress.clone();
                 let selected = self.selection;
                 self.forget(&self.with_results(file));
                 if self.selection != selected {
                     self.selection = Selection::File(file);
                 }
-                open_job(&self.jobs, file, path, options);
+                open_job(&self.jobs, file, path, options, progress);
             }
             Action::Drop(dragged, target) => {
                 if let Dragged::Series(key) = dragged {
@@ -1069,6 +1177,29 @@ impl App {
     }
 }
 
+/// The names of a group and of those it is in, from the outermost in.
+pub fn groups_to(ds: &Dataset, group: Option<GroupId>) -> Vec<&str> {
+    let mut path: Vec<&str> = Vec::new();
+    let mut next = group;
+    while let Some(g) = next.and_then(|id| ds.group(id)) {
+        path.push(&g.name);
+        next = g.parent;
+    }
+    path.reverse();
+    path
+}
+
+/// How many levels, from the innermost out, tell the most of some paths apart.
+fn levels_apart(paths: &[Vec<&str>]) -> usize {
+    let deepest = paths.iter().map(Vec::len).max().unwrap_or(0);
+    let told = |levels: usize| {
+        let ends = paths.iter().map(|p| &p[p.len().saturating_sub(levels)..]);
+        ends.collect::<HashSet<_>>().len()
+    };
+    let best = told(deepest);
+    (0..=deepest).find(|&levels| told(levels) == best).unwrap_or(deepest)
+}
+
 /// The colours plotted series take, in turn: one of plotcore's palettes, or Carbon's, which is
 /// the default and what a name nobody knows stands for.
 pub fn palette(name: &str, dark: bool) -> Vec<Rgba> {
@@ -1100,5 +1231,25 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // A script that never ends would go on without the viewer.
         self.stop_scripts();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn as_many_levels_as_tell_names_apart() {
+        let paths =
+            |p: &[&[&'static str]]| levels_apart(&p.iter().map(|p| p.to_vec()).collect::<Vec<_>>());
+        assert_eq!(paths(&[&["run_1"], &["run_2"]]), 1);
+        assert_eq!(paths(&[&["a", "run_1"], &["a", "run_2"]]), 1);
+        assert_eq!(paths(&[&["run_1", "engine"], &["run_2", "engine"]]), 2);
+        // One of them outside any group.
+        assert_eq!(paths(&[&[], &["run_1"]]), 1);
+        // The same place in two files: groups do not help, and are left out.
+        assert_eq!(paths(&[&["run_1"], &["run_1"]]), 0);
+        // Two files of two runs: what can be told apart is.
+        assert_eq!(paths(&[&["run_1"], &["run_2"], &["run_1"], &["run_2"]]), 1);
     }
 }
