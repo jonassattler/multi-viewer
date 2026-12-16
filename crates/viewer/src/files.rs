@@ -15,6 +15,8 @@ use tsmodel::{
     Dataset, DatasetHandle, F64s, Item, Metadata, SeriesId, TimeBaseId, TimeData, TimeKind,
 };
 
+use crate::text::quoted;
+
 pub type FileId = u32;
 
 /// One series of one opened file.
@@ -470,7 +472,7 @@ pub fn open_job(
     progress: Arc<tsio::Progress>,
 ) {
     jobs.spawn(move |send| {
-        let open = || tsio::open_watched(&path, &options, &progress).map_err(|e| e.to_string());
+        let open = || tsio::open_watched(&path, &options, &progress).map_err(quoted);
         // A panic is a bug, but must not leave the file "opening" for ever.
         let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open))
             .unwrap_or_else(|_| Err("the reader failed on it (a bug)".to_owned()));
@@ -500,7 +502,7 @@ pub fn open_job(
                 .map(|(id, e)| {
                     let name =
                         ds.series(id).map_or_else(|| format!("#{}", id.0), |s| s.name.clone());
-                    format!("{name}: {e}")
+                    quoted(format!("{name}: {e}"))
                 })
                 .collect();
             send(Msg::Loaded { file, errors });
@@ -560,7 +562,7 @@ pub fn series_job(
                 let Some(&(_, stamp)) = wanted.iter().find(|(w, _)| *w == id) else { continue };
                 let key = SeriesKey { file, series: id };
                 let result = match failed.iter().find(|(f, _)| *f == id) {
-                    Some((_, e)) => Err(e.to_string()),
+                    Some((_, e)) => Err(quoted(e)),
                     None => prepare(&handle, id),
                 };
                 send(Msg::Series { key, stamp, result });
@@ -570,18 +572,18 @@ pub fn series_job(
 }
 
 fn prepare(handle: &DatasetHandle, id: SeriesId) -> Result<Arc<Prepared>, String> {
-    let values = handle.series(id).map_err(|e| e.to_string())?;
+    let values = handle.series(id).map_err(quoted)?;
     if !values.dtype().is_plottable() {
         return Err(format!("{} values cannot be plotted", values.dtype()));
     }
-    let time = handle.time_of(id).map_err(|e| e.to_string())?;
+    let time = handle.time_of(id).map_err(quoted)?;
     Ok(Arc::new(Prepared::new(values, time)))
 }
 
 /// Read what a file says about one of its groups or series.
 pub fn attributes_job(jobs: &Jobs, handle: Arc<DatasetHandle>, file: FileId, of: Item) {
     jobs.spawn(move |send| {
-        let result = handle.metadata(of).map(Option::unwrap_or_default).map_err(|e| e.to_string());
+        let result = handle.metadata(of).map(Option::unwrap_or_default).map_err(quoted);
         send(Msg::Attributes { file, of, result });
     });
 }
@@ -602,8 +604,8 @@ pub fn dbc_job(
                 }
                 DbcSource::Bytes(b) => b.as_ref().clone(),
             };
-            let db = dbc::Database::from_bytes(&bytes).map_err(|e| e.to_string())?;
-            tsio::apply_dbc(&handle, Arc::new(db), &name, None).map_err(|e| e.to_string())
+            let db = dbc::Database::from_bytes(&bytes).map_err(quoted)?;
+            tsio::apply_dbc(&handle, Arc::new(db), &name, None).map_err(quoted)
         })();
         send(Msg::Dbc { file, name, result });
     });

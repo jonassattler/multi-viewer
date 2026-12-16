@@ -143,7 +143,7 @@ fn groups_times_and_units_are_found() {
         assert_eq!(ds.start_time_ns, None);
         let odd = base("/run_2/Engine/odd");
         assert_eq!((odd.confidence, odd.quantity), (Confidence::Unknown, Quantity::Index));
-        assert!(odd.note.as_ref().unwrap().contains("`/run_2/Time` has 20"), "{:?}", odd.note);
+        assert!(odd.note.as_ref().unwrap().contains("\"/run_2/Time\" has 20"), "{:?}", odd.note);
         // Seconds already: the dataset itself is the time, and is held once.
         assert!(matches!(base("/run_2/Engine/slow").kind, TimeKind::Series(_)));
 

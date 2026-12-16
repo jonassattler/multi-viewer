@@ -66,17 +66,16 @@ impl Header {
 
     pub fn require_number(&self, key: &str) -> Result<f64> {
         match self.get(key) {
-            None => Err(Error::Format(format!("missing header key `{key}`"))),
-            Some(v) => {
-                parse_number(v).ok_or_else(|| Error::Format(format!("`{key}`={v} is not a number")))
-            }
+            None => Err(Error::Format(format!("missing header key \"{key}\""))),
+            Some(v) => parse_number(v)
+                .ok_or_else(|| Error::Format(format!("\"{key}\"={v} is not a number"))),
         }
     }
 
     pub fn require_integer(&self, key: &str) -> Result<i64> {
         let x = self.require_number(key)?;
         if x.fract() != 0.0 || x.abs() >= 9.0e15 {
-            return Err(Error::Format(format!("`{key}`={x} is not a whole number")));
+            return Err(Error::Format(format!("\"{key}\"={x} is not a whole number")));
         }
         Ok(x as i64)
     }
@@ -95,31 +94,33 @@ impl Header {
         let (key, format) = record(0)?;
         if key != "FORMAT" {
             return Err(Error::Format(format!(
-                "not an RPC III file: the first header key must be `FORMAT`, found `{}`",
+                "not an RPC III file: the first header key must be \"FORMAT\", found \"{}\"",
                 printable(&key)
             )));
         }
         let (key, value) = record(1)?;
         if key != "NUM_HEADER_BLOCKS" {
-            return Err(Error::Format("the second header key must be `NUM_HEADER_BLOCKS`".into()));
+            return Err(Error::Format(
+                "the second header key must be \"NUM_HEADER_BLOCKS\"".into(),
+            ));
         }
         let blocks = parse_count(&value).ok_or_else(|| {
-            Error::Format(format!("format error for `NUM_HEADER_BLOCKS`={value}"))
+            Error::Format(format!("format error for \"NUM_HEADER_BLOCKS\"={value}"))
         })?;
         if !(1..=MAX_HEADER_BLOCKS).contains(&blocks) {
             return Err(Error::Format(format!(
-                "too many header blocks (`NUM_HEADER_BLOCKS`={blocks})"
+                "too many header blocks (\"NUM_HEADER_BLOCKS\"={blocks})"
             )));
         }
         let (key, value) = record(2)?;
         if key != "NUM_PARAMS" {
-            return Err(Error::Format("the third header key must be `NUM_PARAMS`".into()));
+            return Err(Error::Format("the third header key must be \"NUM_PARAMS\"".into()));
         }
         let count = parse_count(&value)
-            .ok_or_else(|| Error::Format(format!("format error for `NUM_PARAMS`={value}")))?;
+            .ok_or_else(|| Error::Format(format!("format error for \"NUM_PARAMS\"={value}")))?;
         if !(count > 3 && count <= blocks * 4) {
             return Err(Error::Format(format!(
-                "wrong number of parameters (`NUM_PARAMS`={count})"
+                "wrong number of parameters (\"NUM_PARAMS\"={count})"
             )));
         }
         let size = blocks * BLOCK;
@@ -190,13 +191,13 @@ fn encode(text: &str, width: usize, what: &str) -> Result<Vec<u8>> {
     for c in text.chars() {
         let code = c as u32;
         if code > 0xff {
-            return Err(Error::Format(format!("{what} `{text}` is not Latin-1")));
+            return Err(Error::Format(format!("{what} \"{text}\" is not Latin-1")));
         }
         bytes.push(code as u8);
     }
     // Room for the terminating NUL C readers expect.
     if bytes.len() >= width {
-        return Err(Error::Format(format!("{what} `{text}` is longer than {} bytes", width - 1)));
+        return Err(Error::Format(format!("{what} \"{text}\" is longer than {} bytes", width - 1)));
     }
     bytes.resize(width, 0);
     Ok(bytes)

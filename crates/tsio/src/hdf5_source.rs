@@ -88,7 +88,7 @@ fn open_file(path: &Path, warnings: &mut Vec<String>) -> Result<hdf5_pure::File>
         .map_err(|e| match e {
             hdf5_pure::Error::FileMarkedInUse(_) => Error::Unsupported(
                 "the file is still being written, or its writer stopped without closing it \
-                 (`h5clear -s` from the HDF5 tools clears that mark)"
+                 (\"h5clear -s\" from the HDF5 tools clears that mark)"
                     .into(),
             ),
             e => err(e),

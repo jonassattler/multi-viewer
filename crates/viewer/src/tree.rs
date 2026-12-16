@@ -1330,7 +1330,7 @@ fn series_tooltip(
         if let Some(tb) = ds.time_base(s.time_base) {
             carbon::warning_label(
                 ui,
-                RichText::new(tb.note.as_deref().unwrap_or("The time is a guess"))
+                RichText::new(text::quoted(tb.note.as_deref().unwrap_or("The time is a guess")))
                     .color(t.text_warning),
             );
         }

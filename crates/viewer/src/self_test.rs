@@ -20,6 +20,7 @@
 //! that plots are copied, saved and exported as the pictures that are asked for, which are read
 //! again from what was written, with the cursors that were pinned in them.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,6 +55,20 @@ struct Walk {
     cursor: egui::CursorIcon,
     /// Whether a file is held over the window.
     holds_file: bool,
+    /// Texts that were painted with a mark for a quote that is not a straight one.
+    misquoted: BTreeSet<String>,
+}
+
+/// The texts in a shape that quote with anything but ' and ".
+fn misquoted(shape: &egui::Shape, out: &mut BTreeSet<String>) {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| misquoted(s, out)),
+        egui::Shape::Text(t) if t.galley.text().contains(['`', '´', '‘', '’', '“', '”']) =>
+        {
+            out.insert(t.galley.text().to_owned());
+        }
+        _ => {}
+    }
 }
 
 impl Walk {
@@ -67,6 +82,7 @@ impl Walk {
         let app = &mut self.app;
         let output = self.ctx.run_ui(input, |ui| app.draw(ui));
         self.cursor = output.platform_output.cursor_icon;
+        output.shapes.iter().for_each(|s| misquoted(&s.shape, &mut self.misquoted));
         output.drop_without_applying_deltas();
     }
 
@@ -313,6 +329,7 @@ pub fn run(dir: &Path) -> usize {
         size: SIZE,
         cursor: Default::default(),
         holds_file: false,
+        misquoted: BTreeSet::new(),
     };
     // What whoever runs this has on the clipboard stays there.
     walk.app.export.board = Arc::new(Mutex::new(Board::Own(None)));
@@ -1093,6 +1110,11 @@ pub fn run(dir: &Path) -> usize {
         "closing a file removes its plots",
     );
 
+    let misquoted = std::mem::take(&mut walk.misquoted);
+    walk.check(
+        misquoted.is_empty(),
+        &format!("nothing that was shown quotes with anything but ' and \": {misquoted:?}"),
+    );
     println!("{} failed", walk.failed);
     walk.failed
 }
@@ -2272,6 +2294,8 @@ fn central_bar(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
         );
     }
 
+    cursors_in_drags(walk, a, b);
+
     // Without units.
     let with = over(walk, a).iter().flat_map(lines).collect::<Vec<_>>();
     if let Some(options) = walk.app.chrome.options {
@@ -2300,6 +2324,80 @@ fn central_bar(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
         "with Multi Cursor off again only the plot under the pointer says something",
     );
     walk.act(Action::RemoveAll);
+}
+
+/// With Multi Cursor on, every plot keeps its cursor while that of `a` is dragged, whatever the
+/// drag does and wherever it goes; `b` is in another plot.
+fn cursors_in_drags(walk: &mut Walk, a: SeriesKey, b: SeriesKey) {
+    let (left, right) = (PointerButton::Primary, PointerButton::Secondary);
+    let rows = [a, b].map(|k| walk.app.pane.line_of(k).map(|(row, _)| row));
+    let controls = walk.app.settings.controls;
+    for (what, button, roles) in [
+        ("the view is dragged", left, &[][..]),
+        ("the view is dragged up and down", left, &[Role::Vertical]),
+        ("a region is drawn", right, &[]),
+        ("a region is drawn along the time", right, &[Role::Horizontal]),
+        ("a plot is moved by hand", left, &[Role::Transform]),
+    ] {
+        walk.act(Action::FitAll);
+        let Some((pane, _)) = walk.drawn(a) else { return };
+        let modifiers = held(&controls, roles);
+        let at = |x: f32, y: f32| pane.min + pane.size() * Vec2::new(x, y);
+        let press = |pressed, pos| Event::PointerButton { pos, button, pressed, modifiers };
+        let from = at(0.5, 0.5);
+        walk.frame(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(from)]);
+        walk.frame(vec![press(true, from)]);
+        // In the plot, then off it: past its right end, and over the header above it.
+        let way = [at(0.52, 0.52), at(0.6, 0.6), at(0.7, 0.65), at(1.02, 0.5), at(0.6, -0.05)];
+        let mut missing = Vec::new();
+        for (n, to) in way.into_iter().enumerate() {
+            walk.frame(vec![Event::PointerMoved(to)]);
+            // The other plots follow the one that is dragged a frame later.
+            walk.frame(vec![]);
+            let cursors = &walk.app.pane.last.cursors;
+            let all = rows.iter().all(|r| cursors.iter().any(|c| Some(c.row) == *r));
+            // As far along the time as the pointer is, or as the drag leaves it, in its plot.
+            let upright = button == left && roles.contains(&Role::Vertical);
+            let x = if upright { from.x } else { to.x.clamp(pane.left(), pane.right()) };
+            let on = cursors.iter().find(|c| Some(c.row) == rows[0]);
+            let there = on.is_some_and(|c| (c.at.x - x).abs() < 12.0);
+            if !all || !there || cursors.len() != rows.len() {
+                missing.push((n, cursors.iter().map(|c| (c.row, c.at.x - x)).collect::<Vec<_>>()));
+            }
+        }
+        walk.frame(vec![press(false, way[4])]);
+        walk.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        walk.settle();
+        walk.act(Action::SetTransform(a, Transform::default()));
+        walk.check(
+            missing.is_empty(),
+            &format!("with Multi Cursor on every plot keeps its cursor while {what}: {missing:?}"),
+        );
+    }
+    // What is dragged from elsewhere has them out of its way.
+    walk.act(Action::FitAll);
+    let chip = walk.app.pane.last.items.first().and_then(|i| i.chips.first()).map(|c| c.1);
+    if let (Some(chip), Some((pane, _))) = (chip, walk.drawn(b)) {
+        let press = |pressed, pos| Event::PointerButton {
+            pos,
+            button: left,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let from = chip.center();
+        walk.frame(vec![Event::PointerMoved(from)]);
+        walk.frame(vec![press(true, from)]);
+        for t in [0.3, 0.6, 1.0] {
+            walk.frame(vec![Event::PointerMoved(from + (pane.center() - from) * t)]);
+        }
+        let few = walk.app.pane.last.cursors.len() < rows.len();
+        walk.check(few && walk.app.pane.drag.is_some(), "…and not while a plot is put elsewhere");
+        // Back where it was, or it would be in the other plot.
+        walk.frame(vec![Event::PointerMoved(from)]);
+        walk.frame(vec![press(false, from)]);
+        walk.settle();
+    }
+    walk.act(Action::FitAll);
 }
 
 /// An entry of the plots' menu that is open.

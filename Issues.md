@@ -1,8 +1,9 @@
 # Top panel
 # Left panel
-- When scrolling with the mousewheel the progress indicator of the scrollbar does not appear.
 # Central panel
-- The Readout at down at the X axis should have the same formatting as the x ticks, so it changes based on the only seconds setting
+- When dragging with multi Cursor do not disable the multiple Cursors in the other plots, just keep all of them.
+- The double clicking does not work as I have descirbed in the last issue report. The doublick with the horizontal modifier should look at all visible datapoints and choose the zoom so, that the x axis is fitted to include the region with those points. The double click witht the vertical modifier should look at all visible points such that the y region with those points is included, with the usual margin.
 # Right panel
 # General
-- The double click should work differently. Doubleclick without modifier works as it does now. Doubleclick with the Horizontal modifier takes all points visible in the current plot and fits the horizontal view such that these values are in range, the same way they would be fitted, if only those points were part of the plot. The Vertical Modifier and double click works the same way.
+- the Backticks behave badly in the text it produces things like the é symbol instead always use '' or "" to indicate qutotes. Make sure this behaves correctly in all text.
+

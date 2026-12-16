@@ -143,23 +143,11 @@ pub fn list_of(names: &[String], most: usize) -> String {
     }
 }
 
-/// A note of a reader's with what it has in backticks, as code is quoted, in quotation
-/// marks: in Plex a backtick after a letter reads as its accent.
-pub fn quoted(text: &str) -> String {
-    let mut open = false;
-    text.chars()
-        .map(|c| match c {
-            '`' => {
-                open = !open;
-                if open {
-                    '“'
-                } else {
-                    '”'
-                }
-            }
-            c => c,
-        })
-        .collect()
+/// What a library or a script says, with what it has in backticks, as code is quoted, in
+/// quotation marks: in Plex a backtick after a letter reads as its accent. What this program
+/// says itself has none to begin with.
+pub fn quoted(text: impl std::fmt::Display) -> String {
+    text.to_string().replace('`', "\"")
 }
 
 /// A decimal without the zeros it ends in, nor the point before them.
@@ -283,7 +271,7 @@ mod tests {
 
     #[test]
     fn code_in_a_note_is_quoted() {
-        assert_eq!(quoted("`time` holds timestamps"), "“time” holds timestamps");
+        assert_eq!(quoted("missing field `time`"), "missing field \"time\"");
         assert_eq!(quoted("no code"), "no code");
     }
 

@@ -229,13 +229,13 @@ impl Probe {
     /// Why it was taken as the time, for the info panel.
     pub fn note(&self, path: &str) -> String {
         let mut note = match self.score {
-            2 => format!("`{path}` is called Time and has as many values"),
-            _ => format!("`{path}` is named like a time, has as many values and increases"),
+            2 => format!("\"{path}\" is called Time and has as many values"),
+            _ => format!("\"{path}\" is named like a time, has as many values and increases"),
         };
         match &self.basis {
-            Basis::Unit(unit) => note.push_str(&format!("; its unit is `{unit}`")),
+            Basis::Unit(unit) => note.push_str(&format!("; its unit is \"{unit}\"")),
             Basis::Foreign(unit) => {
-                note.push_str(&format!("; but its unit, `{unit}`, is not one of time"))
+                note.push_str(&format!("; but its unit, \"{unit}\", is not one of time"))
             }
             Basis::Assumed => note.push_str("; it has no unit and is taken to be in seconds"),
             Basis::Size(unit) => note.push_str(&format!(
@@ -358,9 +358,9 @@ pub fn none_found(
         let path = path_of(ds, c.id);
         match &c.probe.basis {
             Basis::Unreadable(e) if c.len == len => {
-                note.push_str(&format!(" (`{path}` cannot be read: {e})"))
+                note.push_str(&format!(" (\"{path}\" cannot be read: {e})"))
             }
-            _ => note.push_str(&format!(" (`{path}` has {})", c.len)),
+            _ => note.push_str(&format!(" (\"{path}\" has {})", c.len)),
         }
     }
     note

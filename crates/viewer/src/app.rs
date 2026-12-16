@@ -518,7 +518,7 @@ impl App {
     }
 
     pub fn notify(&mut self, text: impl Into<String>, error: bool) {
-        let text = text.into();
+        let text = crate::text::quoted(text.into());
         if error {
             eprintln!("multi-viewer: {text}");
         }

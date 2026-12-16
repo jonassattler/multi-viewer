@@ -178,7 +178,8 @@ impl Window {
 
     pub(super) fn copied(&mut self, result: Result<[u32; 2], String>) {
         let said = |[w, h]: [u32; 2]| format!("Copied to the clipboard, {w} × {h} pixels");
-        self.said = Some(result.map(said).map_err(|e| format!("It was not copied: {e}")));
+        self.said =
+            Some(result.map(said).map_err(|e| text::quoted(format!("It was not copied: {e}"))));
     }
 
     pub(super) fn failed(&mut self, why: String) {
@@ -756,7 +757,7 @@ fn said_of(window: &Window, page: &Page) -> Vec<(Severity, String)> {
     if !size::fits([w, h]) {
         out.push((Severity::Error, format!("{w} × {h} pixels are too many for a picture")));
     } else if let Some(why) = &window.preview.failure {
-        out.push((Severity::Error, format!("It cannot be drawn: {why}")));
+        out.push((Severity::Error, text::quoted(format!("It cannot be drawn: {why}"))));
     } else if h > asked[1] {
         let text = "Made higher than asked for, so that its plots can be read";
         out.push((Severity::Info, text.to_owned()));

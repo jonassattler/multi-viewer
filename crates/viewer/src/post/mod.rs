@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::files::FileId;
+use crate::text::quoted;
 pub use derived::Derived;
 pub use python::{default_python, Config, Failure, Hello};
 
@@ -123,13 +124,13 @@ impl Script {
         let settings = value.get("settings").and_then(Value::as_array);
         Some(Script {
             name: text("name").unwrap_or_else(|| key.clone()),
-            description: text("description").unwrap_or_default(),
+            description: text("description").map(quoted).unwrap_or_default(),
             settings: settings
                 .map(|s| s.iter().filter_map(Setting::from_json).collect())
                 .unwrap_or_default(),
             error: text("error").map(|error| Failure {
-                text: error,
-                detail: text("traceback").unwrap_or_default(),
+                text: quoted(error),
+                detail: text("traceback").map(quoted).unwrap_or_default(),
             }),
             key,
         })

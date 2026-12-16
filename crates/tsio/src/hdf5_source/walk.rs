@@ -287,7 +287,7 @@ impl Walk<'_> {
                 path = format!("/{}{path}", g.name);
                 at = g.parent;
             }
-            state.tree.warnings.push(format!("`{path}/{what}` cannot be read: {e}"));
+            state.tree.warnings.push(format!("\"{path}/{what}\" cannot be read: {e}"));
         }
     }
 

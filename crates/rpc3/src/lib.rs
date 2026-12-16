@@ -497,7 +497,7 @@ impl Rpc3File {
 
 fn non_negative(header: &Header, key: &str) -> Result<usize> {
     let v = header.require_integer(key)?;
-    usize::try_from(v).map_err(|_| Error::Format(format!("`{key}`={v} must not be negative")))
+    usize::try_from(v).map_err(|_| Error::Format(format!("\"{key}\"={v} must not be negative")))
 }
 
 fn strip_quotes(s: &str) -> &str {

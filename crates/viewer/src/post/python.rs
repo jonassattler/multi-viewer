@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value};
 
+use crate::text::quoted;
+
 /// What the process runs: it reads the scripts and answers the viewer.
 const HOST: &str = include_str!("host.py");
 
@@ -99,7 +101,7 @@ pub struct Failure {
 
 impl Failure {
     pub fn new(text: impl Into<String>) -> Failure {
-        Failure { text: text.into(), detail: String::new() }
+        Failure { text: quoted(text.into()), detail: String::new() }
     }
 
     /// What is said of a script the user stopped.
@@ -109,7 +111,7 @@ impl Failure {
 
     /// The error an answer is.
     fn of(message: &Message) -> Failure {
-        let text = |key: &str| message.header.get(key).and_then(Value::as_str).map(str::to_owned);
+        let text = |key: &str| message.header.get(key).and_then(Value::as_str).map(quoted);
         Failure {
             text: text("error").unwrap_or_else(|| "the script failed, and did not say why".into()),
             detail: text("traceback").unwrap_or_default(),
@@ -373,7 +375,7 @@ impl Python {
         // The thread that reads it may be a moment behind a process that just ended.
         std::thread::sleep(std::time::Duration::from_millis(50));
         let lines: Vec<String> = lock(&self.stderr).iter().cloned().collect();
-        Failure { text, detail: lines.join("\n") }
+        Failure { text: quoted(text), detail: quoted(lines.join("\n")) }
     }
 }
 

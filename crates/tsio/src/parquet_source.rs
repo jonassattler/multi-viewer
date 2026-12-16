@@ -367,7 +367,7 @@ fn find<'a>(columns: &'a [ColumnRef], name: &str) -> Result<&'a ColumnRef> {
     columns
         .iter()
         .find(|c| c.field.name() == name)
-        .ok_or_else(|| Error::Format(format!("no column named `{name}`")))
+        .ok_or_else(|| Error::Format(format!("no column named \"{name}\"")))
 }
 
 fn build_wide(
@@ -398,7 +398,7 @@ fn build_wide(
                 let i = columns
                     .iter()
                     .position(|c| c.field.name() == name)
-                    .ok_or_else(|| Error::Format(format!("no column named `{name}`")))?;
+                    .ok_or_else(|| Error::Format(format!("no column named \"{name}\"")))?;
                 Some((i, Confidence::User))
             }
             None => None,
@@ -422,12 +422,12 @@ fn build_wide(
             Some(v) if confidence == Confidence::Guessed => match timeguess::monotonic(&v) {
                 Monotonic::Strict => true,
                 Monotonic::NonDecreasing => {
-                    note = format!("`{}` repeats values; check it is the time", col.field.name());
+                    note = format!("\"{}\" repeats values; check it is the time", col.field.name());
                     true
                 }
                 Monotonic::No => {
                     note = format!(
-                        "`{}` is named like time but does not increase: the row index stands in",
+                        "\"{}\" is named like time but does not increase: the row index stands in",
                         col.field.name()
                     );
                     false
@@ -438,13 +438,13 @@ fn build_wide(
         };
         if ok {
             if confidence == Confidence::Guessed && note.starts_with("no column") {
-                note = format!("`{}` is named like time and increases", col.field.name());
+                note = format!("\"{}\" is named like time and increases", col.field.name());
             }
             if confidence == Confidence::Certain {
-                note = format!("`{}` holds timestamps", col.field.name());
+                note = format!("\"{}\" holds timestamps", col.field.name());
             }
             if confidence == Confidence::User {
-                note = format!("`{}` chosen as the time", col.field.name());
+                note = format!("\"{}\" chosen as the time", col.field.name());
                 confidence = Confidence::User;
             }
             time_tb = Some((i, confidence));
@@ -525,8 +525,8 @@ fn build_long(
     ds.metadata.insert(
         "layout".into(),
         MetaValue::Text(format!(
-            "long: name `{name_col}`, time `{time_col}`, value `{value_col}`{}",
-            unit_col.map(|u| format!(", unit `{u}`")).unwrap_or_default()
+            "long: name \"{name_col}\", time \"{time_col}\", value \"{value_col}\"{}",
+            unit_col.map(|u| format!(", unit \"{u}\"")).unwrap_or_default()
         )),
     );
 
@@ -595,7 +595,7 @@ fn build_long(
             quantity: Quantity::Time,
             unit: Unit::from_raw("s"),
             confidence,
-            note: Some(format!("the `{time_col}` of the rows named {name}")),
+            note: Some(format!("the \"{time_col}\" of the rows named {name}")),
             source: 0,
             original: None,
         });
@@ -747,7 +747,7 @@ impl Source for ParquetSource {
         };
         let picked = arrow_select::take::take(all.as_ref(), idx.as_ref(), None).map_err(aerr)?;
         to_values(&picked, self.origin_ns)?.to_f64().ok_or_else(|| {
-            Error::Format(format!("time column `{}` is not numeric", long.time.field.name()))
+            Error::Format(format!("time column \"{}\" is not numeric", long.time.field.name()))
         })
     }
 }

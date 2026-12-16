@@ -463,7 +463,8 @@ fn issues_link(ui: &mut Ui, text: &str) {
 fn unit_issue(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     // No fault of the series, and nothing is drawn wrong for it: it is not marked in the tree.
     let given = app.unit_of(key).raw.clone();
-    let title = given.map_or_else(|| "No unit".to_owned(), |raw| format!("No known unit: “{raw}”"));
+    let title =
+        given.map_or_else(|| "No unit".to_owned(), |raw| format!("No known unit: \"{raw}\""));
     carbon::notification(ui, Severity::Info, |ui| {
         ui.label(RichText::new(title).font(carbon::semibold(VALUE)));
         ui.label("Assign one to label the axis with it and to convert the values.");
@@ -539,7 +540,7 @@ fn time_issue(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Tim
         ui.label(format!(
             "The time could not be clearly identified: {}. Check it, and set it below if it \
              is wrong.",
-            tb.note.as_deref().unwrap_or(confidence(tb.confidence))
+            text::quoted(tb.note.as_deref().unwrap_or(confidence(tb.confidence)))
         ));
     });
     ui.add_space(4.0);
@@ -1189,7 +1190,7 @@ fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
         if !ds.warnings.is_empty() {
             carbon::accordion(format!("Warnings ({})", ds.warnings.len())).show(ui, |ui| {
                 for w in ds.warnings.iter().take(500) {
-                    ui.label(w);
+                    ui.label(text::quoted(w));
                 }
             });
         }
@@ -1378,9 +1379,9 @@ fn initial_layout(f: &OpenFile, columns: &[String]) -> LayoutEdit {
             let detected =
                 f.dataset.as_ref().and_then(|d| d.metadata.get("layout")).map(|v| v.to_string());
             edit.long = detected.as_deref().is_some_and(|d| d.starts_with("long"));
-            // `long: name `n`, time `t`, value `v`, unit `u``: take the names back out.
+            // `long: name "n", time "t", value "v", unit "u"`: take the names back out.
             if let Some(d) = detected.filter(|_| edit.long) {
-                let names: Vec<&str> = d.split('`').skip(1).step_by(2).collect();
+                let names: Vec<&str> = d.split('"').skip(1).step_by(2).collect();
                 edit.name = names.first().map(|s| s.to_string()).unwrap_or_default();
                 edit.time = names.get(1).map(|s| s.to_string()).unwrap_or_default();
                 edit.value = names.get(2).map(|s| s.to_string()).unwrap_or_default();

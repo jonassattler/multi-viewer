@@ -17,6 +17,7 @@ use crate::carbon::{self, Button, Hint, Icon, Severity};
 use crate::export::sheet::{Fonts, Ink as Shade, Sheet, What};
 use crate::files::{Jobs, Msg};
 use crate::lettering;
+use crate::text;
 use resvg::tiny_skia::PathBuilder;
 
 // --- what is set -----------------------------------------------------------------------------
@@ -304,7 +305,7 @@ fn read_svg(bytes: &[u8]) -> Result<ColorImage, String> {
     use resvg::{tiny_skia, usvg};
     let options = usvg::Options::default();
     let tree = usvg::Tree::from_data(bytes, &options, &usvg::Resolvers::default())
-        .map_err(|e| e.to_string())?;
+        .map_err(text::quoted)?;
     // It is drawn without fonts, and a logo without its name is worse than none.
     if bytes.windows(5).any(|w| w == b"<text") {
         return Err("it has text in it, which cannot be drawn: turn it into paths, or take a PNG \
@@ -322,7 +323,7 @@ fn read_svg(bytes: &[u8]) -> Result<ColorImage, String> {
 }
 
 fn read_pixels(bytes: &[u8]) -> Result<ColorImage, String> {
-    let image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let image = image::load_from_memory(bytes).map_err(text::quoted)?;
     let image = if image.width().max(image.height()) > IMAGE_MOST {
         image.resize(IMAGE_MOST, IMAGE_MOST, image::imageops::FilterType::Triangle)
     } else {

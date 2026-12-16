@@ -1942,6 +1942,10 @@ impl PaneState {
     /// What the plots say of the samples under the pointer: the one it is on what the sample
     /// nearest to it is at; with Multi Cursor every plot what all its series are at, at the time
     /// of that one. The plot under the pointer is the first.
+    ///
+    /// They stay while a plot is dragged with the pointer. Where plotcore says nothing meanwhile --
+    /// a band is drawn, or the pointer is off the plots -- they are at the time the pointer is at,
+    /// in the plot that is dragged first.
     fn cursors(
         &mut self,
         ui: &Ui,
@@ -1951,21 +1955,45 @@ impl PaneState {
         offsets: &HashMap<FileId, f64>,
     ) -> Vec<Said> {
         let rows = || items.iter().flat_map(|i| &i.rows).filter_map(|r| Some((r, r.pane?)));
-        // The plot the pointer is on, with nothing over it.
-        let pointer = ui.input(|i| i.pointer.latest_pos()).filter(|&p| {
-            ui.is_enabled() && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
+        let free =
+            |p: Pos2| ui.is_enabled() && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id());
+        let (pointer, pressed, held) = ui.input(|i| {
+            let upright = app.settings.controls.axes(i.modifiers) == Axes::Y;
+            let held = i.pointer.any_down().then_some(upright && i.pointer.primary_down());
+            (i.pointer.latest_pos(), i.pointer.press_origin(), held)
         });
-        let Some((on, pointer)) =
-            pointer.and_then(|p| rows().find(|(_, r)| r.contains(p)).map(|(row, _)| (row, p)))
-        else {
-            return Vec::new();
+        let Some(pointer) = pointer else { return Vec::new() };
+        // The plot a drag began on: of it, or of a band in it. One that began anywhere else, of a
+        // series to a plot, is about something else than what the plots are at.
+        let dragged = pressed
+            .filter(|&p| held.is_some() && free(p))
+            .and_then(|p| rows().find(|(row, _)| row.figure.contains(p)).map(|(row, _)| (row, p)));
+        let multi = app.settings.multi_cursor && (held.is_none() || dragged.is_some());
+        // The plot the pointer is on, with nothing over it, and the sample plotcore has its
+        // crosshair on there; or in the one that is dragged, from which it may have gone.
+        let read = |row: &RowRects| {
+            let scene = self.figs.get(&row.id).and_then(|f| f.view.last_scene());
+            scene.and_then(|s| s.reading.clone())
         };
-        // The sample plotcore has its crosshair on there. The others are asked for its time, not
-        // the pointer's: a sample at the very time of it is found that way.
-        let scene = self.figs.get(&on.id).and_then(|f| f.view.last_scene());
-        let Some(taken) = scene.and_then(|s| s.reading.clone()) else { return Vec::new() };
-        // While a button is down a plot is being moved, or a band drawn in it.
-        let multi = app.settings.multi_cursor && !ui.input(|i| i.pointer.any_down());
+        let over = rows().find(|(_, r)| free(pointer) && r.contains(pointer)).map(|(row, _)| row);
+        let from = dragged.filter(|_| multi).map(|(row, _)| row);
+        let taken = [over, from].into_iter().flatten().find_map(|row| Some((row, read(row)?)));
+        let (on, taken) = match (taken, from) {
+            (Some((row, taken)), _) => (row, Some(taken)),
+            (None, Some(row)) => (row, None),
+            (None, None) => return Vec::new(),
+        };
+        // The others are asked for its time, not the pointer's: a sample at the very time of it is
+        // found that way.
+        let time = match &taken {
+            Some(taken) => Some(taken.x),
+            None => {
+                // Dragged up and down it stays where the drag began.
+                let upright = dragged.filter(|_| held == Some(true));
+                self.sample_at(app, on, upright.map_or(pointer, |(_, p)| p).x, offsets)
+            }
+        };
+        let Some(time) = time else { return Vec::new() };
         let says = self.says(app);
         let mut said = Vec::new();
         let others = rows().filter(|(r, _)| multi && r.id != on.id);
@@ -1973,15 +2001,18 @@ impl PaneState {
             let Some(fig) = self.figs.get_mut(&row.id) else { continue };
             let here = row.id == on.id;
             let lines = fig.lines.clone();
+            // The line plotcore has its crosshair on, if that is in this plot.
+            let taken = taken.as_ref().filter(|_| here);
+            let is_taken = |line: i32| taken.is_some_and(|t| t.line == line);
             let sampled = lines
                 .iter()
-                .filter(
-                    |(_, line)| if here && *line == taken.line { false } else { !here || multi },
-                )
+                .filter(|(_, line)| !is_taken(*line) && (!here || multi))
                 .filter_map(|&(k, line)| Some((k, line, Samples::plotted(app, k, offsets)?)));
-            let mut told = told_at(&mut fig.view.figure, sampled, taken.x, row.figure.min, &says);
+            let mut told = told_at(&mut fig.view.figure, sampled, time, row.figure.min, &says);
             let mut cross = None;
-            if let Some((key, _)) = lines.iter().find(|(_, line)| here && *line == taken.line) {
+            if let Some((taken, (key, _))) =
+                taken.zip(lines.iter().find(|(_, line)| is_taken(*line)))
+            {
                 // Where it is among the others as it is among the lines.
                 let before = lines.iter().position(|(k, _)| k == key).unwrap_or(0);
                 let place = |k: &SeriesKey| lines.iter().position(|(l, _)| l == k);
@@ -1997,17 +2028,44 @@ impl PaneState {
                     Selection::Series(key) => Some(key),
                     _ => None,
                 };
-                crossed(&told, taken.x, per_px, chosen)
+                crossed(&told, time, per_px, chosen)
             });
             let Some(cross) = cross else { continue };
             let pointer = here.then_some(pointer);
-            if !here {
+            if taken.is_none() {
                 hairs(ui, fig, pane, told[cross].2.at);
             }
             let boxes = boxes_in(pinned, row.id);
             said.extend(say(ui, app, fig, row, pane, &[(told, cross)], pointer, &boxes));
         }
         said
+    }
+
+    /// The time of the sample in view of a plot that is nearest in time to `x` in the window, or to
+    /// the end of the plot that `x` is past; where there is none, the time there.
+    fn sample_at(
+        &self,
+        app: &App,
+        row: &RowRects,
+        x: f32,
+        offsets: &HashMap<FileId, f64>,
+    ) -> Option<f64> {
+        let (fig, pane) = (self.figs.get(&row.id)?, row.pane?);
+        let [x0, x1, ..] = fig.view.figure.view();
+        let part = ((x - pane.left()) / pane.width().max(1.0)).clamp(0.0, 1.0);
+        let time = x0 + (x1 - x0) * f64::from(part);
+        let times = fig.lines.iter().filter_map(|&(k, _)| {
+            let s = Samples::plotted(app, k, offsets)?;
+            let i = s.of.nearest(time - s.shift)?;
+            // The nearest of all can be just past the end.
+            let i = match s.of.within(x0 - s.shift, x1 - s.shift) {
+                Some(shown) if shown.is_empty() => return None,
+                Some(shown) => i.clamp(shown.start, shown.end - 1),
+                None => i,
+            };
+            Some(s.x(i)).filter(|t| (x0..=x1).contains(t))
+        });
+        Some(times.min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs())).unwrap_or(time))
     }
 
     /// What a value of a series is said as, the window's way.
