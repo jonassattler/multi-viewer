@@ -9,6 +9,9 @@ use std::path::PathBuf;
 
 use multi_viewer::{app, carbon, self_test, settings};
 
+/// The logo, for the window's entry in a task bar: `packaging/multi-viewer.svg` at 256 px.
+const ICON: &[u8] = include_bytes!("../../../packaging/multi-viewer.png");
+
 const USAGE: &str = "\
 usage: multi-viewer [FILE…]
        multi-viewer --self-test [TESTDATA-DIR]
@@ -35,8 +38,10 @@ fn main() -> eframe::Result {
         std::process::exit(2);
     }
     let paths: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
+    let icon = eframe::icon_data::from_png_bytes(ICON).expect("the logo is a PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
             .with_inner_size([1500.0, 900.0])
             .with_min_inner_size([800.0, 500.0])
             .with_title("multi-viewer")
