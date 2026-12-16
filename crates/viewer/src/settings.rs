@@ -111,6 +111,8 @@ pub struct Settings {
     pub controls: crate::controls::Controls,
     /// The Post Processing dialog: the Python that runs the scripts, and their folder.
     pub post: crate::post::PostSettings,
+    /// What the Export window was set to.
+    pub export: crate::export::Choices,
 }
 
 impl Default for Settings {
@@ -130,6 +132,7 @@ impl Default for Settings {
             units: crate::units::UnitsSettings::default(),
             controls: crate::controls::Controls::default(),
             post: crate::post::PostSettings::default(),
+            export: crate::export::Choices::default(),
         }
     }
 }

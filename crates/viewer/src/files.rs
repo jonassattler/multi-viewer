@@ -340,6 +340,8 @@ pub enum Msg {
         path: String,
         result: Result<egui::ColorImage, String>,
     },
+    /// A picture of plots was made, or one to be looked at first.
+    Export(crate::export::Done),
     /// Files chosen in a dialog, and what for.
     Picked {
         paths: Vec<PathBuf>,
@@ -384,13 +386,15 @@ pub struct Jobs {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     busy: Arc<AtomicUsize>,
+    /// How many of them nothing is said of.
+    quiet: Arc<AtomicUsize>,
     repaint: Option<egui::Context>,
 }
 
 impl Default for Jobs {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Jobs { tx, rx, busy: Arc::new(AtomicUsize::new(0)), repaint: None }
+        Jobs { tx, rx, busy: Arc::default(), quiet: Arc::default(), repaint: None }
     }
 }
 
@@ -425,6 +429,22 @@ impl Jobs {
         });
     }
 
+    /// The same for work that is not worth a word in the status bar.
+    pub fn spawn_quietly(&self, work: impl FnOnce(&(dyn Fn(Msg) + Sync)) + Send + 'static) {
+        struct Quiet(Arc<AtomicUsize>);
+        impl Drop for Quiet {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.quiet.fetch_add(1, Ordering::SeqCst);
+        let quiet = Quiet(self.quiet.clone());
+        self.spawn(move |send| {
+            let _quiet = quiet;
+            work(send);
+        });
+    }
+
     /// Everything reported since the last call.
     pub fn poll(&self) -> Vec<Msg> {
         self.rx.try_iter().collect()
@@ -433,6 +453,11 @@ impl Jobs {
     /// Jobs still running.
     pub fn busy(&self) -> usize {
         self.busy.load(Ordering::SeqCst)
+    }
+
+    /// Those of them that something is said of.
+    pub fn loud(&self) -> usize {
+        self.busy().saturating_sub(self.quiet.load(Ordering::SeqCst))
     }
 }
 

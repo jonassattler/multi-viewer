@@ -16,9 +16,12 @@
 //! staying under the pointer that moves it; and that a series is post processed from its icon
 //! in the tree or its chip over a plot, with a script whose settings are set from the result's
 //! -- or, where there is no Python with numpy, that the menu says so; and that the bar over the
-//! plots, the cursors, the Issues of the right panel and the watermark do what they say.
+//! plots, the cursors, the Issues of the right panel and the watermark do what they say; and
+//! that plots are copied, saved and exported as the pictures that are asked for, which are read
+//! again from what was written, with the cursors that were pinned in them.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, Vec2};
@@ -26,6 +29,7 @@ use tsmodel::{TimeKind, TimeOverride};
 
 use crate::app::{Action, App, Selection, SeriesData, Transform};
 use crate::controls::{Axes, Controls, Key, Role};
+use crate::export::{Board, Choices, Format};
 use crate::files::{DbcSource, FileId, SeriesKey, Status};
 use crate::layout::{Dragged, GroupMode};
 use crate::pane::rows_of;
@@ -180,6 +184,19 @@ impl Walk {
             .collect()
     }
 
+    /// The range in time and in value of the samples of a plotted series that are in `view`.
+    fn points_in(&self, key: SeriesKey, view: [f64; 4]) -> Option<[f64; 4]> {
+        let Some(SeriesData::Ready(p)) = self.app.data.get(&key) else { return None };
+        let t = self.app.transform(key);
+        let points = (0..p.len()).map(|i| (p.x_at(i) + t.shift, t.y(p.y_at(i))));
+        points
+            .filter(|(x, y)| *x >= view[0] && *x <= view[1] && *y >= view[2] && *y <= view[3])
+            .fold(None, |r: Option<[f64; 4]>, (x, y)| {
+                let [a, b, lo, hi] = r.unwrap_or([x, x, y, y]);
+                Some([a.min(x), b.max(x), lo.min(y), hi.max(y)])
+            })
+    }
+
     fn set_auto_fit_other(&mut self, on: bool) {
         let mut s = self.app.settings.clone();
         s.auto_fit_other = on;
@@ -297,6 +314,10 @@ pub fn run(dir: &Path) -> usize {
         cursor: Default::default(),
         holds_file: false,
     };
+    // What whoever runs this has on the clipboard stays there.
+    walk.app.export.board = Arc::new(Mutex::new(Board::Own(None)));
+    // And no file dialog opens: each is called off until it has an answer.
+    walk.app.export.answer = Some(None);
     walk.frame(vec![]);
 
     // --- opening ----------------------------------------------------------------------
@@ -1017,6 +1038,21 @@ pub fn run(dir: &Path) -> usize {
     {
         central_bar(&mut walk, [a, b, c]);
         plot_colours(&mut walk, [a, b]);
+    }
+
+    // --- plots as pictures --------------------------------------------------------------------
+    if let (Some(a), Some(b), Some(c)) =
+        (walk.series(rpc, 0), walk.series(rpc, 1), walk.series(mdf, 0))
+    {
+        pins(&mut walk, [a, b, c]);
+        let dir = format!("multi-viewer pictures {}", std::process::id());
+        let dir = std::env::temp_dir().join(dir);
+        let made = std::fs::create_dir_all(dir.join("all"));
+        walk.check(made.is_ok(), &format!("there is a folder for pictures: {made:?}"));
+        copies(&mut walk, [a, b, c], &dir);
+        export_window(&mut walk, [a, b, c], &dir);
+        export_all(&mut walk, [a, b, c], many, &dir.join("all"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- the left panel's rows ----------------------------------------------------------------
@@ -2100,7 +2136,7 @@ fn central_bar(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
     walk.act(Action::RemoveAll);
     walk.act(Action::Plot(a));
     walk.act(Action::PlotGroup(vec![b, c], GroupMode::Same));
-    let [fit, equalize, multi] = walk.app.pane.last.bar;
+    let [fit, equalize, _, multi] = walk.app.pane.last.bar;
     let stack = walk.app.pane.last.stack;
     walk.check(
         fit.right() <= equalize.left() && (multi.right() - stack.right()).abs() < 1.0,
@@ -2205,8 +2241,10 @@ fn central_bar(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
         let times = cursors.iter().all(|c| {
             let row = walk.app.pane.last.rows().find(|r| r.id == c.row);
             let Some((row, pane)) = row.and_then(|r| Some((r, r.pane?))) else { return false };
-            let text = crate::text::time(c.x, walk.app.settings.only_seconds);
             let [x0, x1] = walk.app.pane.x_view.unwrap_or([0.0, 1.0]);
+            let figure = walk.app.pane.figure(c.row);
+            let text = figure.and_then(|f| f.axis_text(plotcore::Axis::X, c.x, x0, x1).ok());
+            let text = text.unwrap_or_default();
             let at = pane.left() + ((c.x - x0) / (x1 - x0)) as f32 * pane.width();
             c.time.lines[0].text == text
                 && c.time.rect.top() >= pane.bottom()
@@ -2264,6 +2302,468 @@ fn central_bar(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
     walk.act(Action::RemoveAll);
 }
 
+/// An entry of the plots' menu that is open.
+fn entry(walk: &Walk, name: &str) -> Pos2 {
+    let seen = walk.app.pane.last.menu.iter().find(|(n, _)| n == name);
+    seen.map_or(Pos2::ZERO, |(_, rect)| rect.center())
+}
+
+/// Cursors that are pinned from a plot's menu: where the pointer was, there when the view moves,
+/// in every plot with Multi Cursor on, and gone when they are taken away.
+fn pins(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
+    let (left, right) = (PointerButton::Primary, PointerButton::Secondary);
+    walk.act(Action::RemoveAll);
+    walk.act(Action::Plot(a));
+    walk.act(Action::PlotGroup(vec![b, c], GroupMode::Separate));
+    walk.act(Action::FitAll);
+    let over = |walk: &Walk, key, x: f32| {
+        walk.drawn(key).map_or(Pos2::ZERO, |(pane, _)| pane.min + pane.size() * Vec2::new(x, 0.5))
+    };
+    let away = |walk: &mut Walk| {
+        walk.frame(vec![Event::PointerMoved(Pos2::new(SIZE.x / 2.0, 4.0))]);
+        walk.settle();
+    };
+    let at = over(walk, a, 0.4);
+    walk.frame(vec![Event::PointerMoved(at)]);
+    walk.frame(vec![]);
+    let cursor = walk.app.pane.last.cursors.first().cloned();
+    walk.click(at, right);
+    let pin = entry(walk, "Pin Cursor");
+    walk.click(pin, left);
+    away(walk);
+    let pinned = walk.app.pane.last.pinned.clone();
+    let same = match (&cursor, &pinned[..]) {
+        (Some(c), [p]) => (c.row, c.x, &c.time.lines) == (p.row, p.x, &p.time.lines),
+        _ => false,
+    };
+    walk.check(
+        same && walk.app.pane.last.cursors.is_empty(),
+        "Pin Cursor keeps the crosshair where the click was, with its time and its value",
+    );
+    let before = pinned.first().map(|p| (p.x, p.at.x));
+    walk.wheel(over(walk, b, 0.35), 2.0);
+    away(walk);
+    let after = walk.app.pane.last.pinned.first().map(|p| (p.x, p.at.x));
+    let stays = before.zip(after).is_some_and(|(b, a)| b.0 == a.0 && (b.1 - a.1).abs() > 2.0);
+    walk.check(stays, &format!("it stays at its time when the view moves: {before:?} {after:?}"));
+    walk.act(Action::FitAll);
+
+    walk.act(Action::MultiCursor(true));
+    walk.click(over(walk, b, 0.7), right);
+    let pin = entry(walk, "Pin Cursor");
+    walk.click(pin, left);
+    walk.act(Action::MultiCursor(false));
+    away(walk);
+    let rows = |walk: &Walk| walk.app.pane.last.pinned.iter().map(|p| p.row).collect::<Vec<_>>();
+    let all = walk.app.pane.last.rows().count();
+    walk.check(
+        rows(walk).len() == all + 1 && walk.app.pane.pins.len() == 2,
+        &format!("pinned with Multi Cursor on it is in all {all} plots: {:?}", rows(walk)),
+    );
+    let apart = walk.app.pane.last.rows().all(|row| {
+        let said = walk.app.pane.last.pinned.iter().filter(|p| p.row == row.id);
+        let boxes: Vec<Rect> = said.flat_map(|p| p.boxes.iter().map(|b| b.rect)).collect();
+        boxes.iter().enumerate().all(|(n, b)| boxes[n + 1..].iter().all(|o| !o.intersects(*b)))
+    });
+    walk.check(apart, "…and what two of them say is not on top of one another");
+
+    walk.click(over(walk, b, 0.5), right);
+    let remove = entry(walk, "Remove Pinned Cursors");
+    walk.click(remove, left);
+    away(walk);
+    walk.check(
+        rows(walk).len() == 1 && walk.app.pane.pins.len() == 1,
+        "Remove Pinned Cursors takes away those in that plot, and no other",
+    );
+    walk.act(Action::Unplot(a));
+    walk.check(walk.app.pane.pins.is_empty(), "a plot takes its pinned cursors with it");
+}
+
+/// The size and the pixels of the last copy.
+fn copied(walk: &Walk) -> Option<([usize; 2], Vec<u8>)> {
+    match &*walk.app.export.board.lock().ok()? {
+        Board::Own(copy) => copy.clone(),
+        Board::System(_) => None,
+    }
+}
+
+/// Whether a colour is in some pixels, give or take what a JPG makes of it.
+fn has(rgba: &[u8], colour: egui::Color32) -> bool {
+    let want = [colour.r(), colour.g(), colour.b()];
+    rgba.chunks_exact(4).any(|p| p.iter().zip(want).all(|(p, w)| p.abs_diff(w) < 6))
+}
+
+/// The ground of a picture: its first pixel.
+fn ground(rgba: &[u8], dark: bool) -> bool {
+    let c = crate::carbon::tokens(dark).background;
+    rgba.iter().zip([c.r(), c.g(), c.b(), 255]).all(|(p, w)| p.abs_diff(w) < 6)
+}
+
+/// What a file has in it, as a program that opens it sees it: its size, and its pixels if it is
+/// made of them.
+fn picture_in(path: &Path) -> Result<([usize; 2], Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("svg") => {
+            let tree = resvg::usvg::Tree::from_data(
+                &bytes,
+                &resvg::usvg::Options::default(),
+                &resvg::usvg::Resolvers::default(),
+            );
+            let size = tree.map_err(|e| e.to_string())?.size();
+            Ok(([size.width(), size.height()].map(|s| s.round() as usize), Vec::new()))
+        }
+        Some("pdf") => {
+            let whole = bytes.starts_with(b"%PDF-") && bytes.trim_ascii_end().ends_with(b"%%EOF");
+            whole.then(|| ([0, 0], Vec::new())).ok_or("it is no PDF".to_owned())
+        }
+        _ => {
+            let image = image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8();
+            Ok(([image.width(), image.height()].map(|s| s as usize), image.into_raw()))
+        }
+    }
+}
+
+/// Copy Plot, Ctrl+C and Save Plot: a plot as it is on the screen.
+fn copies(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], dir: &Path) {
+    let left = PointerButton::Primary;
+    walk.act(Action::RemoveAll);
+    walk.act(Action::Plot(a));
+    walk.act(Action::PlotGroup(vec![b, c], GroupMode::Same));
+    walk.act(Action::FitAll);
+    let items = walk.app.pane.last.items.clone();
+    let beside = items.iter().all(|i| {
+        let (e, o) = (i.export, i.options);
+        e.width() > 0.0 && e.right() <= o.left() && e.center().y == o.center().y
+    });
+    walk.check(items.len() == 2 && beside, "every plot and group has Export left of its options");
+
+    walk.click(items[0].export.center(), left);
+    let names: Vec<String> = walk.app.pane.last.menu.iter().map(|(n, _)| n.clone()).collect();
+    walk.check(
+        names == ["Copy Plot", "Save Plot", "Export Plot"],
+        &format!("its menu copies, saves and exports: {names:?}"),
+    );
+    let copy = entry(walk, "Copy Plot");
+    walk.click(copy, left);
+    let dark = walk.app.dark;
+    let ink = walk.app.colour_of(a).unwrap_or_default();
+    let on_screen = |item: &crate::pane::ItemRects| {
+        let (first, last) = (item.rows[0].column, item.rows[item.rows.len() - 1].column);
+        [first.width(), last.bottom() - first.top()].map(|s| s.round() as usize)
+    };
+    // The panels beside it are some fraction of a point wide.
+    let as_large = |size: &[usize; 2], item: &crate::pane::ItemRects| {
+        size.iter().zip(on_screen(item)).all(|(a, b)| a.abs_diff(b) <= 1)
+    };
+    let one = copied(walk);
+    walk.check(
+        one.as_ref()
+            .is_some_and(|(size, p)| as_large(size, &items[0]) && ground(p, dark) && has(p, ink)),
+        &format!(
+            "Copy Plot has it on the clipboard as large as it is: {:?}, {:?}",
+            one.as_ref().map(|(size, _)| size),
+            on_screen(&items[0])
+        ),
+    );
+    walk.check(
+        walk.app.notices.last().is_some_and(|n| !n.error && n.text.starts_with("Plot copied")),
+        "…and the status bar says so",
+    );
+
+    // Ctrl+C: what the pointer is over, a group as a whole.
+    let over = items[1].rows[0].pane.map_or(Pos2::ZERO, |p| p.center());
+    walk.frame(vec![Event::PointerMoved(over)]);
+    walk.frame(vec![Event::Copy]);
+    walk.settle();
+    let group = copied(walk);
+    let inks = [b, c].map(|k| walk.app.colour_of(k).unwrap_or_default());
+    walk.check(
+        group
+            .as_ref()
+            .is_some_and(|(size, p)| as_large(size, &items[1]) && inks.iter().all(|i| has(p, *i))),
+        "Ctrl+C over a group copies the group",
+    );
+    walk.app.tree.search = "find me".into();
+    let search = walk.app.tree.drawn.head.map_or(Pos2::ZERO, |r| r.center());
+    walk.click(search, left);
+    walk.frame(vec![Event::PointerMoved(over)]);
+    let before = walk.app.notices.len();
+    walk.frame(vec![Event::Copy]);
+    walk.settle();
+    walk.check(walk.app.notices.len() == before, "…but a text that is being written is copied");
+    walk.app.tree.search.clear();
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.click(Pos2::new(SIZE.x / 2.0, 4.0), left);
+    let items = walk.app.pane.last.items.clone();
+
+    // Save Plot, as each kind: a file is what its ending says, a PNG if it has none.
+    for (name, file) in [
+        ("plot", "plot.png"),
+        ("plot", "plot (2).png"),
+        ("plot.JPG", "plot.JPG"),
+        ("plot.svg", "plot.svg"),
+        ("plot.pdf", "plot.pdf"),
+    ] {
+        walk.app.export.answer = Some(Some(dir.join(name)));
+        walk.click(items[0].export.center(), left);
+        let save = entry(walk, "Save Plot");
+        walk.click(save, left);
+        let read = picture_in(&dir.join(file));
+        let right = read.as_ref().is_ok_and(|(size, p)| {
+            // A thin line has not quite its colour in a JPG.
+            let drawn = || ground(p, dark) && (file.ends_with("JPG") || has(p, ink));
+            (p.is_empty() || drawn()) && (as_large(size, &items[0]) || file.ends_with("pdf"))
+        });
+        let size = read.map(|(size, _)| size);
+        walk.check(right, &format!("Save Plot as {name:?} writes {file:?}: {size:?}"));
+    }
+    walk.check(
+        walk.app.settings.export.folder == dir.display().to_string(),
+        "the folder is the one the next file dialog begins in",
+    );
+    let nowhere = dir.join("not there").join("plot.png");
+    walk.app.export.answer = Some(Some(nowhere));
+    walk.act(Action::SavePlot(items[0].id));
+    let last = walk.app.notices.last().cloned();
+    walk.check(
+        last.as_ref().is_some_and(|n| n.error && n.text.starts_with("The plot was not saved")),
+        &format!("a file that cannot be written is said: {last:?}"),
+    );
+    walk.app.export.answer = Some(None);
+    walk.app.notices.clear();
+}
+
+/// Export Plot: its window, and that the picture is what was set in it.
+fn export_window(walk: &mut Walk, [a, b, _]: [SeriesKey; 3], dir: &Path) {
+    let left = PointerButton::Primary;
+    let open = |walk: &mut Walk, n: usize| {
+        let at = walk.app.pane.last.items[n].export.center();
+        walk.click(at, left);
+        let export = entry(walk, "Export Plot");
+        walk.click(export, left);
+        walk.app.chrome.export.clone().unwrap_or_default()
+    };
+    let geom = |walk: &Walk| walk.app.chrome.export.clone().unwrap_or_default();
+    let pick = |walk: &mut Walk, field: Rect, name: &str| {
+        walk.click(field.center(), left);
+        let list = geom(walk).list;
+        let there = list.iter().find(|(n, _)| n == name).map(|(_, r)| r.center());
+        if let Some(at) = there {
+            walk.click(at, left);
+        }
+        there.is_some()
+    };
+    let write = |walk: &mut Walk, field: Rect, text: &str| {
+        walk.click(field.center(), left);
+        walk.frame(vec![Event::Text(text.to_owned())]);
+    };
+    let g = open(walk, 0);
+    let previewed = |walk: &Walk| walk.app.export.window.as_ref().and_then(|w| w.previewed());
+    let first = previewed(walk);
+    let wide = first.is_some_and(|s| (s.x / s.y - 16.0 / 9.0).abs() < 0.02);
+    walk.check(
+        wide && Rect::from_min_size(Pos2::ZERO, SIZE).contains_rect(g.rect),
+        &format!("Export Plot opens its window, with a preview of the picture: {first:?}"),
+    );
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+    walk.check(walk.app.export.window.is_none(), "Escape closes it");
+
+    // Everything there is set in pixels.
+    let g = open(walk, 0);
+    let picked = pick(walk, g.preset, "4K");
+    let sides = |walk: &Walk| {
+        walk.app.export.window.as_ref().map(|w| {
+            let s = w.choices.size;
+            (s.preset(), [s.sides().width, s.sides().height])
+        })
+    };
+    let uhd = sides(walk);
+    walk.check(
+        picked && uhd == Some((Some("4K"), [3840.0, 2160.0])),
+        &format!("a size is picked by its name: {uhd:?}"),
+    );
+    // Written, and right away on to the next: it is taken as it was written.
+    write(walk, g.sides[0], "1280");
+    walk.click(g.title.center(), left);
+    let hd = sides(walk);
+    walk.check(
+        hd == Some((Some("HD"), [1280.0, 720.0])),
+        &format!("a width that is written takes the height along, and is HD: {hd:?}"),
+    );
+    walk.frame(vec![Event::Text("The first plot".into())]);
+    walk.click(g.themes[1].center(), left);
+    let field = g.names.iter().find(|(k, _)| *k == a).map(|(_, r)| *r).unwrap_or(Rect::NOTHING);
+    write(walk, field, " renamed");
+    walk.click(g.save.center(), left);
+    walk.check(
+        walk.app.export.window.is_some() && walk.app.export.doing.is_none(),
+        "calling off the file dialog leads back to the window",
+    );
+    let seen = previewed(walk);
+    walk.app.export.answer = Some(Some(dir.join("window.png")));
+    // A number that is still being written when Save is clicked counts too.
+    write(walk, g.sides[1], "600");
+    walk.click(g.save.center(), left);
+    let read = picture_in(&dir.join("window.png"));
+    let size = read.as_ref().map(|(size, _)| *size);
+    walk.check(
+        read.as_ref().is_ok_and(|(size, p)| *size == [1067, 600] && ground(p, true))
+            && walk.app.export.window.is_none(),
+        &format!("Save writes what is set, on the dark ground, and closes it: {size:?} {seen:?}"),
+    );
+    let renamed = walk.app.export.names.get(&a).cloned();
+    walk.check(
+        renamed.as_ref().is_some_and(|n| n.contains("renamed")),
+        &format!("a series keeps the name it is given for pictures: {renamed:?}"),
+    );
+
+    // The next time: as it was left, but for the title.
+    let g = open(walk, 1);
+    let window = walk.app.export.window.as_ref();
+    let kept = window.map(|w| (w.title.clone(), w.choices.dark, w.choices.size.in_pixels()));
+    walk.check(
+        kept == Some((String::new(), true, [1067, 600])),
+        &format!("what was set is there the next time, and no title: {kept:?}"),
+    );
+
+    // Copied from here it stays open.
+    let count = |walk: &Walk| walk.app.notices.len();
+    let before = count(walk);
+    walk.click(g.copy.center(), left);
+    let plain = copied(walk);
+    walk.check(
+        plain.as_ref().is_some_and(|(size, _)| *size == [1067, 600])
+            && walk.app.export.window.is_some()
+            && count(walk) == before,
+        "Copy to Clipboard copies it, and leaves the window open",
+    );
+    // The watermark, which is off in Options, but can be had here.
+    walk.click(g.watermark.left_center() + Vec2::new(8.0, 0.0), left);
+    walk.click(g.copy.center(), left);
+    let marked = copied(walk);
+    let differ = plain.zip(marked).map(|((_, a), (_, b))| {
+        a.iter().zip(&b).filter(|(a, b)| a != b).count() as f32 / a.len() as f32
+    });
+    walk.check(
+        differ.is_some_and(|d| d > 0.02) && !walk.app.settings.watermark.enabled,
+        &format!("with the watermark ticked it is all over the picture: {differ:?}"),
+    );
+
+    // On paper: millimetres, and the resolution in the file.
+    walk.click(g.units[1].left_center() + Vec2::new(8.0, 0.0), left);
+    let picked = pick(walk, g.preset, "A4");
+    walk.app.export.answer = Some(Some(dir.join("paper.png")));
+    walk.click(g.save.center(), left);
+    let file = std::fs::read(dir.join("paper.png")).unwrap_or_default();
+    let reader = png::Decoder::new(std::io::Cursor::new(&file)).read_info();
+    let info = reader.map(|r| (r.info().width, r.info().height, r.info().pixel_dims));
+    let right = info.as_ref().is_ok_and(|(w, h, dims)| {
+        let a_metre = dims.map(|d| (d.xppu, d.yppu));
+        (*w, *h) == (3508, 2480) && a_metre == Some((11811, 11811))
+    });
+    walk.check(
+        picked && right,
+        &format!("an A4 page at 300 DPI has its pixels, and says so: {info:?}"),
+    );
+
+    // A watermark that is on in Options is on here too, each time.
+    walk.app.settings.watermark.enabled = true;
+    open(walk, 0);
+    let on = walk.app.export.window.as_ref().is_some_and(|w| w.watermark);
+    walk.app.settings.watermark.enabled = false;
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+    walk.check(on, "a watermark that is switched on is ticked when the window opens");
+
+    // In every size the window can have.
+    for size in [Vec2::new(800.0, 500.0), Vec2::new(2560.0, 1440.0)] {
+        walk.size = size;
+        walk.settle();
+        let g = open(walk, 0);
+        let whole = Rect::from_min_size(Pos2::ZERO, size);
+        let fits = whole.contains_rect(g.rect) && g.rect.contains_rect(g.preview);
+        walk.check(
+            fits && g.preview.width() > 200.0 && previewed(walk).is_some(),
+            &format!("in a window of {size:?} it fits: {:?}, {:?}", g.rect, g.preview),
+        );
+        walk.frame(vec![key(egui::Key::Escape)]);
+        walk.settle();
+    }
+    walk.size = SIZE;
+    walk.settle();
+    walk.check(walk.app.info(b).is_some(), "the series are as they were");
+    walk.app.settings.export = Choices::default();
+    walk.app.export.names.clear();
+    walk.app.export.answer = Some(None);
+}
+
+/// Export All: every plot as one picture, or as a file each, but for those that are minimised.
+fn export_all(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], many: FileId, dir: &Path) {
+    let left = PointerButton::Primary;
+    walk.act(Action::RemoveAll);
+    let more = (0..9).filter_map(|n| walk.series(many, n)).collect::<Vec<_>>();
+    for key in [a, b, c].into_iter().chain(more) {
+        walk.act(Action::Plot(key));
+    }
+    let last = walk.app.pane.model.items.last().map(|i| i.id);
+    if let Some(last) = last {
+        walk.act(Action::SetCollapsed(last, true));
+    }
+    let plots = walk.app.pane.model.items.len() - 1;
+    let shown = walk.app.pane.last.items.len();
+    let open = |walk: &mut Walk| {
+        let at = walk.app.pane.last.bar[2].center();
+        walk.click(at, left);
+        walk.app.chrome.export.clone().unwrap_or_default()
+    };
+    let g = open(walk);
+    walk.app.export.answer = Some(Some(dir.join("one.jpg")));
+    walk.click(g.save.center(), left);
+    let size = picture_in(&dir.join("one.jpg")).map(|(size, _)| size);
+    walk.check(
+        size.as_ref().is_ok_and(|[w, h]| *w == 1920 && *h > 1080),
+        &format!(
+            "Export All has {plots} plots, {shown} of them in sight, in one picture that is \
+                  as high as they need: {size:?}"
+        ),
+    );
+
+    let g = open(walk);
+    walk.click(g.each[1].left_center() + Vec2::new(8.0, 0.0), left);
+    let kind = walk.app.export.window.as_mut().map(|w| w.choices.format = Format::Svg);
+    walk.settle();
+    let before = copied(walk).map(|(size, _)| size);
+    walk.click(g.copy.center(), left);
+    let same = copied(walk).map(|(size, _)| size) == before;
+    walk.app.export.answer = Some(Some(dir.to_owned()));
+    walk.click(g.save.center(), left);
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    files.retain(|f| f.ends_with(".svg"));
+    files.sort();
+    let name = walk.app.info(a).map_or_else(String::new, |s| s.name.clone());
+    let sizes = files.iter().map(|f| picture_in(&dir.join(f)).map(|(size, _)| size));
+    let right = sizes.collect::<Result<Vec<_>, _>>();
+    walk.check(
+        kind.is_some()
+            && same
+            && files.len() == plots
+            && files[0].starts_with(&format!("01 {}", name.replace('/', "_")))
+            && right.as_ref().is_ok_and(|all| all.iter().all(|s| *s == [1920, 1080])),
+        &format!("…or a file each, numbered and by name: {files:?}"),
+    );
+    walk.check(walk.app.export.window.is_none(), "…after which the window is closed");
+    walk.act(Action::RemoveAll);
+    let at = walk.app.pane.last.bar[2].center();
+    walk.click(at, left);
+    walk.check(walk.app.export.window.is_none(), "without plots there is nothing to export");
+    walk.app.settings.export = Choices::default();
+    walk.app.export.answer = Some(None);
+    walk.app.notices.clear();
+}
 /// The rows of the left panel: one column for badges, icons and boxes, units that stay in
 /// sight, and a file with many series closed until it is opened.
 fn tree_rows(walk: &mut Walk, [rpc, mdf, can, many]: [FileId; 4]) {
@@ -2754,6 +3254,39 @@ fn controls(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], many: FileId) {
     }
     walk.act(Action::SetTransform(a, Transform::default()));
 
+    // --- a group whose plots have a y axis each, fitted to what is seen: each to its own
+    walk.act(Action::RemoveAll);
+    walk.act(Action::PlotGroup(vec![a, b], GroupMode::Shared));
+    if let Some((pane, _)) = walk.drawn(a) {
+        let at = |x: f32, y: f32| pane.min + pane.size() * Vec2::new(x, y);
+        walk.drag_with(at(0.3, 0.1), at(0.6, 0.7), PointerButton::Secondary, Modifiers::NONE);
+        let x = walk.view_of(a);
+        let axes = [a, b].map(|k| walk.app.pane.axis_of(k).unwrap_or_default());
+        let shown = [a, b].map(|k| {
+            let [lo, hi] = walk.app.pane.axis_of(k).unwrap_or_default();
+            walk.points_in(k, [x[0], x[1], lo, hi])
+        });
+        walk.double_click_with(at(0.5, 0.5), Modifiers::CTRL);
+        let fitted = [a, b].map(|k| walk.app.pane.axis_of(k).unwrap_or_default());
+        let right = shown.iter().zip(&fitted).zip(&axes).all(|((shown, [lo, hi]), was)| {
+            let want = match shown {
+                Some([.., a, b]) => [a - (b - a) * 0.05, b + (b - a) * 0.05],
+                None => *was,
+            };
+            let near = |p: f64, q: f64| (p - q).abs() < 1e-6 * (want[1] - want[0]);
+            near(*lo, want[0]) && near(*hi, want[1])
+        });
+        walk.check(
+            right && shown.iter().any(Option::is_some) && walk.view_of(a)[..2] == x[..2],
+            &format!("with an axis each, every one is fitted to its own points: {fitted:?}"),
+        );
+        walk.double_click(at(0.5, 0.5));
+        let whole = walk.app.pane.axis_of(a);
+        walk.act(Action::FitAll);
+        let reset = whole == walk.app.pane.axis_of(a);
+        walk.check(reset, "…and a double click alone resets them");
+    }
+
     // --- one of a group in one figure: the line under the pointer
     for mode in [GroupMode::Same, GroupMode::Shared] {
         walk.act(Action::RemoveAll);
@@ -2914,10 +3447,24 @@ fn view_gestures(walk: &mut Walk, key: SeriesKey, controls: &Controls) {
                 (v, ok)
             }
             _ => {
+                let points = walk.points_in(key, before);
                 walk.double_click_with(at(0.5, 0.5), m);
                 let v = walk.view_of(key);
-                let reset = changed(whole, v);
-                (v, (0..2).all(|i| reset[i] != want[i]))
+                // Everything, or along one axis the points there were in view: time from the
+                // first of them to the last, the values with a little air around them.
+                let right = match (points, want) {
+                    (_, [true, true]) => changed(whole, v) == [false, false],
+                    (Some([a, b, ..]), [true, false]) => {
+                        changed([a, b, before[2], before[3]], v) == [false, false]
+                    }
+                    (Some([.., lo, hi]), [false, true]) => {
+                        let air = (hi - lo) * 0.05;
+                        let to = [before[0], before[1], lo - air, hi + air];
+                        changed(to, v) == [false, false]
+                    }
+                    _ => false,
+                };
+                (v, right)
             }
         };
         let got = changed(before, after);

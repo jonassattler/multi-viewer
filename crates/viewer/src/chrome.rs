@@ -336,6 +336,8 @@ pub struct Last {
     pub watermark_item: Option<egui::Rect>,
     pub watermark: Option<watermark::Geom>,
     pub watermark_on: Option<egui::Rect>,
+    /// The Export window.
+    pub export: Option<crate::export::ui::Geom>,
 }
 
 impl Default for Last {
@@ -355,6 +357,7 @@ impl Default for Last {
             watermark_item: None,
             watermark: None,
             watermark_on: None,
+            export: None,
         }
     }
 }
@@ -394,7 +397,7 @@ fn notice(ui: &mut Ui, text: &str, error: bool, t: &Tokens) {
 pub fn status_bar(ui: &mut Ui, app: &mut App) {
     let t = carbon::of(ui);
     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        let busy = app.jobs.busy();
+        let busy = app.jobs.loud();
         let opening: Vec<String> = app
             .files
             .iter()
@@ -422,6 +425,9 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
                 Some(text) => text.clone(),
                 None if reading == 1 => "Reading a time series…".to_owned(),
                 None if reading > 1 => format!("Reading {reading} time series…"),
+                None if app.export.doing.is_some() => {
+                    app.export.doing.unwrap_or_default().to_owned()
+                }
                 None => "Reading…".to_owned(),
             };
             ui.label(RichText::new(text).size(carbon::LABEL).color(t.text_secondary));

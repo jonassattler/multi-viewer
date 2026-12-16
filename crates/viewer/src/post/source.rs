@@ -57,22 +57,13 @@ impl Source {
     /// The text in a field `height` tall, or only as tall as it is where it may `shrink`: it
     /// scrolls both ways, and what is in it can be selected and copied.
     pub fn show(&self, ui: &mut Ui, id: &str, height: f32, shrink: bool) -> egui::Response {
-        let fill = ui.visuals().widgets.inactive.bg_fill;
+        let fill = ui.visuals().widgets.inactive.weak_bg_fill;
         let frame = egui::Frame::new().fill(fill).corner_radius(CornerRadius::ZERO);
         let shown = frame.show(ui, |ui| {
-            // On the field's own ground, and so is the track of the scroll bars; their handles
-            // would have the colour of a field too.
-            let t = carbon::of(ui);
+            // On the field's own ground, and so is the track of the scroll bars.
             let v = ui.visuals_mut();
             v.text_edit_bg_color = Some(fill);
             v.extreme_bg_color = fill;
-            for (w, handle) in [
-                (&mut v.widgets.inactive, t.border_strong_01),
-                (&mut v.widgets.hovered, t.icon_secondary),
-                (&mut v.widgets.active, t.icon_secondary),
-            ] {
-                w.bg_fill = handle;
-            }
             egui::ScrollArea::both()
                 .id_salt((id, "scroll"))
                 .max_height(height)

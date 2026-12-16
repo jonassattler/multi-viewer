@@ -1,0 +1,627 @@
+//! Plots as pictures: copied, saved, and exported with a look of their own.
+//!
+//! The button left of a plot's options copies it, saves it, or opens the Export window ([`ui`]);
+//! the one over the plots opens that for all of them. A picture is laid out again at its size
+//! ([`picture`]) as a [`sheet`] of shapes, which is what each kind of file is written from. The
+//! copy and the file of the first two look as the plot does on the screen.
+//!
+//! None of it is done by the thread the window is drawn on: what there is to draw is taken as it
+//! is at that time, a [`Subject`], and a job makes the picture of it and writes it.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use resvg::tiny_skia::Pixmap;
+use serde::{Deserialize, Serialize};
+
+use crate::app::App;
+use crate::files::{Jobs, Msg, SeriesKey};
+use crate::layout::ItemId;
+
+pub mod pdf;
+pub mod picture;
+pub mod sheet;
+pub mod size;
+pub mod ui;
+
+pub use picture::{AxisNames, Corner, LineLook, Look, Plot, Row, Studio, Subject};
+use sheet::Sheet;
+pub use size::Size;
+
+// --- kinds of files -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Format {
+    #[default]
+    Png,
+    Jpg,
+    Svg,
+    Pdf,
+}
+
+impl Format {
+    pub const ALL: [Format; 4] = [Format::Png, Format::Jpg, Format::Svg, Format::Pdf];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Format::Png => "PNG",
+            Format::Jpg => "JPG",
+            Format::Svg => "SVG",
+            Format::Pdf => "PDF",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Format::Png => "Pixels, without loss",
+            Format::Jpg => "Pixels, with some loss and nothing transparent",
+            Format::Svg => "Shapes, as sharp at any size: for the web and drawing programs",
+            Format::Pdf => "Shapes, as sharp at any size: for documents and print",
+        }
+    }
+
+    /// The endings of its files, the one it is given first.
+    fn endings(self) -> &'static [&'static str] {
+        match self {
+            Format::Png => &["png"],
+            Format::Jpg => &["jpg", "jpeg"],
+            Format::Svg => &["svg"],
+            Format::Pdf => &["pdf"],
+        }
+    }
+
+    /// The one a file is of by its name.
+    fn of(path: &Path) -> Option<Format> {
+        let ending = path.extension()?.to_str()?.to_lowercase();
+        Format::ALL.into_iter().find(|f| f.endings().contains(&ending.as_str()))
+    }
+
+    /// Whether what is behind the plot can be left out.
+    pub fn sees_through(self) -> bool {
+        self != Format::Jpg
+    }
+
+    /// Whether the file has as many pixels as were asked for, not shapes.
+    pub fn has_pixels(self) -> bool {
+        matches!(self, Format::Png | Format::Jpg)
+    }
+
+    fn write(self, sheet: &Sheet) -> Result<Vec<u8>, String> {
+        match self {
+            Format::Png => sheet::png(&sheet.pixels()?, sheet.extent),
+            Format::Jpg => sheet::jpeg(&sheet.pixels()?, sheet.extent),
+            Format::Svg => Ok(sheet.svg().into_bytes()),
+            Format::Pdf => Ok(pdf::write(sheet)),
+        }
+    }
+}
+
+// --- what is set --------------------------------------------------------------------------------
+
+/// What the Export window sets, kept for the next time. Not the title, which is of one plot, and
+/// not the watermark, which Options says.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Choices {
+    pub size: Size,
+    pub legend: bool,
+    pub corner: Corner,
+    /// The theme of the picture.
+    pub dark: bool,
+    pub transparent: bool,
+    pub grid: bool,
+    pub axes: bool,
+    pub pins: bool,
+    /// How wide the lines are, in points of the window.
+    pub line: f32,
+    pub format: Format,
+    /// Where the last picture was saved.
+    pub folder: String,
+    /// Of all plots: a file for each, and each with its name as its title.
+    pub each: bool,
+    pub titles: bool,
+}
+
+impl Default for Choices {
+    fn default() -> Choices {
+        Choices {
+            size: Size::default(),
+            legend: true,
+            corner: Corner::Auto,
+            dark: false,
+            transparent: false,
+            grid: true,
+            axes: true,
+            pins: true,
+            line: 1.0,
+            format: Format::default(),
+            folder: String::new(),
+            each: false,
+            titles: true,
+        }
+    }
+}
+
+/// The widest and the thinnest a line may be.
+pub const LINE: std::ops::RangeInclusive<f32> = 0.25..=6.0;
+
+impl Choices {
+    /// As they may be, whatever was read.
+    pub fn checked(mut self) -> Choices {
+        self.size = self.size.checked();
+        self.line = if self.line.is_finite() { self.line } else { 1.0 };
+        self.line = self.line.clamp(*LINE.start(), *LINE.end());
+        self
+    }
+
+    /// The folder the last picture was saved in, if it is still there.
+    fn start(&self) -> Option<PathBuf> {
+        let folder = PathBuf::from(&self.folder);
+        (!self.folder.is_empty() && folder.is_dir()).then_some(folder)
+    }
+}
+
+// --- pages --------------------------------------------------------------------------------------
+
+/// One picture: which of a subject's plots are in it, how it looks, and what its file is called.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Page {
+    pub plots: Range<usize>,
+    pub look: Look,
+    pub name: String,
+}
+
+impl Page {
+    /// Make it as high as its plots need it to be, if it is not.
+    fn grown(mut self, subject: &Subject) -> Page {
+        let titled = !self.look.title.trim().is_empty();
+        let least = picture::least_height(&subject.plots[self.plots.clone()], titled);
+        let least = (least * self.look.scale).ceil() as u32;
+        self.look.pixels[1] = self.look.pixels[1].max(least);
+        self
+    }
+
+    fn draw(&self, studio: &mut Studio, subject: &Subject) -> Result<Sheet, String> {
+        if !size::fits(self.look.pixels) {
+            let [w, h] = self.look.pixels;
+            return Err(format!("{w} × {h} pixels are too many for a picture"));
+        }
+        studio.draw(subject, &subject.plots[self.plots.clone()], &self.look)
+    }
+}
+
+/// How a picture that is copied or saved without the window looks: as on the screen, `pixels`
+/// large, with `ppp` of them a point.
+fn as_shown(app: &App, subject: &Subject, pixels: [u32; 2], ppp: f32) -> Page {
+    let mark = &app.settings.watermark;
+    let look = Look {
+        pixels,
+        scale: ppp,
+        screen: ppp,
+        extent: sheet::Extent::Pixels,
+        dark: app.dark,
+        title: String::new(),
+        legend: Some(Corner::Auto),
+        names: HashMap::new(),
+        transparent: false,
+        grid: true,
+        line: 1.0,
+        axes: AxisNames::Units,
+        pins: true,
+        watermark: mark.enabled.then(|| mark.clone()),
+    };
+    let name = subject.plots.first().map_or_else(String::new, |p| p.name.clone());
+    Page { plots: 0..subject.plots.len(), look, name }.grown(subject)
+}
+
+// --- names of files -----------------------------------------------------------------------------
+
+/// `name` as a file can be called everywhere: without what some system has no names with.
+fn file_name(name: &str) -> String {
+    // Many systems take no more than 255 bytes, some of which are for a number and the ending.
+    const MOST: usize = 80;
+    const BYTES: usize = 200;
+    let allowed = |c: char| match c {
+        '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+        c if c.is_control() => '_',
+        c => c,
+    };
+    let mut bytes = 0;
+    let fits = |c: &char| {
+        bytes += c.len_utf8();
+        bytes <= BYTES
+    };
+    let name: String = name.chars().map(allowed).take(MOST).take_while(fits).collect();
+    let name = name.trim().trim_end_matches(['.', ' ']).trim_start_matches('.');
+    if name.is_empty() {
+        return "plot".to_owned();
+    }
+    // Windows has devices by these names, whatever their ending is.
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_uppercase();
+    let device = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+        || (stem.chars().count() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    if device {
+        format!("_{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// `name` with `ending` in `folder`, or with a number after it if there is a file called that.
+fn free(folder: &Path, name: &str, ending: &str) -> PathBuf {
+    let called = |n: u32| match n {
+        1 => folder.join(format!("{name}.{ending}")),
+        n => folder.join(format!("{name} ({n}).{ending}")),
+    };
+    (1..).map(called).find(|p| !p.exists()).unwrap_or_else(|| called(1))
+}
+
+/// Where a file is written that was asked to be at `path`, and as what: as its ending says, and
+/// with the ending of `wanted` if it says nothing. The file dialog did not ask whether one of that
+/// name may be replaced, so it is not.
+fn written_to(path: &Path, wanted: Format) -> (PathBuf, Format) {
+    if let Some(format) = Format::of(path) {
+        return (path.to_owned(), format);
+    }
+    let name = path.file_name().map_or_else(|| "plot".into(), |n| n.to_string_lossy());
+    let folder = path.parent().unwrap_or(Path::new(""));
+    (free(folder, name.trim_end_matches('.'), wanted.endings()[0]), wanted)
+}
+
+// --- the clipboard ------------------------------------------------------------------------------
+
+/// Where copies go.
+pub enum Board {
+    /// The system's clipboard, opened with the first copy. It is kept open: on some systems a copy
+    /// is there only as long as who made it is.
+    System(Option<arboard::Clipboard>),
+    /// None of anyone's: the last copy, its size and its pixels, for the tests.
+    Own(Option<([usize; 2], Vec<u8>)>),
+}
+
+impl Board {
+    fn put(&mut self, map: &Pixmap) -> Result<(), String> {
+        let size = [map.width() as usize, map.height() as usize];
+        let bytes = sheet::rgba(map);
+        match self {
+            Board::Own(copy) => *copy = Some((size, bytes)),
+            Board::System(open) => {
+                let failed = |e: arboard::Error| format!("the clipboard cannot be used: {e}");
+                let board = match open {
+                    Some(board) => board,
+                    None => open.insert(arboard::Clipboard::new().map_err(failed)?),
+                };
+                let [width, height] = size;
+                let image = arboard::ImageData { width, height, bytes: bytes.into() };
+                board.set_image(image).map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// --- jobs ---------------------------------------------------------------------------------------
+
+/// What a job did.
+pub enum Done {
+    /// The preview that was asked for with this number.
+    Preview { stamp: u64, result: Result<egui::ColorImage, String> },
+    /// A picture is on the clipboard: so many pixels of it.
+    Copied(Result<[u32; 2], String>),
+    /// These files were written; None if it was called off in the file dialog.
+    Saved(Result<Option<Vec<PathBuf>>, String>),
+}
+
+/// What the application has for pictures.
+pub struct Export {
+    /// What draws them, one after the other.
+    studio: Arc<Mutex<Studio>>,
+    pub board: Arc<Mutex<Board>>,
+    /// The Export window while it is open.
+    pub window: Option<ui::Window>,
+    /// What series are called in pictures, for those that were given another name.
+    pub names: HashMap<SeriesKey, String>,
+    /// What is being done besides previews, for the status bar.
+    pub doing: Option<&'static str>,
+    /// What file dialogs are answered with instead of being shown, for the tests: a file or a
+    /// folder, or None to call it off.
+    pub answer: Option<Option<PathBuf>>,
+}
+
+impl Default for Export {
+    fn default() -> Export {
+        Export {
+            studio: Arc::default(),
+            board: Arc::new(Mutex::new(Board::System(None))),
+            window: None,
+            names: HashMap::new(),
+            doing: None,
+            answer: None,
+        }
+    }
+}
+
+/// A lock, also after a job that had it panicked: what is in it is made anew when it is not right.
+fn hold<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What `work` makes; a panic is a bug, but must not leave the window waiting for ever.
+fn surely<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("drawing it failed (a bug)".to_owned()))
+}
+
+/// Pictures to make, and what with.
+struct Order {
+    studio: Arc<Mutex<Studio>>,
+    subject: Arc<Subject>,
+    pages: Vec<Page>,
+    /// More are to come of these plots: what was made of them is kept.
+    keep: bool,
+}
+
+impl Order {
+    /// Let `work` draw, and then go of what is not needed any more.
+    fn with<T>(&self, work: impl FnOnce(&mut Studio) -> Result<T, String>) -> Result<T, String> {
+        let mut studio = hold(&self.studio);
+        let result = surely(|| work(&mut studio));
+        if !self.keep {
+            studio.forget();
+        }
+        result
+    }
+}
+
+fn copy_job(jobs: &Jobs, order: Order, board: Arc<Mutex<Board>>) {
+    jobs.spawn(move |send| {
+        let copied = order.with(|studio| {
+            let page = order.pages.first().ok_or("there is nothing to copy")?;
+            let map = page.draw(studio, &order.subject)?.pixels()?;
+            hold(&board).put(&map)?;
+            Ok([map.width(), map.height()])
+        });
+        send(Msg::Export(Done::Copied(copied)));
+    });
+}
+
+/// How a file dialog is asked, or what it says if it is not to be shown.
+struct Ask {
+    /// The folder to begin in.
+    start: Option<PathBuf>,
+    /// The name that is suggested, without its ending; None to ask for a folder.
+    name: Option<String>,
+    format: Format,
+    answer: Option<Option<PathBuf>>,
+}
+
+impl Ask {
+    fn ask(self) -> Option<PathBuf> {
+        if let Some(answer) = self.answer {
+            return answer;
+        }
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(start) = &self.start {
+            dialog = dialog.set_directory(start);
+        }
+        let Some(name) = self.name else {
+            return dialog.set_title("Export All Plots").pick_folder();
+        };
+        // The kind that is wanted first: it is the one that is picked.
+        let mut kinds = Format::ALL;
+        kinds.sort_by_key(|k| *k != self.format);
+        for kind in kinds {
+            dialog = dialog.add_filter(kind.label(), kind.endings());
+        }
+        let name = format!("{name}.{}", self.format.endings()[0]);
+        dialog.set_title("Save Plot").set_file_name(name).save_file()
+    }
+}
+
+fn save_job(jobs: &Jobs, order: Order, ask: Ask) {
+    let (format, folder) = (ask.format, ask.name.is_none());
+    let work = move |chosen: Option<PathBuf>| -> Result<Option<Vec<PathBuf>>, String> {
+        let Some(chosen) = chosen else { return Ok(None) };
+        order.with(|studio| {
+            let mut written = Vec::with_capacity(order.pages.len());
+            let digits = order.pages.len().to_string().len().max(2);
+            for (n, page) in order.pages.iter().enumerate() {
+                let (path, format) = if folder {
+                    let name = format!("{:0digits$} {}", n + 1, file_name(&page.name));
+                    (free(&chosen, &name, format.endings()[0]), format)
+                } else {
+                    written_to(&chosen, format)
+                };
+                let mut page = page.clone();
+                page.look.transparent &= format.sees_through();
+                let said = |why: String| match folder {
+                    true => format!("{}: {why}", page.name),
+                    false => why,
+                };
+                let sheet = page.draw(studio, &order.subject).map_err(said)?;
+                let bytes = format.write(&sheet).map_err(said)?;
+                std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+                written.push(path);
+            }
+            Ok(Some(written))
+        })
+    };
+    let done = |result| Msg::Export(Done::Saved(result));
+    // macOS wants its dialogs on the main thread.
+    if cfg!(target_os = "macos") {
+        let chosen = ask.ask();
+        jobs.spawn(move |send| send(done(work(chosen))));
+    } else {
+        jobs.spawn(move |send| send(done(work(ask.ask()))));
+    }
+}
+
+/// Draw a page as `size` pixels, however many it has.
+fn preview_job(jobs: &Jobs, order: Order, size: [u32; 2], stamp: u64) {
+    jobs.spawn_quietly(move |send| {
+        let drawn = order.with(|studio| {
+            let page = order.pages.first().ok_or("there is nothing to show")?;
+            let map = page.draw(studio, &order.subject)?.pixels_at(size)?;
+            let size = [map.width() as usize, map.height() as usize];
+            Ok(egui::ColorImage::from_rgba_premultiplied(size, map.data()))
+        });
+        send(Msg::Export(Done::Preview { stamp, result: drawn }));
+    });
+}
+
+// --- what is asked for --------------------------------------------------------------------------
+
+impl App {
+    /// A plot or a group as it is on the screen, with `ppp` pixels a point.
+    fn shown_now(&self, item: ItemId, ppp: f32) -> (Arc<Subject>, Vec<Page>) {
+        let subject = Arc::new(self.pane.subject(self, &[item]));
+        let size = self.pane.drawn_size(Some(item)) * ppp;
+        let pixels = [size.x, size.y].map(|side| side.round().max(1.0) as u32);
+        let page = as_shown(self, &subject, pixels, ppp);
+        (subject, vec![page])
+    }
+
+    fn order(&self, subject: Arc<Subject>, pages: Vec<Page>, keep: bool) -> Order {
+        Order { studio: self.export.studio.clone(), subject, pages, keep }
+    }
+
+    /// Put a picture of a plot as it is on the screen on the clipboard.
+    pub(crate) fn copy_plot(&mut self, item: ItemId, ppp: f32) {
+        if self.export.doing.is_some() {
+            return;
+        }
+        let (subject, pages) = self.shown_now(item, ppp);
+        self.export.doing = Some("Copying the plot…");
+        copy_job(&self.jobs, self.order(subject, pages, false), self.export.board.clone());
+    }
+
+    /// Ask for a file, and save a picture of a plot as it is on the screen there.
+    pub(crate) fn save_plot(&mut self, item: ItemId, ppp: f32) {
+        if self.export.doing.is_some() {
+            return;
+        }
+        let (subject, pages) = self.shown_now(item, ppp);
+        self.export.doing = Some("Saving the plot…");
+        let ask = self.ask(pages.first().map(|p| file_name(&p.name)), Format::Png);
+        save_job(&self.jobs, self.order(subject, pages, false), ask);
+    }
+
+    fn ask(&self, name: Option<String>, format: Format) -> Ask {
+        let start = self.settings.export.start();
+        Ask { start, name, format, answer: self.export.answer.clone() }
+    }
+
+    /// Take what a job did.
+    pub(crate) fn exported(&mut self, done: Done) {
+        let window = self.export.window.as_mut();
+        match done {
+            Done::Preview { stamp, result } => {
+                if let Some(window) = window {
+                    window.seen(stamp, result);
+                }
+            }
+            Done::Copied(result) => {
+                self.export.doing = None;
+                match (window, result) {
+                    (Some(window), result) => window.copied(result),
+                    (None, Ok([w, h])) => {
+                        self.notify(format!("Plot copied, {w} × {h} pixels"), false);
+                    }
+                    (None, Err(e)) => self.notify(format!("The plot was not copied: {e}"), true),
+                }
+            }
+            Done::Saved(result) => {
+                self.export.doing = None;
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(paths)) => {
+                        let folder = paths.first().and_then(|p| p.parent());
+                        if let Some(folder) = folder {
+                            self.settings.export.folder = folder.display().to_string();
+                        }
+                        self.close_export();
+                        self.notify(saved(&paths), false);
+                    }
+                    Err(e) => match window {
+                        Some(window) => window.failed(e),
+                        None => self.notify(format!("The plot was not saved: {e}"), true),
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// What is said of files that were written.
+fn saved(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => format!("Saved as {}", one.display()),
+        _ => {
+            let folder = paths.first().and_then(|p| p.parent()).unwrap_or(Path::new(""));
+            format!("{} plots saved in {}", paths.len(), folder.display())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_one_every_system_has_files_by() {
+        for (name, file) in [
+            ("speed [km/h]", "speed [km_h]"),
+            ("a: b? \"c\" <d> | e*", "a_ b_ _c_ _d_ _ e_"),
+            ("  trailing. . ", "trailing"),
+            (".hidden", "hidden"),
+            ("", "plot"),
+            ("...", "plot"),
+            ("con", "_con"),
+            ("NUL.txt", "_NUL.txt"),
+            ("com1", "_com1"),
+            ("COMB", "COMB"),
+            ("a\tb", "a_b"),
+            ("Öldruck › Motor", "Öldruck › Motor"),
+        ] {
+            assert_eq!(file_name(name), file, "{name:?}");
+        }
+        assert_eq!(file_name(&"x".repeat(500)).len(), 80);
+        assert_eq!(file_name(&"😀".repeat(500)).len(), 200);
+    }
+
+    #[test]
+    fn a_file_is_what_its_ending_says_and_none_is_replaced_unasked() {
+        let dir = std::env::temp_dir().join(format!("multi-viewer names {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let to = |name: &str, format| {
+            let (path, format) = written_to(&dir.join(name), format);
+            (path.file_name().unwrap().to_str().unwrap().to_owned(), format)
+        };
+        assert_eq!(to("a.SVG", Format::Png), ("a.SVG".to_owned(), Format::Svg));
+        assert_eq!(to("a.jpeg", Format::Png), ("a.jpeg".to_owned(), Format::Jpg));
+        assert_eq!(to("a", Format::Pdf), ("a.pdf".to_owned(), Format::Pdf));
+        // What is after a dot is not always an ending.
+        assert_eq!(to("run v1.2", Format::Png), ("run v1.2.png".to_owned(), Format::Png));
+        for taken in ["a.png", "a (2).png"] {
+            std::fs::write(dir.join(taken), "").unwrap();
+        }
+        assert_eq!(to("a", Format::Png).0, "a (3).png");
+        // The dialog asked about this one.
+        assert_eq!(to("a.png", Format::Png).0, "a.png");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn choices_fill_in_what_is_missing() {
+        let some: Choices = ron::from_str("(dark: true, format: Svg)").unwrap();
+        assert_eq!(some, Choices { dark: true, format: Format::Svg, ..Choices::default() });
+        let text = ron::to_string(&some).unwrap();
+        assert_eq!(ron::from_str::<Choices>(&text).unwrap(), some);
+        let odd = Choices { line: f32::INFINITY, ..Choices::default() };
+        assert_eq!(odd.checked(), Choices::default());
+    }
+}

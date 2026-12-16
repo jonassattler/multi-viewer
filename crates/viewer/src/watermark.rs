@@ -14,8 +14,10 @@ use egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::carbon::{self, Button, Hint, Icon, Severity};
+use crate::export::sheet::{Fonts, Ink as Shade, Sheet, What};
 use crate::files::{Jobs, Msg};
 use crate::lettering;
+use resvg::tiny_skia::PathBuilder;
 
 // --- what is set -----------------------------------------------------------------------------
 
@@ -202,6 +204,10 @@ impl Letters {
     }
 }
 
+/// What a text is weighed as to fit it: one of some size, so that a point does not count as a
+/// pixel.
+const TRIAL: f32 = 100.0;
+
 /// `text` on the diagonal of a window of `size` pixels, as large as fits: what of the window it
 /// is in, and where that is.
 fn letters_across(text: &str, size: Vec2) -> (ColorImage, Rect) {
@@ -210,8 +216,6 @@ fn letters_across(text: &str, size: Vec2) -> (ColorImage, Rect) {
     let Some(letters) = lettering::letters(text, &fonts) else {
         return (ColorImage::default(), Rect::NOTHING);
     };
-    // Weighed as a text of some size: a point is not to count as a pixel.
-    const TRIAL: f32 = 100.0;
     let (scale, angle) = diagonal(size, letters.size * TRIAL);
     letters.draw(TRIAL * scale, angle, size / 2.0, size)
 }
@@ -377,6 +381,79 @@ pub fn paint(
                 );
             }
         }
+    }
+}
+
+/// The image of a watermark, if it is one: read here and now, or why it cannot be.
+pub fn image_of(mark: &Watermark) -> Result<Option<ColorImage>, String> {
+    if mark.kind != Kind::Image {
+        return Ok(None);
+    }
+    let path = mark.image.trim();
+    let read = if path.is_empty() {
+        Err("no image is set".to_owned())
+    } else {
+        read_image(Path::new(path))
+    };
+    read.map(Some).map_err(|why| format!("the watermark cannot be read from {path}: {why}"))
+}
+
+/// Put it over all of a picture, as it is over the whole window, whether it is switched on or
+/// not. `image` is what [`image_of`] read, and `pixel` how many pixels of the picture are one of
+/// the screen it looks as on: a line is a pixel wide there.
+pub fn onto(
+    sheet: &mut Sheet,
+    mark: &Watermark,
+    image: Option<ColorImage>,
+    dark: bool,
+    pixel: f32,
+    fonts: &mut Fonts,
+) {
+    let of = |colour: Color32, percent: u8| Shade { alpha: part(percent), ..colour.into() };
+    let whole = sheet.rect();
+    if mark.lines {
+        let ink = of(carbon::tokens(dark).text_primary, mark.lines_opacity);
+        let wide = pixel.round().max(1.0) / sheet.scale;
+        let (spacing, ppp) = (mark.spacing(), sheet.scale);
+        // All of them in one: where two meet neither is seen through the other.
+        let mut path = PathBuilder::new();
+        let mut line = |a: Pos2, b: Pos2| {
+            path.move_to(a.x, a.y);
+            path.line_to(b.x, b.y);
+        };
+        let middle = |r: Rangef| r.min + wide / 2.0;
+        match mark.direction {
+            Direction::Vertical => bars(whole.x_range(), spacing, ppp)
+                .map(middle)
+                .for_each(|x| line(pos2(x, whole.top()), pos2(x, whole.bottom()))),
+            Direction::Horizontal => bars(whole.y_range(), spacing, ppp)
+                .map(middle)
+                .for_each(|y| line(pos2(whole.left(), y), pos2(whole.right(), y))),
+            Direction::Rising | Direction::Falling => {
+                diagonals(whole, mark.direction == Direction::Rising, spacing, ppp)
+                    .for_each(|[a, b]| line(a, b));
+            }
+        }
+        if let Some(path) = path.finish() {
+            sheet.push(What::Line(path, wide, ink), None);
+        }
+    }
+    match (mark.kind, image) {
+        (Kind::Text, _) => {
+            let family = carbon::semibold(1.0).family;
+            let Some(letters) = fonts.letters(mark.text.trim(), &family) else { return };
+            let (scale, angle) = diagonal(whole.size(), letters.size * TRIAL);
+            let centre = whole.center().to_vec2();
+            if let Some(path) = letters.across(TRIAL * scale, angle, centre) {
+                sheet.push(What::Fill(path, of(mark.ink.colour(dark), mark.opacity)), None);
+            }
+        }
+        (Kind::Image, Some(image)) => {
+            let [w, h] = image.size.map(|side| side as f32);
+            let rect = fitted(whole, vec2(w, h));
+            sheet.push(What::Image(rect, image.into(), part(mark.opacity)), None);
+        }
+        (Kind::Image, None) => {}
     }
 }
 

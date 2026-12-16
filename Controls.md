@@ -14,8 +14,8 @@ Right Mouse                                   | Select Zoom Region
 VM+Right Mouse                                | Select Zoom Region only in Vertical Direction   # The new plotcore version should support this explicitly
 HM+Right Mouse                                | Select Zoom Region only in Horizontal Direction
 Double CLick Left Mouse                       | Reset Plot
-VM + Double CLick Left Mouse                  | Reset Plot only in Vertical direction
-HM + Double CLick Left Mouse                  | Reset Plot only in Horizontal direction
+VM + Double CLick Left Mouse                  | Fit Points in View only in Vertical direction
+HM + Double CLick Left Mouse                  | Fit Points in View only in Horizontal direction
 ----------------------------------------------------------------------
 TM + Left Mouse                               | Drag Plot, changing Shift and Offset               # When implementing this, the values plot should move exactly with the mouse and change the values of Shfit and Offset in that way
 TM + Scrollwheel                              | Change Scale of Plot

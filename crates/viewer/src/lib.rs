@@ -6,6 +6,7 @@
 //! - [`files`]: opened files and the jobs that read them;
 //! - [`settings`]: what the Options menu sets, [`controls`]: what the mouse does on a plot,
 //!   [`style`]: what a plot's Plot Options set;
+//! - [`export`]: plots as pictures, to copy and to save;
 //! - [`post`]: series made from others by the user's Python scripts;
 //! - [`watermark`]: what is over all of it, if it is to be, its text drawn by [`lettering`];
 //! - [`units`]: quantities, the units to convert between, and their menus;
@@ -17,6 +18,7 @@ pub mod carbon;
 pub mod chrome;
 pub mod controls;
 pub mod cursor;
+pub mod export;
 pub mod files;
 pub mod inspector;
 pub mod layout;

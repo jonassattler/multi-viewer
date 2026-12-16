@@ -360,8 +360,8 @@ impl Controls {
                 "Double Click Left Mouse",
                 [
                     "Reset Plot",
-                    "Reset Plot only in Vertical Direction",
-                    "Reset Plot only in Horizontal Direction",
+                    "Fit Points in View only in Vertical Direction",
+                    "Fit Points in View only in Horizontal Direction",
                 ],
             ),
         ] {
@@ -469,14 +469,7 @@ pub fn window(ctx: &egui::Context, draft: &mut Controls, geom: &mut Geom) -> Opt
             keys(ui, draft, geom);
             ui.add_space(8.0);
             let most = (ui.ctx().content_rect().height() - AROUND).max(4.0 * ROW_H);
-            ui.scope(|ui| {
-                // The scroll bar has the fill of a field, which a dialog has in its own ground.
-                let t = carbon::of(ui);
-                let w = &mut ui.visuals_mut().widgets;
-                w.inactive.bg_fill = t.border_strong_01;
-                (w.hovered.bg_fill, w.active.bg_fill) = (t.icon_secondary, t.icon_secondary);
-                egui::ScrollArea::vertical().max_height(most).show(ui, |ui| table(ui, draft, geom));
-            });
+            egui::ScrollArea::vertical().max_height(most).show(ui, |ui| table(ui, draft, geom));
             ui.add_space(8.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             let reverse = carbon::checkbox(ui, &mut draft.reverse_scroll, "Reverse Scrolling");
@@ -723,8 +716,8 @@ Right Mouse | Select Zoom Region
 Ctrl + Right Mouse | Select Zoom Region only in Vertical Direction
 Shift + Right Mouse | Select Zoom Region only in Horizontal Direction
 Double Click Left Mouse | Reset Plot
-Ctrl + Double Click Left Mouse | Reset Plot only in Vertical Direction
-Shift + Double Click Left Mouse | Reset Plot only in Horizontal Direction
+Ctrl + Double Click Left Mouse | Fit Points in View only in Vertical Direction
+Shift + Double Click Left Mouse | Fit Points in View only in Horizontal Direction
 Alt + Left Mouse | Drag Plot, changing Shift and Offset
 Alt + Scrollwheel | Change Scale of Plot
 Ctrl + Alt + Left Mouse | Drag Plot, changing only Offset

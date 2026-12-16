@@ -17,12 +17,13 @@ use tsmodel::{
 };
 
 use crate::controls::{self, Controls};
+use crate::export::Export;
 use crate::files::{
     attributes_job, dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId,
     FileKind, Jobs, Msg, OpenFile, Pick, Prepared, SeriesKey, Status,
 };
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
-use crate::pane::PaneState;
+use crate::pane::{PaneState, Pin};
 use crate::post::{self, Post};
 use crate::settings::Settings;
 use crate::style::LineStyle;
@@ -156,6 +157,15 @@ pub enum Action {
     Equalize,
     /// A cursor in every plot, or only in the one under the pointer.
     MultiCursor(bool),
+    /// Keep a cursor where it is, and take away those in the plots of some series.
+    Pin(Pin),
+    Unpin(Vec<SeriesKey>),
+    /// Put a picture of a plot or a group on the clipboard, or into a file.
+    CopyPlot(ItemId),
+    SavePlot(ItemId),
+    /// Open the Export window for a plot or a group, or for all there are.
+    Export(ItemId),
+    ExportAll,
     /// The right panel down to a bar, or open again.
     CollapseInfo(bool),
 }
@@ -213,6 +223,8 @@ pub struct App {
     letters: watermark::Letters,
     /// The post processing scripts and what they made of series.
     pub post: Post,
+    /// What makes pictures of plots, and the window that says how they look.
+    pub export: Export,
     pub selection: Selection,
     pub attributes: Option<Attributes>,
     pub transforms: HashMap<SeriesKey, Transform>,
@@ -238,8 +250,9 @@ pub struct App {
     palettes: [Vec<Rgba>; 2],
     /// What the Options menu sets.
     pub settings: Settings,
-    /// The theme of the last frame.
+    /// The theme of the last frame, and how many pixels a point had in it.
     pub dark: bool,
+    pub pixels_per_point: f32,
     pub notices: Vec<Notice>,
     pub options: tsio::OpenOptions,
     /// Bumped whenever a file or its dataset changes: the tree lists anew.
@@ -270,6 +283,7 @@ impl App {
             picture: watermark::Picture::default(),
             letters: watermark::Letters::default(),
             post: Post::default(),
+            export: Export::default(),
             selection: Selection::None,
             attributes: None,
             transforms: HashMap::new(),
@@ -291,6 +305,7 @@ impl App {
             ],
             settings: Settings::default(),
             dark: true,
+            pixels_per_point: 1.0,
             notices: Vec::new(),
             options: tsio::OpenOptions::default(),
             generation: 1,
@@ -301,6 +316,7 @@ impl App {
     /// Take settings, as the Options menu or the last run left them.
     pub fn set_settings(&mut self, mut settings: Settings) {
         settings.controls = settings.controls.checked();
+        settings.export = settings.export.checked();
         if settings.palette != self.settings.palette {
             self.palettes = [palette(&settings.palette, false), palette(&settings.palette, true)];
         }
@@ -443,7 +459,11 @@ impl App {
     }
 
     fn palette_colour(&self, index: usize) -> Rgba {
-        let palette = &self.palettes[usize::from(self.dark)];
+        self.palette_colour_in(index, self.dark)
+    }
+
+    fn palette_colour_in(&self, index: usize, dark: bool) -> Rgba {
+        let palette = &self.palettes[usize::from(dark)];
         palette[index % palette.len()]
     }
 
@@ -454,8 +474,18 @@ impl App {
     /// A series' colour, as the current theme draws it: plotcore's palettes differ on dark
     /// and light grounds.
     pub fn colour_rgba(&self, key: SeriesKey) -> Option<Rgba> {
+        self.rgba_in(key, self.dark)
+    }
+
+    /// A series' colour on a dark ground or a light one, whatever the theme is.
+    pub fn colour_in(&self, key: SeriesKey, dark: bool) -> Color32 {
+        let none = crate::carbon::tokens(dark).text_primary;
+        self.rgba_in(key, dark).map_or(none, plotcore_egui::colour)
+    }
+
+    fn rgba_in(&self, key: SeriesKey, dark: bool) -> Option<Rgba> {
         self.colours.get(&key).map(|c| match *c {
-            LineColour::Place(i) => self.palette_colour(i),
+            LineColour::Place(i) => self.palette_colour_in(i, dark),
             LineColour::Custom(c) => {
                 let part = |v: u8| f64::from(v) / 255.0;
                 Rgba::new(part(c.r()), part(c.g()), part(c.b()), 1.0)
@@ -666,6 +696,7 @@ impl App {
                     self.notify(format!("The watermark cannot be read from {path}: {why}"), true);
                 }
             }
+            Msg::Export(done) => self.exported(done),
             Msg::Picked { paths, purpose } => {
                 for p in paths {
                     let name = p
@@ -810,7 +841,17 @@ impl App {
     /// A series' name with its unit, as the plots and their legends show it: after the groups
     /// that tell it from another plotted series of that name.
     pub fn label(&self, key: SeriesKey) -> String {
-        let label = self.info(key).map_or_else(String::new, units::series_label);
+        self.after_groups(key, self.info(key).map_or_else(String::new, units::series_label))
+    }
+
+    /// A series' name with the unit it is drawn in, `unit`, as the legend of a picture has it.
+    pub fn name_shown(&self, key: SeriesKey, unit: &str) -> String {
+        let name = self.info(key).map_or_else(String::new, |s| s.name.clone());
+        let label = if unit.is_empty() { name } else { format!("{name} [{unit}]") };
+        self.after_groups(key, label)
+    }
+
+    fn after_groups(&self, key: SeriesKey, label: String) -> String {
         match self.within.get(&key) {
             Some(groups) => format!("{groups} › {label}"),
             None => label,
@@ -1065,6 +1106,18 @@ impl App {
             Action::FitAll => self.pane.fit_all(),
             Action::Equalize => self.pane.equalize(),
             Action::MultiCursor(on) => self.settings.multi_cursor = on,
+            Action::Pin(pin) => {
+                if !self.pane.pins.contains(&pin) {
+                    self.pane.pins.push(pin);
+                }
+            }
+            Action::Unpin(of) => {
+                self.pane.pins.retain(|p| !p.everywhere && !of.contains(&p.key));
+            }
+            Action::CopyPlot(item) => self.copy_plot(item, self.pixels_per_point),
+            Action::SavePlot(item) => self.save_plot(item, self.pixels_per_point),
+            Action::Export(item) => self.open_export(Some(item)),
+            Action::ExportAll => self.open_export(None),
             Action::CollapseInfo(yes) => self.settings.info_collapsed = yes,
             Action::WantScripts => self.want_scripts(),
             Action::AddResult(source, script) => {
@@ -1118,6 +1171,7 @@ impl App {
             ui.ctx().set_theme(theme);
         }
         self.dark = ui.visuals().dark_mode;
+        self.pixels_per_point = ui.ctx().pixels_per_point();
         controls::hear_x(ui.ctx());
         self.post.last = post::ui::Last::default();
         self.poll();
@@ -1212,6 +1266,8 @@ impl App {
         }
         // Options ▸ Post Processing: which Python runs the scripts, and where they are.
         post::ui::dialog(ui.ctx(), self);
+        // Export Plot, of one or of all.
+        crate::export::ui::dialog(ui.ctx(), self);
         // Options ▸ Watermarking: what is over all of this.
         self.chrome.watermark = None;
         if let Some(mut draft) = self.watermark_draft.take() {

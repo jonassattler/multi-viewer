@@ -160,15 +160,22 @@ pub const MARK_RADIUS: f32 = 3.0;
 
 /// One mark at `centre`.
 pub fn paint_mark(painter: &Painter, centre: Pos2, shape: MarkShape, r: f32, ink: Color32) {
+    painter.extend(mark(centre, shape, r, ink));
+}
+
+/// What one is drawn as.
+pub fn mark(centre: Pos2, shape: MarkShape, r: f32, ink: Color32) -> Vec<Shape> {
     let bar = Stroke::new(1.5, ink);
+    let cross = |way: Vec2, other: Vec2| {
+        [way, other].map(|v| Shape::line_segment([centre - v, centre + v], bar)).into()
+    };
     // A square and a diamond of the circle's area.
     let side = r * (std::f32::consts::PI.sqrt() / 2.0);
     match shape {
-        MarkShape::Circle => {
-            painter.circle_filled(centre, r, ink);
-        }
+        MarkShape::Circle => vec![Shape::circle_filled(centre, r, ink)],
         MarkShape::Square => {
-            painter.rect_filled(Rect::from_center_size(centre, Vec2::splat(2.0 * side)), 0.0, ink);
+            let square = Rect::from_center_size(centre, Vec2::splat(2.0 * side));
+            vec![Shape::rect_filled(square, 0.0, ink)]
         }
         MarkShape::Diamond => {
             let reach = side * std::f32::consts::SQRT_2;
@@ -178,17 +185,10 @@ pub fn paint_mark(painter: &Painter, centre: Pos2, shape: MarkShape, r: f32, ink
                 centre + Vec2::new(0.0, reach),
                 centre + Vec2::new(-reach, 0.0),
             ];
-            painter.add(Shape::convex_polygon(corners, ink, Stroke::NONE));
+            vec![Shape::convex_polygon(corners, ink, Stroke::NONE)]
         }
-        MarkShape::Plus => {
-            let r = r + 0.5;
-            painter.line_segment([centre - Vec2::new(r, 0.0), centre + Vec2::new(r, 0.0)], bar);
-            painter.line_segment([centre - Vec2::new(0.0, r), centre + Vec2::new(0.0, r)], bar);
-        }
-        MarkShape::Cross => {
-            painter.line_segment([centre - Vec2::splat(r), centre + Vec2::splat(r)], bar);
-            painter.line_segment([centre + Vec2::new(-r, r), centre + Vec2::new(r, -r)], bar);
-        }
+        MarkShape::Plus => cross(Vec2::new(r + 0.5, 0.0), Vec2::new(0.0, r + 0.5)),
+        MarkShape::Cross => cross(Vec2::splat(r), Vec2::new(r, -r)),
     }
 }
 

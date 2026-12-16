@@ -2248,15 +2248,19 @@ dependencies = [
 name = "multi-viewer"
 version = "0.3.0"
 dependencies = [
+ "arboard",
  "dbc",
  "eframe",
  "egui",
+ "flate2",
  "harfrust",
  "hdf5-pure",
  "image",
  "libc",
+ "pdf-writer",
  "plotcore",
  "plotcore-egui",
+ "png",
  "resvg",
  "rfd",
  "ron",
@@ -2796,6 +2800,18 @@ dependencies = [
  "snap",
  "twox-hash",
  "zstd",
+]
+
+[[package]]
+name = "pdf-writer"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ebae694e2aa3805ba367e04697e9b41ebe8954ef86ae32b69534f4829899f3d"
+dependencies = [
+ "bitflags 2.13.2",
+ "itoa",
+ "memchr",
+ "ryu",
 ]
 
 [[package]]

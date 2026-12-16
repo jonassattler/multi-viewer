@@ -1,0 +1,800 @@
+//! A plot, a group or all of them as a picture: laid out from their samples at the size the
+//! picture has, and not taken from the screen.
+//!
+//! The figures are made as the pane makes its own, and painted as it paints them, with a painter
+//! of egui's that no window is behind; what it painted is what the [`Sheet`] is made of. So that a
+//! picture can be as large as it may and take as long, all of this is done on another thread, from
+//! a [`Subject`]: everything of the application there is to know for it, taken when it was asked
+//! for.
+//!
+//! In a picture are the plots and nothing around them: no names over them, which their legend has,
+//! and no buttons. Several of them, the plots of a group drawn apart or all there are, are one
+//! below the other on one time axis, which is numbered once, at the foot.
+
+use std::collections::HashMap;
+
+use egui::{pos2, vec2, Align2, Color32, Context, FontId, Pos2, RawInput, Rect, Shape, Vec2};
+use plotcore::{Axis, Figure, Scene, SceneRequest, TextRole, FORM_BARS, FORM_RUNS};
+
+use super::sheet::{bar, Extent, Fonts, Sheet};
+use crate::carbon;
+use crate::cursor::{self, Note};
+use crate::files::SeriesKey;
+use crate::layout::ItemId;
+use crate::pane::{self, Built, Paint, Pin, Recipe, RowId, Told};
+use crate::settings::LineMode;
+use crate::style::{self, LineStyle};
+use crate::text;
+use crate::watermark::{self, Watermark};
+
+// --- what is drawn ------------------------------------------------------------------------------
+
+/// What there is to draw, as it was shown when it was asked for.
+pub struct Subject {
+    pub plots: Vec<Plot>,
+    /// The time window the plots show, and all there is of time.
+    pub x: Option<[f64; 2]>,
+    pub whole: Option<[f64; 2]>,
+    pub clock: bool,
+    pub drawing: LineMode,
+    /// Whether a cursor says the unit of a value.
+    pub units: bool,
+    pub pins: Vec<Pin>,
+    /// Some samples are still being read.
+    pub loading: bool,
+}
+
+/// A plot, or a group of them.
+pub struct Plot {
+    pub item: ItemId,
+    pub name: String,
+    pub rows: Vec<Row>,
+}
+
+/// One figure.
+pub struct Row {
+    pub id: RowId,
+    pub(crate) built: Built,
+    pub(crate) recipe: Recipe,
+    /// How each line of the recipe looks.
+    pub looks: Vec<LineLook>,
+    /// The y it shows; none, and it is fitted to what is in its time.
+    pub y: Option<[f64; 2]>,
+    /// The axes of their own that series have, where they are not fitted to them.
+    pub own: HashMap<SeriesKey, [f64; 2]>,
+    /// Its share of the height.
+    pub weight: f32,
+    pub loading: bool,
+}
+
+pub struct LineLook {
+    pub name: String,
+    /// On a light ground, and on a dark one.
+    pub colours: [Color32; 2],
+    pub style: LineStyle,
+    /// Its samples are marked in the window.
+    pub marked: bool,
+}
+
+impl Subject {
+    /// Every series there is, with its name and colour, from top to bottom.
+    pub fn series(&self) -> impl Iterator<Item = (SeriesKey, &LineLook)> {
+        self.plots.iter().flat_map(|p| &p.rows).flat_map(Row::series)
+    }
+
+    /// Whether a cursor is pinned in what is drawn.
+    pub fn pinned(&self) -> bool {
+        self.pins.iter().any(|p| p.everywhere || self.series().any(|(k, _)| k == p.key))
+    }
+}
+
+// --- how it looks -------------------------------------------------------------------------------
+
+/// Where the legend is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Corner {
+    /// Where it hides the least of the lines, in each plot.
+    #[default]
+    Auto,
+    TopRight,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+}
+
+impl Corner {
+    pub const ALL: [Corner; 5] =
+        [Corner::Auto, Corner::TopRight, Corner::TopLeft, Corner::BottomRight, Corner::BottomLeft];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Corner::Auto => "Where it hides the least",
+            Corner::TopRight => "Top right",
+            Corner::TopLeft => "Top left",
+            Corner::BottomRight => "Bottom right",
+            Corner::BottomLeft => "Bottom left",
+        }
+    }
+
+    /// Where a legend of `size` is in `area`, `gap` from its edges.
+    fn place(self, area: Rect, size: Vec2, gap: f32) -> Rect {
+        let inside = area.shrink(gap);
+        match self {
+            Corner::Auto | Corner::TopRight => Align2::RIGHT_TOP,
+            Corner::TopLeft => Align2::LEFT_TOP,
+            Corner::BottomRight => Align2::RIGHT_BOTTOM,
+            Corner::BottomLeft => Align2::LEFT_BOTTOM,
+        }
+        .align_size_within_rect(size, inside)
+    }
+}
+
+/// How a picture is to look.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub pixels: [u32; 2],
+    /// How many pixels are one of the units it is laid out in, a point of the window.
+    pub scale: f32,
+    /// As many as that on the screen it is to look as it does on: what is a pixel wide there is.
+    pub screen: f32,
+    pub extent: Extent,
+    pub dark: bool,
+    pub title: String,
+    pub legend: Option<Corner>,
+    /// What series are called in it, for those that are not called what they are.
+    pub names: HashMap<SeriesKey, String>,
+    pub transparent: bool,
+    pub grid: bool,
+    /// How wide the lines are, in units.
+    pub line: f32,
+    /// What the axes are named, if they are: the time as well as the unit of the values.
+    pub axes: AxisNames,
+    pub pins: bool,
+    pub watermark: Option<Watermark>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AxisNames {
+    None,
+    /// The unit of the values alone, as in the window.
+    #[default]
+    Units,
+    All,
+}
+
+/// The least a pane is high, in units, with some lines in it and with those of several series: a
+/// picture too low for all of its plots is made higher.
+const PANE_MIN: [f32; 2] = [84.0, 112.0];
+/// Around the plots, and between two of them.
+const MARGIN: f32 = 8.0;
+const GAP: f32 = 10.0;
+/// The title, and what is under it.
+const TITLE: f32 = 16.0;
+const TITLE_GAP: f32 = 8.0;
+
+/// What is in a picture with some plots in it, besides their panes: how high it has to be at the
+/// least, in units.
+pub fn least_height(plots: &[Plot], title: bool) -> f32 {
+    // The foot: the numbers of the time, and its name.
+    const FOOT: f32 = 40.0;
+    let rows: Vec<&Row> = plots.iter().flat_map(|p| &p.rows).collect();
+    let gaps = GAP * rows.len().saturating_sub(1) as f32;
+    let head = if title { TITLE + TITLE_GAP + 4.0 } else { 0.0 };
+    rows.iter().map(|r| r.least()).sum::<f32>() + gaps + head + 2.0 * MARGIN + FOOT
+}
+
+impl Row {
+    pub fn series(&self) -> impl Iterator<Item = (SeriesKey, &LineLook)> {
+        self.recipe.lines.iter().map(|l| l.key).zip(&self.looks)
+    }
+
+    fn least(&self) -> f32 {
+        PANE_MIN[usize::from(self.recipe.shared.is_some())]
+    }
+}
+
+// --- the drawing --------------------------------------------------------------------------------
+
+/// A figure made for pictures, kept for the next one: making it again takes as long as its lines
+/// are.
+struct Kept {
+    built: Built,
+    figure: Figure,
+    lines: Vec<(SeriesKey, i32)>,
+}
+
+/// What pictures are drawn with: a painter with no window, the fonts, and the figures.
+pub struct Studio {
+    ctx: Context,
+    fonts: Fonts,
+    figures: HashMap<RowId, Kept>,
+}
+
+/// The pixels a point has for the painter. It places letters on them, though there are none here:
+/// the sheet has its own.
+const FINE: f32 = 4.0;
+
+fn input(size: Vec2) -> RawInput {
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+        ..RawInput::default()
+    };
+    let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+    window.native_pixels_per_point = Some(FINE);
+    input
+}
+
+impl Default for Studio {
+    fn default() -> Studio {
+        let ctx = Context::default();
+        ctx.set_fonts(carbon::fonts());
+        // Its fonts are there after its first frame.
+        ctx.run_ui(input(vec2(100.0, 100.0)), |_| {}).drop_without_applying_deltas();
+        Studio { ctx, fonts: Fonts::default(), figures: HashMap::new() }
+    }
+}
+
+/// Where a figure is on the picture, and what is in it.
+struct Placed<'a> {
+    row: &'a Row,
+    rect: Rect,
+    scene: Scene,
+}
+
+/// What is around the pane of a figure: left, right, above and below it.
+#[derive(Clone, Copy, PartialEq)]
+struct Gutters([f32; 4]);
+
+impl Gutters {
+    fn of(scene: &Scene) -> Gutters {
+        let a = &scene.area;
+        let right = scene.width - a.x - a.width;
+        let below = scene.height - a.y - a.height;
+        Gutters([a.x as f32, right as f32, a.y as f32, below as f32])
+    }
+
+    fn near(&self, other: &Gutters) -> bool {
+        self.0.iter().zip(&other.0).all(|(a, b)| (a - b).abs() < 0.25)
+    }
+}
+
+impl Studio {
+    /// Let go of the figures: they are as large as what is plotted.
+    pub fn forget(&mut self) {
+        crate::app::let_go(std::mem::take(&mut self.figures));
+    }
+
+    /// Draw `plots`, some of a subject's, one below the other.
+    pub fn draw(
+        &mut self,
+        subject: &Subject,
+        plots: &[Plot],
+        look: &Look,
+    ) -> Result<Sheet, String> {
+        let rows: Vec<&Row> = plots.iter().flat_map(|p| &p.rows).collect();
+        if rows.iter().all(|r| r.recipe.lines.is_empty()) {
+            return Err(match subject.loading {
+                true => "its samples are still being read".to_owned(),
+                false => "there is nothing in it to draw".to_owned(),
+            });
+        }
+        // The watermark first: without it, there is to be no picture.
+        let image = look.watermark.as_ref().map(watermark::image_of).transpose()?.flatten();
+
+        let mut sheet = Sheet::new(look.pixels, look.scale, look.extent);
+        sheet.title = look.title.trim().to_owned();
+        let t = carbon::tokens(look.dark);
+        sheet.ground = (!look.transparent).then_some(t.background);
+
+        for (n, row) in rows.iter().enumerate() {
+            self.dress(subject, row, look, n + 1 == rows.len());
+        }
+        let whole = sheet.rect().shrink(MARGIN);
+        let title = (!sheet.title.is_empty()).then(|| {
+            let font = carbon::semibold(TITLE);
+            let mut job = egui::text::LayoutJob::simple(
+                sheet.title.clone(),
+                font,
+                t.text_primary,
+                whole.width(),
+            );
+            job.halign = egui::Align::Center;
+            self.ctx.fonts_mut(|f| f.layout_job(job))
+        });
+        let head = title.as_ref().map_or(0.0, |g| g.size().y + TITLE_GAP);
+        let placed = self.place(&rows, whole.with_min_y(whole.top() + head), look)?;
+
+        let (figures, ctx) = (&mut self.figures, &self.ctx);
+        let fonts: [FontId; TextRole::ALL.len()] = TextRole::ALL.map(pane::font_of);
+        let mut once = true;
+        let output = ctx.run_ui(input(sheet.rect().size()), |ui| {
+            // egui may ask for a frame twice.
+            if !std::mem::take(&mut once) {
+                return;
+            }
+            let p = ui.painter().with_clip_rect(sheet.rect());
+            if let Some(title) = title.clone() {
+                // Over the panes, not over the numbers beside them.
+                let pane = placed.first().map_or(whole, Placed::pane);
+                let half = title.size().x / 2.0;
+                let middle = pane.center().x.min(whole.right() - half).max(whole.left() + half);
+                p.galley(pos2(middle, whole.top()), title, t.text_primary);
+            }
+            for one in &placed {
+                let Some(kept) = figures.get_mut(&one.row.id) else { continue };
+                let mut lines = one.lines();
+                lines.extend(one.marks(kept, look));
+                plotcore_egui::paint_frame(&p, one.rect.min.to_vec2(), &one.scene, &fonts, &lines);
+            }
+            let boxes = paint_pins(&p, &placed, figures, subject, look);
+            for (one, boxes) in placed.iter().zip(&boxes) {
+                if let Some(corner) = look.legend {
+                    one.paint_legend(&p, look, corner, boxes);
+                }
+            }
+        });
+        sheet.take(output.shapes.clone(), &mut self.fonts);
+        output.drop_without_applying_deltas();
+        if let Some(mark) = &look.watermark {
+            let fonts = &mut self.fonts;
+            watermark::onto(&mut sheet, mark, image, look.dark, look.scale / look.screen, fonts);
+        }
+        Ok(sheet)
+    }
+
+    /// A row's figure as the picture is to have it, made if it is not there.
+    fn dress(&mut self, subject: &Subject, row: &Row, look: &Look, last: bool) {
+        if self.figures.get(&row.id).is_none_or(|k| k.built != row.built) {
+            let mut figure = pane::base_figure();
+            let lines = pane::make(&mut figure, &row.recipe);
+            let measure = measure(&self.ctx);
+            let _ = figure.set_text_measure(Some(measure));
+            self.figures.insert(row.id, Kept { built: row.built.clone(), figure, lines });
+        }
+        let Some(Kept { figure: f, lines, .. }) = self.figures.get_mut(&row.id) else { return };
+        let ground = carbon::tokens(look.dark).background;
+        let Subject { drawing, clock, .. } = *subject;
+        Paint { dark: look.dark, drawing, clock, ground, pane: ground }.apply(f);
+        let _ = f.set_text("grid", if look.grid { "loose" } else { "none" });
+        let _ = f.set_style("lineWidth", f64::from(look.line));
+        // The time is numbered once, under the last of them.
+        let _ = f.set_bool("xAxis", last);
+        let _ = f.set_text("xLabel", if look.axes == AxisNames::All { "Time" } else { "" });
+        for ((_, line), of) in lines.iter().zip(&row.looks) {
+            let colour = pane::rgba(of.colours[usize::from(look.dark)], 1.0);
+            let _ = f.set_line_colour(*line, Some(colour));
+        }
+        // The names of the axes, each in its own way: see `make`.
+        let units = look.axes != AxisNames::None;
+        let common = row.recipe.common_unit().filter(|_| units).unwrap_or_default();
+        let _ = f.set_text("yLabel", common);
+        for ((_, line), of) in lines.iter().zip(&row.recipe.lines) {
+            if row.recipe.shared.is_some() {
+                let _ = f.set_line_text(*line, "axisLabel", if units { &of.unit } else { "" });
+            }
+        }
+        // The view last: what it is fitted to is there now.
+        let [lo, hi] = subject.whole.unwrap_or([f64::NAN, f64::NAN]);
+        let _ = f.set_number("fitXLow", lo);
+        let _ = f.set_number("fitXHigh", hi);
+        for (_, line) in lines.iter() {
+            let _ = f.set_line_number(*line, "scale", 1.0);
+            let _ = f.set_line_number(*line, "shift", 0.0);
+        }
+        let _ = f.reset_view();
+        if let Some([a, b]) = subject.x {
+            let _ = f.set_x_view(a, b);
+            if let Some([lo, hi]) = row.y {
+                let _ = f.set_view(a, b, lo, hi);
+            }
+        }
+        pane::own_axes(f, lines, &row.own);
+    }
+
+    /// Lay the figures out in `room`, one below the other, their panes as wide as one another and
+    /// as high as their shares.
+    fn place<'a>(
+        &mut self,
+        rows: &[&'a Row],
+        room: Rect,
+        look: &Look,
+    ) -> Result<Vec<Placed<'a>>, String> {
+        let rects = |gutters: &[Gutters]| -> Vec<Rect> {
+            let side = |n: usize| gutters.iter().map(|g| g.0[n]).fold(0.0, f32::max);
+            let (left, right) = (room.left() + side(0), room.right() - side(1));
+            let right = right.max(left + 1.0);
+            let gaps = GAP * rows.len().saturating_sub(1) as f32;
+            let around: f32 = gutters.iter().map(|g| g.0[2] + g.0[3]).sum();
+            let shares: Vec<(f32, f32)> = rows.iter().map(|r| (r.least(), r.weight)).collect();
+            let panes = pane::distribute((room.height() - gaps - around).max(1.0), &shares);
+            let mut y = room.top();
+            let place = |(height, Gutters([l, r, above, below])): (f32, &Gutters)| {
+                let rect = Rect::from_min_max(
+                    pos2(left - l, y),
+                    pos2(right + r, y + above + height + below),
+                );
+                y = rect.bottom() + GAP;
+                rect
+            };
+            panes.into_iter().zip(gutters).map(place).collect()
+        };
+        // What is around a pane goes by its numbers, and they by how large it is: some turns, and
+        // it holds still.
+        let mut gutters = vec![Gutters([70.0, 14.0, 8.0, 8.0]); rows.len()];
+        for _ in 0..4 {
+            let placed = rects(&gutters);
+            let mut now = Vec::with_capacity(rows.len());
+            for (row, rect) in rows.iter().zip(&placed) {
+                now.push(Gutters::of(&self.scene(row, rect.size(), look.scale, 0)?));
+            }
+            let still = now.iter().zip(&gutters).all(|(a, b)| a.near(b));
+            gutters = now;
+            if still {
+                break;
+            }
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for (row, rect) in rows.iter().zip(rects(&gutters)) {
+            let scene = self.scene(row, rect.size(), look.scale, FORM_RUNS | FORM_BARS)?;
+            out.push(Placed { row, rect, scene });
+        }
+        Ok(out)
+    }
+
+    /// A row's figure at a size, with these forms of its lines.
+    fn scene(&mut self, row: &Row, size: Vec2, scale: f32, forms: i32) -> Result<Scene, String> {
+        let f = &mut self.figures.get_mut(&row.id).ok_or("its figure could not be made")?.figure;
+        let [w, h] = [size.x, size.y].map(|side| f64::from(side.max(1.0)));
+        f.set_size(w, h, f64::from(scale)).map_err(|e| e.to_string())?;
+        // The ground is the sheet's: one for all of them.
+        let request = SceneRequest { forms, transparent: true, ..SceneRequest::default() };
+        f.scene_for(&request).map_err(|e| e.to_string())
+    }
+}
+
+type Measures = (Box<dyn Fn(&str, TextRole) -> f64 + Send>, Box<dyn Fn(TextRole) -> f64 + Send>);
+
+/// How plotcore is told how large a text is: as the painter sets it.
+fn measure(ctx: &Context) -> Measures {
+    let (wide, tall) = (ctx.clone(), ctx.clone());
+    let width = move |text: &str, role: TextRole| {
+        let galley = wide
+            .fonts_mut(|f| f.layout_no_wrap(text.to_owned(), pane::font_of(role), Color32::WHITE));
+        f64::from(galley.size().x)
+    };
+    let height =
+        move |role: TextRole| f64::from(tall.fonts_mut(|f| f.row_height(&pane::font_of(role))));
+    (Box::new(width), Box::new(height))
+}
+
+fn area_of(scene: &Scene) -> Rect {
+    let a = &scene.area;
+    let [x, y, w, h] = [a.x, a.y, a.width, a.height].map(|v| v as f32);
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+
+/// How much of the lines of a scene is under `rect`: how long they are in it.
+fn hidden(scene: &Scene, rect: Rect) -> f32 {
+    let at = |p: &[f64; 2]| pos2(p[0] as f32, p[1] as f32);
+    let mut sum = 0.0;
+    for line in &scene.lines {
+        for pair in line.runs.iter().flat_map(|run| run.windows(2)) {
+            sum += within(rect, at(&pair[0]), at(&pair[1]));
+        }
+        for corners in line.bars.chunks_exact(2) {
+            let bar = Rect::from_two_pos(at(&corners[0]), at(&corners[1])).intersect(rect);
+            if bar.is_positive() {
+                sum += bar.height();
+            }
+        }
+    }
+    sum
+}
+
+/// How long the part of `a`..`b` is that is in `rect`.
+fn within(rect: Rect, a: Pos2, b: Pos2) -> f32 {
+    let (mut from, mut to) = (0.0f32, 1.0f32);
+    for (a, d, range) in [(a.x, b.x - a.x, rect.x_range()), (a.y, b.y - a.y, rect.y_range())] {
+        if d == 0.0 {
+            if !range.contains(a) {
+                return 0.0;
+            }
+            continue;
+        }
+        let (enters, leaves) = ((range.min - a) / d, (range.max - a) / d);
+        from = from.max(enters.min(leaves));
+        to = to.min(enters.max(leaves));
+    }
+    (to - from).max(0.0) * (b - a).length()
+}
+
+impl Placed<'_> {
+    fn pane(&self) -> Rect {
+        area_of(&self.scene).translate(self.rect.min.to_vec2())
+    }
+
+    /// The lines as shapes: those of a dense one, its bars, as they are, and not on whole pixels.
+    fn lines(&self) -> Vec<Shape> {
+        let at = |p: &[f64; 2]| self.rect.min + vec2(p[0] as f32, p[1] as f32);
+        let mut out = Vec::new();
+        for line in &self.scene.lines {
+            let ink = plotcore_egui::colour(line.colour);
+            if !line.bars.is_empty() {
+                let bars = line.bars.chunks_exact(2);
+                let bars = bars.map(|c| bar(Rect::from_two_pos(at(&c[0]), at(&c[1])), ink));
+                out.push(Shape::Vec(bars.collect()));
+            }
+            for run in &line.runs {
+                let points = run.iter().map(at).collect();
+                out.push(Shape::line(points, egui::Stroke::new(line.width as f32, ink)));
+            }
+        }
+        out
+    }
+
+    /// The marks on the samples, as the window has them.
+    fn marks(&self, kept: &mut Kept, look: &Look) -> Vec<Shape> {
+        let Kept { figure, lines, .. } = kept;
+        let width = self.scene.area.width as f32;
+        // On a wider line they are larger, or they would be lost in it.
+        let radius = style::MARK_RADIUS + (look.line - 1.0).max(0.0);
+        let mut out = Vec::new();
+        for ((of, recipe), (_, line)) in
+            self.row.looks.iter().zip(&self.row.recipe.lines).zip(lines)
+        {
+            let LineLook { style, colours, marked, .. } = of;
+            let samples = recipe.samples();
+            let at = pane::marked(figure, *line, samples, style.marks, width, *marked);
+            let ink = colours[usize::from(look.dark)];
+            for v in at.into_iter().flatten() {
+                out.extend(style::mark(self.rect.min + v, style.shape, radius, ink));
+            }
+        }
+        out
+    }
+
+    /// Paint its legend into a corner of its pane, off the `boxes` in it if it can choose.
+    fn paint_legend(&self, p: &egui::Painter, look: &Look, corner: Corner, boxes: &Boxes) {
+        let pane = self.pane();
+        let Some(Legend { size, entries }) = Legend::of(p, self.row, look, pane.size()) else {
+            return;
+        };
+        let hides = |corner: Corner| {
+            let rect = corner.place(pane, size, LEGEND_GAP);
+            let boxes = boxes.values.iter().chain(&boxes.times);
+            let boxes = boxes.map(|b| b.intersect(rect)).filter(|b| b.is_positive());
+            let lines = hidden(&self.scene, rect.translate(-self.rect.min.to_vec2()));
+            lines + boxes.map(|b| b.area()).sum::<f32>()
+        };
+        let corner = match corner {
+            Corner::Auto => {
+                let corners = Corner::ALL.into_iter().filter(|c| *c != Corner::Auto);
+                let judged = corners.map(|c| (c, hides(c)));
+                let best = judged.reduce(|a, b| if b.1 < a.1 { b } else { a });
+                best.map_or(Corner::TopRight, |(c, _)| c)
+            }
+            corner => corner,
+        };
+        let t = carbon::tokens(look.dark);
+        let rect = corner.place(pane, size, LEGEND_GAP);
+        let edge = egui::Stroke::new(1.0, t.border_subtle_01);
+        let ground = t.background.gamma_multiply(0.9);
+        p.rect(rect, 0.0, ground, edge, egui::StrokeKind::Inside);
+        for Entry { at, of, name } in entries {
+            let at = rect.min + at;
+            let middle = at.y + LEGEND_ROW / 2.0;
+            if let Some(of) = of {
+                let ink = of.colours[usize::from(look.dark)];
+                let stroke = egui::Stroke::new(look.line.max(2.0), ink);
+                p.hline(at.x..=at.x + LEGEND_SWATCH, middle, stroke);
+                if of.marked {
+                    let centre = pos2(at.x + LEGEND_SWATCH / 2.0, middle);
+                    let radius = style::MARK_RADIUS + (look.line - 1.0).max(0.0);
+                    p.extend(style::mark(centre, of.style.shape, radius, ink));
+                }
+            }
+            let x = at.x + LEGEND_SWATCH + LEGEND_PAD;
+            carbon::paint_centred(p, x, middle, name, 0.0, t.text_primary);
+        }
+    }
+}
+
+// --- the legend ---------------------------------------------------------------------------------
+
+/// From a legend to the edges of the pane, around what is in it, and how high a name is.
+const LEGEND_GAP: f32 = 8.0;
+const LEGEND_PAD: f32 = 8.0;
+const LEGEND_ROW: f32 = 18.0;
+/// The piece of its line beside each name.
+const LEGEND_SWATCH: f32 = 16.0;
+
+/// The names of the lines in a plot: in columns, if it is too low to have them in one.
+struct Legend<'a> {
+    size: Vec2,
+    entries: Vec<Entry<'a>>,
+}
+
+/// A name and where it is from the corner of the legend; the last can be how many there are
+/// besides, where there is no room for them.
+struct Entry<'a> {
+    at: Vec2,
+    of: Option<&'a LineLook>,
+    name: std::sync::Arc<egui::Galley>,
+}
+
+impl<'a> Legend<'a> {
+    fn of(p: &egui::Painter, row: &'a Row, look: &Look, pane: Vec2) -> Option<Legend<'a>> {
+        let font = carbon::sans(carbon::LABEL);
+        let ink = carbon::tokens(look.dark).text_primary;
+        let set = |text: String| p.layout_no_wrap(text, font.clone(), ink);
+        let around = LEGEND_SWATCH + LEGEND_PAD;
+        // As much of the pane as it may take: all its width, if that is little.
+        let whole = pane - Vec2::splat(2.0 * LEGEND_GAP);
+        let wide = whole.x.min(240.0).max(0.7 * pane.x);
+        let most = vec2(wide, whole.y) - Vec2::splat(2.0 * LEGEND_PAD);
+        let lines = (most.y / LEGEND_ROW).floor().max(1.0) as usize;
+        let room = (most.x - around).max(24.0);
+        let mut names: Vec<(Option<&LineLook>, std::sync::Arc<egui::Galley>)> = Vec::new();
+        for (recipe, of) in row.recipe.lines.iter().zip(&row.looks) {
+            let own = look.names.get(&recipe.key).map(|n| n.trim()).filter(|n| !n.is_empty());
+            let wide = |t: &str| set(t.to_owned()).size().x;
+            let name = text::ellipsize_middle(own.unwrap_or(&of.name), room, wide);
+            names.push((Some(of), set(name)));
+        }
+        let widest = names.iter().map(|(_, g)| g.size().x).fold(0.0, f32::max).ceil();
+        let column = around + widest;
+        let columns = (((most.x + 2.0 * LEGEND_PAD) / (column + 2.0 * LEGEND_PAD)) as usize).max(1);
+        if names.len() > lines * columns {
+            let shown = lines * columns - 1;
+            let more = names.len() - shown;
+            names.truncate(shown);
+            names.push((None, set(format!("+{more} more"))));
+        }
+        let columns = names.len().div_ceil(lines);
+        let rows = names.len().div_ceil(columns.max(1));
+        let step = vec2(column + 2.0 * LEGEND_PAD, LEGEND_ROW);
+        let place = |(n, (of, name))| Entry {
+            at: Vec2::splat(LEGEND_PAD) + step * vec2((n / rows) as f32, (n % rows) as f32),
+            of,
+            name,
+        };
+        let inside = vec2(columns as f32 * step.x - 2.0 * LEGEND_PAD, rows as f32 * step.y);
+        let some = !names.is_empty();
+        some.then(|| Legend {
+            size: inside + Vec2::splat(2.0 * LEGEND_PAD),
+            entries: names.into_iter().enumerate().map(place).collect(),
+        })
+    }
+}
+
+// --- pinned cursors -----------------------------------------------------------------------------
+
+/// What the pinned cursors say in a plot, and where.
+#[derive(Clone, Default)]
+struct Boxes {
+    values: Vec<Rect>,
+    times: Vec<Rect>,
+}
+
+/// A pinned cursor in one plot: its samples there, the one its crosshair is on, and the time of
+/// that, as it is written.
+struct Crossing {
+    plot: usize,
+    told: Vec<Told>,
+    cross: usize,
+    time: String,
+    /// It is said here, not only under a plot further down.
+    says_time: bool,
+}
+
+/// Where a pinned cursor is. The numbers of the time are under the last plot only: there the time
+/// of it is, and in another at the foot of its pane, if it is another time than below.
+fn crossings(
+    pin: &Pin,
+    placed: &[Placed<'_>],
+    figures: &mut HashMap<RowId, Kept>,
+    subject: &Subject,
+    look: &Look,
+) -> Vec<Crossing> {
+    let dark = usize::from(look.dark);
+    let mut out: Vec<Crossing> = Vec::new();
+    for (plot, one) in placed.iter().enumerate().rev() {
+        let Some(Kept { figure, lines, .. }) = figures.get_mut(&one.row.id) else { continue };
+        let Row { recipe, looks, .. } = one.row;
+        let of = |key: SeriesKey| recipe.lines.iter().position(|l| l.key == key);
+        let says = |key: SeriesKey, y: f64| {
+            let i = of(key);
+            let unit = i.filter(|_| subject.units).map_or("", |i| &recipe.lines[i].unit);
+            pane::line_of(i.map(|i| looks[i].colours[dark]), y, unit)
+        };
+        let wanted = lines.iter().filter(|(k, _)| pin.everywhere || *k == pin.key);
+        let sampled: Vec<_> = wanted
+            .filter_map(|&(k, line)| Some((k, line, recipe.lines[of(k)?].samples())))
+            .collect();
+        let told = pane::told_at(figure, sampled, pin.time, one.rect.min, &says);
+        let Some(cross) = pane::crossed(&told, pin.time, 0.0, Some(pin.key)) else { continue };
+        let [x0, x1, ..] = figure.view();
+        let x = told[cross].1;
+        let time = figure.axis_text(Axis::X, x, x0, x1);
+        let time = time.unwrap_or_else(|_| text::time(x, !subject.clock));
+        let says_time = out.last().is_none_or(|below| below.time != time);
+        out.push(Crossing { plot, told, cross, time, says_time });
+    }
+    out
+}
+
+/// Paint the pinned cursors, and say where what they say is, plot by plot.
+fn paint_pins(
+    p: &egui::Painter,
+    placed: &[Placed<'_>],
+    figures: &mut HashMap<RowId, Kept>,
+    subject: &Subject,
+    look: &Look,
+) -> Vec<Boxes> {
+    let t = carbon::tokens(look.dark);
+    let mut boxes = vec![Boxes::default(); placed.len()];
+    if !look.pins {
+        return boxes;
+    }
+    let pins = subject.pins.iter();
+    let all: Vec<Crossing> =
+        pins.flat_map(|pin| crossings(pin, placed, figures, subject, look)).collect();
+    // All their lines first, or those of one would be over what another says.
+    for Crossing { plot, told, cross, .. } in &all {
+        let (pane, chrome) = (placed[*plot].pane(), &placed[*plot].scene.chrome);
+        let inside = p.with_clip_rect(pane);
+        cursor::crosshair(&inside, pane, told[*cross].2.at, pane::hairs_of(chrome));
+    }
+    for (plot, (one, boxes)) in placed.iter().zip(&mut boxes).enumerate() {
+        let last = plot + 1 == placed.len();
+        let pane = one.pane();
+        let free = if last { pane } else { cursor::above_time(pane) };
+        let inside = p.with_clip_rect(pane);
+        let here = || all.iter().filter(|c| c.plot == plot);
+        for Crossing { told, cross, .. } in here() {
+            let notes: Vec<Note> = told.iter().map(|(.., n)| n.clone()).collect();
+            let values = &mut boxes.values;
+            let said = cursor::beside_samples(&inside, t, free, *cross, None, values, &notes);
+            values.extend(said.iter().map(|b| b.rect));
+        }
+        let times = here().filter(|c| last || c.says_time);
+        let times: Vec<_> = times.map(|c| (c.told[c.cross].2.at.x, c.time.clone())).collect();
+        let said = if last {
+            cursor::times(&p.with_clip_rect(one.rect), t, pane, one.rect, &times)
+        } else {
+            cursor::times_inside(&inside, t, pane, &times)
+        };
+        boxes.times.extend(said.iter().map(|b| b.rect));
+    }
+    boxes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_legend_hides_is_the_length_of_the_lines_in_it() {
+        let rect = Rect::from_min_max(pos2(10.0, 10.0), pos2(20.0, 30.0));
+        let of = |a: [f32; 2], b: [f32; 2]| within(rect, a.into(), b.into()).round();
+        assert_eq!(of([0.0, 15.0], [100.0, 15.0]), 10.0);
+        assert_eq!(of([12.0, 0.0], [12.0, 15.0]), 5.0);
+        assert_eq!(of([12.0, 12.0], [15.0, 16.0]), 5.0);
+        assert_eq!(of([0.0, 5.0], [100.0, 5.0]), 0.0);
+        assert_eq!(of([5.0, 0.0], [5.0, 100.0]), 0.0);
+        assert_eq!(of([0.0, 12.0], [9.0, 12.0]), 0.0);
+        // Past a corner, not over it.
+        assert_eq!(of([0.0, 12.0], [12.0, 0.0]), 0.0);
+        assert_eq!(of([15.0, 15.0], [15.0, 15.0]), 0.0);
+    }
+
+    #[test]
+    fn a_legend_is_in_the_corner_it_is_said_to_be_in() {
+        let area = Rect::from_min_max(pos2(100.0, 50.0), pos2(300.0, 150.0));
+        let at = |corner: Corner| corner.place(area, vec2(40.0, 20.0), 8.0).min;
+        assert_eq!(at(Corner::TopLeft), pos2(108.0, 58.0));
+        assert_eq!(at(Corner::TopRight), pos2(252.0, 58.0));
+        assert_eq!(at(Corner::BottomLeft), pos2(108.0, 122.0));
+        assert_eq!(at(Corner::BottomRight), pos2(252.0, 122.0));
+    }
+}

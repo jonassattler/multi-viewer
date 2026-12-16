@@ -518,6 +518,11 @@ pub fn style(style: &mut Style, t: &Tokens) {
     v.widgets.hovered = flat(t.field_hover_01, t.text_primary);
     v.widgets.active = flat(t.layer_active_01, t.text_primary);
     v.widgets.open = flat(t.field_hover_01, t.text_primary);
+    // What egui takes these for is the handle of a scroll bar; a widget's own fill is the weak
+    // one. In the fill of a field the handle could not be told from its track until the pointer
+    // was on it, and where the wheel had scrolled to was not to be seen.
+    v.widgets.inactive.bg_fill = t.border_strong_01;
+    (v.widgets.hovered.bg_fill, v.widgets.active.bg_fill) = (t.icon_secondary, t.icon_secondary);
     // Selected text; and the outline of a focused text box, which is Carbon's focus.
     v.selection.bg_fill = t.highlight;
     v.selection.stroke = Stroke::new(2.0, t.focus);
@@ -571,6 +576,8 @@ pub enum Icon {
     Draggable,
     Email,
     ErrorFilled,
+    /// An arrow up out of a tray.
+    Export,
     FitToScreen,
     FolderOpen,
     /// A function of x: post processing.
@@ -620,6 +627,7 @@ impl Icon {
             Icon::Draggable => icon!("draggable"),
             Icon::Email => icon!("email"),
             Icon::ErrorFilled => icon!("error--filled"),
+            Icon::Export => icon!("export"),
             Icon::FitToScreen => icon!("fit-to-screen"),
             Icon::FolderOpen => icon!("folder--open"),
             Icon::FunctionMath => icon!("function-math"),
@@ -1733,9 +1741,9 @@ pub fn text_field(
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let widgets = &ui.visuals().widgets;
     let fill = if ui.is_enabled() && ui.rect_contains_pointer(rect) {
-        widgets.hovered.bg_fill
+        widgets.hovered.weak_bg_fill
     } else {
-        widgets.inactive.bg_fill
+        widgets.inactive.weak_bg_fill
     };
     ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
     let inner = rect.shrink2(vec2(if size.y < 32.0 { 8.0 } else { 16.0 }, 0.0));
@@ -1919,12 +1927,27 @@ pub fn modal_body<R>(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui) -> R)
 /// The buttons across a modal's foot: the one that leaves things as they are, and the one
 /// the modal is there for.
 pub fn modal_buttons(ui: &mut Ui, width: f32, leave: &str, go: &str) -> [Response; 2] {
+    button_row(ui, width, [(Button::secondary(leave), true), (Button::primary(go), true)])
+}
+
+/// Buttons across a modal's foot, as wide as one another, and whether each can be clicked.
+pub fn button_row<const N: usize>(
+    ui: &mut Ui,
+    width: f32,
+    buttons: [(Button, bool); N],
+) -> [Response; N] {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
-        let half = ((width - 1.0) / 2.0).floor();
-        let leave = ui.add(Button::secondary(leave).size(Size::Lg).width(half));
-        let go = ui.add(Button::primary(go).size(Size::Lg).width(width - half - 1.0));
-        [leave, go]
+        let each = ((width - (N - 1) as f32) / N as f32).floor();
+        let mut room = width;
+        let mut n = 0;
+        buttons.map(|(button, enabled)| {
+            n += 1;
+            // The last takes what is left of a pixel's fraction.
+            let wide = if n == N { room } else { each };
+            room -= wide + 1.0;
+            ui.add_enabled(enabled, button.size(Size::Lg).width(wide))
+        })
     })
     .inner
 }
@@ -1939,7 +1962,7 @@ pub fn on_layer(ui: &mut Ui) {
         (&mut v.widgets.hovered, t.field_hover_02),
         (&mut v.widgets.open, t.field_hover_02),
     ] {
-        (w.bg_fill, w.weak_bg_fill) = (fill, fill);
+        w.weak_bg_fill = fill;
     }
     v.text_edit_bg_color = Some(t.field_02);
 }
@@ -2163,6 +2186,7 @@ mod tests {
             Icon::Draggable,
             Icon::Email,
             Icon::ErrorFilled,
+            Icon::Export,
             Icon::FitToScreen,
             Icon::FolderOpen,
             Icon::FunctionMath,
@@ -2222,6 +2246,20 @@ mod tests {
         // The teal next to each cannot.
         assert!(contrast(hex(0x007d79), WHITE.layer_selected_hover_01) < 4.5);
         assert!(contrast(hex(0x08bdba), G100.layer_selected_hover_01) < 4.5);
+    }
+
+    #[test]
+    fn the_handle_of_a_scroll_bar_is_seen_on_its_track() {
+        for t in [&WHITE, &G100] {
+            let mut s = Style::default();
+            style(&mut s, t);
+            // At rest and held: the wheel scrolls with the pointer nowhere near the bar.
+            for handle in [s.visuals.widgets.inactive.bg_fill, s.visuals.widgets.active.bg_fill] {
+                let c = contrast(handle, s.visuals.extreme_bg_color);
+                assert!(c >= 2.8, "{handle:?}: {c:.2}");
+            }
+            assert_eq!(s.visuals.widgets.inactive.weak_bg_fill, t.field_01, "a field's is its own");
+        }
     }
 
     #[test]

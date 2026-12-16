@@ -18,6 +18,8 @@ pub struct Lettering {
     /// How wide the line is, and how high: from the top of its highest letters to the bottom of
     /// its lowest, whether it has such or not.
     pub size: Vec2,
+    /// How far under 0 the line is that its letters stand on.
+    pub baseline: f32,
 }
 
 /// Takes outlines to where their letter is.
@@ -107,22 +109,39 @@ pub fn letters(text: &str, fonts: &[&[u8]]) -> Option<Lettering> {
         }
     }
     let height = (line.ascent - line.descent) / em;
-    Some(Lettering { path: path.finish()?, size: vec2(x, height) })
+    Some(Lettering { path: path.finish()?, size: vec2(x, height), baseline: base })
 }
 
 impl Lettering {
+    /// Its outlines `size` large, the line they stand on beginning at `at` and turned by `angle`
+    /// about `pivot`.
+    pub fn outlines(
+        &self,
+        size: f32,
+        at: egui::Pos2,
+        angle: f32,
+        pivot: egui::Pos2,
+    ) -> Option<Path> {
+        let placed = Transform::from_translate(0.0, -self.baseline)
+            .post_scale(size, size)
+            .post_translate(at.x - pivot.x, at.y - pivot.y);
+        self.path.clone().transform(turned(placed, angle).post_translate(pivot.x, pivot.y))
+    }
+
+    /// It drawn `scale` large and turned by `angle` about its middle, which is at `centre`.
+    pub fn across(&self, scale: f32, angle: f32, centre: Vec2) -> Option<Path> {
+        let placed = turned(Transform::from_translate(-self.size.x / 2.0, 0.0), angle)
+            .post_scale(scale, scale)
+            .post_translate(centre.x, centre.y);
+        self.path.clone().transform(placed)
+    }
+
     /// It drawn `scale` pixels large and turned by `angle` about its middle, which is at `centre`
     /// of a picture of `size` pixels: what of that has something in it, white where the letters
     /// are, and where that is.
     pub fn draw(&self, scale: f32, angle: f32, centre: Vec2, size: Vec2) -> (ColorImage, Rect) {
-        let (sin, cos) = angle.sin_cos();
-        let middle = self.size.x / 2.0;
-        let placed = Transform::from_translate(-middle, 0.0)
-            .post_concat(Transform::from_row(cos, sin, -sin, cos, 0.0, 0.0))
-            .post_scale(scale, scale)
-            .post_translate(centre.x, centre.y);
         let nothing = || (ColorImage::default(), Rect::NOTHING);
-        let Some(path) = self.path.clone().transform(placed) else { return nothing() };
+        let Some(path) = self.across(scale, angle, centre) else { return nothing() };
         let of = path.bounds();
         let whole = Rect::from_min_size(egui::Pos2::ZERO, size);
         let (min, max) = (egui::pos2(of.left(), of.top()), egui::pos2(of.right(), of.bottom()));
@@ -140,6 +159,12 @@ impl Lettering {
         let size = [map.width() as usize, map.height() as usize];
         (ColorImage::from_rgba_premultiplied(size, map.data()), part)
     }
+}
+
+/// `placed`, then turned by `angle` about 0.
+fn turned(placed: Transform, angle: f32) -> Transform {
+    let (sin, cos) = angle.sin_cos();
+    placed.post_concat(Transform::from_row(cos, sin, -sin, cos, 0.0, 0.0))
 }
 
 #[cfg(test)]

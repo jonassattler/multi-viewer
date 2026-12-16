@@ -1,5 +1,3 @@
-@Claude DO NOT IMPLEMENT ignore the content
-
 The Application should support on the fly post procssing by python Scripts. This should work as follows.
 - There is a user directory, with some good default directory both for Linux and Windows. Inside that directory are python files, which get a time series and metadata about the time series and from that produce another time series. The Script can also declare different Units for the new time series and also a differnt time base. It also declares a Name and can also declare settings. My program metasim-gui already has a similar feature, which you should look at.
 - The User selects a python interpreter or maybe also a python environement in the Options Menu, that interpreter/venv will be used to execute the python Scripts.

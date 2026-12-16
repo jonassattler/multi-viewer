@@ -38,6 +38,12 @@ harfrust = "0.12"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 # The images a watermark can be, other than an SVG.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# A plot on the clipboard: what egui copies with too, which keeps why it could not to itself.
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+# A plot as a file: a PNG that says how large it is, which `image` cannot write, and a PDF.
+png = "0.18"
+pdf-writer = "0.16"
+flate2.workspace = true
 
 # To start under XWayland, where winit 0.30 hands files dropped onto the window on.
 [target.'cfg(target_os = "linux")'.dependencies]

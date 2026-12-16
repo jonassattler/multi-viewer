@@ -134,6 +134,15 @@ pub fn time_about(seconds: f64, only_seconds: bool, apart: f64, trim: bool) -> S
     format!("{} s", if nothing { &text[1..] } else { text })
 }
 
+/// Some names in a line, the first `most` of them and how many there are besides.
+pub fn list_of(names: &[String], most: usize) -> String {
+    let shown = names[..names.len().min(most)].join(", ");
+    match names.len().saturating_sub(most) {
+        0 => shown,
+        more => format!("{shown} +{more}"),
+    }
+}
+
 /// A note of a reader's with what it has in backticks, as code is quoted, in quotation
 /// marks: in Plex a backtick after a letter reads as its accent.
 pub fn quoted(text: &str) -> String {
