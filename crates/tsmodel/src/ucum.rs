@@ -352,7 +352,10 @@ fn lookup_token(token: &str) -> Option<&'static str> {
         ("mph", "[mi_i]/h"),
         ("kph", "km/h"),
     ];
-    TOKENS.iter().find(|(k, _)| *k == token).map(|(_, code)| *code)
+    // The names of units, which no other spelling differs from only by its capitals.
+    const NAMES: &[(&str, &str)] = &[("newton", "N"), ("newtons", "N")];
+    let name = || NAMES.iter().find(|(k, _)| k.eq_ignore_ascii_case(token));
+    TOKENS.iter().find(|(k, _)| *k == token).or_else(name).map(|(_, code)| *code)
 }
 
 /// Syntactic clean-up toward UCUM: superscripts, `^`, micro signs, product signs, word
@@ -1095,6 +1098,13 @@ mod tests {
             ("°/s", "deg/s"),
             ("Grad", "deg"),
             ("sec", "s"),
+            ("Newton", "N"),
+            ("newton", "N"),
+            ("NEWTON", "N"),
+            ("[nEwToN]", "N"),
+            ("Newtons", "N"),
+            ("Newton/mm", "N/mm"),
+            ("newton*m", "N.m"),
         ] {
             assert_eq!(map(raw), (Some(code.to_owned()), UcumStatus::Mapped), "{raw}");
             assert!(is_valid(code), "{code} must itself be valid");

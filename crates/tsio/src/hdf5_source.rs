@@ -11,12 +11,17 @@
 //! - **Links**: an object with several names is listed under each. A soft link is not listed,
 //!   as the reader does not tell of them; what it points to is, at its own place.
 //! - **Units** come from the attribute `Unit` or `Units`, in any capitalisation.
+//! - **Virtual** datasets are read from the datasets they are made of, in this file or in
+//!   others beside it ([`stored`]).
 //!
 //! Opening walks the whole file ([`walk`]), but reads only its structure and the first value
 //! of each time; a series is read when asked for. The file is memory-mapped, so hundreds of
 //! thousands of datasets are listed in about a second.
 
 mod decode;
+mod file;
+mod mapping;
+mod stored;
 mod time;
 mod walk;
 
@@ -26,13 +31,15 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use hdf5_pure::{AttrValue, Datatype, FilterId, Layout};
+use hdf5_pure::{AttrValue, Datatype, Layout};
 use tsmodel::{
     Context, Dataset, Error, GroupId, GroupKind, Item, MetaValue, Metadata, Origin, Quantity,
     Result, SeriesId, SeriesInfo, Source, TimeBase, TimeBaseId, TimeKind, Unit, Values,
 };
 
 use crate::Progress;
+use file::{Files, Opened};
+use stored::Stored;
 use time::Clock;
 use walk::{Found, LeftOut};
 
@@ -40,7 +47,7 @@ use walk::{Found, LeftOut};
 pub const SIGNATURE: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
 
 pub struct Hdf5Source {
-    file: hdf5_pure::File,
+    main: Opened,
     /// How many of the dataset's series and groups are the file's; overlays add more.
     series: usize,
     groups: usize,
@@ -66,49 +73,19 @@ fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
 pub fn open(path: &Path, progress: &Progress) -> Result<(Dataset, Arc<dyn Source>)> {
     guarded(|| {
         let mut warnings = Vec::new();
-        let file = open_file(path, &mut warnings)?;
-        let (mut ds, clocks) = describe(&file, Origin::from_path(path, "HDF5"), progress)?;
+        let main = Opened::open(path, &mut warnings)?;
+        let (mut ds, clocks) = describe(&main, Origin::from_path(path, "HDF5"), progress)?;
         ds.warnings.splice(0..0, warnings);
         let (series, groups) = (ds.series.len(), ds.groups.len());
-        Ok((ds, Arc::new(Hdf5Source { file, series, groups, clocks }) as Arc<dyn Source>))
+        Ok((ds, Arc::new(Hdf5Source { main, series, groups, clocks }) as Arc<dyn Source>))
     })
-}
-
-fn open_file(path: &Path, warnings: &mut Vec<String>) -> Result<hdf5_pure::File> {
-    use hdf5_pure::{ChunkCacheConfig, FileAccessProperties, WriteMarkPolicy};
-    // Series are read whole and kept by the handle: a cache of their chunks would only be a
-    // second copy.
-    let options = FileAccessProperties::new().with_chunk_cache(ChunkCacheConfig::disabled());
-    match hdf5_pure::File::from_source_with_options(walk::Mapped::open(path)?, options) {
-        Err(hdf5_pure::Error::FileMarkedInUse(_)) => {}
-        other => return other.map_err(err),
-    }
-    let options = options.with_write_mark_policy(WriteMarkPolicy::AllowSnapshot);
-    let file = hdf5_pure::File::from_source_with_options(walk::Mapped::open(path)?, options)
-        .map_err(|e| match e {
-            hdf5_pure::Error::FileMarkedInUse(_) => Error::Unsupported(
-                "the file is still being written, or its writer stopped without closing it \
-                 (\"h5clear -s\" from the HDF5 tools clears that mark)"
-                    .into(),
-            ),
-            e => err(e),
-        })?;
-    warnings.push(
-        "The file is still open for writing or was not closed properly: what was written last \
-         may be missing."
-            .into(),
-    );
-    Ok(file)
 }
 
 /// The dataset's time bases whose values need converting.
 type Clocks = HashMap<TimeBaseId, (SeriesId, Clock)>;
 
-fn describe(
-    file: &hdf5_pure::File,
-    origin: Origin,
-    progress: &Progress,
-) -> Result<(Dataset, Clocks)> {
+fn describe(main: &Opened, origin: Origin, progress: &Progress) -> Result<(Dataset, Clocks)> {
+    let file = &main.file;
     let mut ds = Dataset::new(origin);
     match file.root().attrs() {
         Ok(attrs) => ds.metadata = metadata_of(attrs),
@@ -117,7 +94,7 @@ fn describe(
     let version = file.superblock().version().get();
     ds.metadata.insert("HDF5 superblock version".into(), MetaValue::UInt(version.into()));
 
-    let mut tree = walk::walk(file, progress)?;
+    let mut tree = walk::walk(main, progress)?;
     // Members come in the order they are stored in; names are what a person looks by.
     for g in &mut tree.groups {
         g.found.sort_by(|a, b| natural(&a.name, &b.name));
@@ -369,61 +346,44 @@ fn shortest(v: f32) -> f64 {
 // --- reading --------------------------------------------------------------------------------
 
 impl Hdf5Source {
-    fn dataset(&self, ds: &Dataset, id: SeriesId) -> Result<hdf5_pure::Dataset> {
+    fn dataset(&self, files: &Files, ds: &Dataset, id: SeriesId) -> Result<Stored> {
         if id.0 as usize >= self.series {
             return Err(Error::UnknownSeries(id.0));
         }
-        self.file.dataset(&path_of(ds, id)).map_err(err)
+        let path = path_of(ds, id);
+        let data = self.main.file.dataset(&path).map_err(err)?;
+        Stored::of(files, &self.main, &path, data, 0)
     }
 
     fn read(&self, ds: &Dataset, id: SeriesId, range: Option<Range<u64>>) -> Result<Values> {
         guarded(|| {
-            let data = self.dataset(ds, id)?;
-            decode::read(&data, range, ds.origin.size).map_err(|e| explain(&data, e))
+            let files = Files::default();
+            Ok(self.dataset(&files, ds, id)?.read(&files, range)?.into())
         })
     }
 }
 
-/// Why a dataset cannot be read, in words of the file rather than of its format, where that
-/// is known.
-fn explain(data: &hdf5_pure::Dataset, e: Error) -> Error {
-    let filters = data.filters().unwrap_or_default();
-    let foreign = filters.iter().find_map(|f| match f {
-        FilterId::Szip => Some("SZIP".to_owned()),
-        FilterId::Custom(id) => Some(match id.get() {
-            307 => "bzip2".into(),
-            32001 => "Blosc".into(),
-            32004 => "LZ4".into(),
-            32008 => "Bitshuffle".into(),
-            32015 => "Zstandard".into(),
-            32026 => "Blosc2".into(),
-            id => format!("filter {id}"),
-        }),
-        FilterId::Zfp => Some("ZFP".into()),
-        _ => None,
-    });
-    if let Some(name) = foreign {
-        return Error::Unsupported(format!("compressed with {name}, which cannot be read"));
+/// What a virtual dataset is made of, each dataset on a line, and those that are missing
+/// marked.
+fn parts_of(stored: &Stored, files: &Files) -> MetaValue {
+    let (parts, all) = stored.parts(files, LIST_MAX);
+    let left = all - parts.len();
+    let line = |(part, there)| if there { part } else { format!("{part} (missing)") };
+    let mut lines: Vec<MetaValue> = parts.into_iter().map(line).map(MetaValue::Text).collect();
+    if left > 0 {
+        lines.push(MetaValue::Text(format!("… and {left} more")));
     }
-    match data.layout() {
-        Ok(Layout::Virtual) => Error::Unsupported(
-            "a virtual dataset, made up of parts of other datasets, which cannot be read".into(),
-        ),
-        Err(l) if l.to_string().contains("data layout version") => Error::Unsupported(
-            "compressed in a layout only HDF5 2.0 and later write, which cannot be read yet".into(),
-        ),
-        _ if e.to_string().contains("external files") => Error::Unsupported(
-            "its values are in external files beside this one, which are not read".into(),
-        ),
-        _ => e,
-    }
+    MetaValue::List(lines)
 }
 
-fn storage_of(data: &hdf5_pure::Dataset) -> Option<String> {
+fn storage_of(stored: &Stored) -> Option<String> {
+    if stored.is_virtual() {
+        return Some("virtual".into());
+    }
+    let data = &stored.data;
     Some(match data.layout().ok()? {
         Layout::Compact { .. } => "compact".into(),
         Layout::Contiguous { .. } => "contiguous".into(),
-        Layout::Virtual => "virtual".into(),
         Layout::Chunked { chunk_shape, .. } => {
             let mut text = format!("chunks of {}", dimensions(&chunk_shape));
             for f in data.filter_pipeline().unwrap_or_default() {
@@ -476,14 +436,16 @@ impl Source for Hdf5Source {
             Item::Group(id) if id.0 as usize >= self.groups => Ok(None),
             Item::Group(id) => {
                 let path = group_path(&ds, Some(id));
-                let group = self.file.group(&path).map_err(err)?;
+                let group = self.main.file.group(&path).map_err(err)?;
                 let mut out = metadata_of(group.attrs().map_err(err)?);
                 out.extend(unreadable(&out, group.attr_datatypes()));
                 out.insert("HDF5 path".into(), MetaValue::Text(path));
                 Ok(Some(out))
             }
             Item::Series(id) => {
-                let data = self.dataset(&ds, id)?;
+                let files = Files::default();
+                let stored = self.dataset(&files, &ds, id)?;
+                let data = &stored.data;
                 let mut out = metadata_of(data.attrs().map_err(err)?);
                 out.extend(unreadable(&out, data.attr_datatypes()));
                 let mut put = |name: &str, text: String| {
@@ -491,9 +453,12 @@ impl Source for Hdf5Source {
                 };
                 put("HDF5 path", path_of(&ds, id));
                 put("HDF5 type", data.datatype().map_err(err)?.to_string());
-                put("HDF5 shape", dimensions(&data.shape().map_err(err)?));
-                if let Some(storage) = storage_of(&data) {
+                put("HDF5 shape", dimensions(&stored.shape));
+                if let Some(storage) = storage_of(&stored) {
                     put("HDF5 storage", storage);
+                }
+                if stored.is_virtual() {
+                    out.insert("HDF5 parts".into(), parts_of(&stored, &files));
                 }
                 Ok(Some(out))
             }

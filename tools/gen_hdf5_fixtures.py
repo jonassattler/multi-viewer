@@ -194,13 +194,137 @@ def unreadable(f):
     n = 20
     f["Time"] = np.arange(n) * 0.5
     f["fine"] = np.arange(n) * 2.0
+    # Made of itself.
     layout = h5py.VirtualLayout((n,), "f8")
-    layout[:] = h5py.VirtualSource(f["fine"])
-    f.create_virtual_dataset("virtual", layout)
+    layout[:] = h5py.VirtualSource(".", "circle", shape=(n,))
+    f.create_virtual_dataset("circle", layout)
+    # Made of more than there is.
+    layout = h5py.VirtualLayout((n,), "f8")
+    layout[:] = h5py.VirtualSource(".", "short", shape=(n,))
+    f["short"] = np.arange(5.0)
+    f.create_virtual_dataset("too_much", layout)
+    # Made of something that is compressed in a way that cannot be read.
+    layout = h5py.VirtualLayout((n,), "i8")
+    layout[:] = h5py.VirtualSource(".", "szip", shape=(n,))
+    f.create_virtual_dataset("of_szip", layout)
     f.create_dataset("szip", data=np.arange(n), chunks=(n,), compression="szip")
     f.create_dataset(
         "external", shape=(n,), dtype="f8", external=[("elsewhere.bin", 0, h5py.h5f.UNLIMITED)]
     )
+
+
+def parts():
+    """The files the virtual datasets are made of, in a folder beside theirs."""
+    (OUT / "parts").mkdir(exist_ok=True)
+    for i in range(3):
+        libver = ("v110", "v114") if i == 1 else None
+        with h5py.File(OUT / "parts" / f"run_{i}.h5", "w", libver=libver) as f:
+            f["Time"] = (np.arange(50) + 50 * i) * 0.1
+            f["speed"] = (np.arange(50.0) + 50 * i) ** 2
+            f.create_dataset("packed", data=np.arange(50, dtype=">i4") * (i + 1), chunks=(8,), compression="gzip")
+            f["grid"] = np.arange(200.0).reshape(50, 4) + 1000 * i
+            f["text"] = np.array([f"{i}:{j}" for j in range(50)], dtype=h5py.string_dtype())
+            f.create_dataset("grown", data=np.arange(50.0 + i), chunks=(16,), maxshape=(None,))
+            f.create_dataset("rows", data=np.arange(5.0) + 10 * i)
+
+
+def low_level(f, name, shape, maxshape, mappings, dtype=h5py.h5t.IEEE_F64LE):
+    """A virtual dataset with selections h5py's own layouts do not make."""
+    plist = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+    plist.set_fill_value(np.array(-1.0))
+    for target, file, dataset, source in mappings:
+        plist.set_virtual(target, file.encode(), dataset.encode(), source)
+    space = h5py.h5s.create_simple(shape, maxshape)
+    h5py.h5d.create(f.id, name.encode(), dtype, space, plist)
+
+
+def steps(shape, maxshape, start, count, stride, block):
+    space = h5py.h5s.create_simple(shape, maxshape)
+    space.select_hyperslab(start, count, stride, block)
+    return space
+
+
+def virtual(f):
+    """Datasets made of parts of others, in this file and in the ones `parts` writes."""
+    run = [f"parts/run_{i}.h5" for i in range(3)]
+    source = lambda i, name, shape=(50,), **kw: h5py.VirtualSource(run[i], name, shape, **kw)
+
+    def joined(name, of, dtype, shape=(150,), runs=(0, 1, 2), fillvalue=None, at=lambda a, b: slice(a, b)):
+        layout = h5py.VirtualLayout(shape, dtype)
+        for i in runs:
+            layout[at(50 * i, 50 * (i + 1))] = source(i, of)
+        f.create_virtual_dataset(name, layout, fillvalue=fillvalue)
+
+    joined("Time", "Time", "f8")
+    joined("speed", "speed", "f8")
+    f["speed"].attrs["Unit"] = "km/h"
+    joined("packed", "packed", ">i4")
+    joined("text", "text", h5py.string_dtype())
+    joined("column", "speed", "f8", (150, 1), at=lambda a, b: (slice(a, b), 0))
+    joined("row", "speed", "f8", (1, 150), at=lambda a, b: (0, slice(a, b)))
+    # Other types than the parts have: cut off, and held at the largest there is.
+    joined("as_i1", "speed", "i1")
+    joined("as_f4", "packed", "f4")
+    # Nothing for the second part, with and without a fill value.
+    joined("gap", "speed", "f8", runs=(0, 2))
+    joined("gap_filled", "speed", "f8", runs=(0, 2), fillvalue=-7.5)
+    joined("gap_packed", "packed", ">i4", runs=(0, 2), fillvalue=513)
+    joined("gap_text", "text", h5py.string_dtype(), runs=(0, 2))
+    # A file that is not there, and a dataset that is not.
+    layout = h5py.VirtualLayout((150,), "f8")
+    layout[:50] = source(0, "speed")
+    layout[50:100] = h5py.VirtualSource("parts/lost.h5", "speed", (50,))
+    layout[100:] = source(2, "lost")
+    f.create_virtual_dataset("lost", layout, fillvalue=np.nan)
+    # Values in turns, from this file and another.
+    f["own"] = np.arange(50.0) * -1
+    layout = h5py.VirtualLayout((100,), "f8")
+    layout[::2] = h5py.VirtualSource(f["own"])
+    layout[1::2] = source(1, "speed")
+    f.create_virtual_dataset("turns", layout)
+    # Parts of grids: a column, every other value of another, a row, several rows and columns,
+    # columns apart from each other, chosen ones.
+    grid = lambda i=0: source(i, "grid", (50, 4))
+    pick = {
+        "grid_column": (50, np.s_[:, 2]),
+        "grid_every_other": (25, np.s_[1::2, 3]),
+        "grid_row": (4, np.s_[7, :]),
+        "grid_box": (30, np.s_[5:20, 1:3]),
+        "grid_apart": (100, np.s_[:, ::2]),
+        "grid_whole": (200, np.s_[:, :]),
+        "chosen": (5, np.s_[[1, 2, 3, 30, 49], 1]),
+    }
+    for name, (n, what) in pick.items():
+        layout = h5py.VirtualLayout((n,), "f8")
+        layout[:] = grid()[what]
+        f.create_virtual_dataset(name, layout)
+    # Virtual ones of virtual ones.
+    layout = h5py.VirtualLayout((60,), "f8")
+    layout[10:] = h5py.VirtualSource(".", "turns", (100,))[::2]
+    layout[:10] = h5py.VirtualSource(".", "speed", (150,))[45:55]
+    f.create_virtual_dataset("nested", layout)
+    # Not a series: several dimensions.
+    layout = h5py.VirtualLayout((3, 50), "f8")
+    for i in range(3):
+        layout[i] = source(i, "speed")
+    f.create_virtual_dataset("stacked", layout)
+
+    # As long as what it is made of, which has 51 values: more than when this was written.
+    n = unlimited = h5py.h5s.UNLIMITED
+    low_level(f, "growing", (10,), (n,), [
+        (steps((10,), (n,), (0,), (1,), None, (unlimited,)), run[1], "grown",
+         steps((10,), (n,), (0,), (1,), None, (unlimited,))),
+    ])
+    # In blocks of four, two taken from each ten.
+    low_level(f, "growing_blocks", (10,), (n,), [
+        (steps((10,), (n,), (3,), (unlimited,), (10,), (2,)), run[2], "grown",
+         steps((10,), (n,), (1,), (unlimited,), (4,), (2,))),
+    ])
+    # As many as there are files: three.
+    low_level(f, "numbered", (5,), (n,), [
+        (steps((5,), (n,), (0,), (unlimited,), (6,), (5,)), "parts/run_%b.h5", "rows",
+         h5py.h5s.create_simple((5,))),
+    ])
 
 
 def links(f):
@@ -264,6 +388,9 @@ def main():
     write("storage", storage)
     write("storage_v114", storage, libver=("earliest", "v114"))
     write("user_block", lambda f: f.create_dataset("x", data=np.arange(5.0)), userblock_size=1024)
+    parts()
+    write("virtual", virtual)
+    write("virtual_latest", virtual, libver="latest")
     write("links", links)
     write("dates", dates)
     with h5py.File(OUT / "unreadable.h5", "w") as f:

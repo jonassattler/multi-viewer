@@ -14,7 +14,8 @@ The Rust tests read the same files and must agree, so `cargo test` needs no Pyth
 | `hdf5/` | `tools/gen_hdf5_fixtures.py` | h5py 3.16 (BSD-3-Clause) with HDF5 2.0 (BSD-3-Clause) |
 | `dbc/` | `tools/gen_dbc_fixtures.py` | cantools 45 (MIT): random signal layouts, and 1000 frames decoded raw and physical |
 
-`mdf/vehicle.dbc` is hand-written for these tests.
+`mdf/vehicle.dbc` is hand-written for these tests. `hdf5/parts/` holds the files that the
+virtual datasets of `hdf5/virtual.h5` are put together from.
 
 The data in these files is synthetic. The libraries' licences cover the libraries themselves,
 not the files they write.

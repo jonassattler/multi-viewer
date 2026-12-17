@@ -283,11 +283,79 @@ fn absolute_times_count_from_the_start_of_the_recording() {
 }
 
 #[test]
+fn virtual_datasets_are_read_from_what_they_are_made_of() {
+    for name in ["virtual", "virtual_latest"] {
+        let h = compare(name);
+        let ds = h.dataset();
+        // Their parts are files of their own, and one of these is the time of all.
+        assert_eq!(time_path(&ds, "/speed").as_deref(), Some("/Time"));
+        assert_eq!(times(&h, "/speed")[149], 14.9);
+        let speed = ds.series(id(&ds, "/speed")).unwrap();
+        assert_eq!(speed.unit.ucum.as_deref(), Some("km/h"));
+        assert_eq!(
+            ds.metadata["not listed"].to_string(),
+            "1 dataset of several dimensions",
+            "a virtual one too"
+        );
+
+        let m = |path: &str| h.metadata(Item::Series(id(&ds, path))).unwrap().unwrap();
+        assert_eq!(m("/speed")["HDF5 storage"].as_str(), Some("virtual"));
+        // As long as its part is, not as it was when this was written.
+        assert_eq!(m("/growing")["HDF5 shape"].as_str(), Some("51"));
+        let lines = |path: &str| match &m(path)["HDF5 parts"] {
+            MetaValue::List(l) => l.iter().map(|v| v.as_str().unwrap().to_owned()).collect(),
+            other => vec![other.to_string()],
+        };
+        assert_eq!(
+            lines("/lost"),
+            [
+                "\"speed\" in \"parts/run_0.h5\"",
+                "\"speed\" in \"parts/lost.h5\" (missing)",
+                "\"lost\" in \"parts/run_2.h5\" (missing)"
+            ]
+        );
+        assert_eq!(lines("/numbered").len(), 3);
+        // A value that stands for one that is not there must not be taken for a measured one.
+        assert_eq!(ds.warnings.len(), 1, "{:?}", ds.warnings);
+        assert!(ds.warnings[0].contains("missing") && ds.warnings[0].contains("parts/lost.h5"));
+    }
+}
+
+/// The files a virtual dataset is made of are found beside it, wherever both are, also where
+/// it has their full path from another place.
+#[test]
+fn parts_are_found_where_the_files_were_moved_to() {
+    let dir = std::env::temp_dir().join(format!("tsio-hdf5-moved-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("parts")).unwrap();
+    std::fs::copy(folder().join("virtual.h5"), dir.join("virtual.h5")).unwrap();
+    let open = || tsio::open(&dir.join("virtual.h5"), &OpenOptions::default()).unwrap();
+    let sum = |h: &DatasetHandle| -> f64 {
+        let values = h.series(id(&h.dataset(), "/speed")).unwrap();
+        values.data.to_f64().unwrap().iter().sum()
+    };
+    let h = open();
+    assert_eq!((sum(&h), h.dataset().warnings.len()), (0.0, 1));
+    assert!(h.dataset().warnings[0].contains("parts/run_2.h5"), "{:?}", h.dataset().warnings);
+    for i in 0..3 {
+        let part = format!("parts/run_{i}.h5");
+        std::fs::copy(folder().join(&part), dir.join(&part)).unwrap();
+    }
+    assert_eq!(sum(&open()), (0..150).map(|i| f64::from(i * i)).sum::<f64>());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn what_cannot_be_read_says_why() {
     let h = open("unreadable.h5");
     let ds = h.dataset();
     h.series(id(&ds, "/fine")).unwrap();
-    for (path, why) in [("/virtual", "virtual"), ("/szip", "SZIP"), ("/external", "external")] {
+    for (path, why) in [
+        ("/circle", "in a circle"),
+        ("/too_much", "its part \"short\": it is smaller than what is taken of it"),
+        ("/of_szip", "its part \"szip\": compressed with SZIP"),
+        ("/szip", "SZIP"),
+        ("/external", "external"),
+    ] {
         let e = h.series(id(&ds, path)).unwrap_err().to_string();
         assert!(e.contains(why), "{path}: {e}");
         assert_eq!(time_path(&ds, path).as_deref(), Some("/Time"));
@@ -341,7 +409,24 @@ fn damaged_files_fail_in_order() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("damaged.h5");
     let rounds = std::env::var("HDF5_DAMAGE_ROUNDS").ok().and_then(|n| n.parse().ok());
-    for name in ["runs", "runs_latest", "types", "storage", "storage_v114", "links", "dates"] {
+    // What the virtual datasets are made of is found by its place beside them.
+    std::fs::create_dir_all(dir.join("parts")).unwrap();
+    for i in 0..3 {
+        let part = format!("parts/run_{i}.h5");
+        std::fs::copy(folder().join(&part), dir.join(&part)).unwrap();
+    }
+    for name in [
+        "runs",
+        "runs_latest",
+        "types",
+        "storage",
+        "storage_v114",
+        "links",
+        "dates",
+        "virtual",
+        "virtual_latest",
+        "unreadable",
+    ] {
         let whole = std::fs::read(folder().join(format!("{name}.h5"))).unwrap();
         for round in 0..rounds.unwrap_or(40) {
             let mut bytes = whole.clone();

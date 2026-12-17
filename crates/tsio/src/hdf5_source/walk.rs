@@ -1,78 +1,17 @@
 //! Finding every group and dataset of the file, on several threads: a file may hold hundreds
 //! of thousands, and most of the time goes into reading their attributes for the unit.
 
-use std::cell::Cell;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Condvar, Mutex};
 
-use hdf5_pure::{AttrValue, FormatError, MetadataBytes};
-use memmap2::Mmap;
+use hdf5_pure::AttrValue;
 use tsmodel::{DType, Error, Result, ValueTable};
 
 use super::decode::{self, Codec};
+use super::file::{located, Files, Opened};
+use super::stored::Stored;
 use super::{err, time};
 use crate::Progress;
-
-// --- the file's bytes -----------------------------------------------------------------------
-
-/// The file, mapped into memory: the structure of it is read where it lies, from every
-/// thread at once.
-pub struct Mapped(Mmap);
-
-thread_local! {
-    /// Where the first read of this thread was since it was last set to None.
-    static FIRST_READ: Cell<Option<u64>> = const { Cell::new(None) };
-}
-
-impl Mapped {
-    pub fn open(path: &Path) -> Result<Mapped> {
-        let file = std::fs::File::open(path)?;
-        // SAFETY: as for the other formats: the map is only read, and a file that another
-        // program shortens meanwhile is not something this one can guard against.
-        Ok(Mapped(unsafe { Mmap::map(&file)? }))
-    }
-
-    fn slice(&self, offset: u64, len: usize) -> std::result::Result<&[u8], FormatError> {
-        FIRST_READ.with(|f| f.set(f.get().or(Some(offset))));
-        let end = offset
-            .checked_add(len as u64)
-            .ok_or(FormatError::OffsetOverflow { offset, length: len as u64 })?;
-        if end > self.0.len() as u64 {
-            let available = self.0.len() as u64;
-            return Err(FormatError::UnexpectedSourceEof { expected: end, available });
-        }
-        Ok(&self.0[offset as usize..end as usize])
-    }
-}
-
-impl hdf5_pure::Source for Mapped {
-    fn len(&self) -> u64 {
-        self.0.len() as u64
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), FormatError> {
-        buf.copy_from_slice(self.slice(offset, buf.len())?);
-        Ok(())
-    }
-
-    fn read_metadata(
-        &self,
-        offset: u64,
-        len: usize,
-    ) -> std::result::Result<MetadataBytes<'_>, FormatError> {
-        MetadataBytes::from_slice(offset, self.slice(offset, len)?)
-    }
-}
-
-/// What `work` gives, and where in the file it read first. Listing a group begins with the
-/// group's own header, so for that this is where the group is -- which tells two names of one
-/// group from two groups, and the reader does not say otherwise.
-fn located<T>(work: impl FnOnce() -> T) -> (T, Option<u64>) {
-    FIRST_READ.with(|f| f.set(None));
-    let out = work();
-    (out, FIRST_READ.with(Cell::get))
-}
 
 // --- what is found --------------------------------------------------------------------------
 
@@ -186,16 +125,20 @@ struct State {
     failed: usize,
     /// How often each group was come to, by where it is.
     seen: HashMap<u64, usize>,
+    /// The files that virtual datasets have parts in and that are not there.
+    missing: BTreeSet<String>,
 }
 
 struct Walk<'a> {
+    at: &'a Opened,
+    files: Files,
     state: Mutex<State>,
     changed: Condvar,
     progress: &'a Progress,
 }
 
-pub fn walk(file: &hdf5_pure::File, progress: &Progress) -> Result<Tree> {
-    let root = file.root();
+pub fn walk(at: &Opened, progress: &Progress) -> Result<Tree> {
+    let root = at.file.root();
     // The root itself must be readable; what is below it may fail by parts.
     root.groups().map_err(err)?;
     let mut state = State::default();
@@ -207,7 +150,13 @@ pub fn walk(file: &hdf5_pure::File, progress: &Progress) -> Result<Tree> {
         left_out: LeftOut::default(),
     });
     state.tasks.push(Task::Group { id: 0, group: root, above: None });
-    let walk = Walk { state: Mutex::new(state), changed: Condvar::new(), progress };
+    let walk = Walk {
+        at,
+        files: Files::default(),
+        state: Mutex::new(state),
+        changed: Condvar::new(),
+        progress,
+    };
     std::thread::scope(|s| {
         let workers: Vec<_> =
             (0..tsmodel::reader_threads()).map(|_| s.spawn(|| walk.work())).collect();
@@ -226,7 +175,25 @@ pub fn walk(file: &hdf5_pure::File, progress: &Progress) -> Result<Tree> {
         let more = state.failed - NAMED_MAX;
         state.tree.warnings.push(format!("{more} more objects cannot be read"));
     }
+    state.tree.warnings.extend(missing_files(&state.missing));
     Ok(state.tree)
+}
+
+/// That files are missing which virtual datasets take values from: nothing else would tell the
+/// fill value there from values that were measured.
+fn missing_files(missing: &BTreeSet<String>) -> Option<String> {
+    let named: Vec<String> = missing.iter().take(NAMED_MAX).map(|f| format!("\"{f}\"")).collect();
+    let more = match missing.len() - named.len() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let files = match missing.len() {
+        0 => return None,
+        1 => "a file that virtual datasets take values from is",
+        _ => "files that virtual datasets take values from are",
+    };
+    let named = named.join(", ");
+    Some(format!("{files} missing, and their fill value stands there instead: {named}{more}"))
 }
 
 /// What a lock guards, also after a thread panicked with it: the panic itself is reported.
@@ -246,6 +213,19 @@ impl Drop for Active<'_, '_> {
         }
         drop(state);
         self.0.changed.notify_all();
+    }
+}
+
+impl State {
+    /// Where a group is: "/run_1/engine", and "" for the root.
+    fn path(&self, id: usize) -> String {
+        let mut path = String::new();
+        let mut at = Some(id);
+        while let Some(g) = at.map(|i| &self.tree.groups[i]).filter(|g| g.parent.is_some()) {
+            path = format!("/{}{path}", g.name);
+            at = g.parent;
+        }
+        path
     }
 }
 
@@ -281,12 +261,7 @@ impl Walk<'_> {
         let mut state = state_of(self.state.lock());
         state.failed += 1;
         if state.failed <= NAMED_MAX {
-            let mut path = String::new();
-            let mut at = Some(id);
-            while let Some(g) = at.map(|i| &state.tree.groups[i]).filter(|g| g.parent.is_some()) {
-                path = format!("/{}{path}", g.name);
-                at = g.parent;
-            }
+            let path = state.path(id);
             state.tree.warnings.push(format!("\"{path}/{what}\" cannot be read: {e}"));
         }
     }
@@ -350,8 +325,10 @@ impl Walk<'_> {
         let n = list.len();
         let mut found = Vec::with_capacity(n);
         let mut left_out = LeftOut::default();
+        let mut missing = BTreeSet::new();
+        let folder = state_of(self.state.lock()).path(id);
         for (name, data) in list {
-            match look(name, &data) {
+            match self.look(name, &folder, data, &mut missing) {
                 Ok(Look::Series(s)) => found.push(s),
                 Ok(Look::Grid) => left_out.grids += 1,
                 Ok(Look::Table) => left_out.tables += 1,
@@ -362,9 +339,32 @@ impl Walk<'_> {
         }
         self.progress.add(n);
         let mut state = state_of(self.state.lock());
+        state.missing.append(&mut missing);
         let group = &mut state.tree.groups[id];
         group.found.append(&mut found);
         group.left_out.add(&left_out);
+    }
+
+    /// What the dataset of this name in `folder` is. Files it needs that are not there are
+    /// added to `missing`.
+    fn look(
+        &self,
+        name: String,
+        folder: &str,
+        data: hdf5_pure::Dataset,
+        missing: &mut BTreeSet<String>,
+    ) -> std::result::Result<Look, (String, Error)> {
+        let path = format!("{folder}/{name}");
+        match Stored::of(&self.files, self.at, &path, data, 0) {
+            Ok(stored) => {
+                let found = look(name, &stored, &self.files)?;
+                if matches!(found, Look::Series(_)) {
+                    missing.extend(stored.missing(&self.files).map(str::to_owned));
+                }
+                Ok(found)
+            }
+            Err(e) => Err((name, e)),
+        }
     }
 }
 
@@ -393,19 +393,17 @@ pub fn axis(shape: &[u64]) -> Option<usize> {
 
 fn look(
     name: String,
-    data: &hdf5_pure::Dataset,
-) -> std::result::Result<Look, (String, hdf5_pure::Error)> {
-    let shape = match data.shape() {
-        Ok(s) => s,
-        Err(e) => return Err((name, e)),
-    };
-    let Some(axis) = axis(&shape) else {
+    stored: &Stored,
+    files: &Files,
+) -> std::result::Result<Look, (String, Error)> {
+    let (data, shape) = (&stored.data, &stored.shape);
+    let Some(axis) = axis(shape) else {
         let single = shape.iter().all(|&n| n == 1);
         return Ok(if single { Look::Single } else { Look::Grid });
     };
     let datatype = match data.datatype() {
         Ok(t) => t,
-        Err(e) => return Err((name, e)),
+        Err(e) => return Err((name, err(e))),
     };
     let codec = match Codec::of(&datatype) {
         Ok(c) => c,
@@ -430,7 +428,8 @@ fn look(
         ["description", "comment", "long_name"].into_iter().find_map(text).filter(|c| *c != name);
     let (dtype, table) = codec.describe();
     let numeric = dtype.is_numeric() && dtype != DType::Bool && table.is_none();
-    let probe = if numeric { time::Probe::of(&name, unit.as_deref(), len, data) } else { None };
+    let value = |i: u64| stored.read(files, Some(i..i + 1));
+    let probe = if numeric { time::Probe::of(&name, unit.as_deref(), len, value) } else { None };
     Ok(Look::Series(Found { name, dtype, len, unit, comment, table, probe }))
 }
 
@@ -482,6 +481,18 @@ mod tests {
         assert_eq!(mended("\u{FFFD}m".into()), "µm");
         assert_eq!(mended("m/s\u{FFFD}".into()), "m/s\u{FFFD}");
         assert_eq!(mended("V".into()), "V");
+    }
+
+    #[test]
+    fn missing_files_are_named() {
+        let files = |n: usize| (0..n).map(|i| format!("{i:02}.h5")).collect::<BTreeSet<_>>();
+        assert_eq!(missing_files(&files(0)), None);
+        assert_eq!(
+            missing_files(&files(1)).unwrap(),
+            "a file that virtual datasets take values from is missing, and their fill value \
+             stands there instead: \"00.h5\""
+        );
+        assert!(missing_files(&files(23)).unwrap().ends_with("\"19.h5\" and 3 more"));
     }
 
     #[test]

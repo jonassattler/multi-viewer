@@ -3,7 +3,7 @@
 use tsmodel::meta::{days_from_civil, format_utc_ns};
 use tsmodel::{timeguess, Confidence, Data, Dataset, SeriesId, Unit};
 
-use super::{decode, path_of, walk};
+use super::{path_of, walk};
 
 /// A series that may be the time of others.
 pub struct Candidate {
@@ -175,12 +175,12 @@ fn unit_in_name(name: &str) -> Option<&str> {
 
 impl Probe {
     /// None where the name is not a time's, or the dataset cannot be one. Reads its first
-    /// value and its last.
+    /// value and its last, each with `read`.
     pub fn of(
         name: &str,
         unit: Option<&str>,
         len: u64,
-        data: &hdf5_pure::Dataset,
+        read: impl Fn(u64) -> tsmodel::Result<Data>,
     ) -> Option<Probe> {
         let score = if name.trim().eq_ignore_ascii_case("time") {
             2
@@ -191,9 +191,8 @@ impl Probe {
             return None;
         };
         let value = |i: u64| {
-            // One value: how much the file can hold does not matter.
-            let read = decode::read(data, Some(i..i + 1), u64::MAX).map_err(|e| e.to_string())?;
-            single(&read.data).ok_or_else(|| "its values are out of range".to_owned())
+            let read = read(i).map_err(|e| e.to_string())?;
+            single(&read).ok_or_else(|| "its values are out of range".to_owned())
         };
         let ends = match len {
             0 => None,

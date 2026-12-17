@@ -7,7 +7,7 @@ use hdf5_pure::{
     Datatype, DatatypeByteOrder, FixedPointType, FloatingPointLayout, FloatingPointType, Layout,
     MantissaNormalization, VariableLengthType,
 };
-use tsmodel::{DType, Data, Error, Result, ValueTable, Values, VarArray};
+use tsmodel::{DType, Data, Error, Result, ValueTable, VarArray};
 
 use super::err;
 
@@ -206,7 +206,7 @@ impl Codec {
         })
     }
 
-    fn dtype(&self) -> DType {
+    pub fn dtype(&self) -> DType {
         match self {
             Codec::Plain(t) => *t,
             Codec::Int(bits) | Codec::Enum(bits, _) => bits.dtype(),
@@ -283,30 +283,32 @@ fn float_of(bits: u128, l: &FloatingPointLayout) -> f64 {
 /// Reads of at least this many values are shared among threads.
 const SHARED_FROM: u64 = 1 << 20;
 
-/// `range` of a dataset read in windows, one for each thread, that begin and end with the
-/// chunks it is stored in -- unpacking them is what takes the time.
+/// `range` of a dataset, `width` values at each step of it, read in windows, one for each
+/// thread, that begin and end with the chunks it is stored in -- unpacking them is what takes
+/// the time.
 fn windowed<T: Copy + Default + Send>(
     range: &Range<u64>,
+    width: u64,
     chunk: u64,
     read: impl Fn(Range<u64>) -> Result<Vec<T>> + Sync,
 ) -> Result<Vec<T>> {
     let n = range.end - range.start;
     let threads = tsmodel::reader_threads() as u64;
     let step = n.div_ceil(threads).div_ceil(chunk.max(1)).saturating_mul(chunk.max(1));
-    if n < SHARED_FROM || step >= n {
+    if n * width < SHARED_FROM || step >= n {
         return read(range.clone());
     }
-    let mut out = vec![T::default(); n as usize];
+    let mut out = vec![T::default(); (n * width) as usize];
     let failed = Mutex::new(None);
     std::thread::scope(|s| {
         let mut rest = out.as_mut_slice();
         let mut at = range.start;
         while at < range.end {
             let end = ((at / chunk.max(1)) * chunk.max(1)).saturating_add(step).min(range.end);
-            let (part, after) = rest.split_at_mut((end - at) as usize);
+            let (part, after) = rest.split_at_mut(((end - at) * width) as usize);
+            let window = at..end;
             (rest, at) = (after, end);
             let (read, failed) = (&read, &failed);
-            let window = end - part.len() as u64..end;
             s.spawn(move || {
                 let result = read(window).and_then(|v| match v.len() == part.len() {
                     true => {
@@ -331,42 +333,39 @@ fn short() -> Error {
     Error::format("the dataset holds less than its size says")
 }
 
-/// The values of a dataset that is a series, all or a range of them.
+/// The values in a box of a dataset, in the order they are stored in: where it starts and how
+/// many there are along each dimension. `size` is how many bytes a value has in the file. The
+/// product of `count` must be a size there is memory for.
 pub fn read(
     data: &hdf5_pure::Dataset,
-    range: Option<Range<u64>>,
-    file_size: u64,
-) -> Result<Values> {
-    let shape = data.shape().map_err(err)?;
-    let axis = super::walk::axis(&shape).ok_or_else(|| Error::format("not one-dimensional"))?;
-    let range = range.unwrap_or(0..shape[axis]);
-    tsmodel::check_range(&range, shape[axis])?;
-    let datatype = data.datatype().map_err(err)?;
-    let codec = Codec::of(&datatype).map_err(|_| Error::format("not a type of one value"))?;
-    let size = u64::from(datatype.type_size());
-    // Deflate packs at most 1032 to 1, so a file this small does not hold what it claims:
-    // it is damaged, or the dataset was made that long and never filled.
-    let most = file_size.saturating_mul(1100).saturating_add(1 << 30);
-    if (range.end - range.start).saturating_mul(size) > most {
-        let n = range.end - range.start;
-        return Err(Error::Unsupported(format!("{n} values, far more than the file can hold")));
+    codec: &Codec,
+    size: usize,
+    start: &[u64],
+    count: &[u64],
+) -> Result<Data> {
+    if count.contains(&0) {
+        return Ok(Data::empty(codec.dtype()));
     }
-    if range.is_empty() {
-        return Ok(Data::empty(codec.dtype()).into());
-    }
+    // Shared among threads along the first dimension that has anything to share.
+    let along = count.iter().position(|&n| n > 1).unwrap_or(0);
+    let (Some(&first), Some(&rows)) = (start.get(along), count.get(along)) else {
+        return Err(Error::format("a single value, not a series"));
+    };
+    let range = first..first + rows;
+    let width: u64 = count[along + 1..].iter().product();
     let chunk = match data.layout() {
-        Ok(Layout::Chunked { chunk_shape, .. }) => chunk_shape.get(axis).copied().unwrap_or(1),
+        Ok(Layout::Chunked { chunk_shape, .. }) => chunk_shape.get(along).copied().unwrap_or(1),
         _ => 1,
     };
     let region = |r: Range<u64>| {
-        let (mut start, mut count) = (vec![0; shape.len()], vec![1; shape.len()]);
-        (start[axis], count[axis]) = (r.start, r.end - r.start);
+        let (mut start, mut count) = (start.to_vec(), count.to_vec());
+        (start[along], count[along]) = (r.start, r.end - r.start);
         (start, count)
     };
     /// Read with one of the crate's typed reads.
     macro_rules! plain {
         ($variant:ident, $read:ident) => {
-            Data::$variant(windowed(&range, chunk, |r| {
+            Data::$variant(windowed(&range, width, chunk, |r| {
                 let (start, count) = region(r);
                 data.$read(&start, &count).map_err(err)
             })?)
@@ -374,14 +373,13 @@ pub fn read(
     }
     // Read as bytes, each `size` of them made a value by `one`.
     fn raw<T: Copy + Default + Send>(
-        range: &Range<u64>,
-        chunk: u64,
+        (range, width, chunk): (&Range<u64>, u64, u64),
         size: usize,
         read: impl Fn(Range<u64>) -> Result<Vec<u8>> + Sync,
         one: impl Fn(&[u8]) -> T + Sync,
     ) -> Result<Vec<T>> {
-        windowed(range, chunk, |r| {
-            let n = (r.end - r.start) as usize;
+        windowed(range, width, chunk, |r| {
+            let n = ((r.end - r.start) * width) as usize;
             let bytes = read(r)?;
             let out: Vec<T> = bytes.chunks_exact(size.max(1)).map(&one).collect();
             if out.len() == n {
@@ -395,11 +393,11 @@ pub fn read(
         let (start, count) = region(r);
         data.read_raw_region(&start, &count).map_err(err)
     };
-    let size = size as usize;
+    let window = (&range, width, chunk);
     let ints = |bits: &IntBits| -> Result<Data> {
         macro_rules! int {
             ($variant:ident, $t:ty) => {
-                Data::$variant(raw(&range, chunk, size, bytes, |b| bits.decode(b) as $t)?)
+                Data::$variant(raw(window, size, bytes, |b| bits.decode(b) as $t)?)
             };
         }
         Ok(match bits.dtype() {
@@ -416,7 +414,7 @@ pub fn read(
     let float = |part: &FloatingPointType, b: &[u8]| {
         float_of(gather(b, part.byte_order() == DatatypeByteOrder::BigEndian), &part.layout())
     };
-    Ok(match &codec {
+    Ok(match codec {
         Codec::Plain(t) => match t {
             DType::I8 => plain!(I8, read_i8_region),
             DType::I16 => plain!(I16, read_i16_region),
@@ -430,20 +428,20 @@ pub fn read(
             _ => plain!(F64, read_f64_region),
         },
         Codec::Int(bits) | Codec::Enum(bits, _) => ints(bits)?,
-        Codec::Bool => Data::Bool(raw(&range, chunk, size, bytes, |b| b[0] != 0)?),
+        Codec::Bool => Data::Bool(raw(window, size, bytes, |b| b[0] != 0)?),
         Codec::Float(part) if fits_single(part) => {
-            Data::F32(raw(&range, chunk, size, bytes, |b| float(part, b) as f32)?)
+            Data::F32(raw(window, size, bytes, |b| float(part, b) as f32)?)
         }
-        Codec::Float(part) => Data::F64(raw(&range, chunk, size, bytes, |b| float(part, b))?),
+        Codec::Float(part) => Data::F64(raw(window, size, bytes, |b| float(part, b))?),
         Codec::Complex { part, re, im, .. } => {
             let width = part.size().get() as usize;
             let both =
                 |b: &[u8]| [float(part, &b[*re..][..width]), float(part, &b[*im..][..width])];
             if fits_single(part) {
                 let narrow = |b: &[u8]| both(b).map(|v| v as f32);
-                Data::C32(raw(&range, chunk, size, bytes, narrow)?)
+                Data::C32(raw(window, size, bytes, narrow)?)
             } else {
-                Data::C64(raw(&range, chunk, size, bytes, both)?)
+                Data::C64(raw(window, size, bytes, both)?)
             }
         }
         Codec::Text => {
@@ -456,8 +454,55 @@ pub fn read(
             all.chunks_exact(size.max(1)).for_each(|b| out.push(b));
             Data::Bytes(out)
         }
+    })
+}
+
+/// One value from its bytes, for the types whose values are held where they are.
+pub fn single(datatype: &Datatype, codec: &Codec, bytes: &[u8]) -> Option<Data> {
+    if bytes.len() < datatype.type_size() as usize {
+        return None;
     }
-    .into())
+    let float = |t: &FloatingPointType, b: &[u8]| {
+        let big = t.byte_order() == DatatypeByteOrder::BigEndian;
+        float_of(gather(&b[..t.size().get() as usize], big), &t.layout())
+    };
+    let int = |bits: &IntBits| {
+        let v = bits.decode(&bytes[..bits.size]);
+        match bits.dtype() {
+            DType::I8 => Data::I8(vec![v as i8]),
+            DType::I16 => Data::I16(vec![v as i16]),
+            DType::I32 => Data::I32(vec![v as i32]),
+            DType::I64 => Data::I64(vec![v as i64]),
+            DType::U8 => Data::U8(vec![v as u8]),
+            DType::U16 => Data::U16(vec![v as u16]),
+            DType::U32 => Data::U32(vec![v as u32]),
+            _ => Data::U64(vec![v]),
+        }
+    };
+    Some(match (codec, datatype) {
+        (Codec::Plain(_), Datatype::FixedPoint(t)) => int(&IntBits::of(t)?),
+        (Codec::Plain(DType::F32), Datatype::FloatingPoint(t)) => {
+            Data::F32(vec![float(t, bytes) as f32])
+        }
+        (Codec::Plain(_), Datatype::FloatingPoint(t)) => Data::F64(vec![float(t, bytes)]),
+        (Codec::Int(bits) | Codec::Enum(bits, _), _) => int(bits),
+        (Codec::Float(t), _) if fits_single(t) => Data::F32(vec![float(t, bytes) as f32]),
+        (Codec::Float(t), _) => Data::F64(vec![float(t, bytes)]),
+        (Codec::Bool, _) => Data::Bool(vec![bytes[0] != 0]),
+        (Codec::Complex { part, re, im, .. }, _) => {
+            let both = [float(part, &bytes[*re..]), float(part, &bytes[*im..])];
+            match fits_single(part) {
+                true => Data::C32(vec![both.map(|v| v as f32)]),
+                false => Data::C64(vec![both]),
+            }
+        }
+        (Codec::Text, Datatype::String { .. }) => {
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            Data::strings([String::from_utf8_lossy(&bytes[..end])])
+        }
+        (Codec::Bytes(size), _) => Data::bytes([&bytes[..*size]]),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -495,18 +540,21 @@ mod tests {
     #[test]
     fn windows_begin_with_chunks_and_miss_nothing() {
         let n = SHARED_FROM * 3 + 17;
-        for (range, chunk) in [(0..n, 1), (5..n, 1000), (0..n, n), (999..n - 1, 65_536)] {
+        for (range, width, chunk) in
+            [(0..n, 1, 1), (5..n, 1, 1000), (0..n, 1, n), (999..n - 1, 1, 65_536), (3..n, 2, 1000)]
+        {
             let starts = Mutex::new(Vec::new());
-            let got = windowed(&range, chunk, |r| {
+            let got = windowed(&range, width, chunk, |r| {
                 starts.lock().unwrap().push(r.start);
-                Ok(r.collect::<Vec<u64>>())
+                Ok((r.start * width..r.end * width).collect::<Vec<u64>>())
             });
-            assert_eq!(got.unwrap(), range.clone().collect::<Vec<u64>>(), "{range:?} {chunk}");
+            let want: Vec<u64> = (range.start * width..range.end * width).collect();
+            assert_eq!(got.unwrap(), want, "{range:?} {chunk}");
             for s in starts.into_inner().unwrap() {
                 assert!(s == range.start || s % chunk == 0, "{s}");
             }
         }
-        let failing = windowed::<u8>(&(0..n), 1, |r| match r.start {
+        let failing = windowed::<u8>(&(0..n), 1, 1, |r| match r.start {
             0 => Ok(vec![0; (r.end - r.start) as usize]),
             _ => Err(Error::format("no")),
         });
