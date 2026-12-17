@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::App;
 use crate::files::{Jobs, Msg, SeriesKey};
 use crate::layout::ItemId;
+use crate::names::Name;
 
 pub mod pdf;
 pub mod picture;
@@ -176,7 +177,7 @@ pub struct Page {
 impl Page {
     /// Make it as high as its plots need it to be, if it is not.
     fn grown(mut self, subject: &Subject) -> Page {
-        let titled = !self.look.title.trim().is_empty();
+        let titled = !self.look.title.text().trim().is_empty();
         let least = picture::least_height(&subject.plots[self.plots.clone()], titled);
         let least = (least * self.look.scale).ceil() as u32;
         self.look.pixels[1] = self.look.pixels[1].max(least);
@@ -202,8 +203,9 @@ fn as_shown(app: &App, subject: &Subject, pixels: [u32; 2], ppp: f32) -> Page {
         screen: ppp,
         extent: sheet::Extent::Pixels,
         dark: app.dark,
-        title: String::new(),
+        title: Name::default(),
         legend: Some(Corner::Auto),
+        called: app.settings.legend,
         names: HashMap::new(),
         transparent: false,
         grid: true,
@@ -212,7 +214,7 @@ fn as_shown(app: &App, subject: &Subject, pixels: [u32; 2], ppp: f32) -> Page {
         pins: true,
         watermark: mark.enabled.then(|| mark.clone()),
     };
-    let name = subject.plots.first().map_or_else(String::new, |p| p.name.clone());
+    let name = subject.plots.first().map(|p| p.name(look.called).to_string()).unwrap_or_default();
     Page { plots: 0..subject.plots.len(), look, name }.grown(subject)
 }
 

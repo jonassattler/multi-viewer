@@ -61,6 +61,7 @@ use crate::cursor::{self, Hairs, Line, Note, Readout};
 use crate::export::{LineLook, Plot, Row, Subject};
 use crate::files::{FileId, Prepared, SeriesKey};
 use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
+use crate::names::{FilePart, Name};
 use crate::post;
 use crate::settings::LineMode;
 use crate::style::{self, Interp, Marks};
@@ -110,7 +111,7 @@ const DIVIDER_REACH: f32 = 4.0;
 #[derive(Clone, Debug)]
 pub struct Drag {
     pub what: Dragged,
-    pub label: String,
+    pub label: Name,
     pub colour: Option<Color32>,
 }
 
@@ -499,7 +500,7 @@ pub(crate) fn distribute(total: f32, rows: &[(f32, f32)]) -> Vec<f32> {
 }
 
 impl PaneState {
-    pub fn start_drag(&mut self, what: Dragged, label: String, colour: Option<Color32>) {
+    pub fn start_drag(&mut self, what: Dragged, label: Name, colour: Option<Color32>) {
         self.drag = Some(Drag { what, label, colour });
         self.target = None;
     }
@@ -604,7 +605,7 @@ impl PaneState {
             let recipe = recipe(app, &members, shared, offsets);
             let fig = self.figs.get(&id).filter(|f| !f.lines.is_empty());
             let looks = recipe.lines.iter().map(|l| LineLook {
-                name: app.name_shown(l.key, &l.unit),
+                parts: app.parts(l.key, &l.unit),
                 colours: [false, true].map(|dark| app.colour_in(l.key, dark)),
                 style: app.style(l.key),
                 marked: fig.is_some_and(|f| f.marked.contains_key(&l.key)),
@@ -628,10 +629,7 @@ impl PaneState {
                 loading,
             }
         });
-        let rows: Vec<Row> = rows.collect();
-        let names: Vec<String> =
-            rows.iter().flat_map(|r| &r.looks).map(|l| l.name.clone()).collect();
-        Plot { item: item.id, name: text::list_of(&names, 3), rows }
+        Plot { item: item.id, rows: rows.collect() }
     }
 
     fn weight(&self, item: &Item, row: RowId) -> f32 {
@@ -1057,7 +1055,7 @@ fn recipe(
             let transform = app.transform(key);
             Some(LineRecipe {
                 key,
-                label: app.label(key),
+                label: app.label(key).to_string(),
                 unit: unit_shown(app, key),
                 prepared: p.clone(),
                 transform,
@@ -1470,7 +1468,8 @@ impl PaneState {
             let members = row_members(item, row);
             let shared = row_shared(item, row);
             let paint = paint(item);
-            let label = members.iter().map(|&k| app.label(k)).collect::<Vec<_>>().join(", ");
+            let label = members.iter().map(|&k| app.label(k)).collect::<Vec<_>>();
+            let label = Name::joined(&label, ", ").to_string();
             let fig = self.figs.entry(row).or_insert_with(|| new_fig(&label));
             fig.view.set_label(Some(label));
             fig.view.strokes = strokes;
@@ -2323,23 +2322,21 @@ impl PaneState {
             }
         } else {
             let end = self.chips(ui, app, item, it, right, acts);
-            // After the chip: where the series comes from.
+            // After the chip: where the series comes from, if the chip does not say it.
             let key = item.members[0];
-            let mut rest =
-                app.file(app.root(key.file)).map(|f| format!("· {}", f.name())).unwrap_or_default();
+            let mut rest = match app.settings.legend.file {
+                FilePart::None => Name::plain("· ").and(&app.file_name(app.root(key.file))),
+                FilePart::Name | FilePart::Alias => Name::default(),
+            };
             if !app.transform(key).is_identity() {
-                rest.push_str("  (transformed)");
+                rest = rest.with("  (transformed)");
             }
             let room = right - end - 8.0;
             if room > 20.0 {
                 let font = carbon::sans(carbon::LABEL);
-                let shown = ui.ctx().fonts_mut(|f| {
-                    text::ellipsize_middle(&rest, room, |s| {
-                        f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE).size().x
-                    })
-                });
                 let ink = carbon::of(ui).text_secondary;
-                let galley = ui.painter().layout_no_wrap(shown, font, ink);
+                let shown = rest.fitted(ui.ctx(), &font, room).job(&font, ink);
+                let galley = ui.fonts_mut(|f| f.layout_job(shown));
                 let cy = header.center().y;
                 carbon::paint_centred(ui.painter(), end + 8.0, cy, galley, carbon::LABEL, ink);
             }
@@ -2373,23 +2370,19 @@ impl PaneState {
         let fixed = 6.0 + 12.0 + 4.0 + 8.0 + 6.0 + if group { 4.0 + DETACH_W } else { 10.0 };
         for (index, &key) in item.members.iter().enumerate() {
             let Some(info) = app.info(key) else { continue };
-            let name = app.label(key);
+            let (name, whole) = (app.legend(key), app.label(key));
             let unclear = app
                 .dataset(key.file)
                 .and_then(|d| d.time_base(info.time_base))
                 .is_some_and(|t| t.confidence.needs_attention());
             let warn_w = if unclear { 4.0 + 12.0 } else { 0.0 };
             let room = (max_w - fixed - warn_w).max(24.0);
-            let shown = ui.ctx().fonts_mut(|f| {
-                text::ellipsize_middle(&name, room, |s| {
-                    f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE).size().x
-                })
-            });
-            let galley = ui.painter().layout_no_wrap(shown, font.clone(), Color32::PLACEHOLDER);
+            let shown = name.fitted(ui.ctx(), &font, room).job(&font, Color32::PLACEHOLDER);
+            let galley = ui.fonts_mut(|f| f.layout_job(shown));
             let w = galley.size().x + fixed + warn_w;
             let last = index + 1 == n;
             if x + w > right - if last { 0.0 } else { more_w } {
-                let hidden: Vec<String> =
+                let hidden: Vec<Name> =
                     item.members[index..].iter().map(|&k| app.label(k)).collect();
                 let r = Rect::from_min_size(
                     Pos2::new(x, row.top() + 2.0),
@@ -2403,7 +2396,7 @@ impl PaneState {
                     t.text_secondary,
                 );
                 ui.interact(r, Id::unique(("more chips", item.id)), Sense::hover())
-                    .hint(hidden.join("\n"));
+                    .hint(Name::joined(&hidden, "\n"));
                 return r.right();
             }
             let chip = Rect::from_min_size(
@@ -2439,9 +2432,9 @@ impl PaneState {
             let text_x = grip.right() + 4.0 + 8.0 + 6.0;
             let name_w = galley.size().x;
             carbon::paint_centred(ui.painter(), text_x, cy, galley, carbon::LABEL, ink);
-            let mut hint = format!(
-                "{name}\nClick to transform it or see its details; right click for its Plot \
-                 Settings and Post Processing"
+            let mut hint = whole.clone().with(
+                "\nClick to transform it or see its details; right click for its Plot \
+                 Settings and Post Processing",
             );
             if unclear {
                 let at = Pos2::new(text_x + name_w + 4.0 + 6.0, cy);
@@ -2450,7 +2443,7 @@ impl PaneState {
                     Rect::from_center_size(at, Vec2::splat(12.0)),
                     t,
                 );
-                hint.push_str("\nIts time is unclear: select it to check or set it");
+                hint = hint.with("\nIts time is unclear: select it to check or set it");
             }
             if response.clicked() && !on_button {
                 acts.push(Action::Select(Selection::Series(key)));
@@ -2461,9 +2454,9 @@ impl PaneState {
                 } else {
                     Dragged::Item(item.id)
                 };
-                self.start_drag(what, name.clone(), app.colour_of(key));
+                self.start_drag(what, name, app.colour_of(key));
             }
-            hint.push_str(if group {
+            hint = hint.with(if group {
                 "\nDrag it out of the group to plot it alone, or onto another plot"
             } else {
                 "\nDrag it to move the plot, or onto another plot to group them"
@@ -2491,9 +2484,9 @@ impl PaneState {
                 if detach.clicked() {
                     acts.push(Action::Detach(item.id, key));
                 }
-                detach
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .hint(format!("Detach {name}: a plot of its own, below the group"));
+                detach.on_hover_cursor(CursorIcon::PointingHand).hint(
+                    Name::plain("Detach ").and(&whole).with(": a plot of its own, below the group"),
+                );
             }
             if !on_button {
                 response.on_hover_cursor(CursorIcon::Grab).hint(hint);
@@ -2504,10 +2497,10 @@ impl PaneState {
 
     fn drag_item(&mut self, app: &App, item: &Item) {
         let (label, colour) = if item.is_group() {
-            (format!("{} plots", item.members.len()), None)
+            (Name::plain(format!("{} plots", item.members.len())), None)
         } else {
             let key = item.members[0];
-            (app.label(key), app.colour_of(key))
+            (app.legend(key), app.colour_of(key))
         };
         self.start_drag(Dragged::Item(item.id), label, colour);
     }
@@ -2955,11 +2948,8 @@ impl PaneState {
         }
         if let Some(p) = pointer {
             // What is dragged, as a Carbon popover by the pointer.
-            let galley = painter.layout_no_wrap(
-                drag.label.clone(),
-                carbon::sans(carbon::BODY),
-                t.text_primary,
-            );
+            let label = drag.label.job(&carbon::sans(carbon::BODY), t.text_primary);
+            let galley = ui.fonts_mut(|f| f.layout_job(label));
             let at = p + Vec2::new(14.0, 10.0);
             let dot = if drag.colour.is_some() { 16.0 } else { 0.0 };
             let r = Rect::from_min_size(at, galley.size() + Vec2::new(24.0 + dot, 12.0));
@@ -3126,10 +3116,15 @@ fn group_options(
     ui.spacing_mut().item_spacing.y = 0.0;
     carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
     for &key in members {
-        let name = app.label(key);
+        let name = in_menu(ui, &app.label(key));
         let colour = app.colour_of(key).unwrap_or(ui.visuals().text_color());
-        carbon::submenu(ui, &name, Some(colour), |ui| plot_options(ui, app, key, acts, seen));
+        carbon::submenu(ui, name, Some(colour), |ui| plot_options(ui, app, key, acts, seen));
     }
+}
+
+/// A name as an item of a menu is set.
+fn in_menu(ui: &Ui, name: &Name) -> egui::text::LayoutJob {
+    name.job(&egui::TextStyle::Button.resolve(ui.style()), Color32::PLACEHOLDER)
 }
 
 /// What a plot's menu can do with the cursors that stay: the sample that was clicked on, if one
@@ -3173,10 +3168,11 @@ fn plot_menu(
             carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
             for &key in members {
                 let name = app.label(key);
-                let of = carbon::submenu(ui, &name, app.colour_of(key), |ui| {
+                let item = in_menu(ui, &name);
+                let of = carbon::submenu(ui, item, app.colour_of(key), |ui| {
                     seen.extend(post::ui::script_menu(ui, app, key, acts).items);
                 });
-                seen.push((name, of.rect));
+                seen.push((name.to_string(), of.rect));
             }
         });
         seen.push(("Post Processing".to_owned(), scripts.rect));

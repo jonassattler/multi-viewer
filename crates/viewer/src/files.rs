@@ -82,9 +82,7 @@ impl OpenFile {
     }
 
     pub fn name(&self) -> String {
-        self.path
-            .file_name()
-            .map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned())
+        name_of(&self.path)
     }
 
     /// Take the handle's dataset again; whether it changed.
@@ -110,6 +108,12 @@ impl OpenFile {
     }
 }
 
+/// What a file is called, without the folder it is in.
+pub fn name_of(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
 impl Drop for OpenFile {
     /// Closed while it is being opened, it is not looked through to its end.
     fn drop(&mut self) {
@@ -118,7 +122,7 @@ impl Drop for OpenFile {
 }
 
 /// The formats, for the badge in the tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FileKind {
     Mdf,
     Rpc3,

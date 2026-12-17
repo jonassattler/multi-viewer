@@ -516,11 +516,11 @@ pub fn shown(unit: &str) -> String {
     out
 }
 
-/// A series' name with its unit, as a legend shows it.
-pub fn series_label(s: &tsmodel::SeriesInfo) -> String {
-    match s.unit.label() {
-        "" => s.name.clone(),
-        unit => format!("{} [{}]", s.name, shown(unit)),
+/// A unit as it is written after a name, if there is one.
+pub fn in_brackets(unit: &str) -> String {
+    match unit {
+        "" => String::new(),
+        unit => format!(" [{}]", shown(unit)),
     }
 }
 

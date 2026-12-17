@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use egui::epaint::{ClippedShape, ColorMode, RectShape, TextShape};
+use egui::text::LayoutSection;
 use egui::{pos2, Color32, ColorImage, FontFamily, Pos2, Rangef, Rect, Shape, StrokeKind, Vec2};
 use resvg::tiny_skia::{self, Path, PathBuilder, PathSegment, Pixmap, Transform};
 use resvg::usvg;
@@ -215,18 +216,40 @@ impl Sheet {
         }
     }
 
-    /// A text as the outlines of its letters. Those of one are in one font and one colour.
+    /// A text as the outlines of its letters, part by part: each is in one font and one colour.
     fn text(&mut self, t: &TextShape, clip: Rect, fonts: &mut Fonts) {
-        let Some(format) = t.galley.job.sections.first().map(|s| &s.format) else { return };
-        let own =
-            if format.color == Color32::PLACEHOLDER { t.fallback_color } else { format.color };
-        let ink = t.override_text_color.unwrap_or(own).gamma_multiply(t.opacity_factor);
+        let job = &t.galley.job;
+        // Where in the text the letters are that were laid out: egui leaves out some it has no
+        // glyph for, and the ends of lines.
+        let mut rest = job.text.char_indices();
+        let mut section = 0;
         for row in &t.galley.rows {
-            let Some(first) = row.glyphs.first() else { continue };
-            let text: String = row.glyphs.iter().map(|g| g.chr).collect();
-            let Some(letters) = fonts.letters(&text, &format.font_id.family) else { continue };
-            let at = t.pos + row.pos.to_vec2() + first.pos.to_vec2();
-            self.fill(letters.outlines(format.font_id.size, at, t.angle, t.pos), ink, clip);
+            let mut parts: Vec<(usize, Pos2, String)> = Vec::new();
+            for glyph in &row.glyphs {
+                let mut ahead = rest.clone();
+                if let Some((at, _)) = ahead.find(|(_, c)| *c == glyph.chr) {
+                    rest = ahead;
+                    let has = |s: &LayoutSection| {
+                        (s.byte_range.start.0..s.byte_range.end.0).contains(&at)
+                    };
+                    section = job.sections.iter().position(has).unwrap_or(section);
+                }
+                match parts.last_mut() {
+                    Some((last, _, text)) if *last == section => text.push(glyph.chr),
+                    _ => parts.push((section, glyph.pos, glyph.chr.into())),
+                }
+            }
+            for (section, first, text) in parts {
+                let Some(format) = job.sections.get(section).map(|s| &s.format) else { continue };
+                let own = match format.color {
+                    Color32::PLACEHOLDER => t.fallback_color,
+                    own => own,
+                };
+                let ink = t.override_text_color.unwrap_or(own).gamma_multiply(t.opacity_factor);
+                let Some(letters) = fonts.letters(&text, &format.font_id.family) else { continue };
+                let at = t.pos + row.pos.to_vec2() + first.to_vec2();
+                self.fill(letters.outlines(format.font_id.size, at, t.angle, t.pos), ink, clip);
+            }
         }
     }
 

@@ -21,6 +21,7 @@ use crate::carbon;
 use crate::cursor::{self, Note};
 use crate::files::SeriesKey;
 use crate::layout::ItemId;
+use crate::names::{self, Name};
 use crate::pane::{self, Built, Paint, Pin, Recipe, RowId, Told};
 use crate::settings::LineMode;
 use crate::style::{self, LineStyle};
@@ -47,8 +48,15 @@ pub struct Subject {
 /// A plot, or a group of them.
 pub struct Plot {
     pub item: ItemId,
-    pub name: String,
     pub rows: Vec<Row>,
+}
+
+impl Plot {
+    /// What it is called: after its series, as their legend calls them.
+    pub fn name(&self, called: names::Legend) -> Name {
+        let looks = self.rows.iter().flat_map(|r| &r.looks);
+        Name::list(&looks.map(|l| l.parts.said(called)).collect::<Vec<_>>(), 3)
+    }
 }
 
 /// One figure.
@@ -68,7 +76,8 @@ pub struct Row {
 }
 
 pub struct LineLook {
-    pub name: String,
+    /// What its name is made of.
+    pub parts: names::Parts,
     /// On a light ground, and on a dark one.
     pub colours: [Color32; 2],
     pub style: LineStyle,
@@ -139,8 +148,10 @@ pub struct Look {
     pub screen: f32,
     pub extent: Extent,
     pub dark: bool,
-    pub title: String,
+    pub title: Name,
     pub legend: Option<Corner>,
+    /// What the legend says of each series.
+    pub called: names::Legend,
     /// What series are called in it, for those that are not called what they are.
     pub names: HashMap<SeriesKey, String>,
     pub transparent: bool,
@@ -282,7 +293,7 @@ impl Studio {
         let image = look.watermark.as_ref().map(watermark::image_of).transpose()?.flatten();
 
         let mut sheet = Sheet::new(look.pixels, look.scale, look.extent);
-        sheet.title = look.title.trim().to_owned();
+        sheet.title = look.title.text().trim().to_owned();
         let t = carbon::tokens(look.dark);
         sheet.ground = (!look.transparent).then_some(t.background);
 
@@ -291,13 +302,8 @@ impl Studio {
         }
         let whole = sheet.rect().shrink(MARGIN);
         let title = (!sheet.title.is_empty()).then(|| {
-            let font = carbon::semibold(TITLE);
-            let mut job = egui::text::LayoutJob::simple(
-                sheet.title.clone(),
-                font,
-                t.text_primary,
-                whole.width(),
-            );
+            let mut job = look.title.job(&carbon::semibold(TITLE), t.text_primary);
+            job.wrap.max_width = whole.width();
             job.halign = egui::Align::Center;
             self.ctx.fonts_mut(|f| f.layout_job(job))
         });
@@ -626,7 +632,7 @@ impl<'a> Legend<'a> {
     fn of(p: &egui::Painter, row: &'a Row, look: &Look, pane: Vec2) -> Option<Legend<'a>> {
         let font = carbon::sans(carbon::LABEL);
         let ink = carbon::tokens(look.dark).text_primary;
-        let set = |text: String| p.layout_no_wrap(text, font.clone(), ink);
+        let set = |name: Name| p.layout_job(name.job(&font, ink));
         let around = LEGEND_SWATCH + LEGEND_PAD;
         // As much of the pane as it may take: all its width, if that is little.
         let whole = pane - Vec2::splat(2.0 * LEGEND_GAP);
@@ -637,9 +643,8 @@ impl<'a> Legend<'a> {
         let mut names: Vec<(Option<&LineLook>, std::sync::Arc<egui::Galley>)> = Vec::new();
         for (recipe, of) in row.recipe.lines.iter().zip(&row.looks) {
             let own = look.names.get(&recipe.key).map(|n| n.trim()).filter(|n| !n.is_empty());
-            let wide = |t: &str| set(t.to_owned()).size().x;
-            let name = text::ellipsize_middle(own.unwrap_or(&of.name), room, wide);
-            names.push((Some(of), set(name)));
+            let name = own.map_or_else(|| of.parts.said(look.called), Name::plain);
+            names.push((Some(of), set(name.fitted(p.ctx(), &font, room))));
         }
         let widest = names.iter().map(|(_, g)| g.size().x).fold(0.0, f32::max).ceil();
         let column = around + widest;
@@ -648,7 +653,7 @@ impl<'a> Legend<'a> {
             let shown = lines * columns - 1;
             let more = names.len() - shown;
             names.truncate(shown);
-            names.push((None, set(format!("+{more} more"))));
+            names.push((None, set(Name::plain(format!("+{more} more")))));
         }
         let columns = names.len().div_ceil(lines);
         let rows = names.len().div_ceil(columns.max(1));

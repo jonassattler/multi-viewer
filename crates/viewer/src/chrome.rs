@@ -2,19 +2,23 @@
 //! 100 in either theme, which is the window's title bar too -- the window's edges, the status
 //! line at the bottom, and the badges that tell file formats apart.
 
+use std::path::PathBuf;
+
 use egui::{CornerRadius, Rect, RichText, Sense, Ui, Vec2, ViewportCommand};
 
 use crate::app::{Action, App, SeriesData};
 use crate::carbon::{self, Checkbox, Hint, Icon, Severity, Tag, Tokens};
 use crate::controls;
-use crate::files::{FileKind, Status};
-use crate::settings::{LineMode, Theme};
+use crate::export::ui::legend_fields;
+use crate::files::{name_of, FileKind, Status};
+use crate::names::Name;
+use crate::settings::{LineMode, Recent, Theme};
 use crate::text;
 use crate::units;
 use crate::watermark::{self, Watermark};
 
-/// The header: the product's name, Open… and Options at the left, the window's own buttons at
-/// the right. The window has no title bar but this: dragged by what is free of it, it moves
+/// The header: the product's name, Open…, Recent and Options at the left, the window's own buttons
+/// at the right. The window has no title bar but this: dragged by what is free of it, it moves
 /// the window, and a double click there maximises it, as a window manager has it.
 pub fn top_bar(ui: &mut Ui, app: &mut App) {
     ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -37,7 +41,9 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
         {
             app.act(Action::OpenDialog);
         }
+        let recent = recent_menu(ui, app);
         options_menu(ui, app);
+        app.chrome.recent = recent;
         // From the right: close in the window's corner.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let close = carbon::window_button(ui, Icon::Close, "Close", true);
@@ -135,6 +141,78 @@ pub fn window_edges(ui: &mut Ui) {
 /// A heading inside a menu: `label-01`, secondary.
 fn menu_heading(ui: &mut Ui, text: &str) {
     carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, text)));
+}
+
+/// The files that were opened last, to open them again: each after the badge of its format. Where
+/// the menu and what is in it is.
+fn recent_menu(ui: &mut Ui, app: &mut App) -> RecentGeom {
+    let button = carbon::header_item(ui, "Recent", true);
+    let mut geom = RecentGeom { button: button.rect, files: Vec::new(), clear: None };
+    let mut picked = None;
+    carbon::menu(&button).show(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if app.settings.recent.is_empty() {
+            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "No files were opened yet")));
+            return;
+        }
+        let names = recent_names(&app.settings.recent);
+        for (recent, name) in app.settings.recent.iter().zip(names) {
+            /// Longer than that it is cut in the middle, or the menu is as wide as the window.
+            const MOST: f32 = 420.0;
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let name = Name::plain(name).fitted(ui.ctx(), &font, MOST);
+            let item = carbon::menu_icon_item(ui, name.text(), |ui, at| {
+                paint_badge(ui, at, Some(recent.kind));
+            });
+            geom.files.push((recent.path.clone(), item.rect));
+            let (_, format) = badge(Some(recent.kind));
+            if item.hint(format!("{}\n{format}", recent.path.display())).clicked() {
+                picked = Some(recent.path.clone());
+                ui.close();
+            }
+        }
+        carbon::menu_divider(ui);
+        let clear = carbon::menu_item(ui, "Clear List");
+        geom.clear = Some(clear.rect);
+        if clear.hint("Forget these files here; they stay where they are").clicked() {
+            app.act(Action::ForgetRecent);
+            ui.close();
+        }
+    });
+    if let Some(path) = picked {
+        app.act(Action::Open(vec![path]));
+    }
+    geom
+}
+
+/// What files are called in a list: by their names, and those that share theirs with another in it
+/// after the folder they are in.
+fn recent_names(files: &[Recent]) -> Vec<String> {
+    let names: Vec<String> = files.iter().map(|r| name_of(&r.path)).collect();
+    let alone = |name: &String| names.iter().filter(|n| *n == name).count() == 1;
+    let folder = |r: &Recent| r.path.parent().and_then(|p| p.file_name()).map(PathBuf::from);
+    names
+        .iter()
+        .zip(files)
+        .map(|(name, file)| match folder(file).filter(|_| !alone(name)) {
+            Some(folder) => folder.join(name).display().to_string(),
+            None => name.clone(),
+        })
+        .collect()
+}
+
+/// Where the Recent menu is, and what is in it while it is open.
+#[derive(Clone, Debug)]
+pub struct RecentGeom {
+    pub button: Rect,
+    pub files: Vec<(PathBuf, Rect)>,
+    pub clear: Option<Rect>,
+}
+
+impl Default for RecentGeom {
+    fn default() -> RecentGeom {
+        RecentGeom { button: Rect::NOTHING, files: Vec::new(), clear: None }
+    }
 }
 
 fn options_menu(ui: &mut Ui, app: &mut App) {
@@ -248,6 +326,13 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
                 units.hint("Off, the cursors say values without their units");
             });
             carbon::menu_divider(ui);
+            carbon::in_menu(ui, |ui| {
+                const WIDTH: f32 = 152.0;
+                carbon::on_layer(ui);
+                last.legend = legend_fields(ui, &mut s.legend, WIDTH, true, &mut last.legend_list);
+                ui.add_space(4.0);
+            });
+            carbon::menu_divider(ui);
             menu_heading(ui, "Lines");
             carbon::in_menu(ui, |ui| {
                 for m in LineMode::ALL {
@@ -336,6 +421,12 @@ pub struct Last {
     /// The "Plot settings" item, and in its menu the box "Show Units in Readout".
     pub plot_settings: Option<egui::Rect>,
     pub units_in_readout: Option<egui::Rect>,
+    /// In that menu what legends say, of the file and of the series, and the entries of the list
+    /// that is open.
+    pub legend: [Rect; 2],
+    pub legend_list: Vec<(String, Rect)>,
+    /// The Recent menu.
+    pub recent: RecentGeom,
     /// The "Units Menu" item of the open menu, and the table it opens.
     pub units_item: Option<egui::Rect>,
     pub units: Option<units::MenuGeom>,
@@ -364,6 +455,9 @@ impl Default for Last {
             only_seconds: None,
             plot_settings: None,
             units_in_readout: None,
+            legend: [Rect::NOTHING; 2],
+            legend_list: Vec::new(),
+            recent: RecentGeom::default(),
             units_item: None,
             units: None,
             controls_item: None,
@@ -525,6 +619,21 @@ pub fn paint_badge(ui: &Ui, rect: Rect, kind: Option<FileKind>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_of_one_name_are_told_apart_by_their_folders() {
+        let recent = |path: &[&str]| Recent { path: path.iter().collect(), kind: FileKind::Mdf };
+        let files = [
+            recent(&["data", "monday", "run.mf4"]),
+            recent(&["data", "tuesday", "run.mf4"]),
+            recent(&["data", "tuesday", "other.mf4"]),
+        ];
+        let folder = |name: &str| [name, "run.mf4"].iter().collect::<PathBuf>();
+        let names = recent_names(&files).into_iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(names, [folder("monday"), folder("tuesday"), "other.mf4".into()]);
+        assert_eq!(recent_names(&files[1..]), ["run.mf4", "other.mf4"]);
+    }
+
     use egui::{pos2, ResizeDirection as D};
 
     #[test]

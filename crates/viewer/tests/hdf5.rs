@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use egui::{Pos2, RawInput, Rect, Vec2};
 use multi_viewer::app::{Action, App, Selection, SeriesData};
 use multi_viewer::files::{FileId, FileKind, SeriesKey, Status};
+use multi_viewer::names::{FilePart, Legend, Named, SeriesPart};
 use multi_viewer::tree::{Node, Row};
 use tsmodel::{GroupId, Item, MetaValue};
 
@@ -143,6 +144,38 @@ fn series_of_one_name_are_told_apart_by_their_groups() {
     assert_eq!(run.app.label(other), "speed_2 [km/h]");
     run.act(Action::Unplot(a));
     assert_eq!(run.app.label(b), "speed_1 [km/h]");
+}
+
+#[test]
+fn legends_say_the_names_or_the_aliases() {
+    let mut run = Run::new();
+    let file = run.open(fixture("runs.h5"));
+    let [a, b] = ["run_1", "run_2"].map(|g| run.series(file, g, "speed_1"));
+    run.act(Action::Plot(a));
+    run.act(Action::Plot(b));
+    run.act(Action::SetAlias(Named::Series(a), "  Before ".into()));
+    assert_eq!(run.app.label(a), "Before • run_1 › speed_1 [km/h]");
+
+    // The alias tells the two apart by itself.
+    assert_eq!(run.app.legend(a), "Before [km/h]");
+    assert_eq!(run.app.legend(b), "run_2 › speed_1 [km/h]");
+    let says = |run: &mut Run, file, series, key| {
+        run.app.settings.legend = Legend { file, series };
+        run.app.legend(key).to_string()
+    };
+    let (none, name, alias) = (FilePart::None, FilePart::Name, FilePart::Alias);
+    let (own, other) = (SeriesPart::Name, SeriesPart::Alias);
+    assert_eq!(says(&mut run, none, own, a), "run_1 › speed_1 [km/h]");
+    assert_eq!(says(&mut run, name, other, a), "runs.h5 › Before [km/h]");
+    assert_eq!(says(&mut run, alias, other, a), "runs.h5 › Before [km/h]", "it has no alias yet");
+    run.act(Action::SetAlias(Named::File(file), "Monday".into()));
+    assert_eq!(says(&mut run, alias, other, a), "Monday › Before [km/h]");
+    assert_eq!(says(&mut run, alias, own, b), "Monday › run_2 › speed_1 [km/h]");
+    assert_eq!(says(&mut run, name, own, b), "runs.h5 › run_2 › speed_1 [km/h]");
+
+    // One that is empty is none.
+    run.act(Action::SetAlias(Named::Series(a), " ".into()));
+    assert_eq!(run.app.label(a), "run_1 › speed_1 [km/h]");
 }
 
 #[test]

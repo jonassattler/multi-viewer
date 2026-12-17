@@ -18,8 +18,9 @@
 //! -- or, where there is no Python with numpy, that the menu says so; and that the bar over the
 //! plots, the cursors, the Issues of the right panel and the watermark do what they say; and
 //! that plots are copied, saved and exported as the pictures that are asked for, which are read
-//! again from what was written, with the cursors that were pinned in them; and that Options ▸
-//! About shows the licences to their end.
+//! again from what was written, with the cursors that were pinned in them; and that a file and a
+//! series get an alias, which legends say as Plot settings and the Export window have it; and
+//! that Recent opens a file again; and that Options ▸ About shows the licences to their end.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -30,10 +31,12 @@ use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect
 use tsmodel::{TimeKind, TimeOverride};
 
 use crate::app::{Action, App, Selection, SeriesData, Transform};
+use crate::carbon;
 use crate::controls::{Axes, Controls, Key, Role};
 use crate::export::{Board, Choices, Format};
 use crate::files::{DbcSource, FileId, SeriesKey, Status};
 use crate::layout::{Dragged, GroupMode};
+use crate::names::{FilePart, Legend, Named, SeriesPart};
 use crate::pane::rows_of;
 use crate::settings::{LineMode, Theme};
 use crate::style::{self, Interp, LineStyle, Marks};
@@ -74,7 +77,39 @@ fn misquoted(shape: &egui::Shape, out: &mut BTreeSet<String>) {
     }
 }
 
+/// The texts in a shape, each with what of it is in italics.
+fn texts(shape: &egui::Shape, out: &mut Vec<(String, String)>) {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+        egui::Shape::Text(t) => {
+            let job = &t.galley.job;
+            let slanted = [carbon::sans(1.0), carbon::semibold(1.0)].map(|f| carbon::italic(&f));
+            let italic = job
+                .sections
+                .iter()
+                .filter(|s| slanted.iter().any(|f| f.family == s.format.font_id.family));
+            let italic = italic.map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0]);
+            out.push((job.text.clone(), italic.collect()));
+        }
+        _ => {}
+    }
+}
+
 impl Walk {
+    /// What the next frame writes: each text, and what of it is in italics.
+    fn written(&mut self) -> Vec<(String, String)> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            ..RawInput::default()
+        };
+        let app = &mut self.app;
+        let output = self.ctx.run_ui(input, |ui| app.draw(ui));
+        let mut out = Vec::new();
+        output.shapes.iter().for_each(|s| texts(&s.shape, &mut out));
+        output.drop_without_applying_deltas();
+        out
+    }
+
     fn frame(&mut self, events: Vec<Event>) {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -1079,6 +1114,13 @@ pub fn run(dir: &Path) -> usize {
     // --- the left panel's rows ----------------------------------------------------------------
     tree_rows(&mut walk, [rpc, mdf, can, many]);
 
+    // --- aliases, and what legends say ---------------------------------------------------------
+    if let (Some(a), Some(b)) = (walk.series(rpc, 0), walk.series(mdf, 0)) {
+        aliases(&mut walk, a);
+        legends(&mut walk, [a, b]);
+    }
+    recent_files(&mut walk, ["hdf5/virtual_latest.h5", "hdf5/virtual.h5"].map(|f| dir.join(f)));
+
     // --- the watermark ------------------------------------------------------------------------
     if let Some(key) = walk.series(rpc, 0) {
         watermark(&mut walk, key);
@@ -2053,7 +2095,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let members = |walk: &Walk| -> Vec<Vec<SeriesKey>> {
         walk.app.pane.model.items.iter().map(|i| i.members.clone()).collect()
     };
-    let name = walk.app.info(source).map(units::series_label).unwrap_or_default();
+    let name = walk.app.label(source).to_string();
     let ran = from_chip(walk, source, &["Post Processing", "Clip"]);
     let made = walk.app.post.results.last().map(|d| d.key()).unwrap_or(source);
     walk.check(
@@ -2969,6 +3011,235 @@ fn tree_rows(walk: &mut Walk, [rpc, mdf, can, many]: [FileId; 4]) {
     walk.check(!rows.is_empty() && whole, &format!("a narrow panel keeps the units: {widest:?}"));
     walk.size = size;
     walk.app.tree.filters.file = None;
+    walk.settle();
+}
+
+/// A series and its file get another name, from the menu of their rows and from the right panel:
+/// in italics before their own, and found by the search.
+fn aliases(walk: &mut Walk, a: SeriesKey) {
+    let left = PointerButton::Primary;
+    let named = |walk: &Walk, of| walk.app.aliases.of(of).map(str::to_owned);
+    let name = walk.app.info(a).map_or_else(String::new, |s| s.name.clone());
+    let file = walk.app.file(a.file).map_or_else(String::new, |f| f.name());
+    walk.act(Action::RemoveAll);
+    walk.act(Action::Plot(a));
+    let row = |walk: &Walk, of| {
+        let drawn = &walk.app.tree.drawn;
+        let at = match of {
+            Named::File(id) => drawn.files.iter().find(|(f, _)| *f == id).map(|(_, r)| *r),
+            Named::Series(key) => drawn.series.iter().find(|(k, ..)| *k == key).map(|(_, r, _)| *r),
+        };
+        // To the right of its badge or box, where its name is.
+        at.map_or(Pos2::ZERO, |r| r.right_center() + Vec2::new(30.0, 0.0))
+    };
+    let pick = |walk: &mut Walk, of, what: &str| {
+        let at = row(walk, of);
+        walk.click(at, PointerButton::Secondary);
+        let entry = walk.app.tree.drawn.menu.iter().find(|(n, _)| n == what).map(|(_, r)| *r);
+        if let Some(entry) = entry {
+            walk.click(entry.center(), left);
+        }
+        entry.is_some()
+    };
+
+    let asked = pick(walk, Named::Series(a), "Set Alias…");
+    walk.frame(vec![Event::Text("Front left".into())]);
+    walk.frame(vec![key(egui::Key::Enter)]);
+    walk.settle();
+    walk.check(
+        asked
+            && named(walk, Named::Series(a)).as_deref() == Some("Front left")
+            && walk.app.tree.drawn.alias.is_none(),
+        "a right click on a series' row asks for its alias, and Enter sets it",
+    );
+    pick(walk, Named::File(a.file), "Set Alias…");
+    walk.frame(vec![Event::Text("Monday".into())]);
+    let set = walk.app.tree.drawn.alias.map_or(Pos2::ZERO, |[.., set]| set.center());
+    walk.click(set, left);
+    walk.check(
+        named(walk, Named::File(a.file)).as_deref() == Some("Monday"),
+        "…and one on a file's row for that of the file",
+    );
+    let written = walk.written();
+    let both = [("Front left", &name), ("Monday", &file)].map(|(alias, name)| {
+        let whole = format!("{alias} • {name}");
+        written.iter().any(|(text, italic)| *text == whole && italic == alias)
+    });
+    walk.check(both == [true; 2], &format!("both are in italics before the names: {both:?}"));
+
+    walk.app.tree.search = "fr*left".into();
+    walk.settle();
+    let found = walk.app.tree.matches;
+    walk.app.tree.search.clear();
+    walk.settle();
+    walk.check(found == 1, &format!("a search finds a series by its alias: {found}"));
+
+    // The dialog holds what there is, all of it selected, and leaves it when it is called off.
+    pick(walk, Named::Series(a), "Set Alias…");
+    walk.frame(vec![Event::Text("Not this".into())]);
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+    walk.check(
+        named(walk, Named::Series(a)).as_deref() == Some("Front left")
+            && walk.app.tree.drawn.alias.is_none(),
+        "Escape leaves the alias as it was",
+    );
+
+    // In the right panel it is written where it is shown.
+    for (selected, of) in
+        [(Selection::Series(a), Named::Series(a)), (Selection::File(a.file), Named::File(a.file))]
+    {
+        walk.act(Action::Select(selected));
+        let field = walk.app.inspector.alias.unwrap_or(Rect::NOTHING);
+        let before = named(walk, of);
+        walk.click(field.center(), left);
+        walk.frame(vec![key(egui::Key::End)]);
+        walk.frame(vec![Event::Text(" 2".into())]);
+        walk.settle();
+        let after = named(walk, of);
+        walk.check(
+            before.as_ref().map(|b| format!("{b} 2")) == after && after.is_some(),
+            &format!("the right panel sets an alias as it is written: {before:?}, {after:?}"),
+        );
+    }
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.act(Action::SetAlias(Named::File(a.file), "Monday".into()));
+    let removed = pick(walk, Named::Series(a), "Remove Alias");
+    walk.check(
+        removed && named(walk, Named::Series(a)).is_none(),
+        "the menu takes an alias away again",
+    );
+    walk.act(Action::SetAlias(Named::Series(a), "Front left".into()));
+}
+
+/// What legends call a series that has an alias, as its file has: as Options says over the plots,
+/// and as the Export window says in a picture.
+fn legends(walk: &mut Walk, [a, b]: [SeriesKey; 2]) {
+    let left = PointerButton::Primary;
+    let name = walk.app.info(a).map_or_else(String::new, |s| s.name.clone());
+    let unit = walk.app.info(a).map_or_else(String::new, |s| units::in_brackets(s.unit.label()));
+    let file = walk.app.file(a.file).map_or_else(String::new, |f| f.name());
+    let other = walk.app.file(b.file).map_or_else(String::new, |f| f.name());
+    walk.act(Action::RemoveAll);
+    walk.act(Action::PlotGroup(vec![a, b], GroupMode::Shared));
+    walk.check(
+        walk.app.legend(a) == format!("Front left{unit}").as_str(),
+        &format!("a legend says the alias, and no file: {}", walk.app.legend(a)),
+    );
+
+    if let Some(options) = walk.app.chrome.options {
+        walk.click(options.center(), left);
+    }
+    if let Some(item) = walk.app.chrome.plot_settings {
+        walk.click(item.center(), left);
+    }
+    let choose = |walk: &mut Walk, n: usize, what: &str| {
+        let field = walk.app.chrome.legend[n].center();
+        walk.click(field, left);
+        let list = walk.app.chrome.legend_list.clone();
+        if let Some((_, at)) = list.iter().find(|(text, _)| text == what) {
+            walk.click(at.center(), left);
+        }
+        list.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+    };
+    let files = choose(walk, 0, "File Name");
+    let open = walk.app.chrome.legend[0].is_positive();
+    let series = choose(walk, 1, "Series Name");
+    let names = walk.app.legend(a).to_string();
+    walk.check(
+        files == ["None", "File Name", "File Alias"]
+            && series == ["Series Name", "Series Alias"]
+            && open
+            && names == format!("{file} › {name}{unit}"),
+        &format!("Plot settings has legends say the names, its menu staying open: {names}"),
+    );
+    choose(walk, 0, "File Alias");
+    choose(walk, 1, "Series Alias");
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+    let both = [a, b].map(|k| walk.app.legend(k).to_string());
+    walk.check(
+        both[0] == format!("Monday › Front left{unit}") && both[1].starts_with(&other),
+        &format!("…or the aliases, and the names of what has none: {both:?}"),
+    );
+
+    // A picture starts with that, and can say something else.
+    let at = walk.app.pane.last.items[0].export.center();
+    walk.click(at, left);
+    let export = entry(walk, "Export Plot");
+    walk.click(export, left);
+    let called = |walk: &Walk| walk.app.export.window.as_ref().map(|w| w.called);
+    let geom = |walk: &Walk| walk.app.chrome.export.clone().unwrap_or_default();
+    let first = called(walk);
+    let picture = |walk: &mut Walk| {
+        let copy = geom(walk).copy.center();
+        walk.click(copy, left);
+        copied(walk)
+    };
+    let before = picture(walk);
+    for (n, what) in [(0, "None"), (1, "Series Name")] {
+        let field = geom(walk).called[n].center();
+        walk.click(field, left);
+        let list = geom(walk).list;
+        if let Some((_, at)) = list.iter().find(|(text, _)| text == what) {
+            walk.click(at.center(), left);
+        }
+    }
+    let after = picture(walk);
+    let same_size = before.as_ref().map(|(s, _)| s) == after.as_ref().map(|(s, _)| s);
+    walk.check(
+        first == Some(walk.app.settings.legend)
+            && called(walk) == Some(Legend { file: FilePart::None, series: SeriesPart::Name })
+            && before.is_some()
+            && same_size
+            && before != after
+            && walk.app.settings.legend.file == FilePart::Alias,
+        "the Export window says it for its picture alone, starting with what Options says",
+    );
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+    walk.app.settings.legend = Legend::default();
+    walk.act(Action::SetAlias(Named::Series(a), String::new()));
+    walk.act(Action::SetAlias(Named::File(a.file), String::new()));
+    walk.act(Action::RemoveAll);
+}
+
+/// The Recent menu: the files that were opened, the last one first, each opened again by a click.
+fn recent_files(walk: &mut Walk, paths: [PathBuf; 2]) {
+    let left = PointerButton::Primary;
+    let open = |walk: &mut Walk| {
+        let button = walk.app.chrome.recent.button.center();
+        walk.click(button, left);
+        walk.app.chrome.recent.files.clone()
+    };
+    for path in &paths {
+        let id = walk.app.open(path.clone());
+        walk.settle();
+        walk.act(Action::CloseFile(id));
+    }
+    let [first, path] = paths.map(|p| std::path::absolute(&p).unwrap_or(p));
+    let files = open(walk);
+    walk.check(
+        files.len() == walk.app.settings.recent.len()
+            && files.iter().map(|(p, _)| p).take(2).eq([&path, &first]),
+        &format!("Recent lists the files that were opened, the last first: {}", files.len()),
+    );
+    let count = walk.app.files.len();
+    walk.click(files.first().map_or(Pos2::ZERO, |(_, r)| r.center()), left);
+    let opened = walk.app.files.last().map(|f| (f.id, f.path == path, f.status == Status::Ready));
+    walk.check(
+        walk.app.files.len() == count + 1 && opened.is_some_and(|(_, it, ready)| it && ready),
+        &format!("a click on one opens it: {opened:?}"),
+    );
+    if let Some((id, true, _)) = opened {
+        walk.act(Action::CloseFile(id));
+    }
+    open(walk);
+    let clear = walk.app.chrome.recent.clear.map_or(Pos2::ZERO, |r| r.center());
+    walk.click(clear, left);
+    walk.check(walk.app.settings.recent.is_empty(), "Clear List empties the list");
+    walk.frame(vec![key(egui::Key::Escape)]);
     walk.settle();
 }
 

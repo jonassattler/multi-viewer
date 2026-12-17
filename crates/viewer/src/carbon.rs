@@ -24,6 +24,8 @@ use egui::{
     Ui, Vec2, Visuals, Widget, WidgetInfo, WidgetText,
 };
 
+use crate::names::Name;
+
 // --- colour --------------------------------------------------------------------------------
 
 /// One of Carbon's tag colours: its ground, its text, and its ground under the pointer.
@@ -402,6 +404,8 @@ pub const CODE: f32 = 13.0;
 
 const SANS: &str = "IBM Plex Sans";
 const SEMIBOLD: &str = "IBM Plex Sans SemiBold";
+const ITALIC: &str = "IBM Plex Sans Italic";
+const SEMIBOLD_ITALIC: &str = "IBM Plex Sans SemiBold Italic";
 const MONO: &str = "IBM Plex Mono";
 
 /// IBM Plex Sans: a family of its own, and not egui's proportional one, which keeps egui's
@@ -412,6 +416,16 @@ pub fn sans(size: f32) -> FontId {
 
 pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
+}
+
+/// The italics of `font`, if that is [`sans`] or [`semibold`]: of another it is itself.
+pub fn italic(font: &FontId) -> FontId {
+    let family = match &font.family {
+        FontFamily::Name(name) if **name == *SANS => ITALIC,
+        FontFamily::Name(name) if **name == *SEMIBOLD => SEMIBOLD_ITALIC,
+        _ => return font.clone(),
+    };
+    FontId::new(font.size, FontFamily::Name(family.into()))
 }
 
 /// IBM Plex Mono: a family of its own, as [`sans`] is.
@@ -433,9 +447,11 @@ pub fn key(ui: &Ui, text: impl Into<String>) -> RichText {
 /// has not.
 pub fn fonts() -> FontDefinitions {
     let mut f = FontDefinitions::default();
-    let faces: [(&str, &'static [u8]); 3] = [
+    let faces: [(&str, &'static [u8]); 5] = [
         (SANS, include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf")),
         (SEMIBOLD, include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf")),
+        (ITALIC, include_bytes!("../assets/fonts/IBMPlexSans-Italic.ttf")),
+        (SEMIBOLD_ITALIC, include_bytes!("../assets/fonts/IBMPlexSans-SemiBoldItalic.ttf")),
         (MONO, include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")),
     ];
     for (name, bytes) in faces {
@@ -449,6 +465,9 @@ pub fn fonts() -> FontDefinitions {
     };
     f.families.insert(FontFamily::Name(SANS.into()), with(&[SANS], &proportional));
     f.families.insert(FontFamily::Name(SEMIBOLD.into()), with(&[SEMIBOLD, SANS], &proportional));
+    f.families.insert(FontFamily::Name(ITALIC.into()), with(&[ITALIC, SANS], &proportional));
+    let both = with(&[SEMIBOLD_ITALIC, SEMIBOLD, SANS], &proportional);
+    f.families.insert(FontFamily::Name(SEMIBOLD_ITALIC.into()), both);
     f.families.insert(FontFamily::Name(MONO.into()), with(&[MONO], &monospace));
     f
 }
@@ -1353,18 +1372,20 @@ pub fn option<V: PartialEq>(
 #[must_use = "show it with .show(ui, …)"]
 pub struct Dropdown {
     id_salt: Id,
-    selected: String,
+    selected: WidgetText,
     width: f32,
     height: f32,
     pad: f32,
     font: f32,
     inline: bool,
+    in_menu: bool,
 }
 
 impl Dropdown {
+    /// `selected` is set in the dropdown's own font, unless it says what it is set in.
     pub fn new(
         id_salt: impl std::hash::Hash + std::fmt::Debug,
-        selected: impl Into<String>,
+        selected: impl Into<WidgetText>,
     ) -> Dropdown {
         Dropdown {
             id_salt: Id::unique(id_salt),
@@ -1374,6 +1395,7 @@ impl Dropdown {
             pad: 8.0,
             font: BODY,
             inline: false,
+            in_menu: false,
         }
     }
 
@@ -1405,6 +1427,12 @@ impl Dropdown {
         self
     }
 
+    /// One in a [`menu`] or a [`submenu`], which stay open while its list is, and after.
+    pub fn in_menu(mut self) -> Dropdown {
+        self.in_menu = true;
+        self
+    }
+
     /// How wide an inline one has to be for `text`.
     pub fn inline_width(ui: &Ui, text: &str, pad: f32, font: f32) -> f32 {
         let galley = ui.painter().layout_no_wrap(text.to_owned(), sans(font), Color32::WHITE);
@@ -1416,7 +1444,14 @@ impl Dropdown {
         let t = of(ui);
         let (rect, _) = ui.allocate_exact_size(vec2(self.width, self.height), Sense::hover());
         let response = ui.interact(rect, ui.scope_id().with(self.id_salt), Sense::click());
-        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+        let list_id = egui::Popup::default_response_id(&response);
+        let mut open = if self.in_menu {
+            let was = ui.data(|d| d.get_temp(list_id)).unwrap_or(false);
+            // The field closes the list it opened.
+            was != response.clicked()
+        } else {
+            egui::Popup::is_id_open(ui.ctx(), list_id)
+        };
         let enabled = ui.is_enabled();
         if ui.is_rect_visible(rect) {
             let p = painter(ui);
@@ -1435,8 +1470,12 @@ impl Dropdown {
             p.rect_filled(rect, CornerRadius::ZERO, fill);
             let ink = if enabled { t.text_primary } else { t.text_disabled };
             let room = (rect.width() - 2.0 * self.pad - LIST_MARK).max(8.0);
-            let galley = WidgetText::from(RichText::new(&self.selected).font(sans(self.font)))
-                .into_galley(ui, Some(TextWrapMode::Truncate), room, TextStyle::Button);
+            let selected = match &self.selected {
+                WidgetText::Text(text) => RichText::new(text).font(sans(self.font)).into(),
+                set => set.clone(),
+            };
+            let cut = Some(TextWrapMode::Truncate);
+            let galley = selected.into_galley(ui, cut, room, TextStyle::Button);
             let at = Pos2::new(rect.left() + self.pad, rect.center().y - galley.size().y / 2.0);
             p.galley(at, galley, ink);
             let centre = Pos2::new(rect.right() - self.pad - 8.0, rect.center().y);
@@ -1449,10 +1488,16 @@ impl Dropdown {
                 p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, line));
             }
         }
-        response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, enabled, &self.selected));
+        let selected = self.selected.text();
+        response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, enabled, selected));
         let (pad, font, height) = (self.pad, self.font, self.height.max(24.0));
         let frame = egui::Frame::new().fill(t.layer_01).shadow(ui.visuals().popup_shadow);
-        egui::Popup::menu(&response).frame(frame).gap(0.0).width(rect.width()).show(|ui| {
+        let popup = egui::Popup::menu(&response).frame(frame).gap(0.0).width(rect.width());
+        // egui keeps one menu open at a time, which is the one this is in. A list in that is
+        // open by itself, and for the menu a submenu of it: a click on an entry is not one
+        // beside the menu, which would close it.
+        let popup = if self.in_menu { popup.open_bool(&mut open) } else { popup };
+        let shown = popup.show(|ui| {
             ui.spacing_mut().button_padding.x = pad;
             ui.spacing_mut().interact_size.y = height;
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1463,6 +1508,12 @@ impl Dropdown {
                 list(ui);
             });
         });
+        if self.in_menu {
+            if shown.is_some() {
+                egui::containers::menu::MenuState::from_ui(ui, |s, _| s.open_item = Some(list_id));
+            }
+            ui.data_mut(|d| d.insert_temp(list_id, open));
+        }
         response
     }
 }
@@ -1542,48 +1593,49 @@ pub fn context_menu(of: &Response) -> egui::Popup<'_> {
 /// Carbon's tooltips, instead of egui's: the inverse of the ground, the text inset.
 pub trait Hint: Sized {
     /// Said under the pointer.
-    fn hint(self, text: impl Into<String>) -> Self;
+    fn hint(self, text: impl Into<Name>) -> Self;
     /// Said under the pointer while it is disabled: why.
     fn hint_disabled(self, text: impl Into<String>) -> Self;
     /// Carbon's popover: what `add` puts in it, on a layer.
     fn hint_ui(self, add: impl FnOnce(&mut Ui)) -> Self;
 }
 
-fn tooltip(ctx: &Context, mut tip: egui::Tooltip<'_>, text: String) {
+fn tooltip(ctx: &Context, mut tip: egui::Tooltip<'_>, text: &Name) {
     let t = if ctx.theme() == Theme::Dark { &G100 } else { &WHITE };
     let frame =
         egui::Frame::new().fill(t.background_inverse).inner_margin(Margin::symmetric(16, 8));
     tip.popup = tip.popup.frame(frame);
     tip.show(|ui| {
         ui.set_max_width(ui.spacing().tooltip_width - 32.0);
-        ui.label(RichText::new(text).color(t.text_inverse));
+        ui.label(text.job(&TextStyle::Body.resolve(ui.style()), t.text_inverse));
     });
 }
 
 impl Hint for Response {
-    fn hint(self, text: impl Into<String>) -> Response {
-        let text = text.into();
+    fn hint(self, text: impl Into<Name>) -> Response {
+        let name = text.into();
+        let text = name.text();
         // As egui's own tooltips do: said to a screen reader too, and the name of a button
         // that has only an icon.
         if self.ctx.has_accesskit_node(self.id) {
             self.ctx.accesskit_node_builder(self.id, |node| {
                 if node.description().is_none() {
-                    node.set_description(text.as_str());
+                    node.set_description(text);
                 }
                 if node.role() != egui::accesskit::Role::Label
                     && node.labelled_by().is_empty()
                     && node.label().is_none_or(str::is_empty)
                 {
-                    node.set_label(text.as_str());
+                    node.set_label(text);
                 }
             });
         }
-        tooltip(&self.ctx, egui::Tooltip::for_enabled(&self), text);
+        tooltip(&self.ctx, egui::Tooltip::for_enabled(&self), &name);
         self
     }
 
     fn hint_disabled(self, text: impl Into<String>) -> Response {
-        tooltip(&self.ctx, egui::Tooltip::for_disabled(&self), text.into());
+        tooltip(&self.ctx, egui::Tooltip::for_disabled(&self), &Name::plain(text));
         self
     }
 
@@ -1592,14 +1644,28 @@ impl Hint for Response {
     }
 }
 
-/// An item of a Carbon menu, as wide as the menu: `swatch`, if any, then its text, and a
-/// caret if it opens a menu of its own.
-fn menu_row(ui: &mut Ui, text: &str, swatch: Option<Color32>, submenu: bool) -> Response {
+/// What is before the text of an item of a menu.
+enum Lead {
+    Nothing,
+    Dot(Color32),
+    /// Room for an icon, which is put there by who asked for it.
+    Icon,
+}
+
+/// An item of a Carbon menu, as wide as the menu: `lead`, then its text, and a caret if it
+/// opens a menu of its own.
+fn menu_row(ui: &mut Ui, text: impl Into<WidgetText>, lead: Lead, submenu: bool) -> Response {
     let t = of(ui);
     let pad = MENU_INSET;
-    let font = TextStyle::Button.resolve(ui.style());
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
-    let dot = if swatch.is_some() { 8.0 + 8.0 } else { 0.0 };
+    let text = text.into();
+    let label = text.text().to_owned();
+    let whole = Some(TextWrapMode::Extend);
+    let galley = text.into_galley(ui, whole, f32::INFINITY, TextStyle::Button);
+    let dot = match lead {
+        Lead::Nothing => 0.0,
+        Lead::Dot(_) => 8.0 + 8.0,
+        Lead::Icon => 16.0 + 8.0,
+    };
     let natural = pad + dot + galley.size().x + if submenu { 8.0 + 16.0 } else { 0.0 } + pad;
     let size = vec2(across(ui, natural.max(MENU_LEAST)), MENU_ROW);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -1619,7 +1685,7 @@ fn menu_row(ui: &mut Ui, text: &str, swatch: Option<Color32>, submenu: bool) -> 
             (true, true) => t.text_primary,
             (true, false) => t.text_secondary,
         };
-        if let Some(c) = swatch {
+        if let Lead::Dot(c) = lead {
             p.circle_filled(Pos2::new(rect.left() + pad + 4.0, rect.center().y), 4.0, c);
         }
         let x = rect.left() + pad + dot;
@@ -1633,7 +1699,7 @@ fn menu_row(ui: &mut Ui, text: &str, swatch: Option<Color32>, submenu: bool) -> 
         }
     }
     let enabled = ui.is_enabled();
-    response.widget_info(|| WidgetInfo::labeled(Role::MenuItem, enabled, text));
+    response.widget_info(|| WidgetInfo::labeled(Role::MenuItem, enabled, &label));
     response
 }
 
@@ -1645,13 +1711,27 @@ const MENU_LEAST: f32 = 160.0;
 
 /// An item of a Carbon menu.
 pub fn menu_item(ui: &mut Ui, text: &str) -> Response {
-    menu_row(ui, text, None, false)
+    menu_row(ui, text, Lead::Nothing, false)
+}
+
+/// One with an icon before its text, which `paint` draws where it is told to.
+pub fn menu_icon_item(
+    ui: &mut Ui,
+    text: impl Into<WidgetText>,
+    paint: impl FnOnce(&Ui, Rect),
+) -> Response {
+    let response = menu_row(ui, text, Lead::Icon, false);
+    if ui.is_rect_visible(response.rect) {
+        let at = Pos2::new(response.rect.left() + MENU_INSET + 8.0, response.rect.center().y);
+        paint(ui, Rect::from_center_size(at, Vec2::splat(16.0)));
+    }
+    response
 }
 
 /// A colour to pick in a Carbon menu: a dot of it before its name, and a checkmark at the end of
 /// the one that is picked.
 pub fn menu_colour(ui: &mut Ui, name: &str, colour: Color32, picked: bool) -> Response {
-    let response = menu_row(ui, name, Some(colour), false);
+    let response = menu_row(ui, name, Lead::Dot(colour), false);
     if picked && ui.is_rect_visible(response.rect) {
         let at = Pos2::new(response.rect.right() - 16.0, response.rect.center().y);
         let at = Rect::from_center_size(at, Vec2::splat(16.0));
@@ -1663,11 +1743,11 @@ pub fn menu_colour(ui: &mut Ui, name: &str, colour: Color32, picked: bool) -> Re
 /// An item of a Carbon menu that opens a menu beside it, `swatch` a dot before its text.
 pub fn submenu<R>(
     ui: &mut Ui,
-    text: &str,
+    text: impl Into<WidgetText>,
     swatch: Option<Color32>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Response {
-    let response = menu_row(ui, text, swatch, true);
+    let response = menu_row(ui, text, swatch.map_or(Lead::Nothing, Lead::Dot), true);
     let config = egui::containers::menu::MenuConfig::new()
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .style(menu_style);
@@ -1737,6 +1817,19 @@ pub fn text_field(
     hint: &str,
     size: Vec2,
 ) -> Response {
+    name_field(ui, text, id_salt, hint, size, |text| text.into())
+}
+
+/// A [`text_field`] for what is, or can be, an alias: `name` says what of the text is one, which
+/// is in italics there too.
+pub fn name_field(
+    ui: &mut Ui,
+    text: &mut String,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    hint: &str,
+    size: Vec2,
+    name: impl Fn(&str) -> Name,
+) -> Response {
     let t = of(ui);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let widgets = &ui.visuals().widgets;
@@ -1747,7 +1840,13 @@ pub fn text_field(
     };
     ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
     let inner = rect.shrink2(vec2(if size.y < 32.0 { 8.0 } else { 16.0 }, 0.0));
+    let font = TextStyle::Body.resolve(ui.style());
+    let ink = ui.visuals().widgets.inactive.text_color();
+    let mut set = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
+        ui.fonts_mut(|f| f.layout_job(name(text.as_str()).job(&font, ink)))
+    };
     let edit = egui::TextEdit::singleline(text)
+        .layouter(&mut set)
         .id_salt(id_salt)
         .frame(egui::Frame::NONE)
         .hint_text(RichText::new(hint).color(t.text_placeholder))

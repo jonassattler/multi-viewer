@@ -3,7 +3,8 @@
 //! - [`app`]: state, actions and the frame;
 //! - [`tree`]: the left panel, [`pane`]: the plots, [`inspector`]: the right panel;
 //! - [`layout`]: the plot stack as a model, [`search`]: wildcards;
-//! - [`files`]: opened files and the jobs that read them;
+//! - [`files`]: opened files and the jobs that read them, [`names`]: what files and series are
+//!   called, by their aliases too;
 //! - [`settings`]: what the Options menu sets, [`controls`]: what the mouse does on a plot,
 //!   [`style`]: what a plot's Plot Options set;
 //! - [`export`]: plots as pictures, to copy and to save;
@@ -27,6 +28,7 @@ pub mod files;
 pub mod inspector;
 pub mod layout;
 pub mod lettering;
+pub mod names;
 pub mod pane;
 pub mod post;
 pub mod search;

@@ -1,6 +1,12 @@
-//! What the Options menu sets: the theme and how plots are drawn. Kept between runs.
+//! What the Options menu sets: the theme and how plots are drawn; and the files that were opened
+//! last. Kept between runs.
+
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::files::FileKind;
+use crate::names::Legend;
 
 /// Light, dark, or whatever the system is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +85,16 @@ impl LineMode {
     }
 }
 
+/// A file that was opened, and what it was.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Recent {
+    pub path: PathBuf,
+    pub kind: FileKind,
+}
+
+/// So many files are in the Recent menu.
+pub const RECENT_MOST: usize = 10;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -101,6 +117,10 @@ pub struct Settings {
     pub multi_cursor: bool,
     /// Whether the cursors say the unit of a value too.
     pub units_in_readout: bool,
+    /// What the legends of plots say, over them and in their pictures.
+    pub legend: Legend,
+    /// The files that were opened last, the last one first.
+    pub recent: Vec<Recent>,
     /// The right panel is a bar with a button that opens it.
     pub info_collapsed: bool,
     /// What is over the whole application, from the Watermarking dialog.
@@ -127,6 +147,8 @@ impl Default for Settings {
             only_seconds: false,
             multi_cursor: false,
             units_in_readout: true,
+            legend: Legend::default(),
+            recent: Vec::new(),
             info_collapsed: false,
             watermark: crate::watermark::Watermark::default(),
             units: crate::units::UnitsSettings::default(),
@@ -148,6 +170,13 @@ impl Settings {
         self.version = VERSION;
         self
     }
+
+    /// A file was opened: the first of the Recent menu from now on.
+    pub fn opened(&mut self, path: &Path, kind: FileKind) {
+        self.recent.retain(|r| r.path != path);
+        self.recent.insert(0, Recent { path: path.to_owned(), kind });
+        self.recent.truncate(RECENT_MOST);
+    }
 }
 
 /// What [`Settings::updated`] makes of older settings.
@@ -162,6 +191,7 @@ pub const KEY: &str = "multi-viewer settings";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::names::{FilePart, SeriesPart};
 
     #[test]
     fn settings_survive_a_round_trip_and_fill_in_what_is_missing() {
@@ -186,6 +216,29 @@ mod tests {
         assert_eq!(old.post, crate::post::PostSettings::default());
         // ...and one from before the watermark none, with one ready to be switched on.
         assert_eq!(old.watermark, crate::watermark::Watermark::default());
+        // ...and one from before aliases legends that say one where there is one, as they said
+        // the name before.
+        assert_eq!(old.legend, Legend { file: FilePart::None, series: SeriesPart::Alias });
+        assert!(old.recent.is_empty());
+    }
+
+    #[test]
+    fn the_files_opened_last_are_kept_the_last_one_first() {
+        let mut s = Settings::default();
+        let path = |i: usize| PathBuf::from(format!("/data/run_{i}.h5"));
+        for i in 0..RECENT_MOST + 3 {
+            s.opened(&path(i), FileKind::Hdf5);
+        }
+        let there = |s: &Settings| s.recent.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
+        let last = RECENT_MOST + 2;
+        assert_eq!(there(&s), (3..=last).rev().map(path).collect::<Vec<_>>());
+        // One that was there already is not there twice, and what it is now is what counts.
+        s.opened(&path(5), FileKind::Mdf);
+        assert_eq!(s.recent.len(), RECENT_MOST);
+        assert_eq!(s.recent[0], Recent { path: path(5), kind: FileKind::Mdf });
+        assert_eq!(s.recent[1].path, path(last));
+        let text = ron::to_string(&s).unwrap();
+        assert_eq!(ron::from_str::<Settings>(&text).unwrap(), s);
     }
 
     #[test]

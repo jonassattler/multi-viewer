@@ -16,6 +16,7 @@ use crate::app::App;
 use crate::carbon::{self, Button, Dropdown, Hint as _, Severity};
 use crate::files::SeriesKey;
 use crate::layout::ItemId;
+use crate::names::{FilePart, Legend, Name, SeriesPart};
 use crate::text;
 use crate::watermark::Watermark;
 
@@ -26,6 +27,8 @@ pub struct Window {
     subject: Arc<Subject>,
     pub choices: Choices,
     pub title: String,
+    /// What the legend says of each series: at first, what Options says.
+    pub called: Legend,
     pub names: HashMap<SeriesKey, String>,
     pub watermark: bool,
     /// The watermark there is, and how large the plots are on the screen, in pixels.
@@ -72,6 +75,8 @@ pub struct Geom {
     pub sides: [Rect; 3],
     pub title: Rect,
     pub legend: Rect,
+    /// What the legend says of the file, and of the series.
+    pub called: [Rect; 2],
     pub names: Vec<(SeriesKey, Rect)>,
     /// The light theme and the dark one.
     pub themes: [Rect; 2],
@@ -99,6 +104,7 @@ impl Default for Geom {
             sides: [none; 3],
             title: none,
             legend: none,
+            called: [none; 2],
             names: Vec::new(),
             themes: [none; 2],
             watermark: none,
@@ -134,13 +140,13 @@ impl Window {
         let each = self.each();
         let plots = if each { n..n + 1 } else { 0..self.subject.plots.len() };
         let name = match &self.subject.plots[plots.clone()] {
-            [one] => one.name.clone(),
-            all => format!("{} plots", all.len()),
+            [one] => one.name(self.called),
+            all => Name::plain(format!("{} plots", all.len())),
         };
         let title = match (each, self.choices.titles) {
-            (false, _) => self.title.clone(),
+            (false, _) => Name::plain(self.title.trim()),
             (true, true) => name.clone(),
-            (true, false) => String::new(),
+            (true, false) => Name::default(),
         };
         let look = Look {
             pixels: size.in_pixels(),
@@ -150,6 +156,7 @@ impl Window {
             dark,
             title,
             legend: self.choices.legend.then_some(self.choices.corner),
+            called: self.called,
             names: self.names.clone(),
             transparent: transparent && self.choices.format.sees_through(),
             grid,
@@ -160,7 +167,7 @@ impl Window {
         };
         // A file is called what its picture is, if that has a title.
         let titled = !each && !self.title.trim().is_empty();
-        let name = if titled { self.title.trim().to_owned() } else { name };
+        let name = if titled { self.title.trim().to_owned() } else { name.to_string() };
         Page { plots, look, name }.grown(&self.subject)
     }
 
@@ -207,6 +214,7 @@ impl App {
             subject: Arc::new(subject),
             choices: self.settings.export.clone(),
             title: String::new(),
+            called: self.settings.legend,
             names: self.export.names.clone(),
             watermark: mark.enabled,
             mark,
@@ -446,19 +454,26 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
     }
     ui.add_space(4.0);
 
-    let legend = carbon::checkbox(ui, &mut window.choices.legend, "Legend");
-    geom.legend = legend.rect;
-    if window.choices.legend {
+    ui.horizontal(|ui| {
+        ui.set_min_height(FIELD);
+        let legend = carbon::checkbox(ui, &mut window.choices.legend, "Legend");
+        geom.legend = legend.rect;
+        // Beside it where it is, which is nowhere without it.
         let corner = &mut window.choices.corner;
-        Dropdown::new("export corner", corner.label()).width(width).height(FIELD).pad(16.0).show(
-            ui,
-            |ui| {
+        ui.add_enabled_ui(window.choices.legend, |ui| {
+            let width = ui.available_width();
+            let field = Dropdown::new("export corner", corner.label()).width(width).height(FIELD);
+            field.pad(8.0).show(ui, |ui| {
                 for one in Corner::ALL {
                     let response = carbon::option(ui, corner, one, one.label());
                     geom.list.push((one.label().to_owned(), response.rect));
                 }
-            },
-        );
+            });
+        });
+    });
+    if window.choices.legend {
+        let half = ((width - 8.0) / 2.0).floor();
+        geom.called = legend_fields(ui, &mut window.called, half, false, &mut geom.list);
         names(ui, window, width, geom);
     }
     ui.add_space(4.0);
@@ -506,6 +521,53 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
         });
     });
     geom.more = more.rect;
+}
+
+/// What a legend says of the file and of the series: a dropdown for each, `width` wide, one beside
+/// the other; `in_menu`, where they are in one, which stays open. Where they are, and, in `seen`,
+/// the entries of the list that is open.
+pub(crate) fn legend_fields(
+    ui: &mut Ui,
+    legend: &mut Legend,
+    width: f32,
+    in_menu: bool,
+    seen: &mut Vec<(String, Rect)>,
+) -> [Rect; 2] {
+    let field = |id: &str, now: &str| {
+        let field = Dropdown::new(id, now).width(width).height(FIELD).pad(8.0);
+        if in_menu {
+            field.in_menu()
+        } else {
+            field
+        }
+    };
+    let mut rects = [Rect::NOTHING; 2];
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+        ui.vertical(|ui| {
+            ui.label(carbon::key(ui, "File in Legend"));
+            let file = field("legend file", legend.file.label()).show(ui, |ui| {
+                for one in FilePart::ALL {
+                    let response = carbon::option(ui, &mut legend.file, one, one.label());
+                    seen.push((one.label().to_owned(), response.rect));
+                    response.hint(one.hint());
+                }
+            });
+            rects[0] = file.rect;
+        });
+        ui.vertical(|ui| {
+            ui.label(carbon::key(ui, "Series in Legend"));
+            let series = field("legend series", legend.series.label()).show(ui, |ui| {
+                for one in SeriesPart::ALL {
+                    let response = carbon::option(ui, &mut legend.series, one, one.label());
+                    seen.push((one.label().to_owned(), response.rect));
+                    response.hint(one.hint());
+                }
+            });
+            rects[1] = series.rect;
+        });
+    });
+    rects
 }
 
 /// A number in a field of its own, `width` wide.
@@ -649,13 +711,19 @@ fn names(ui: &mut Ui, window: &mut Window, width: f32, geom: &mut Geom) {
                 // As it is in the picture: on the ground of the picture's theme.
                 let ground = carbon::tokens(window.choices.dark).background;
                 ui.painter().circle(dot.center(), 5.0, ink, egui::Stroke::new(1.0, ground));
+                let called = look.parts.said(window.called);
                 let own = window.names.get(&key);
-                let mut name = own.unwrap_or(&look.name).clone();
+                let mut name = own.map_or(called.text(), String::as_str).to_owned();
                 let size = vec2(width - 16.0, FIELD);
-                let field =
-                    carbon::text_field(ui, &mut name, ("export name", key), &look.name, size);
+                let id = ("export name", key);
+                let field = carbon::name_field(ui, &mut name, id, called.text(), size, |text| {
+                    match text == called.text() {
+                        true => called.clone(),
+                        false => Name::plain(text),
+                    }
+                });
                 if field.changed() {
-                    if name == look.name {
+                    if name == called.text() {
                         window.names.remove(&key);
                     } else {
                         window.names.insert(key, name);
@@ -674,7 +742,11 @@ fn picture(ui: &mut Ui, window: &mut Window, geom: &mut Geom, height: f32) {
     let count = window.count();
     window.shown = window.shown.min(count - 1);
     if window.each() {
-        let called = |n: usize| format!("{}. {}", n + 1, window.subject.plots[n].name);
+        let called = |n: usize| {
+            let name = window.subject.plots[n].name(window.called);
+            let name = Name::plain(format!("{}. ", n + 1)).and(&name);
+            name.job(&carbon::sans(carbon::BODY), Color32::PLACEHOLDER)
+        };
         let mut shown = window.shown;
         Dropdown::new("export shown", called(shown)).width(width).height(FIELD).pad(16.0).show(
             ui,

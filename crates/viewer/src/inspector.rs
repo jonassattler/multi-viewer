@@ -26,6 +26,7 @@ use tsmodel::{
 use crate::app::{groups_to, Action, App, Selection, Transform};
 use crate::files::{DbcSource, FileId, OpenFile, SeriesKey, Status};
 use crate::layout::GroupMode;
+use crate::names::{Name, Named};
 use crate::post::{self, Failure};
 use crate::text;
 use crate::units;
@@ -79,6 +80,8 @@ pub struct Drawn {
     pub assign: Option<(egui::Rect, egui::Rect)>,
     /// The Python source of what a script made.
     pub source: Option<egui::Rect>,
+    /// The field with the alias of the file or the series.
+    pub alias: Option<egui::Rect>,
 }
 
 /// What is counted over every series of a file for what is selected. Kept until something else
@@ -156,7 +159,7 @@ fn collapse_button(ui: &mut Ui, app: &mut App, head: egui::Rect, open: bool) -> 
 
 /// The panel's first line: what is selected, cut in the middle if it is too long, and at its
 /// right the button that collapses the panel.
-fn title(ui: &mut Ui, app: &mut App, name: &str) -> egui::Response {
+fn title(ui: &mut Ui, app: &mut App, name: &Name) -> egui::Response {
     let row = ui.available_rect_before_wrap();
     let row = egui::Rect::from_min_size(row.min, egui::vec2(row.width(), carbon::HEAD_H));
     let head = row.expand2(egui::vec2(MARGIN, 0.0));
@@ -166,14 +169,13 @@ fn title(ui: &mut Ui, app: &mut App, name: &str) -> egui::Response {
     // Carbon's `heading-02`.
     let font = carbon::semibold(16.0);
     let room = row.with_max_x((button.left() - 8.0).max(row.left() + 40.0));
-    let shown = text::ellipsize_middle(name, room.width(), |s| {
-        ui.painter().layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE).size().x
-    });
-    let cut = shown != name;
+    let shown = name.fitted(ui.ctx(), &font, room.width());
+    let cut = shown != *name;
+    let shown = shown.job(&font, egui::Color32::PLACEHOLDER);
     let middle = egui::Layout::left_to_right(egui::Align::Center);
     let mut at = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(middle));
-    let label = at.add(egui::Label::new(RichText::new(shown).font(font)).extend());
-    let label = if cut { label.hint(name) } else { label };
+    let label = at.add(egui::Label::new(shown).extend());
+    let label = if cut { label.hint(name.clone()) } else { label };
     ui.advance_cursor_after_rect(row);
     ui.add_space(4.0);
     (app.inspector.head, app.inspector.title) = (Some(row), Some(label.rect));
@@ -204,7 +206,7 @@ fn details(ui: &mut Ui, app: &mut App) {
     styles.insert(egui::TextStyle::Button, carbon::sans(VALUE));
     match app.selection {
         Selection::None => {
-            title(ui, app, "Nothing selected");
+            title(ui, app, &"Nothing selected".into());
             ui.label(
                 RichText::new(
                     "Select a file or a time series on the left to see its details here.",
@@ -300,6 +302,30 @@ fn row(ui: &mut Ui, key: &str, value: impl Into<WidgetText>) {
     cells(ui, key, 1.0, |ui| ui.add(egui::Label::new(value).wrap()));
 }
 
+/// A key and a name, its alias in italics.
+fn name_row(ui: &mut Ui, key: &str, name: &Name) {
+    row(ui, key, named(name));
+}
+
+/// A name as the panel sets its values.
+fn named(name: &Name) -> egui::text::LayoutJob {
+    name.job(&carbon::sans(VALUE), egui::Color32::PLACEHOLDER)
+}
+
+/// The field for the alias of a file or a series: what is typed in it is there at once.
+fn alias_row(ui: &mut Ui, app: &mut App, of: Named) {
+    let mut alias = app.aliases.typed(of).to_owned();
+    let size = egui::vec2((ui.available_width() - KEY_W - KEY_GAP).max(48.0), 24.0);
+    let key = carbon::key(ui, "Alias");
+    let (_, field) = cells(ui, key, FIELD, |ui| {
+        carbon::name_field(ui, &mut alias, ("alias of", of), "None", size, |a| Name::alias(a))
+    });
+    app.inspector.alias = Some(field.rect);
+    if field.changed() {
+        app.act(Action::SetAlias(of, alias));
+    }
+}
+
 /// A key and a value that is a number, or mostly numbers: they in Plex Mono.
 fn nrow(ui: &mut Ui, key: &str, value: &str) {
     let job = carbon::numbers_in(value, VALUE, carbon::of(ui).text_primary);
@@ -372,7 +398,8 @@ fn dropdown<V: PartialEq + Clone>(
 fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let Some(ds) = app.dataset(key.file).cloned() else { return };
     let Some(s) = ds.series(key.series) else { return };
-    let title = title(ui, app, &s.name);
+    let name = app.series_name(key);
+    let title = title(ui, app, &name);
     if s.dtype.is_plottable() {
         // A right click on the name, as on its plot: its Plot Settings.
         let title = title.interact(egui::Sense::click());
@@ -721,7 +748,7 @@ fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
         .map(|s| (s.title(), post::said(d.settings.get(&s.name).unwrap_or(&s.default))))
         .collect();
     let file = app.settings.post.folder().join(format!("{}.py", d.script));
-    let from = app.info(source).map_or_else(String::new, |s| s.name.clone());
+    let from = named(&app.series_name(source));
     row(ui, "Script", script);
     if let Some(text) = description.filter(|d| !d.is_empty()) {
         row(ui, "Description", text);
@@ -750,9 +777,8 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
     let missing = handle.is_none() && app.result(key.file).is_some();
     table(ui, |ui| {
         row(ui, "Name", s.name.as_str());
-        if let Some(f) = app.file(app.root(key.file)) {
-            row(ui, "File", f.name());
-        }
+        alias_row(ui, app, Named::Series(key));
+        name_row(ui, "File", &app.file_name(app.root(key.file)));
         if missing {
             return;
         }
@@ -786,12 +812,12 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
             row(ui, "Role", "the time (master) of its group");
         }
         if let Some(p) = s.parent.and_then(|p| ds.series(p)) {
-            row(ui, "Part of", p.name.as_str());
+            name_row(ui, "Part of", &app.series_name(SeriesKey { file: key.file, series: p.id }));
         }
         if !s.children.is_empty() {
-            let names: Vec<&str> =
-                s.children.iter().filter_map(|c| ds.series(*c)).map(|c| c.name.as_str()).collect();
-            row(ui, "Parts", names.join(", "));
+            let parts = s.children.iter().filter_map(|c| ds.series(*c)).map(|c| c.id);
+            let names = parts.map(|series| app.series_name(SeriesKey { file: key.file, series }));
+            name_row(ui, "Parts", &Name::joined(&names.collect::<Vec<_>>(), ", "));
         }
     });
     ui.add_space(2.0);
@@ -955,8 +981,8 @@ fn time_base(
                     nrow(ui, "From", &text);
                 }
                 TimeKind::Series(id) => {
-                    let name = ds.series(*id).map_or("?", |s| s.name.as_str());
-                    row(ui, "From", format!("the values of {name}"));
+                    let name = app.series_name(SeriesKey { file: key.file, series: *id });
+                    name_row(ui, "From", &Name::plain("the values of ").and(&name));
                 }
                 TimeKind::Source => row(ui, "From", "time stamps read with the series"),
             }
@@ -1056,13 +1082,16 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
             .hint_disabled("No numeric series of the same length shares this time");
     });
     if !edit.uniform {
-        let label = edit.series.and_then(|id| ds.series(id)).map_or("—", |s| s.name.as_str());
+        let called = |id: SeriesId| app.series_name(SeriesKey { file: key.file, series: id });
+        let label = edit.series.map_or_else(|| "—".into(), called);
         let width = ui.available_width().min(260.0);
-        let list = carbon::Dropdown::new(("time series", key), label).width(width).font(VALUE);
+        let list = carbon::Dropdown::new(("time series", key), named(&label)).width(width);
+        let list = list.font(VALUE);
         list.show(ui, |ui| {
             carbon::long_list(ui, candidates.len(), |ui, i| {
-                let text = ds.series(candidates[i]).map_or_else(String::new, units::series_label);
-                carbon::option(ui, &mut edit.series, Some(candidates[i]), text);
+                let unit = ds.series(candidates[i]).map_or("", |s| s.unit.label());
+                let text = called(candidates[i]).with(&units::in_brackets(unit));
+                carbon::option(ui, &mut edit.series, Some(candidates[i]), named(&text));
             });
         });
     }
@@ -1112,8 +1141,10 @@ fn short(v: &MetaValue) -> String {
 // --- a file ------------------------------------------------------------------------------
 
 fn file(ui: &mut Ui, app: &mut App, id: FileId) {
-    let Some(f) = app.file(id) else { return };
-    let name = f.name();
+    if app.file(id).is_none() {
+        return;
+    }
+    let name = app.file_name(id);
     title(ui, app, &name);
     below_heading(ui, ("file", id), |ui| file_details(ui, app, id));
 }
@@ -1122,7 +1153,11 @@ fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
     let Some(f) = app.file(id) else { return };
     let ds = f.dataset.clone();
     let status = f.status.clone();
+    let name = f.name();
     table(ui, |ui| {
+        row(ui, "Name", name);
+        alias_row(ui, app, Named::File(id));
+        let Some(f) = app.file(id) else { return };
         row(ui, "Path", f.path.display().to_string());
         if let Some(ds) = &ds {
             let mut format = ds.origin.format.clone();
@@ -1401,7 +1436,7 @@ fn initial_layout(f: &OpenFile, columns: &[String]) -> LayoutEdit {
 fn group(ui: &mut Ui, app: &mut App, file: FileId, gid: GroupId) {
     let Some(ds) = app.dataset(file).cloned() else { return };
     let Some(g) = ds.group(gid) else { return };
-    title(ui, app, &g.name);
+    title(ui, app, &Name::from(&g.name));
     below_heading(ui, ("group", file, gid.0), |ui| group_details(ui, app, &ds, file, gid));
 }
 

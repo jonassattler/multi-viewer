@@ -3,8 +3,9 @@
 Embedded in the binary with `include_bytes!` (see `src/carbon.rs`), the scripts with
 `include_str!` (see `src/post/mod.rs`).
 
-- `fonts/`: IBM Plex Sans (Regular, SemiBold) and IBM Plex Mono (Regular), from
-  <https://github.com/IBM/plex> releases `@ibm/plex-sans@1.3.6` and `@ibm/plex-mono@2.5.0`.
+- `fonts/`: IBM Plex Sans (Regular, SemiBold, and the italics of both, which aliases are
+  written in) and IBM Plex Mono (Regular), from <https://github.com/IBM/plex> releases
+  `@ibm/plex-sans@1.3.6` and `@ibm/plex-mono@2.5.0`.
   SIL Open Font License 1.1, see `fonts/OFL.txt`.
 - `icons/`: icons of IBM's Carbon Design System, the 32 px artboard of `@carbon/icons`
   11.93.0. Apache License 2.0, see `icons/LICENSE`. The `*--inner.svg` files are the

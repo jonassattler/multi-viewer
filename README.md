@@ -16,7 +16,7 @@ of them was sampled at.
   | MDF 3.x and 4.x (`.mf4`, `.mdf`, `.dat`) | See [crates/mdf/SPEC_COVERAGE.md](crates/mdf/SPEC_COVERAGE.md) for the parts of the standard that are covered |
   | RPC III (`.rsp`, `.tim`, `.drv`, `.rpc`) | Time histories |
   | Parquet (`.parquet`) | Numeric columns; the time is found or chosen |
-  | HDF5 (`.h5`, `.hdf5`) | 1D datasets, with the time found in their group or one above |
+  | HDF5 (`.h5`, `.hdf5`) | 1D datasets, with the time found in their group or one above; virtual datasets too, out of the files they are put together from |
 
 - **CAN logs, decoded** with a DBC file, for one log or for all that are open.
 - **Large files.** Series are read when they are looked at, and kept. Lists of hundreds of
@@ -32,6 +32,8 @@ of them was sampled at.
 - **Post processing in Python.** A script in a folder of yours makes one series out of
   another, with settings the viewer shows. See
   [how a script is written](crates/viewer/assets/scripts/README.md).
+- **Aliases.** A file or a series can be given another name, which is shown in italics
+  before its own. Legends say the names or the aliases, as *Options ▸ Plot settings* has it.
 - **Cursors** in one plot or all of them, which can be pinned.
 - **Plots as pictures:** copied to the clipboard, or saved as PNG, JPG, SVG or PDF.
 
@@ -65,6 +67,10 @@ Open files with *Open…*, by dropping them onto the window, or on the command l
 ```sh
 multi-viewer drive.mf4 rig.rsp
 ```
+
+*Recent* lists the files that were opened last. A right click on a file or a series in the
+list on the left sets its alias, as does the field under its name on the right. Aliases are
+not kept when the file is closed.
 
 | Mouse | |
 |---|---|

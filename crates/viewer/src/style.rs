@@ -224,7 +224,7 @@ pub fn options_menu(ui: &mut Ui, style: LineStyle, dtype: Option<DType>) -> Opti
             }
         })
     });
-    carbon::submenu(ui, &format!("Mark type: {}", s.shape.label()), None, |ui| {
+    carbon::submenu(ui, format!("Mark type: {}", s.shape.label()), None, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for shape in MarkShape::ALL {
             carbon::in_menu(ui, |ui| {

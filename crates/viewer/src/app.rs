@@ -23,6 +23,7 @@ use crate::files::{
     FileKind, Jobs, Msg, OpenFile, Pick, Prepared, SeriesKey, Status,
 };
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
+use crate::names::{Aliases, Named};
 use crate::pane::{PaneState, Pin};
 use crate::post::{self, Post};
 use crate::settings::Settings;
@@ -92,6 +93,8 @@ pub enum Selection {
 pub enum Action {
     Open(Vec<PathBuf>),
     OpenDialog,
+    /// Empty the Recent menu.
+    ForgetRecent,
     Toggle(SeriesKey),
     Plot(SeriesKey),
     /// Plot every one of these not plotted yet, each on its own (Select All).
@@ -123,6 +126,10 @@ pub enum Action {
     SetConvert(SeriesKey, UnitConvert),
     /// A unit assigned to a series that has none, or None to take it away again.
     SetUnit(SeriesKey, Option<Unit>),
+    /// An alias for a file or a series; an empty one takes it away.
+    SetAlias(Named, String),
+    /// Ask for the alias of a file or a series.
+    AliasDialog(Named),
     /// What a series' Plot Options set.
     SetStyle(SeriesKey, LineStyle),
     /// The colour a series is drawn in, or another than it has.
@@ -229,6 +236,10 @@ pub struct App {
     pub export: Export,
     pub selection: Selection,
     pub attributes: Option<Attributes>,
+    /// What files and series were called by the user.
+    pub aliases: Aliases,
+    /// The dialog that asks for one, while it is open.
+    pub alias_draft: Option<crate::tree::AliasDraft>,
     pub transforms: HashMap<SeriesKey, Transform>,
     /// Units assigned by hand to series the file left without one.
     pub unit_overrides: HashMap<SeriesKey, Unit>,
@@ -289,6 +300,8 @@ impl App {
             export: Export::default(),
             selection: Selection::None,
             attributes: None,
+            aliases: Aliases::default(),
+            alias_draft: None,
             transforms: HashMap::new(),
             unit_overrides: HashMap::new(),
             unit_picks: HashMap::new(),
@@ -563,6 +576,11 @@ impl App {
         }
         let stays = |k: &SeriesKey| !ids.contains(&k.file);
         self.data.retain(|k, _| stays(k));
+        self.aliases.retain(|what| match what {
+            // A file that is read anew is the same one.
+            Named::File(_) => true,
+            Named::Series(k) => stays(&k),
+        });
         self.transforms.retain(|k, _| stays(k));
         self.unit_overrides.retain(|k, _| stays(k));
         self.unit_picks.retain(|k, _| stays(k));
@@ -588,6 +606,7 @@ impl App {
 
     fn close(&mut self, id: FileId) {
         self.forget(&self.with_results(id));
+        self.aliases.set(Named::File(id), String::new());
         if let Some(at) = self.files.iter().position(|f| f.id == id) {
             // Its cache goes when the last plot of it has let go of its samples too.
             let_go(self.files.remove(at));
@@ -623,6 +642,10 @@ impl App {
                         f.refresh();
                         let warnings = f.dataset.as_ref().map_or(0, |d| d.warnings.len());
                         let name = f.name();
+                        // Where it is, wherever the viewer is started next.
+                        let path = std::path::absolute(&f.path).unwrap_or_else(|_| f.path.clone());
+                        let kind = f.format().unwrap_or(FileKind::Other);
+                        self.settings.opened(&path, kind);
                         if warnings > 0 {
                             self.notify(format!("{name}: opened with {warnings} warnings"), false);
                         }
@@ -841,24 +864,9 @@ impl App {
         self.attributes.as_ref().filter(|a| (a.file, a.of) == (file, of))
     }
 
-    /// A series' name with its unit, as the plots and their legends show it: after the groups
-    /// that tell it from another plotted series of that name.
-    pub fn label(&self, key: SeriesKey) -> String {
-        self.after_groups(key, self.info(key).map_or_else(String::new, units::series_label))
-    }
-
-    /// A series' name with the unit it is drawn in, `unit`, as the legend of a picture has it.
-    pub fn name_shown(&self, key: SeriesKey, unit: &str) -> String {
-        let name = self.info(key).map_or_else(String::new, |s| s.name.clone());
-        let label = if unit.is_empty() { name } else { format!("{name} [{unit}]") };
-        self.after_groups(key, label)
-    }
-
-    fn after_groups(&self, key: SeriesKey, label: String) -> String {
-        match self.within.get(&key) {
-            Some(groups) => format!("{groups} › {label}"),
-            None => label,
-        }
+    /// The groups that tell a plotted series from another of its name.
+    pub(crate) fn groups_before(&self, key: SeriesKey) -> Option<&str> {
+        self.within.get(&key).map(String::as_str)
     }
 
     /// For the series of `keys` that share their name, the groups they are in: as many, from
@@ -907,6 +915,7 @@ impl App {
                 let start = self.files.last().and_then(|f| f.path.parent().map(PathBuf::from));
                 pick_job(&self.jobs, Pick::Open, start.as_deref());
             }
+            Action::ForgetRecent => self.settings.recent.clear(),
             Action::Toggle(key) => {
                 if self.pane.model.contains(key) {
                     self.pane.model.remove(key);
@@ -1085,6 +1094,11 @@ impl App {
                 self.assign = None;
                 // A script is told the unit.
                 self.spoil_results(|k| k == key);
+            }
+            Action::SetAlias(what, alias) => self.aliases.set(what, alias),
+            Action::AliasDialog(what) => {
+                let alias = self.aliases.of(what).unwrap_or_default().to_owned();
+                self.alias_draft = Some(crate::tree::AliasDraft::new(what, alias));
             }
             Action::SetStyle(key, style) => {
                 if style == self.default_style(key) {
@@ -1274,6 +1288,8 @@ impl App {
         }
         // Options ▸ Post Processing: which Python runs the scripts, and where they are.
         post::ui::dialog(ui.ctx(), self);
+        // Set Alias, of a file or a series in the left panel.
+        crate::tree::alias_dialog(ui.ctx(), self);
         // Export Plot, of one or of all.
         crate::export::ui::dialog(ui.ctx(), self);
         // Options ▸ Watermarking: what is over all of this.

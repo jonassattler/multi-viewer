@@ -4,22 +4,26 @@ use std::ops::Range;
 
 /// `text` shortened in the middle to fit `width`, keeping its beginning and its end:
 /// `measurement_run_2024…_0003.mf4`. `measure` gives a string's width.
-pub fn ellipsize_middle(text: &str, width: f32, measure: impl FnMut(&str) -> f32) -> String {
-    ellipsize_marked(text, &[], width, measure).0
+pub fn ellipsize_middle(text: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> String {
+    let gap = gap_to_fit(text, width, |gap| match gap {
+        Some(gap) => measure(&without(text, gap)),
+        None => measure(text),
+    });
+    gap.map_or_else(|| text.to_owned(), |gap| without(text, &gap))
 }
 
-/// What [`ellipsize_middle`] makes of `text`, and where in it the `marks` are: ranges of its
-/// bytes, in order. One that reaches into what was left out takes in the ellipsis.
-pub fn ellipsize_marked(
+const DOTS: &str = "…";
+
+/// What is left out in the middle of `text` for it to fit `width`; None if it does as it is.
+/// `measure` gives its width without some of it.
+pub fn gap_to_fit(
     text: &str,
-    marks: &[Range<usize>],
     width: f32,
-    mut measure: impl FnMut(&str) -> f32,
-) -> (String, Vec<Range<usize>>) {
-    if measure(text) <= width {
-        return (text.to_owned(), marks.to_vec());
+    mut measure: impl FnMut(Option<&Range<usize>>) -> f32,
+) -> Option<Range<usize>> {
+    if measure(None) <= width {
+        return None;
     }
-    const DOTS: &str = "…";
     // Where each character begins, and the end.
     let at: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
     let count = at.len() - 1;
@@ -28,18 +32,27 @@ pub fn ellipsize_marked(
         let head = keep / 2;
         at[head]..at[count - (keep - head)]
     };
-    let cut = |gap: &Range<usize>| [&text[..gap.start], DOTS, &text[gap.end..]].concat();
     // The most characters that still fit; fewer always fit at least as well.
     let (mut lo, mut hi) = (0usize, count.saturating_sub(1));
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if measure(&cut(&gap(mid))) <= width {
+        if measure(Some(&gap(mid))) <= width {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    let gap = gap(lo);
+    Some(gap(lo))
+}
+
+/// `text` with an ellipsis instead of `gap`.
+pub fn without(text: &str, gap: &Range<usize>) -> String {
+    [&text[..gap.start], DOTS, &text[gap.end..]].concat()
+}
+
+/// Where `marks` of a text, ranges of its bytes in order, are in it [`without`] `gap`. One that
+/// reaches into what is left out takes in the ellipsis.
+pub fn moved(marks: &[Range<usize>], gap: &Range<usize>) -> Vec<Range<usize>> {
     let dots = gap.start..gap.start + DOTS.len();
     let mut moved: Vec<Range<usize>> = Vec::with_capacity(marks.len());
     for m in marks {
@@ -59,7 +72,7 @@ pub fn ellipsize_marked(
             moved.push(start..end);
         }
     }
-    (cut(&gap), moved)
+    moved
 }
 
 /// A byte count for people: `12.3 MiB`.
@@ -132,15 +145,6 @@ pub fn time_about(seconds: f64, only_seconds: bool, apart: f64, trim: bool) -> S
     // Nothing is ever written as minus nothing.
     let nothing = text.starts_with('-') && !text.contains(|c: char| ('1'..='9').contains(&c));
     format!("{} s", if nothing { &text[1..] } else { text })
-}
-
-/// Some names in a line, the first `most` of them and how many there are besides.
-pub fn list_of(names: &[String], most: usize) -> String {
-    let shown = names[..names.len().min(most)].join(", ");
-    match names.len().saturating_sub(most) {
-        0 => shown,
-        more => format!("{shown} +{more}"),
-    }
 }
 
 /// What a library or a script says, with what it has in backticks, as code is quoted, in
@@ -230,27 +234,26 @@ mod tests {
 
     #[test]
     fn marks_follow_a_name_cut_in_the_middle() {
-        let chars = |s: &str| s.chars().count() as f32;
         let name = "wheel_speed_front_left";
-        let (short, marks) = ellipsize_marked(name, &[6..11, 18..22], 30.0, chars);
-        assert_eq!((short.as_str(), &marks[..]), (name, &[6..11, 18..22][..]));
-        // "whee…_left": the first is in what was left out, the second whole behind it.
-        let (short, marks) = ellipsize_marked(name, &[6..11, 18..22], 10.0, chars);
+        let chars = name.chars().count() as f32;
+        assert_eq!(gap_to_fit(name, 30.0, |_| chars), None);
+        let gap = gap_to_fit(name, 10.0, |gap| gap.map_or(chars, |g| width(&without(name, g))));
+        let gap = gap.unwrap();
+        let short = without(name, &gap);
         assert_eq!(short, "whee…_left");
-        let marked: Vec<&str> = marks.iter().map(|r| &short[r.clone()]).collect();
-        assert_eq!(marked, ["…", "left"]);
-        // One over the whole of it, one that begins before the gap, and two in it.
         let marked = |marks: &[(usize, usize)]| {
             let marks: Vec<Range<usize>> = marks.iter().map(|&(a, b)| a..b).collect();
-            let (short, marks) = ellipsize_marked(name, &marks, 10.0, chars);
-            marks.into_iter().map(|r| short[r].to_owned()).collect::<Vec<_>>()
+            moved(&marks, &gap).into_iter().map(|r| short[r].to_owned()).collect::<Vec<_>>()
         };
+        // The first is in what was left out, the second whole behind it.
+        assert_eq!(marked(&[(6, 11), (18, 22)]), ["…", "left"]);
+        // One over the whole of it, one that begins before the gap, and two in it.
         assert_eq!(marked(&[(0, 22)]), ["whee…_left"]);
         assert_eq!(marked(&[(2, 8)]), ["ee…"]);
         assert_eq!(marked(&[(12, 19)]), ["…_l"]);
         assert_eq!(marked(&[(5, 7), (9, 11)]), ["…"]);
         // Characters of more than a byte are not cut in two.
-        assert_eq!(ellipsize_middle("Überdrückung", 6.0, chars), "Üb…ung");
+        assert_eq!(ellipsize_middle("Überdrückung", 6.0, width), "Üb…ung");
     }
 
     #[test]

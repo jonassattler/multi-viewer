@@ -1,8 +1,8 @@
 //! The left panel: every opened file and its series, a search over them, and the boxes
 //! that put a series into the plot. A file with CAN frames has a DBC tag beside its name,
 //! green once a DBC decodes them. A series has an icon to process it with a script, and what
-//! scripts made of it ([`crate::post`]) is listed under it. Drawn as Carbon's tree view, extra
-//! small.
+//! scripts made of it ([`crate::post`]) is listed under it. A right click on a file or a series
+//! gives it an alias. Drawn as Carbon's tree view, extra small.
 //!
 //! The tree is flattened into rows, rebuilt only when what they depend on changes, and drawn
 //! with `show_rows`, so a file of tens of thousands of channels scrolls as fast as one of
@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use egui::text::{LayoutJob, TextFormat};
+use egui::text::TextFormat;
 use egui::{Align2, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
 use tsmodel::{Dataset, GroupId, GroupKind, SeriesId, SeriesInfo, Unit};
 
@@ -23,6 +23,7 @@ use crate::carbon::{self, Button, Hint, Icon, Size};
 use crate::chrome;
 use crate::files::{FileId, OpenFile, SeriesKey, Status};
 use crate::layout::Dragged;
+use crate::names::{Aliases, Name, Named};
 use crate::post::{self, Derived};
 use crate::search::Pattern;
 use crate::text;
@@ -159,6 +160,10 @@ pub struct Drawn {
     pub files: Vec<(FileId, Rect)>,
     pub groups: Vec<(FileId, GroupId, Rect)>,
     pub series: Vec<(SeriesKey, Rect, String)>,
+    /// What is in the menu a right click opened.
+    pub menu: Vec<(String, Rect)>,
+    /// The dialog that asks for an alias: its field, and what leaves it and what sets it.
+    pub alias: Option<[Rect; 3]>,
 }
 
 /// What a unit is filtered by: its UCUM code, so `km/h` and `kph` are one entry.
@@ -182,7 +187,8 @@ impl TreeState {
     }
 
     /// Rebuild the rows if anything they depend on changed. `assigned` holds the units
-    /// set by hand, which the quantity and unit filters read instead of the file's.
+    /// set by hand, which the quantity and unit filters read instead of the file's, and
+    /// `aliases` what is found and sorted by besides the names.
     pub fn refresh(
         &mut self,
         app_files: &[OpenFile],
@@ -190,6 +196,7 @@ impl TreeState {
         plotted: &[SeriesKey],
         generation: u64,
         assigned: &HashMap<SeriesKey, Unit>,
+        aliases: &Aliases,
     ) {
         let query = (self.search.clone(), self.filters.clone());
         if self.last_query.as_ref() != Some(&query) {
@@ -208,6 +215,7 @@ impl TreeState {
         self.search.hash(&mut h);
         self.filters.hash(&mut h);
         self.expanded_version.hash(&mut h);
+        aliases.changes().hash(&mut h);
         if self.filters.only_plotted {
             plotted.hash(&mut h);
         }
@@ -220,7 +228,7 @@ impl TreeState {
             self.units_for = units_for;
             self.units = count_units(app_files, results, assigned);
         }
-        self.build(app_files, results, plotted, assigned);
+        self.build(app_files, results, plotted, assigned, aliases);
     }
 
     fn build(
@@ -229,6 +237,7 @@ impl TreeState {
         results: &[Derived],
         plotted: &[SeriesKey],
         assigned: &HashMap<SeriesKey, Unit>,
+        aliases: &Aliases,
     ) {
         let pattern = Pattern::new(&self.search, self.filters.case_sensitive);
         let searching = !pattern.is_empty() || self.filters.narrows();
@@ -246,8 +255,9 @@ impl TreeState {
             let passes = f.file.is_none_or(|id| id == root)
                 && passes(f, &d.dataset, s, d.key(), unit, plotted, d.handle.is_some());
             let found = passes.then(|| {
+                let alias = aliases.of(Named::Series(d.key()));
                 let whole = || found(&pattern, f, s, &s.name).map(|_| Vec::new());
-                found(&pattern, f, s, &d.label()).or_else(whole)
+                found(&pattern, f, s, Name::after(alias, &d.label()).text()).or_else(whole)
             });
             marks.push(found.flatten());
         }
@@ -279,8 +289,12 @@ impl TreeState {
                 for s in *part {
                     let key = SeriesKey { file: file.id, series: s.id };
                     let unit = assigned.get(&key).unwrap_or(&s.unit);
+                    let named = || match aliases.of(Named::Series(key)) {
+                        Some(alias) => pattern.matches(Name::after(Some(alias), &s.name).text()),
+                        None => pattern.matches(&s.name),
+                    };
                     let matched = passes(f, ds, s, key, unit, plotted, true)
-                        && (pattern.matches(&s.name) || besides(&pattern, f, s));
+                        && (named() || besides(&pattern, f, s));
                     if matched || made.contains_key(&key) {
                         let selectable = matched && s.dtype.is_plottable() && !s.is_master;
                         hits.push(Hit { series: s.id, matched, selectable });
@@ -323,12 +337,11 @@ impl TreeState {
                 continue;
             }
             let mut hits = hits;
+            let list = Listing { ds, file: id, made: &made, pattern: &pattern, aliases };
             if f.sort_by_name {
-                hits.sort_by_cached_key(|hit| {
-                    ds.series(hit.series).map(|s| s.name.to_lowercase()).unwrap_or_default()
-                });
+                // By what is read in the row, which begins with the alias.
+                hits.sort_by_cached_key(|hit| list.name(hit.series).text().to_lowercase());
             }
-            let list = Listing { ds, file: id, made: &made, pattern: &pattern };
             if f.flat || ds.groups.is_empty() {
                 list.series(&mut rows, 1, hits);
                 continue;
@@ -464,15 +477,23 @@ struct Listing<'a> {
     file: FileId,
     made: &'a Made,
     pattern: &'a Pattern,
+    aliases: &'a Aliases,
 }
 
 impl Listing<'_> {
+    fn name(&self, series: SeriesId) -> Name {
+        let alias = self.aliases.of(Named::Series(SeriesKey { file: self.file, series }));
+        Name::after(alias, self.ds.series(series).map_or("", |s| s.name.as_str()))
+    }
+
     /// The rows of some series of the file, each with what was made from it below it.
     fn series(&self, rows: &mut Vec<Row>, depth: usize, hits: Hits) {
         for Hit { series, matched, .. } in hits {
             // What of its name matched is made out only now, for those that are listed.
-            let name = self.ds.series(series).filter(|_| matched && !self.pattern.is_empty());
-            let hits = name.and_then(|s| self.pattern.find(&s.name)).unwrap_or_default();
+            let hits = match matched && !self.pattern.is_empty() {
+                true => self.pattern.find(self.name(series).text()).unwrap_or_default(),
+                false => Vec::new(),
+            };
             let key = SeriesKey { file: self.file, series };
             rows.push(Row::Series { key, depth, hits });
             self.results(rows, depth + 1, key);
@@ -581,7 +602,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
 
     let plotted: Vec<SeriesKey> = app.pane.model.plotted().collect();
     let results = &app.post.results;
-    app.tree.refresh(&app.files, results, &plotted, app.generation, &app.unit_overrides);
+    let (units, aliases) = (&app.unit_overrides, &app.aliases);
+    app.tree.refresh(&app.files, results, &plotted, app.generation, units, aliases);
 
     let t = carbon::of(ui);
     egui::Panel::bottom("tree bottom")
@@ -739,7 +761,7 @@ fn dropdown(
     ui: &mut Ui,
     label: &str,
     id: &str,
-    selected: String,
+    selected: impl Into<egui::WidgetText>,
     width: f32,
     list: impl FnOnce(&mut Ui),
 ) {
@@ -772,15 +794,18 @@ fn options(ui: &mut Ui, app: &mut App) {
         let any = Pattern::new("", false);
         units::quantity_options(ui, &any, &mut f.quantity, true);
     });
-    let label = f
-        .file
-        .and_then(|id| app.files.iter().find(|x| x.id == id))
-        .map_or_else(|| "All files".to_owned(), OpenFile::name);
+    let aliases = &app.aliases;
+    let called = |file: &OpenFile| -> egui::WidgetText {
+        let name = Name::after(aliases.of(Named::File(file.id)), &file.name());
+        name.job(&carbon::sans(carbon::BODY), egui::Color32::PLACEHOLDER).into()
+    };
+    let one = f.file.and_then(|id| app.files.iter().find(|x| x.id == id));
+    let label = one.map_or_else(|| "All files".into(), called);
     let files = &app.files;
     dropdown(ui, "File", "file filter", label, width, |ui| {
         carbon::option(ui, &mut f.file, None, "All files");
         for file in files {
-            carbon::option(ui, &mut f.file, Some(file.id), file.name());
+            carbon::option(ui, &mut f.file, Some(file.id), called(file));
         }
     });
     carbon::checkbox(ui, &mut f.case_sensitive, "Match case");
@@ -843,16 +868,10 @@ fn arrow_rect(icon: Rect, row: Rect) -> Rect {
     Rect::from_min_size(egui::pos2(left, row.top()), Vec2::new(24.0, row.height()))
 }
 
-/// A name cut in the middle to fit `room`, and what of it is marked then.
-fn fitted(
-    ui: &Ui,
-    name: &str,
-    marks: &[Range<usize>],
-    font: &egui::FontId,
-    room: f32,
-) -> (String, Vec<Range<usize>>) {
+/// A text cut in the middle to fit `room`.
+fn fitted(ui: &Ui, text: &str, font: &egui::FontId, room: f32) -> String {
     ui.fonts_mut(|f| {
-        text::ellipsize_marked(name, marks, room, |s| {
+        text::ellipsize_middle(text, room, |s| {
             f.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE).size().x
         })
     })
@@ -970,17 +989,14 @@ fn file_row(
     });
 
     // The name, cut in the middle to fit what is left.
-    let name = file.name();
+    let name = app.name_of(file);
     let room = (right - x).max(10.0);
     let font = carbon::semibold(carbon::BODY);
     // While searching, a file with nothing found steps back.
     let ink = if shown == 0 && app.tree.searching() { t.text_disabled } else { t.text_primary };
-    let shown_name = ui.ctx().fonts_mut(|f| {
-        text::ellipsize_middle(&name, room, |s| {
-            f.layout_no_wrap(s.to_owned(), font.clone(), ink).size().x
-        })
-    });
-    ui.painter().text(egui::pos2(x, rect.center().y), Align2::LEFT_CENTER, shown_name, font, ink);
+    let job = name.fitted(ui.ctx(), &font, room).job(&font, ink);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, ink);
 
     let kind = file.format();
     let version = file.dataset.as_ref().and_then(|d| d.origin.format_version.clone());
@@ -1025,6 +1041,7 @@ fn file_row(
     } else if response.clicked() {
         app.act(Action::Select(Selection::File(id)));
     }
+    alias_menu(app, response, Named::File(id));
     response.clone().hint(tooltip);
 }
 
@@ -1108,7 +1125,7 @@ fn group_row(
         t.text_secondary,
     );
     let room = (right - x - 8.0).max(10.0);
-    let (name, _) = fitted(ui, &g.name, &[], &carbon::sans(carbon::BODY), room);
+    let name = fitted(ui, &g.name, &carbon::sans(carbon::BODY), room);
     let font = carbon::sans(carbon::BODY);
     let at = egui::pos2(x, rect.center().y);
     ui.painter().text(at, Align2::LEFT_CENTER, name, font, t.text_primary);
@@ -1225,6 +1242,7 @@ fn series_row(
         Some((label, ..)) => (label.as_str(), t.post_process),
         None => (s.name.as_str(), t.text_primary),
     };
+    let name = Name::after(app.aliases.of(Named::Series(key)), name);
     let text_colour = if plottable { ink } else { t.text_disabled };
     app.post.last.names.push((key, egui::pos2(x, rect.center().y), text_colour));
     // The unit shown is the one in force: the file's, or the one assigned to it here. It stays
@@ -1236,33 +1254,15 @@ fn series_row(
         "" => (unit, 0.0),
         _ => {
             let font = carbon::sans(carbon::LABEL);
-            let (unit, _) = fitted(ui, &unit, &[], &font, (room - UNIT_GAP) / 2.0);
+            let unit = fitted(ui, &unit, &font, (room - UNIT_GAP) / 2.0);
             let galley = ui.painter().layout_no_wrap(unit.clone(), font, text_colour);
             (unit, UNIT_GAP + galley.size().x.ceil())
         }
     };
-    let (name, hits) = fitted(ui, name, hits, &font, (room - unit_w).max(10.0));
-    let mut job = LayoutJob::default();
-    let mut at = 0;
-    for h in &hits {
-        if h.start > at {
-            job.append(&name[at..h.start], 0.0, TextFormat::simple(font.clone(), text_colour));
-        }
-        job.append(
-            &name[h.start..h.end],
-            0.0,
-            TextFormat {
-                font_id: font.clone(),
-                color: ink,
-                background: t.highlight,
-                ..Default::default()
-            },
-        );
-        at = h.end;
-    }
-    if at < name.len() {
-        job.append(&name[at..], 0.0, TextFormat::simple(font.clone(), text_colour));
-    }
+    let (name, hits) = name.fitted_marked(ui.ctx(), hits, &font, (room - unit_w).max(10.0));
+    let mut job = name.marked(&hits, TextFormat::simple(font, text_colour), |found| {
+        (found.color, found.background) = (ink, t.highlight);
+    });
     if !unit.is_empty() {
         let format = TextFormat::simple(carbon::sans(carbon::LABEL), t.text_secondary);
         job.append(&unit, UNIT_GAP, format);
@@ -1281,14 +1281,104 @@ fn series_row(
         app.act(Action::Select(Selection::Series(key)));
     }
     if response.drag_started() && plottable {
-        app.pane.start_drag(Dragged::Series(key), app.label(key), app.colour_of(key));
+        app.pane.start_drag(Dragged::Series(key), app.legend(key), app.colour_of(key));
     }
+    alias_menu(app, response, Named::Series(key));
     if !response.dragged() {
         let unit = units::shown(app.unit_of(key).label());
         let failure = made.and_then(|(_, _, _, failure)| failure);
+        let name = app.series_name(key);
         response.clone().hint_ui(|ui| {
-            series_tooltip(ui, &ds, s, unclear, &unit, failure.as_ref());
+            series_tooltip(ui, &ds, s, &name, unclear, &unit, failure.as_ref());
         });
+    }
+}
+
+/// The menu a right click on a file or a series opens: its alias.
+fn alias_menu(app: &mut App, response: &egui::Response, of: Named) {
+    let menu = carbon::context_menu(response);
+    menu.id(egui::Id::unique(("alias menu", of))).show(|ui| {
+        let set = carbon::menu_item(ui, "Set Alias…");
+        app.tree.drawn.menu.push(("Set Alias…".to_owned(), set.rect));
+        if set.hint("Another name for it, shown in italics before its own").clicked() {
+            app.act(Action::AliasDialog(of));
+            ui.close();
+        }
+        if app.aliases.of(of).is_some() {
+            let remove = carbon::menu_item(ui, "Remove Alias");
+            app.tree.drawn.menu.push(("Remove Alias".to_owned(), remove.rect));
+            if remove.clicked() {
+                app.act(Action::SetAlias(of, String::new()));
+                ui.close();
+            }
+        }
+    });
+}
+
+/// An alias while it is asked for.
+#[derive(Clone, Debug)]
+pub struct AliasDraft {
+    of: Named,
+    alias: String,
+    /// Not shown yet: its field takes the keys once it is.
+    fresh: bool,
+}
+
+impl AliasDraft {
+    pub fn new(of: Named, alias: String) -> AliasDraft {
+        AliasDraft { of, alias, fresh: true }
+    }
+}
+
+/// The dialog that asks for the alias of a file or a series, while it is open.
+pub fn alias_dialog(ctx: &egui::Context, app: &mut App) {
+    let Some(mut draft) = app.alias_draft.take() else { return };
+    let (heading, name) = match draft.of {
+        Named::File(id) => ("Alias of the File", app.file(id).map(OpenFile::name)),
+        Named::Series(key) => ("Alias of the Series", app.info(key).map(|s| s.name.clone())),
+    };
+    // It can be closed, or run anew by a script, behind the dialog.
+    let Some(name) = name else { return };
+    const WIDTH: f32 = 400.0;
+    let mut answer = None;
+    let modal = carbon::modal(ctx, "alias", WIDTH, |ui| {
+        let field = carbon::modal_body(ui, heading, |ui| {
+            ui.label(carbon::key(ui, name));
+            let size = Vec2::new(WIDTH - 32.0, 40.0);
+            carbon::name_field(ui, &mut draft.alias, "alias", "None", size, |text| {
+                Name::alias(text)
+            })
+        });
+        if std::mem::take(&mut draft.fresh) {
+            field.request_focus();
+            // What is there is written over, or moved into.
+            let mut state = egui::TextEdit::load_state(ctx, field.id).unwrap_or_default();
+            let all = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(draft.alias.chars().count()),
+            );
+            state.cursor.set_char_range(Some(all));
+            state.store(ctx, field.id);
+        }
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            answer = Some(true);
+        }
+        let [cancel, set] = carbon::modal_buttons(ui, WIDTH, "Cancel", "Set Alias");
+        if cancel.clicked() {
+            answer = Some(false);
+        }
+        if set.clicked() {
+            answer = Some(true);
+        }
+        app.tree.drawn.alias = Some([field.rect, cancel.rect, set.rect]);
+    });
+    if answer.is_none() && modal.should_close() {
+        answer = Some(false);
+    }
+    match answer {
+        None => app.alias_draft = Some(draft),
+        Some(false) => {}
+        Some(true) => app.act(Action::SetAlias(draft.of, draft.alias.trim().to_owned())),
     }
 }
 
@@ -1296,12 +1386,13 @@ fn series_tooltip(
     ui: &mut Ui,
     ds: &Dataset,
     s: &SeriesInfo,
+    name: &Name,
     unclear: bool,
     unit: &str,
     failure: Option<&post::Failure>,
 ) {
     let t = carbon::of(ui);
-    ui.label(RichText::new(&s.name).font(carbon::semibold(carbon::BODY)));
+    ui.label(name.job(&carbon::semibold(carbon::BODY), t.text_primary));
     let mut path = Vec::new();
     let mut g = s.group;
     while let Some(id) = g {

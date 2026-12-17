@@ -93,6 +93,8 @@ fn every_character_the_ui_writes_has_a_glyph() {
                 let fonts = [
                     carbon::sans(13.0),
                     carbon::semibold(13.0),
+                    carbon::italic(&carbon::sans(13.0)),
+                    carbon::italic(&carbon::semibold(13.0)),
                     carbon::mono(13.0),
                     FontId::proportional(13.0),
                     FontId::monospace(13.0),
