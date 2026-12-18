@@ -1,6 +1,6 @@
 [package]
 name = "basemap"
-description = "A map of the Earth in egui to draw on: its projection, what of it is in view, and its scale."
+description = "A map of the Earth in egui to draw on, from files of tiles that are kept in a library."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,10 @@ authors.workspace = true
 
 [dependencies]
 egui.workspace = true
+thiserror.workspace = true
+# The tiles: pictures, in a database of their own for each map. SQLite is compiled in.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 
 [lints]
 workspace = true

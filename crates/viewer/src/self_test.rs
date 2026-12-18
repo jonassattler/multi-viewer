@@ -137,19 +137,24 @@ impl Walk {
                 .all(|f| !matches!(f.status, Status::Opening | Status::Loading) && !f.dbc_busy)
             && !self.app.data.values().any(|d| matches!(d, SeriesData::Loading))
             && !self.app.pane.building()
-            && (self.app.geo.tab != Tab::Geospatial || !self.app.geo.loading())
+            && (self.app.geo.tab != Tab::Geospatial
+                || !self.app.geo.loading() && !self.app.map.last.loading)
     }
 
     /// Frames until every job has reported, then a few more for the layout to settle. The
-    /// first frame applies what was asked; the plots see it in the next.
+    /// first frame applies what was asked; the plots see it in the next. What a job sent just
+    /// before it ended is only taken in by the frame after that: so it is asked twice.
     fn settle(&mut self) {
         let start = Instant::now();
         self.frame(vec![]);
-        loop {
+        let mut idle = 0;
+        while idle < 2 {
             self.frame(vec![]);
             if self.idle() {
-                break;
+                idle += 1;
+                continue;
             }
+            idle = 0;
             if start.elapsed() > Duration::from_secs(60) {
                 self.check(false, "everything asked for arrives within a minute");
                 break;
@@ -1155,6 +1160,7 @@ pub fn run(dir: &Path) -> usize {
 
     // --- the Geospatial tab ----------------------------------------------------------------
     geospatial(&mut walk, &dir.join("geo"));
+    maps(&mut walk, &dir.join("geo"));
 
     // --- closing ------------------------------------------------------------------------
     walk.act(Action::CloseFile(many));
@@ -1372,6 +1378,161 @@ fn geospatial(walk: &mut Walk, dir: &Path) {
         walk.act(Action::CloseFile(file));
     }
     walk.check(walk.app.geo.shown().is_empty(), "closed files leave no path");
+}
+
+/// Options ▸ Maps by clicks: a map is copied, shown under a path, renamed and deleted while it is
+/// shown; one is used where it is; and all are cleared, but for the files they came from.
+fn maps(walk: &mut Walk, dir: &Path) {
+    let left = PointerButton::Primary;
+    let folder =
+        std::env::temp_dir().join(format!("multi-viewer self-test maps {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    walk.act(Action::RemoveAll);
+    walk.app.keep_maps_in(&folder);
+    let file = walk.app.open(dir.join("decimal_degrees.mf4"));
+    walk.settle();
+    let found = walk.app.dataset(file).and_then(|ds| {
+        let s = ds.series.iter().find(|s| s.name == "VehicleSpeed")?;
+        let of = crate::geo::guess::guess(ds, s.time_base, Kind::LatLon, |s| s.unit.clone())?;
+        Some((SeriesKey { file, series: s.id }, s.time_base, of))
+    });
+    let Some((speed, time, position)) = found else {
+        walk.check(false, "the drive through the made-up town is open");
+        return;
+    };
+    walk.app.act(Action::Plot(speed));
+    walk.app.act(Action::ShowTab(Tab::Geospatial));
+    walk.act(Action::SetPosition(file, time, Some(position), true));
+    let switcher = walk.app.map.last.switcher;
+    walk.check(
+        switcher.is_some() && walk.app.map.last.sight.is_none() && !folder.exists(),
+        "there is no map at first, and no folder made for any",
+    );
+
+    // --- the dialog
+    let open = |walk: &mut Walk| {
+        for of in [|c: &crate::chrome::Last| c.options, |c: &crate::chrome::Last| c.maps_item] {
+            if let Some(at) = of(&walk.app.chrome) {
+                walk.click(at.center(), left);
+            }
+        }
+        walk.app.maps.last.clone()
+    };
+    let geom = |walk: &Walk| walk.app.maps.last.clone().unwrap_or_default();
+    let click = |walk: &mut Walk, at: Option<Rect>| match at {
+        Some(at) => walk.click(at.center(), left),
+        None => walk.check(false, "there is something to click on"),
+    };
+    let window = Rect::from_min_size(Pos2::ZERO, SIZE);
+    let dialog = open(walk);
+    walk.check(
+        dialog.as_ref().and_then(|g| g.rect).is_some_and(|r| window.contains_rect(r))
+            && dialog.is_some_and(|g| g.rows.is_empty() && g.add.is_some()),
+        "Options > Maps opens its dialog, which lists none",
+    );
+    let town = dir.join("made_up.mbtiles");
+    walk.act(Action::AddMap(town.clone(), true));
+    let size = |path: &Path| std::fs::metadata(path).map_or(0, |m| m.len());
+    let map = walk.app.shown_map().cloned();
+    let copy = map.as_ref().map(|m| m.path.clone()).unwrap_or_default();
+    walk.check(
+        geom(walk).rows.len() == 1 && copy.starts_with(&folder) && size(&copy) == size(&town),
+        &format!("a map is copied into the folder, and shown: {}", copy.display()),
+    );
+    walk.act(Action::AddMap(dir.join("two_drives.h5"), true));
+    let says: Vec<String> = walk.written().into_iter().map(|(text, _)| text).collect();
+    walk.check(
+        geom(walk).rows.len() == 1 && says.iter().any(|t| t.contains("it is no MBTiles file")),
+        "a file that is no map is not, which is said",
+    );
+    let rename = geom(walk).rows.first().map(|r| r.rename);
+    click(walk, rename);
+    let all = Modifiers::COMMAND;
+    let select = Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: all,
+    };
+    walk.frame(vec![select]);
+    walk.frame(vec![Event::Text("The town".into())]);
+    walk.frame(vec![key(egui::Key::Enter)]);
+    walk.settle();
+    let name = |walk: &Walk| walk.app.shown_map().map(|m| m.name.clone());
+    walk.check(
+        name(walk).as_deref() == Some("The town") && walk.app.maps.dialog.is_some(),
+        &format!("it is given another name: {:?}", name(walk)),
+    );
+    let close = geom(walk).close;
+    click(walk, close);
+    let says: Vec<String> = walk.written().into_iter().map(|(text, _)| text).collect();
+    let last = walk.app.map.last.clone();
+    walk.check(
+        walk.app.maps.dialog.is_none()
+            && last.sight == Some(basemap::Sight::Map)
+            && last.credit.as_ref().is_some_and(|credit| says.contains(credit)),
+        &format!("the map is under the path, and names who made it: {:?}", last.credit),
+    );
+
+    // --- the list over the map
+    let pick = |walk: &mut Walk, id: Option<i64>| {
+        click(walk, walk.app.map.last.switcher);
+        let entries = walk.app.map.last.maps.clone();
+        click(walk, entries.iter().find(|(other, _)| *other == id).map(|(_, at)| *at));
+    };
+    let id = map.map(|m| m.id);
+    pick(walk, None);
+    let none = walk.app.map.last.sight;
+    pick(walk, id);
+    walk.check(
+        none.is_none() && walk.app.map.last.sight == Some(basemap::Sight::Map),
+        "the list over the map takes it away and brings it back",
+    );
+
+    // --- deleting, while its file is open
+    open(walk);
+    let remove = |walk: &Walk| walk.app.maps.last.as_ref()?.rows.first().map(|r| r.remove);
+    let at = remove(walk);
+    click(walk, at);
+    let keep = geom(walk).keep;
+    click(walk, keep);
+    walk.check(
+        geom(walk).rows.len() == 1 && copy.is_file() && geom(walk).keep.is_none(),
+        "the x of a copy asks first, and Cancel keeps it",
+    );
+    let at = remove(walk);
+    click(walk, at);
+    let delete = geom(walk).delete;
+    click(walk, delete);
+    walk.check(
+        geom(walk).rows.is_empty() && !copy.exists() && walk.app.map.last.sight.is_none(),
+        "…and Delete deletes it, though it was shown",
+    );
+    walk.act(Action::AddMap(town.clone(), false));
+    walk.act(Action::AddMap(town.clone(), true));
+    let copies: Vec<bool> = walk.app.maps.list.iter().map(|m| m.copied).collect();
+    let clear = geom(walk).clear;
+    click(walk, clear);
+    let delete = geom(walk).delete;
+    click(walk, delete);
+    let left_there = std::fs::read_dir(&folder).map_or(0, |files| files.flatten().count());
+    walk.check(
+        copies == [false, true]
+            && walk.app.maps.list.is_empty()
+            && left_there == 1
+            && size(&town) > 0,
+        &format!("Clear all deletes the copies, not the file used in place: {copies:?}"),
+    );
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+    walk.check(walk.app.maps.dialog.is_none(), "Escape closes the dialog");
+    let failure = walk.app.notices.iter().find(|n| n.text.contains("map")).cloned();
+    walk.check(failure.is_none(), &format!("nothing went wrong with the maps: {failure:?}"));
+    walk.act(Action::ShowTab(Tab::TimeSeries));
+    walk.act(Action::CloseFile(file));
+    let gone = std::fs::remove_dir_all(&folder);
+    walk.check(gone.is_ok(), &format!("no file of them is open any more: {gone:?}"));
 }
 
 /// A series in the right panel as the window gets shorter: its name stays at the top; the

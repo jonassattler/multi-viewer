@@ -81,6 +81,7 @@ fn main() -> eframe::Result {
                 app.set_settings(settings::Settings::updated(s));
             }
             app.jobs.set_repaint(cc.egui_ctx.clone());
+            app.keep_maps_in(multi_viewer::geo::maps::default_folder());
             for p in paths {
                 app.open(p);
             }

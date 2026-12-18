@@ -53,33 +53,47 @@ pub fn coordinates([lon, lat]: [f64; 2], metres: f64) -> String {
     format!("{}, {}", written(lat, ["N", "S"]), written(lon, ["E", "W"]))
 }
 
-/// A corner of the map at its lower edge.
+/// A corner of the map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Corner {
-    Left,
-    Right,
+    NorthWest,
+    SouthWest,
+    SouthEast,
 }
 
 const INSET: f32 = 8.0;
 const PAD: Vec2 = Vec2::new(6.0, 3.0);
 
 /// A ground of this size in a corner.
-fn plate(p: &Painter, view: &View, look: &Look, corner: Corner, size: Vec2) -> Rect {
-    let room = view.rect().shrink(INSET);
+fn plate(p: &Painter, room: Rect, look: &Look, corner: Corner, size: Vec2) -> Rect {
     let size = size + 2.0 * PAD;
     let left = match corner {
-        Corner::Left => room.left(),
-        Corner::Right => room.right() - size.x,
+        Corner::NorthWest | Corner::SouthWest => room.left(),
+        Corner::SouthEast => room.right() - size.x,
     };
-    let rect = Rect::from_min_size(Pos2::new(left, room.bottom() - size.y).round(), size);
+    let top = match corner {
+        Corner::NorthWest => room.top(),
+        Corner::SouthWest | Corner::SouthEast => room.bottom() - size.y,
+    };
+    let rect = Rect::from_min_size(Pos2::new(left, top).round(), size);
     p.rect_filled(rect, CornerRadius::ZERO, look.ground);
     rect
 }
 
-/// A line of text in a corner of the map. Where that is.
-pub fn paint_note(p: &Painter, view: &View, look: &Look, corner: Corner, text: &str) -> Rect {
-    let galley = p.layout_no_wrap(text.to_owned(), look.font.clone(), look.ink);
-    let rect = plate(p, view, look, corner, galley.size());
+/// Some text in a corner of the map, in lines that are no longer than two thirds of it. Where
+/// that is. With another note in that corner already, it is above that.
+pub fn paint_note(
+    p: &Painter,
+    view: &View,
+    look: &Look,
+    (corner, other): (Corner, Option<Rect>),
+    text: &str,
+) -> Rect {
+    let most = (view.rect().width() * 2.0 / 3.0 - 2.0 * PAD.x).max(40.0);
+    let galley = p.layout(text.to_owned(), look.font.clone(), look.ink, most);
+    let room = view.rect().shrink(INSET);
+    let room = other.map_or(room, |other| room.with_max_y(other.top()));
+    let rect = plate(p, room, look, corner, galley.size());
     p.galley(rect.min + PAD, galley, look.ink);
     rect
 }
@@ -95,7 +109,7 @@ pub fn paint_scale(p: &Painter, view: &View, look: &Look, corner: Corner) -> (Re
     let galley = p.layout_no_wrap(bar.label(), look.font.clone(), look.ink);
     let text = galley.size();
     let size = Vec2::new(text.x.max(bar.points), text.y + TICK + 2.0);
-    let rect = plate(p, view, look, corner, size);
+    let rect = plate(p, view.rect().shrink(INSET), look, corner, size);
     let inner = rect.shrink2(PAD);
     let (x0, x1) = (inner.left(), inner.left() + bar.points);
     let at = Pos2::new((x0 + x1) / 2.0, inner.top());

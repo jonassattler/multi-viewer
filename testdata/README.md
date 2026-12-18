@@ -13,6 +13,7 @@ The Rust tests read the same files and must agree, so `cargo test` needs no Pyth
 | `parquet/` | `tools/gen_parquet_fixtures.py` | pandas 3.1 (BSD-3-Clause), pyarrow 26 (Apache-2.0) |
 | `hdf5/` | `tools/gen_hdf5_fixtures.py` | h5py 3.16 (BSD-3-Clause) with HDF5 2.0 (BSD-3-Clause) |
 | `geo/` | `tools/gen_geo_fixtures.py` | the libraries above, to write files with positions in them; numpy for what they must come out as, in `tracks.json` |
+| `geo/made_up.mbtiles` | `tools/gen_map_fixture.py` | numpy, and SQLite and zlib as Python has them |
 | `dbc/` | `tools/gen_dbc_fixtures.py` | cantools 45 (MIT): random signal layouts, and 1000 frames decoded raw and physical |
 
 `mdf/vehicle.dbc` is hand-written for these tests. `hdf5/parts/` holds the files that the
@@ -24,6 +25,9 @@ channel and the rest of them, between -1 and 1, in another (`split_degrees*`, th
 meridian of Greenwich), and as an x and a y in metres and in millimetres (`displacement.rsp`).
 `two_drives.h5` has two drives, `stops_and_gaps.mf4` one that stands for a while and one whose
 GPS is lost, and `no_position.parquet` none.
+
+`geo/made_up.mbtiles` is a map of a town that does not exist, whose main road is where the drive in
+`decimal_degrees.mf4` was: a path over it is on that road. No map data of anybody else is in it.
 
 The data in these files is synthetic. The libraries' licences cover the libraries themselves,
 not the files they write.
@@ -37,6 +41,7 @@ cd tools && .venv/bin/python -I gen_mdf_fixtures.py
 .venv/bin/python -I gen_hdf5_fixtures.py
 .venv/bin/python -I gen_dbc_fixtures.py
 .venv/bin/python -I gen_geo_fixtures.py
+.venv/bin/python -I gen_map_fixture.py
 ```
 
 Regenerating changes the files, because the scripts draw random data and stamp the time of

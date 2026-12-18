@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use basemap::Sight;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 use multi_viewer::app::{Action, App, Selection, SeriesData, Transform};
 use multi_viewer::files::{FileId, SeriesKey, Status};
@@ -44,15 +45,23 @@ impl Run {
         self.ctx.run_ui(input, |ui| app.draw(ui)).drop_without_applying_deltas();
     }
 
-    fn settle(&mut self) {
-        let start = Instant::now();
-        self.frame();
-        while self.app.jobs.busy() > 0
+    fn busy(&self) -> bool {
+        self.app.jobs.busy() > 0
             || self.app.files.iter().any(|f| matches!(f.status, Status::Opening | Status::Loading))
             || self.app.data.values().any(|d| matches!(d, SeriesData::Loading))
             || self.app.pane.building()
-            || self.app.geo.tab == Tab::Geospatial && self.app.geo.loading()
-        {
+            || self.app.geo.tab == Tab::Geospatial
+                && (self.app.geo.loading() || self.app.map.last.loading)
+    }
+
+    /// Frames until there is nothing to wait for, twice in a row: what a job sent just before it
+    /// ended is only taken in by the frame after that.
+    fn settle(&mut self) {
+        let start = Instant::now();
+        self.frame();
+        let mut idle = 0;
+        while idle < 2 {
+            idle = if self.busy() { 0 } else { idle + 1 };
             self.frame();
             assert!(start.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(1));
@@ -539,6 +548,108 @@ fn the_map_of_the_earth_says_how_long_and_where_something_is() {
     assert!(off < 2.0, "{says} is {off} points from where the pointer is");
     run.hover(pane.max + Vec2::splat(200.0));
     assert_eq!(run.app.map.last.says, None);
+}
+
+/// A folder for maps, gone with the test.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let name = format!("multi-viewer maps {name} {}", std::process::id());
+        let folder = Folder(std::env::temp_dir().join(name));
+        let _ = std::fs::remove_dir_all(&folder.0);
+        folder
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_map_is_under_the_paths_where_it_has_something() {
+    let folder = Folder::new("under");
+    let mut run = Run::new();
+    run.app.keep_maps_in(&folder.0);
+    let file = run.open("decimal_degrees.mf4");
+    let speed = run.series(file, None, "VehicleSpeed");
+    run.map_of(speed);
+    run.place(speed, Kind::LatLon);
+    assert_eq!((run.app.map.last.sight, run.app.shown_map()), (None, None));
+    let view = run.view(Kind::LatLon);
+
+    // One that is added is shown, and nothing else changes by that.
+    run.act(Action::AddMap(fixtures().join("made_up.mbtiles"), false));
+    let map = run.app.shown_map().expect("a map").clone();
+    assert_eq!((map.name.as_str(), map.copied), ("made_up", false));
+    let last = run.app.map.last.clone();
+    assert_eq!((last.sight, last.note), (Some(Sight::Map), None));
+    assert_eq!(last.credit.as_deref(), Some("© Nobody: a made-up town"));
+    assert_eq!(run.view(Kind::LatLon), view);
+
+    // So far away that there would be thousands of its tiles.
+    let pane = last.pane.unwrap();
+    run.wheel(pane.center(), -40.0);
+    assert_eq!(run.app.map.last.sight, Some(Sight::TooFar));
+    assert_eq!(run.app.map.last.note.as_deref(), Some("Zoom in to see made_up"));
+    assert_eq!(run.app.map.last.credit, None);
+    run.click(run.app.map.last.fit.unwrap().center());
+    assert_eq!(run.app.map.last.sight, Some(Sight::Map));
+
+    // And where it has nothing, however close that is.
+    let other = run.open("split_degrees.mf4");
+    let far = run.series(other, None, "Speed");
+    run.app.act(Action::RemoveAll);
+    run.map_of(far);
+    run.place(far, Kind::LatLon);
+    for notches in [0.0, 30.0] {
+        run.wheel(pane.center(), notches);
+        let note = run.app.map.last.note.clone();
+        assert_eq!(note.as_deref(), Some("made_up has nothing here"), "{notches}");
+    }
+    run.act(Action::ShowMap(None));
+    assert_eq!((run.app.map.last.sight, run.app.map.last.note.clone()), (None, None));
+}
+
+#[test]
+fn a_map_whose_file_is_gone_says_so() {
+    let folder = Folder::new("gone");
+    let maps = folder.0.join("maps");
+    let own = folder.0.join("town.mbtiles");
+    std::fs::create_dir_all(&maps).unwrap();
+    std::fs::copy(fixtures().join("made_up.mbtiles"), &own).unwrap();
+    let mut run = Run::new();
+    run.app.keep_maps_in(&maps);
+    run.settle();
+    run.act(Action::AddMap(own.clone(), false));
+    let shown = run.app.settings.map;
+    assert!(shown.is_some());
+    drop(run);
+    std::fs::remove_file(&own).unwrap();
+
+    // The next time the viewer is started, with the settings it had.
+    let mut run = Run::new();
+    run.app.settings.map = shown;
+    run.app.keep_maps_in(&maps);
+    let file = run.open("decimal_degrees.mf4");
+    let speed = run.series(file, None, "VehicleSpeed");
+    run.map_of(speed);
+    run.place(speed, Kind::LatLon);
+    let last = &run.app.map.last;
+    assert_eq!(last.note.as_deref(), Some("town: its file is not there any more"));
+    assert!(last.sight.is_none() && last.pane.is_some() && last.legend.len() == 1);
+    // It is back, as on a drive that was plugged in again, and the dialog has a look.
+    std::fs::copy(fixtures().join("made_up.mbtiles"), &own).unwrap();
+    run.act(Action::MapsDialog);
+    assert_eq!((run.app.map.last.sight, run.app.map.last.note.clone()), (Some(Sight::Map), None));
+    run.app.maps.dialog = None;
+    // What is no map is not listed, and why is said.
+    run.act(Action::AddMap(fixtures().join("decimal_degrees.mf4"), true));
+    assert_eq!(run.app.maps.list.len(), 1);
+    let why = run.app.notices.last().unwrap();
+    assert!(why.error && why.text.contains("no MBTiles file"), "{}", why.text);
 }
 
 #[test]

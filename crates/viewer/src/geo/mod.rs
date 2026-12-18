@@ -13,12 +13,14 @@
 //! are made on another thread, of what is plotted alone, and only once the map is looked at.
 //!
 //! Distances between degrees are those on the globe, from each position to the next, and the map
-//! of them is the one every map on the web is ([`earth`]). An x and a y are on a plane.
+//! of them is the one every map on the web is ([`earth`]), with a map that the user has under it
+//! ([`maps`]). An x and a y are on a plane.
 
 pub mod dialog;
 pub mod earth;
 pub mod guess;
 pub mod map;
+pub mod maps;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

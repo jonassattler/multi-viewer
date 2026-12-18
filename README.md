@@ -102,8 +102,13 @@ shows it alone.
 The map is moved and zoomed with the same mouse buttons as a plot, always both ways at once, and
 by spreading two fingers on a touchpad. Latitudes and longitudes are on a map as the web has it
 (Web Mercator), with a scale in its corner and the coordinates under the pointer. Distances along
-a path are those on the globe. It has no streets or borders on it, and a position is forgotten
-when its file is closed.
+a path are those on the globe. A position is forgotten when its file is closed.
+
+Under the paths there can be a map of yours. *Options ▸ Maps* adds one from an MBTiles file whose
+tiles are PNG, JPEG or WebP pictures, and the list at the top right of the map picks which one is
+shown. *Add a copy* puts it into the viewer's own folder, *Use in place* leaves a large one where
+it is. *Clear all* deletes the copies, and never the files they came from. Nothing is loaded from
+the network, and who made a map is named on it, as most of them ask for.
 
 ## Building
 
@@ -123,7 +128,7 @@ that needs is said in `packaging/windows/build-cross.sh`. The test data is descr
 | `mdf` | Reader for ASAM MDF 3.x and 4.x |
 | `rpc3` | Reader and writer for MTS RPC III |
 | `dbc` | DBC parser, and CAN and CAN FD frame decoder |
-| `basemap` | The map of the Earth that paths are drawn on |
+| `basemap` | The map of the Earth that paths are drawn on, and the library of maps under them |
 | `tsmodel` | The model every format is read into: series, shared time bases, units |
 | `tsio` | Opens files of every format as that model |
 | `viewer` | The application |

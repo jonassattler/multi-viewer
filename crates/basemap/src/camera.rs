@@ -121,6 +121,12 @@ impl View {
         degrees([x.rem_euclid(1.0), y])
     }
 
+    /// The corners of what is in view on the world: the first one and, to its south east, the
+    /// last. East and west of the world there is the next one.
+    pub(crate) fn world(&self) -> [[f64; 2]; 2] {
+        [self.rect.min, self.rect.max].map(|corner| self.on_world(corner))
+    }
+
     /// The longitudes and the latitudes in view, `[west, east, south, north]`. Those of the next
     /// world beside this one are past 180°.
     pub fn bounds(&self) -> [f64; 4] {

@@ -1,10 +1,10 @@
 //! The map of what is given in degrees: the Earth as `basemap` projects it, and the paths on it
-//! by egui's own lines. In place of axes it says how long something on it is, and what place is
-//! under the pointer.
+//! by egui's own lines, over the map that is picked of those the user has. In place of axes it
+//! says how long something on it is, and what place is under the pointer.
 
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use basemap::{Camera, Corner, Look, View};
+use basemap::{Camera, Corner, Layer, Look, Sight, View};
 
 use super::map::{self, Move, Shown};
 use super::PathKey;
@@ -16,6 +16,10 @@ use crate::carbon;
 const AROUND: [f32; 4] = [0.0, 8.0, 14.0, 22.0];
 /// Two points of a line nearer to one another than this cannot be told apart.
 const FINE: f64 = 0.25;
+/// On a map of any colour a path is seen by what is under it, so much wider than it is; and what
+/// the plots do not show of it lets the map through, by so much of its colour.
+const CASING: f32 = 2.5;
+const THROUGH: f32 = 0.6;
 
 /// The lines of the paths, by where on the world they are.
 struct Drawn {
@@ -24,7 +28,8 @@ struct Drawn {
     /// the world was wide.
     area: [f64; 4],
     per: f64,
-    lines: Vec<(Vec<[f64; 2]>, Stroke)>,
+    /// With each the colour of its path, which the line is in where the plots show it.
+    lines: Vec<(Vec<[f64; 2]>, Stroke, Color32)>,
 }
 
 #[derive(Default)]
@@ -43,6 +48,11 @@ pub(super) struct Earth {
     /// The scale as it was drawn last, and the place under the pointer as it was written.
     pub scale: Option<(Rect, basemap::ScaleBar)>,
     pub says: Option<String>,
+    /// What there was of the map under it, if there is one; whom that names, and why there is
+    /// none to be seen of it.
+    pub sight: Option<Sight>,
+    pub credit: Option<String>,
+    pub note: Option<String>,
 }
 
 impl Earth {
@@ -55,8 +65,16 @@ impl Earth {
         self.view.as_ref()
     }
 
-    /// The map with the paths on it, moved by the pointer first. Where it is.
-    pub fn draw(&mut self, ui: &mut Ui, app: &App, rect: Rect, shown: &[Shown]) -> Rect {
+    /// The map with the paths on it, moved by the pointer first. Where it is. `layer` is the map
+    /// under them, where there is one and its file is there.
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        layer: Option<&mut Layer>,
+        rect: Rect,
+        shown: &[Shown],
+    ) -> Rect {
         let t = carbon::of(ui);
         let [left, top, right, bottom] = AROUND;
         let least = rect.min + Vec2::new(left, top);
@@ -93,23 +111,67 @@ impl Earth {
         let view = camera.or(all).map(|camera| View::new(camera, pane));
         self.view = view;
         (self.scale, self.says) = (None, None);
+        (self.sight, self.credit, self.note) = (None, None, None);
         let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
         p.rect_filled(pane, CornerRadius::ZERO, t.background);
         if let Some(view) = &view {
+            let map = app.shown_map();
+            self.sight = layer.as_ref().map(|_| Sight::Nothing);
+            let mut failure = None;
+            if let Some(layer) = layer {
+                self.sight = Some(layer.paint(&p, view));
+                failure = layer.failure().map(str::to_owned);
+            }
             self.lines(app, view, shown, t.background);
-            for (line, stroke) in self.drawn.iter().flat_map(|d| &d.lines) {
-                p.extend(view.line(line, *stroke));
+            let on_map = self.sight == Some(Sight::Map);
+            let under = t.background.gamma_multiply(0.8);
+            for (line, stroke, colour) in self.drawn.iter().flat_map(|d| &d.lines) {
+                let faint = stroke.color != *colour;
+                let stroke = match on_map && faint {
+                    true => Stroke::new(stroke.width + 1.0, colour.gamma_multiply(THROUGH)),
+                    false => *stroke,
+                };
+                if on_map && !faint {
+                    p.extend(view.line(line, Stroke::new(stroke.width + CASING, under)));
+                }
+                p.extend(view.line(line, stroke));
             }
             let look = Look {
                 ink: t.text_secondary,
                 ground: t.background.gamma_multiply(0.8),
                 font: carbon::mono(carbon::LABEL),
             };
-            self.scale = Some(basemap::paint_scale(&p, view, &look, Corner::Left));
+            let words = Look { font: carbon::sans(carbon::LABEL), ..look.clone() };
+            self.scale = Some(basemap::paint_scale(&p, view, &look, Corner::SouthWest));
+            let mut credit = None;
+            if let Some(map) = map {
+                if self.sight == Some(Sight::Map) && !map.about.credit.is_empty() {
+                    let says = &map.about.credit;
+                    let corner = (Corner::SouthEast, None);
+                    credit = Some(basemap::paint_note(&p, view, &words, corner, says));
+                    self.credit = Some(says.clone());
+                }
+                let name = &map.name;
+                let elsewhere = map.about.bounds.is_some_and(|of| !meet(of, view.bounds()));
+                self.note = match (self.sight, failure) {
+                    (None, _) => Some(format!("{name}: its file is not there any more")),
+                    (Some(Sight::TooFar), _) if !elsewhere => {
+                        Some(format!("Zoom in to see {name}"))
+                    }
+                    (Some(Sight::Nothing), Some(why)) => Some(format!("{name}: {why}")),
+                    (Some(Sight::Nothing | Sight::TooFar), _) => {
+                        Some(format!("{name} has nothing here"))
+                    }
+                    (Some(Sight::Map | Sight::Loading), _) => None,
+                };
+                if let Some(note) = &self.note {
+                    basemap::paint_note(&p, view, &words, (Corner::NorthWest, None), note);
+                }
+            }
             if let Some(at) = response.hover_pos().filter(|&at| pane.contains(at)) {
                 let place = view.under(at);
                 let says = basemap::coordinates(place, view.metres_per_point(place[1]));
-                basemap::paint_note(&p, view, &look, Corner::Right, &says);
+                basemap::paint_note(&p, view, &look, (Corner::SouthEast, credit), &says);
                 self.says = Some(says);
             }
         }
@@ -144,7 +206,7 @@ impl Earth {
             let [south, north] = [south, north].map(|v| v.clamp(area[2], area[3]));
             let fine = FINE * view.metres_per_point(south.abs().max(north.abs()).min(89.0));
             let (x, y) = s.track.drawn(times, area, fine);
-            lines.push((on_world(&x, &y, FINE / per), stroke));
+            lines.push((on_world(&x, &y, FINE / per), stroke, s.colour));
         });
         self.drawn = Some(Drawn { of, area, per, lines });
     }
@@ -157,6 +219,14 @@ fn over<'a>(shown: impl Iterator<Item = &'a Shown>, size: Vec2) -> Option<Camera
         [[x0, y0], [x1, y1]]
     });
     Camera::over(corners, size)
+}
+
+/// Whether two parts of the Earth, `[west, east, south, north]`, have something in common. One of
+/// them may go on over 180°.
+fn meet(a: [f64; 4], b: [f64; 4]) -> bool {
+    let up = a[2] < b[3] && b[2] < a[3];
+    let around = (-2..=2).map(|n| f64::from(n) * 360.0);
+    up && around.into_iter().any(|by| a[0] + by < b[1] && b[0] < a[1] + by)
 }
 
 /// The place in the middle of all paths.
@@ -184,6 +254,16 @@ fn on_world(x: &[f64], y: &[f64], fine: f64) -> Vec<[f64; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_of_the_earth_meet_on_either_side_of_180_degrees() {
+        let fiji = [176.0, 182.0, -20.0, -15.0];
+        assert!(meet([-180.0, -179.0, -18.0, -17.0], fiji));
+        assert!(meet([177.0, 180.0, -18.0, -17.0], fiji));
+        assert!(meet([-180.0, 180.0, -85.0, 85.0], fiji));
+        assert!(!meet([-178.0, -170.0, -18.0, -17.0], fiji));
+        assert!(!meet([177.0, 180.0, -14.0, 14.0], fiji));
+    }
 
     #[test]
     fn a_line_keeps_its_ends_and_its_gaps_and_little_of_what_stood_still() {

@@ -1,0 +1,616 @@
+//! The tiles of a map under a view of it: which of them are in view, how they are read on threads
+//! of their own, and what is seen until they are there.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+
+use egui::{
+    Color32, ColorImage, Context, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions,
+};
+
+use crate::camera::View;
+use crate::library::Map;
+use crate::mbtiles::Reader;
+
+/// How many bytes of tiles are kept, beside those in view.
+const KEPT: usize = 128 << 20;
+/// How many tiles that are not there are remembered as such.
+const REMEMBERED: usize = 20_000;
+/// More tiles than this are never in view at once: a map that begins closer is not drawn.
+const MOST: f64 = 1000.0;
+/// So many tiles are taken in with a frame, for it not to take long.
+const A_FRAME: usize = 12;
+const THREADS: usize = 4;
+
+/// A tile, as they are numbered on the web: at zoom 0 one is the world, at each further zoom there
+/// are twice as many to the east, `x`, and to the south, `y`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TileId {
+    pub zoom: u8,
+    pub x: u32,
+    pub y: u32,
+}
+
+impl TileId {
+    /// The one that this is a quarter of.
+    fn parent(self) -> Option<TileId> {
+        let zoom = self.zoom.checked_sub(1)?;
+        Some(TileId { zoom, x: self.x / 2, y: self.y / 2 })
+    }
+
+    /// What part of a tile over it this is.
+    fn within(self, over: TileId) -> Rect {
+        let side = (1u64 << (self.zoom - over.zoom)) as f64;
+        let part = |v: u32, first: u32| f64::from(v) - f64::from(first) * side;
+        let (x, y) = (part(self.x, over.x), part(self.y, over.y));
+        let at = |x: f64, y: f64| Pos2::new((x / side) as f32, (y / side) as f32);
+        Rect::from_min_max(at(x, y), at(x + 1.0, y + 1.0))
+    }
+}
+
+/// What there was to be seen of a map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sight {
+    /// Some of it, or all.
+    Map,
+    /// Nothing yet.
+    Loading,
+    /// Nothing: it has no tiles there.
+    Nothing,
+    /// Nothing: its tiles are for a closer look.
+    TooFar,
+}
+
+enum Slot {
+    Ready(TextureHandle),
+    /// The map has none there, or one that cannot be read.
+    None,
+}
+
+struct Kept {
+    slot: Slot,
+    bytes: usize,
+    /// The last frame it was needed in.
+    seen: u64,
+}
+
+type Read = Result<Option<ColorImage>, String>;
+
+/// What the threads are asked for, and what they found.
+#[derive(Default)]
+struct Desk {
+    /// The tiles that are missed, the most wanted one first.
+    wanted: Vec<TileId>,
+    doing: Vec<TileId>,
+    done: Vec<(TileId, Read)>,
+    /// Why the file cannot be read at all.
+    failure: Option<String>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    desk: Mutex<Desk>,
+    news: Condvar,
+}
+
+impl Shared {
+    fn desk(&self) -> MutexGuard<'_, Desk> {
+        self.desk.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next tile that is to be read, once there is one. None once there will be no more.
+    fn next(&self) -> Option<TileId> {
+        let mut desk = self.desk();
+        loop {
+            if desk.closed {
+                return None;
+            }
+            if !desk.wanted.is_empty() {
+                let id = desk.wanted.remove(0);
+                desk.doing.push(id);
+                return Some(id);
+            }
+            desk = self.news.wait(desk).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self, failure: Option<String>) {
+        let mut desk = self.desk();
+        desk.closed = true;
+        desk.wanted.clear();
+        if desk.failure.is_none() {
+            desk.failure = failure;
+        }
+        drop(desk);
+        self.news.notify_all();
+    }
+}
+
+/// A map whose file is open, to be painted under what is drawn on a [`View`]. Dropped, it closes
+/// the file before it returns: on Windows one that is open cannot be deleted.
+pub struct Layer {
+    side: f64,
+    zooms: [u8; 2],
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+    tiles: HashMap<TileId, Kept>,
+    frame: u64,
+    waiting: bool,
+    failure: Option<String>,
+    /// The tiles that were painted last: what part of each, and where.
+    painted: Vec<(TileId, Rect, Rect)>,
+}
+
+impl Drop for Layer {
+    fn drop(&mut self) {
+        self.shared.close(None);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Read tiles until there is no more to do, and have a frame drawn for each.
+fn work(path: &Path, shared: &Shared, ctx: &Context) {
+    let reader = match Reader::open(path) {
+        Ok(reader) => reader,
+        Err(e) => {
+            shared.close(Some(e.to_string()));
+            ctx.request_repaint();
+            return;
+        }
+    };
+    while let Some(id) = shared.next() {
+        // A tile that no decoder should have fallen over is one that cannot be read.
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.tile(id)));
+        let read = read.unwrap_or_else(|_| Err("its reader failed on it (a bug)".to_owned()));
+        let mut desk = shared.desk();
+        desk.doing.retain(|&other| other != id);
+        desk.done.push((id, read));
+        drop(desk);
+        ctx.request_repaint();
+    }
+}
+
+impl Layer {
+    /// Open a map. Whether that went well is known once it was painted: [`Layer::failure`].
+    pub fn open(map: &Map, ctx: &Context) -> Layer {
+        let shared = Arc::new(Shared::default());
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let threads = (0..cores.clamp(1, THREADS))
+            .filter_map(|_| {
+                let (path, shared, ctx) = (map.path.clone(), shared.clone(), ctx.clone());
+                let thread = std::thread::Builder::new().name("map tiles".into());
+                thread.spawn(move || work(&path, &shared, &ctx)).ok()
+            })
+            .collect();
+        Layer {
+            side: f64::from(map.about.side.max(1)),
+            zooms: map.about.zooms,
+            shared,
+            threads,
+            tiles: HashMap::new(),
+            frame: 0,
+            waiting: true,
+            failure: None,
+            painted: Vec::new(),
+        }
+    }
+
+    /// Why the map, or some of its tiles, cannot be read.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    /// Whether there is more to come of what was painted last.
+    pub fn loading(&self) -> bool {
+        self.waiting
+    }
+
+    /// How many tiles were painted last.
+    pub fn painted(&self) -> usize {
+        self.painted.len()
+    }
+
+    /// The zoom whose tiles are drawn: the one at which a pixel of theirs is the nearest to one
+    /// of the screen, of those the map has.
+    fn zoom(&self, view: &View, pixels_per_point: f32) -> u8 {
+        let tiles = view.world_width() * f64::from(pixels_per_point) / self.side;
+        let [least, most] = self.zooms.map(f64::from);
+        tiles.log2().round().max(least).min(most) as u8
+    }
+
+    /// Paint what is in view, and have read what is missing of it. Until a tile is there, what is
+    /// known of it from others is in its place.
+    pub fn paint(&mut self, p: &Painter, view: &View) -> Sight {
+        self.take_in(p.ctx());
+        self.frame += 1;
+        self.painted.clear();
+        self.waiting = false;
+        let zoom = self.zoom(view, p.pixels_per_point());
+        let many = (1u64 << zoom) as f64;
+        let [[x0, y0], [x1, y1]] = view.world().map(|at| at.map(|v| v * many));
+        let (x0, x1) = (x0.floor(), x1.ceil());
+        let (y0, y1) = (y0.floor().max(0.0), y1.ceil().min(many));
+        if (x1 - x0) * (y1 - y0) > MOST {
+            self.want(Vec::new());
+            return Sight::TooFar;
+        }
+        let pixel = p.pixels_per_point();
+        // Tiles beside one another end at the same pixel: no line is seen between them.
+        let at = |x: f64, y: f64| {
+            let at = view.on_screen([x / many, y / many]);
+            Pos2::new((at.x * pixel).round() / pixel, (at.y * pixel).round() / pixel)
+        };
+        let mut cells: Vec<(TileId, Rect)> = Vec::new();
+        for y in y0 as i64..y1 as i64 {
+            for x in x0 as i64..x1 as i64 {
+                // East of the world there is the world again.
+                let id = TileId { zoom, x: x.rem_euclid(1 << zoom) as u32, y: y as u32 };
+                let (x, y) = (x as f64, y as f64);
+                cells.push((id, Rect::from_min_max(at(x, y), at(x + 1.0, y + 1.0))));
+            }
+        }
+        // What is in the middle is looked at.
+        let middle = view.rect().center();
+        cells.sort_by(|(_, a), (_, b)| {
+            let off = |r: &Rect| r.center().distance_sq(middle);
+            off(a).total_cmp(&off(b))
+        });
+        let mut wanted = Vec::new();
+        for (id, rect) in cells {
+            self.cell(id, rect, &mut wanted);
+        }
+        for (id, part, rect) in &self.painted {
+            if let Some(Kept { slot: Slot::Ready(texture), .. }) = self.tiles.get(id) {
+                let mut mesh = Mesh::with_texture(texture.id());
+                mesh.add_rect_with_uv(*rect, *part, Color32::WHITE);
+                p.add(Shape::mesh(mesh));
+            }
+        }
+        self.waiting = !wanted.is_empty() && self.failure_of_all().is_none();
+        self.want(wanted);
+        self.forget();
+        match (self.painted.is_empty(), self.waiting) {
+            (false, _) => Sight::Map,
+            (true, true) => Sight::Loading,
+            (true, false) => Sight::Nothing,
+        }
+    }
+
+    /// What is seen where a tile belongs: the tile, or else the part of one over it, larger, with
+    /// those of its quarters on it that are there.
+    fn cell(&mut self, id: TileId, rect: Rect, wanted: &mut Vec<TileId>) {
+        let frame = self.frame;
+        let mut asked = false;
+        let mut next = Some(id);
+        while let Some(tile) = next {
+            match self.tiles.get_mut(&tile) {
+                Some(kept) => {
+                    kept.seen = frame;
+                    if matches!(kept.slot, Slot::Ready(_)) {
+                        self.painted.push((tile, id.within(tile), rect));
+                        break;
+                    }
+                }
+                // One over it is wanted only where the map has none that is closer.
+                None if !asked => {
+                    wanted.push(tile);
+                    asked = true;
+                }
+                None => {}
+            }
+            next = tile.parent().filter(|over| over.zoom >= self.zooms[0]);
+        }
+        if asked && !self.tiles.contains_key(&id) && id.zoom < self.zooms[1] {
+            let quarters = [(0, 0), (1, 0), (0, 1), (1, 1)];
+            for (x, y) in quarters {
+                let quarter = TileId { zoom: id.zoom + 1, x: id.x * 2 + x, y: id.y * 2 + y };
+                let Some(kept) = self.tiles.get_mut(&quarter) else { continue };
+                kept.seen = frame;
+                if matches!(kept.slot, Slot::Ready(_)) {
+                    let part = quarter.within(id);
+                    let at = |p: Pos2| rect.lerp_inside(p.to_vec2());
+                    let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                    let rect = Rect::from_min_max(at(part.min), at(part.max));
+                    self.painted.push((quarter, whole, rect));
+                }
+            }
+        }
+    }
+
+    /// Have these read, the first one first, and none that was wanted before.
+    fn want(&mut self, wanted: Vec<TileId>) {
+        let mut once = HashSet::new();
+        let mut desk = self.shared.desk();
+        if desk.closed {
+            return;
+        }
+        let news = {
+            let there = |id: &TileId| {
+                desk.doing.contains(id) || desk.done.iter().any(|(done, _)| done == id)
+            };
+            wanted.into_iter().filter(|id| !there(id) && once.insert(*id)).collect::<Vec<_>>()
+        };
+        desk.wanted = news;
+        let any = !desk.wanted.is_empty();
+        drop(desk);
+        if any {
+            self.shared.news.notify_all();
+        }
+    }
+
+    fn failure_of_all(&self) -> Option<String> {
+        self.shared.desk().failure.clone()
+    }
+
+    /// Take what the threads read.
+    fn take_in(&mut self, ctx: &Context) {
+        let mut desk = self.shared.desk();
+        let n = desk.done.len().min(A_FRAME);
+        let done: Vec<_> = desk.done.drain(..n).collect();
+        let more = !desk.done.is_empty();
+        if let Some(failure) = &desk.failure {
+            self.failure = Some(failure.clone());
+        }
+        drop(desk);
+        if more {
+            ctx.request_repaint();
+        }
+        for (id, read) in done {
+            let (slot, bytes) = match read {
+                Ok(Some(image)) => {
+                    let bytes = image.pixels.len() * size_of::<Color32>();
+                    let name = format!("map tile {}/{}/{}", id.zoom, id.x, id.y);
+                    (Slot::Ready(ctx.load_texture(name, image, TextureOptions::LINEAR)), bytes)
+                }
+                Ok(None) => (Slot::None, 0),
+                Err(e) => {
+                    let name = format!("{}/{}/{}", id.zoom, id.x, id.y);
+                    self.failure.get_or_insert(format!("its tile {name} cannot be read: {e}"));
+                    (Slot::None, 0)
+                }
+            };
+            self.tiles.insert(id, Kept { slot, bytes, seen: self.frame });
+        }
+    }
+
+    /// Let go of the tiles that were not needed for the longest, until few enough are left.
+    fn forget(&mut self) {
+        let mut bytes: usize = self.tiles.values().map(|kept| kept.bytes).sum();
+        let mut many = self.tiles.len();
+        if bytes <= KEPT && many <= REMEMBERED {
+            return;
+        }
+        let mut old: Vec<(u64, TileId)> = self
+            .tiles
+            .iter()
+            .filter(|(_, kept)| kept.seen < self.frame)
+            .map(|(&id, kept)| (kept.seen, id))
+            .collect();
+        old.sort_by_key(|&(seen, _)| seen);
+        for (_, id) in old {
+            if bytes <= KEPT && many <= REMEMBERED {
+                break;
+            }
+            if let Some(kept) = self.tiles.remove(&id) {
+                bytes -= kept.bytes;
+                many -= 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::Camera;
+    use crate::library::{Library, Progress};
+    use crate::sample::{self, Folder, Sample};
+    use egui::{RawInput, Vec2};
+    use image::ImageFormat;
+    use std::time::{Duration, Instant};
+
+    const ROOM: Vec2 = Vec2::new(900.0, 600.0);
+
+    struct Run {
+        ctx: Context,
+        layer: Layer,
+        _sample: Sample,
+        _folder: Folder,
+    }
+
+    impl Run {
+        fn new(sample: Sample) -> Run {
+            let folder = Folder::new();
+            let map = Library::new(&folder.0).link(&sample.path).unwrap();
+            let ctx = Context::default();
+            let layer = Layer::open(&map, &ctx);
+            Run { ctx, layer, _sample: sample, _folder: folder }
+        }
+
+        fn frame(&mut self, view: &View) -> Sight {
+            let mut sight = Sight::Nothing;
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, ROOM));
+            let input = RawInput { screen_rect, ..RawInput::default() };
+            let layer = &mut self.layer;
+            self.ctx
+                .run_ui(input, |ui| sight = layer.paint(ui.painter(), view))
+                .drop_without_applying_deltas();
+            sight
+        }
+
+        fn settle(&mut self, view: &View) -> Sight {
+            let start = Instant::now();
+            loop {
+                let sight = self.frame(view);
+                if !self.layer.loading() {
+                    return sight;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// A view that has some places in it, their tiles at some zoom a pixel for a point.
+    fn view(middle: [f64; 2], zoom: f64) -> View {
+        let room = Rect::from_min_size(Pos2::ZERO, ROOM);
+        let near = Camera::over([middle], ROOM).unwrap();
+        // That is at zoom 24 of tiles twice as large.
+        View::new(near.zoomed((zoom - 25.0).exp2(), Vec2::ZERO, ROOM), room)
+    }
+
+    #[test]
+    fn every_tile_is_where_the_places_on_it_are() {
+        let mut run = Run::new(Sample::new().tiles(0..=5, ImageFormat::Png, 256));
+        let v = view([11.5755, 48.1374], 4.2);
+        assert_eq!(run.settle(&v), Sight::Map);
+        // Those that are drawn are of the zoom that is the nearest, and cover all of the room.
+        let covered: f32 = run
+            .layer
+            .painted
+            .iter()
+            .map(|(_, _, rect)| rect.intersect(v.rect()).area().max(0.0))
+            .sum();
+        assert!((covered - v.rect().area()).abs() < 1.0, "{covered}");
+        for (id, part, rect) in &run.layer.painted {
+            assert_eq!((id.zoom, part.min, part.size()), (4, Pos2::ZERO, Vec2::splat(1.0)));
+            // By the formula there is for the numbers of tiles.
+            let [lon, lat] = v.under(rect.center());
+            let n = f64::from(1u32 << id.zoom);
+            let phi = lat.to_radians();
+            let x = (lon + 180.0) / 360.0 * n;
+            let y = (1.0 - (phi.tan() + 1.0 / phi.cos()).ln() / std::f64::consts::PI) / 2.0 * n;
+            assert_eq!((id.x, id.y), (x as u32, y as u32), "{lon} {lat}");
+        }
+    }
+
+    #[test]
+    fn until_a_tile_is_there_others_are_in_its_place() {
+        let mut run = Run::new(Sample::new().tiles(0..=5, ImageFormat::Png, 256));
+        let at = [11.5755, 48.1374];
+        run.settle(&view(at, 3.0));
+        // Closer: those over them, larger, in the very first frame.
+        let closer = view(at, 5.0);
+        assert_eq!(run.frame(&closer), Sight::Map);
+        let covered = |run: &Run| {
+            let parts = run.layer.painted.iter();
+            parts.map(|(_, _, rect)| rect.intersect(closer.rect()).area()).sum::<f32>()
+        };
+        assert!(run.layer.painted.iter().any(|(id, part, _)| id.zoom == 3 && part.width() == 0.25));
+        assert!((covered(&run) - closer.rect().area()).abs() < 1.0);
+        run.settle(&closer);
+        assert!(run.layer.painted.iter().all(|(id, _, _)| id.zoom == 5));
+        // And from a little farther again their quarters.
+        let farther = view(at, 4.0);
+        run.frame(&farther);
+        assert!(run.layer.painted.iter().any(|(id, _, _)| id.zoom == 5));
+        run.settle(&farther);
+        assert!(run.layer.painted.iter().all(|(id, _, _)| id.zoom == 4));
+    }
+
+    #[test]
+    fn closer_than_its_last_zoom_a_map_is_drawn_larger() {
+        let s = Sample::new().tiles(0..=3, ImageFormat::Png, 256);
+        // Somewhere it has more.
+        let more = TileId { zoom: 4, x: 8, y: 5 };
+        s.tile(more, &sample::picture(more, ImageFormat::Png, 256));
+        let mut run = Run::new(s);
+        assert_eq!(run.settle(&view([11.5755, 48.1374], 7.0)), Sight::Map);
+        assert!(run.layer.painted.iter().all(|(id, _, _)| *id == more), "{:?}", run.layer.painted);
+        assert_eq!(run.settle(&view([100.0, -30.0], 7.0)), Sight::Map);
+        for (id, part, _) in &run.layer.painted {
+            assert_eq!((id.zoom, part.width()), (3, 0.5));
+        }
+        // Nothing was asked for a second time.
+        assert_eq!(run.layer.failure(), None);
+    }
+
+    #[test]
+    fn a_map_that_has_nothing_there_says_so() {
+        let s = Sample::new();
+        for id in [TileId { zoom: 12, x: 5, y: 5 }, TileId { zoom: 13, x: 10, y: 10 }] {
+            s.tile(id, &sample::picture(id, ImageFormat::Png, 256));
+        }
+        let mut run = Run::new(s);
+        assert_eq!(run.frame(&view([11.5755, 48.1374], 13.0)), Sight::Loading);
+        assert_eq!(run.settle(&view([11.5755, 48.1374], 13.0)), Sight::Nothing);
+        assert_eq!(run.settle(&view([11.5755, 48.1374], 4.0)), Sight::TooFar);
+    }
+
+    #[test]
+    fn the_map_goes_on_around_the_earth() {
+        let mut run = Run::new(Sample::new().tiles(0..=2, ImageFormat::Png, 256));
+        let v = view([179.9, 0.0], 2.0);
+        assert_eq!(run.settle(&v), Sight::Map);
+        let columns: HashSet<u32> = run.layer.painted.iter().map(|(id, _, _)| id.x).collect();
+        assert!(columns.contains(&3) && columns.contains(&0));
+        for (id, _, rect) in &run.layer.painted {
+            let [lon, _] = v.under(rect.center());
+            assert_eq!(id.x, ((lon + 180.0) / 90.0) as u32);
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_said_and_the_rest_is_seen() {
+        let s = Sample::new().tiles(0..=2, ImageFormat::Png, 256);
+        // A map is told by one of its closest tiles, which is another.
+        let good = TileId { zoom: 3, x: 0, y: 0 };
+        s.tile(good, &sample::picture(good, ImageFormat::Png, 256));
+        let bad = TileId { zoom: 3, x: 4, y: 2 };
+        s.tile(bad, &[0x89, b'P', b'N', b'G', 1, 2, 3]);
+        let mut run = Run::new(s);
+        assert_eq!(run.settle(&view([11.5755, 48.1374], 3.0)), Sight::Map);
+        let failure = run.layer.failure().unwrap();
+        assert!(failure.contains("3/4/2"), "{failure}");
+
+        // Gone since it was listed: that is said, and nobody waits for it.
+        let s = Sample::new().tiles(0..=0, ImageFormat::Png, 256);
+        let folder = Folder::new();
+        let map = Library::new(&folder.0).link(&s.path).unwrap();
+        std::fs::rename(&s.path, s.path.with_extension("away")).unwrap();
+        let ctx = Context::default();
+        let layer = Layer::open(&map, &ctx);
+        let mut run = Run { ctx, layer, _sample: s, _folder: folder };
+        assert_eq!(run.settle(&view([11.5755, 48.1374], 0.0)), Sight::Nothing);
+        assert!(run.layer.failure().is_some());
+    }
+
+    #[test]
+    fn a_map_that_is_let_go_of_can_be_deleted() {
+        let (folder, s) = (Folder::new(), Sample::new().tiles(0..=4, ImageFormat::Png, 256));
+        let library = Library::new(&folder.0);
+        let map = library.import(&s.path, &Progress::default()).unwrap();
+        let ctx = Context::default();
+        let layer = Layer::open(&map, &ctx);
+        let mut run = Run { ctx, layer, _sample: s, _folder: folder };
+        // In the middle of reading it.
+        run.frame(&view([11.5755, 48.1374], 4.0));
+        drop(run.layer);
+        library.clear().unwrap();
+        assert!(!map.path.exists());
+    }
+
+    #[test]
+    fn no_more_is_kept_than_there_is_room_for() {
+        let mut run = Run::new(Sample::new().tiles(0..=0, ImageFormat::Png, 256));
+        let v = view([11.5755, 48.1374], 0.0);
+        run.settle(&v);
+        let there = |run: &Run| run.layer.tiles.len();
+        for x in 0..10 {
+            let kept = Kept { slot: Slot::None, bytes: KEPT / 8, seen: u64::from(x) };
+            run.layer.tiles.insert(TileId { zoom: 9, x, y: 0 }, kept);
+        }
+        run.layer.frame = 100;
+        run.frame(&v);
+        // The oldest went, and the one in view did not.
+        assert!(there(&run) < 10, "{}", there(&run));
+        assert!(run.layer.tiles.contains_key(&TileId { zoom: 9, x: 9, y: 0 }));
+        assert!(!run.layer.tiles.contains_key(&TileId { zoom: 9, x: 0, y: 0 }));
+        assert!(run.layer.tiles.contains_key(&TileId { zoom: 0, x: 0, y: 0 }));
+    }
+}

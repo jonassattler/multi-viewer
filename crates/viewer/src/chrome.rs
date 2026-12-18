@@ -263,6 +263,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     let mut open_units = false;
     let mut open_controls = false;
     let mut open_post = false;
+    let mut open_maps = false;
     let mut open_watermark = false;
     let mut open_about = false;
     let dark = app.dark;
@@ -333,6 +334,13 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         last.post_item = Some(post_item.rect);
         open_post = post_item.clicked();
         if open_post {
+            ui.close();
+        }
+        let maps_item = carbon::menu_item(ui, "Maps")
+            .hint("The maps that can be under a path: add them, and take them away");
+        last.maps_item = Some(maps_item.rect);
+        open_maps = maps_item.clicked();
+        if open_maps {
             ui.close();
         }
         let watermark_item = carbon::menu_item(ui, "Watermarking")
@@ -430,6 +438,9 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     if open_post {
         app.act(Action::PostDialog);
     }
+    if open_maps {
+        app.act(Action::MapsDialog);
+    }
     if open_watermark {
         // On, whatever it was: what is picked in the dialog is to be seen.
         app.watermark_draft = Some(Watermark { enabled: true, ..app.settings.watermark.clone() });
@@ -473,6 +484,8 @@ pub struct Last {
     pub controls: Option<controls::Geom>,
     /// The "Post Processing" item; its dialog is in [`crate::post::ui::Last`].
     pub post_item: Option<egui::Rect>,
+    /// The "Maps" item; its dialog is in [`crate::geo::maps::Maps::last`].
+    pub maps_item: Option<egui::Rect>,
     /// The "Watermarking" item, the dialog it opens, and the box that switches it.
     pub watermark_item: Option<egui::Rect>,
     pub watermark: Option<watermark::Geom>,
@@ -502,6 +515,7 @@ impl Default for Last {
             controls_item: None,
             controls: None,
             post_item: None,
+            maps_item: None,
             watermark_item: None,
             watermark: None,
             watermark_on: None,
@@ -562,6 +576,7 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
             .sum();
         let reading = app.data.values().filter(|d| matches!(d, SeriesData::Loading)).count();
         let running = app.python_does();
+        let maps = app.maps.says();
         if busy > 0 {
             ui.add(carbon::spinner(ui, 12.0));
             let text = match &running {
@@ -573,6 +588,7 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
                     format!("Reading {}…{found}", opening.join(", "))
                 }
                 Some(text) => text.clone(),
+                None if maps.is_some() => maps.unwrap_or_default(),
                 None if reading == 1 => "Reading a time series…".to_owned(),
                 None if reading > 1 => format!("Reading {reading} time series…"),
                 None if app.export.doing.is_some() => {

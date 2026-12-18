@@ -130,6 +130,15 @@ pub struct Geometry {
     /// pointer, as it is written.
     pub scale: Option<(Rect, basemap::ScaleBar)>,
     pub says: Option<String>,
+    /// There too: the list of the maps that can be under the paths, with its entries while it is
+    /// open; what there is of the one that is, and whether there is more to come; whom it names,
+    /// and why there is nothing of it.
+    pub switcher: Option<Rect>,
+    pub maps: Vec<(Option<i64>, Rect)>,
+    pub sight: Option<basemap::Sight>,
+    pub loading: bool,
+    pub credit: Option<String>,
+    pub note: Option<String>,
     pub divider: Option<Rect>,
     /// What asks for a position.
     pub dialog: Option<Rect>,
@@ -351,12 +360,23 @@ impl MapState {
         }
         let metres = shown.iter().all(|s| app.geo.in_metres(&s.key));
         let pane = match kind {
-            Kind::LatLon => self.earth.draw(ui, app, figure, &shown),
+            Kind::LatLon => {
+                app.maps.show(ui.ctx(), app.settings.map);
+                let mut open = app.maps.open.take();
+                let layer = open.as_mut().map(|(_, layer)| layer);
+                let pane = self.earth.draw(ui, app, layer, figure, &shown);
+                self.last.loading = open.as_ref().is_some_and(|(_, layer)| layer.loading());
+                app.maps.open = open;
+                pane
+            }
             Kind::Plane => self.plane.draw(ui, app, figure, metres, &shown),
         };
         if kind == Kind::LatLon {
             self.last.scale = self.earth.scale;
             self.last.says = self.earth.says.clone();
+            self.last.sight = self.earth.sight;
+            self.last.credit = self.earth.credit.clone();
+            self.last.note = self.earth.note.clone();
         }
         self.last.figure = Some(figure);
         self.last.pane = Some(pane);
@@ -388,8 +408,8 @@ impl MapState {
         }
     }
 
-    /// The line over the map: what shows all of it, and what its colours are.
-    fn head(&mut self, ui: &mut Ui, app: &App, bar: Rect, kind: Option<Kind>) {
+    /// The line over the map: what shows all of it, what its colours are, and what is under it.
+    fn head(&mut self, ui: &mut Ui, app: &mut App, bar: Rect, kind: Option<Kind>) {
         const FIT: &str = "Fit";
         let size = Vec2::new(carbon::tool_width(ui, FIT), bar.height());
         let rect = Rect::from_min_size(bar.min, size);
@@ -401,6 +421,12 @@ impl MapState {
             self.fit();
         }
         fit.hint("Show all of every path, as a double click on the map does");
+        let mut end = bar.right() - pane::MARGIN;
+        if kind == Some(Kind::LatLon) {
+            let (rect, entries) = super::maps::switcher(ui, app, bar);
+            (self.last.switcher, self.last.maps) = (Some(rect), entries);
+            end = rect.left() - 8.0;
+        }
         let of_kind = |p: &&PathKey| Some(p.channels.kind) == kind;
         let paths: Vec<&PathKey> = app.geo.shown().iter().filter(of_kind).collect();
         if paths.is_empty() {
@@ -411,7 +437,7 @@ impl MapState {
         const APART: f32 = 16.0;
         let font = carbon::sans(carbon::LABEL);
         let mut x = rect.right() + APART;
-        let room = bar.right() - pane::MARGIN - x;
+        let room = end - x;
         let names: Vec<_> = paths.iter().map(|p| app.path_name(p)).collect();
         let widths: Vec<f32> = names.iter().map(|n| n.width(ui.ctx(), &font)).collect();
         let around = SWATCH + 6.0 + APART;

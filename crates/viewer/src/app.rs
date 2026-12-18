@@ -22,7 +22,7 @@ use crate::files::{
     attributes_job, dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId,
     FileKind, Jobs, Msg, OpenFile, Pick, Prepared, SeriesKey, Status,
 };
-use crate::geo::{map::MapState, Channels, Geo, Tab};
+use crate::geo::{map::MapState, maps::Maps, Channels, Geo, Tab};
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
 use crate::names::{Aliases, Named};
 use crate::pane::{PaneState, Pin};
@@ -179,6 +179,15 @@ pub enum Action {
     /// Open the Export window for a plot or a group, or for all there are.
     Export(ItemId),
     ExportAll,
+    /// Options ▸ Maps: open it, ask for the file of a map to copy or to use where it is, add that,
+    /// and rename, delete and show the maps there are.
+    MapsDialog,
+    PickMap(bool),
+    AddMap(PathBuf, bool),
+    RenameMap(i64, String),
+    RemoveMap(i64),
+    ClearMaps,
+    ShowMap(Option<i64>),
     /// The right panel down to a bar, or open again.
     CollapseInfo(bool),
 }
@@ -221,6 +230,8 @@ pub struct App {
     pub geo: Geo,
     /// The map of that.
     pub map: MapState,
+    /// The maps of the Earth that can be under it.
+    pub maps: Maps,
     /// Where the right panel drew a series' parts last frame.
     pub inspector: crate::inspector::Drawn,
     /// What it counted of what is selected.
@@ -299,6 +310,7 @@ impl App {
             pane: PaneState::default(),
             geo: Geo::default(),
             map: MapState::default(),
+            maps: Maps::default(),
             inspector: crate::inspector::Drawn::default(),
             counted: crate::inspector::Counted::default(),
             chrome: crate::chrome::Last::default(),
@@ -737,6 +749,7 @@ impl App {
                 }
             }
             Msg::Export(done) => self.exported(done),
+            Msg::Maps(done) => self.maps_done(done),
             Msg::Picked { paths, purpose } => {
                 for p in paths {
                     let name = p
@@ -755,6 +768,7 @@ impl App {
                                 draft.picked(purpose, &p);
                             }
                         }
+                        Pick::Map { copy } => self.act(Action::AddMap(p, copy)),
                         Pick::Watermark => {
                             if let Some(draft) = &mut self.watermark_draft {
                                 draft.image = p.display().to_string();
@@ -1155,6 +1169,13 @@ impl App {
             Action::Export(item) => self.open_export(Some(item)),
             Action::ExportAll => self.open_export(None),
             Action::CollapseInfo(yes) => self.settings.info_collapsed = yes,
+            Action::MapsDialog => self.open_maps(),
+            Action::PickMap(copy) => pick_job(&self.jobs, Pick::Map { copy }, None),
+            Action::AddMap(path, copy) => self.add_map(&path, copy),
+            Action::RenameMap(id, name) => self.rename_map(id, name),
+            Action::RemoveMap(id) => self.remove_maps(Some(id)),
+            Action::ClearMaps => self.remove_maps(None),
+            Action::ShowMap(id) => self.settings.map = id,
             Action::WantScripts => self.want_scripts(),
             Action::AddResult(source, script) => {
                 if let Some(key) = self.add_result(source, &script) {
@@ -1307,6 +1328,8 @@ impl App {
         }
         // Options ▸ Post Processing: which Python runs the scripts, and where they are.
         post::ui::dialog(ui.ctx(), self);
+        // Options ▸ Maps: what can be under the paths.
+        crate::geo::maps::dialog(ui.ctx(), self);
         // Set Alias, of a file or a series in the left panel.
         crate::tree::alias_dialog(ui.ctx(), self);
         // Export Plot, of one or of all.
@@ -1402,6 +1425,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // A script that never ends would go on without the viewer.
         self.stop_scripts();
+        self.leave_maps();
     }
 }
 

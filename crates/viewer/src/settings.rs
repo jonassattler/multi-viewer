@@ -125,6 +125,8 @@ pub struct Settings {
     pub info_collapsed: bool,
     /// How much of the height the map has over the plots, of 1.
     pub map_share: f32,
+    /// The map under the paths, by its number in the library of maps.
+    pub map: Option<i64>,
     /// What is over the whole application, from the Watermarking dialog.
     pub watermark: crate::watermark::Watermark,
     /// The Units menu: which quantities convert to which units.
@@ -153,6 +155,7 @@ impl Default for Settings {
             recent: Vec::new(),
             info_collapsed: false,
             map_share: crate::geo::map::SHARE,
+            map: None,
             watermark: crate::watermark::Watermark::default(),
             units: crate::units::UnitsSettings::default(),
             controls: crate::controls::Controls::default(),
@@ -219,6 +222,8 @@ mod tests {
         assert_eq!(old.post, crate::post::PostSettings::default());
         // ...and one from before the watermark none, with one ready to be switched on.
         assert_eq!(old.watermark, crate::watermark::Watermark::default());
+        // ...and one from before there were maps none under the paths.
+        assert_eq!(old.map, None);
         // ...and one from before aliases legends that say one where there is one, as they said
         // the name before.
         assert_eq!(old.legend, Legend { file: FilePart::None, series: SeriesPart::Alias });

@@ -114,6 +114,25 @@ pub fn name_of(path: &Path) -> String {
         .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
+/// The folder the platform has for a program's data, and in it the viewer's. On Windows there are
+/// two: one that is carried to the other computers of a user, and one that is only on this one.
+pub fn data_folder(only_here: bool) -> PathBuf {
+    let var = |name: &str| {
+        std::env::var_os(name).map(PathBuf::from).filter(|p: &PathBuf| p.is_absolute())
+    };
+    let home = || std::env::home_dir().unwrap_or_default();
+    let data = if cfg!(windows) {
+        let (name, folder) =
+            if only_here { ("LOCALAPPDATA", "Local") } else { ("APPDATA", "Roaming") };
+        var(name).unwrap_or_else(|| home().join("AppData").join(folder))
+    } else if cfg!(target_os = "macos") {
+        home().join("Library").join("Application Support")
+    } else {
+        var("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local").join("share"))
+    };
+    data.join("multi-viewer")
+}
+
 impl Drop for OpenFile {
     /// Closed while it is being opened, it is not looked through to its end.
     fn drop(&mut self) {
@@ -354,6 +373,8 @@ pub enum Msg {
     },
     /// A picture of plots was made, or one to be looked at first.
     Export(crate::export::Done),
+    /// The maps there are, after something was done to them.
+    Maps(crate::geo::maps::Done),
     /// Files chosen in a dialog, and what for.
     Picked {
         paths: Vec<PathBuf>,
@@ -378,6 +399,8 @@ pub enum Pick {
     Scripts,
     /// An image, for the Watermarking dialog.
     Watermark,
+    /// A map, for the Maps dialog: to copy, or to use where it is.
+    Map { copy: bool },
 }
 
 impl Pick {
@@ -390,6 +413,8 @@ impl Pick {
             Pick::Environment => "Folder of a Python environment",
             Pick::Scripts => "Folder of the post processing scripts",
             Pick::Watermark => "Image of the watermark",
+            Pick::Map { copy: true } => "Map to copy",
+            Pick::Map { copy: false } => "Map to use where it is",
         }
     }
 }
@@ -653,6 +678,10 @@ pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
             Pick::Watermark => {
                 let formats = ["png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "svg", "SVG"];
                 one(all(dialog.add_filter("Images", &formats)).pick_file())
+            }
+            Pick::Map { .. } => {
+                let formats = ["mbtiles", "MBTILES", "MBTiles"];
+                one(all(dialog.add_filter("Maps (MBTiles)", &formats)).pick_file())
             }
             Pick::Interpreter if cfg!(windows) => {
                 one(all(dialog.add_filter("Programs", &["exe"])).pick_file())

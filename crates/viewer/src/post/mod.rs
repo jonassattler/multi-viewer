@@ -236,18 +236,7 @@ impl PostSettings {
 /// Where the scripts are unless the user says otherwise: `scripts` in the folder the platform
 /// has for a program's data, where the viewer's settings are as well.
 pub fn default_folder() -> PathBuf {
-    let var = |name: &str| {
-        std::env::var_os(name).map(PathBuf::from).filter(|p: &PathBuf| p.is_absolute())
-    };
-    let home = || std::env::home_dir().unwrap_or_default();
-    let data = if cfg!(windows) {
-        var("APPDATA").unwrap_or_else(|| home().join("AppData").join("Roaming"))
-    } else if cfg!(target_os = "macos") {
-        home().join("Library").join("Application Support")
-    } else {
-        var("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local").join("share"))
-    };
-    data.join("multi-viewer").join("scripts")
+    crate::files::data_folder(false).join("scripts")
 }
 
 // --- the folder ----------------------------------------------------------------------------
