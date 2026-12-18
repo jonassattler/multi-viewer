@@ -400,6 +400,8 @@ mod tests {
     use crate::sample::{Folder, Sample};
     use image::ImageFormat;
 
+    use crate::shortbread::made;
+
     fn sample() -> Sample {
         Sample::new().tiles(0..=2, ImageFormat::Png, 256)
     }
@@ -467,13 +469,25 @@ mod tests {
         assert!(there(&maps).is_empty(), "{:?}", there(&maps));
 
         let vector = Sample::new();
-        vector.tile(crate::TileId { zoom: 0, x: 0, y: 0 }, &[0x1f, 0x8b, 8]);
-        assert!(matches!(maps.import(&vector.path, &Progress::default()), Err(Error::Vector)));
+        let other = made::tile(vec![made::Layer::new("transportation")]);
+        vector.tile(crate::TileId { zoom: 0, x: 0, y: 0 }, &other);
+        assert!(matches!(maps.import(&vector.path, &Progress::default()), Err(Error::Schema(_))));
         // A program is not done with it: some of the map is in a file beside it.
         fs::write(beside(&s.path, "-wal"), b"more tiles").unwrap();
         assert!(matches!(maps.import(&s.path, &Progress::default()), Err(Error::Unfinished)));
         assert!(there(&maps).is_empty(), "{:?}", there(&maps));
         assert_eq!(maps.maps().unwrap(), []);
+    }
+
+    #[test]
+    fn a_vector_map_is_kept_as_one() {
+        let (folder, s) = (Folder::new(), Sample::new());
+        let sea = made::packed(&made::tile(vec![made::Layer::new("ocean")]));
+        s.tile(crate::TileId { zoom: 0, x: 0, y: 0 }, &sea);
+        let maps = library(&folder);
+        let map = maps.import(&s.path, &Progress::default()).unwrap();
+        assert_eq!(map.about.format, Format::Vector);
+        assert_eq!(maps.maps().unwrap(), [map]);
     }
 
     #[test]

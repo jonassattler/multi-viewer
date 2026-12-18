@@ -3,17 +3,27 @@
 
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 use egui::ColorImage;
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
+use crate::camera::TILE;
+use crate::draw::{self, Pen};
+use crate::shortbread::{self, Scene};
 use crate::{Error, TileId};
 
 /// The deepest zoom there can be: a tile there is some centimetres wide.
 const DEEPEST: i64 = 30;
 /// How many pixels wide a tile is at the most. Every graphics card has room for it.
 const WIDEST: u32 = 2048;
+/// A vector map that has no tile somewhere is drawn there from one that is so many zooms over it
+/// at the most. From farther up there is hardly anything to be drawn.
+const UP: u8 = 3;
+/// How many vector tiles are kept as they were read. Closer than the last zoom of a map many are
+/// drawn from one.
+const SCENES: usize = 6;
 
 /// What the tiles of a map are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,20 +31,24 @@ pub enum Format {
     Png,
     Jpeg,
     WebP,
+    /// What there is and where, in the Shortbread schema. They are as sharp however close they
+    /// are looked at, and in light or dark colours.
+    Vector,
 }
 
 impl Format {
-    pub const ALL: [Format; 3] = [Format::Png, Format::Jpeg, Format::WebP];
+    pub const ALL: [Format; 4] = [Format::Png, Format::Jpeg, Format::WebP, Format::Vector];
 
     pub fn label(self) -> &'static str {
         match self {
             Format::Png => "PNG",
             Format::Jpeg => "JPEG",
             Format::WebP => "WebP",
+            Format::Vector => "Vector",
         }
     }
 
-    /// By how a tile begins: what a file says of itself is not always so.
+    /// What a picture is, by how a tile begins: what a file says of itself is not always so.
     fn of(tile: &[u8]) -> Option<Format> {
         match tile {
             [0x89, b'P', b'N', b'G', ..] => Some(Format::Png),
@@ -49,7 +63,7 @@ impl Format {
             Some(Format::Png) => ImageFormat::Png,
             Some(Format::Jpeg) => ImageFormat::Jpeg,
             Some(Format::WebP) => ImageFormat::WebP,
-            None => return Err("it is no PNG, JPEG or WebP".to_owned()),
+            _ => return Err("it is no PNG, JPEG or WebP".to_owned()),
         };
         let mut reader = ImageReader::with_format(Cursor::new(tile), format);
         let mut limits = Limits::default();
@@ -63,9 +77,9 @@ impl Format {
 #[derive(Clone, Debug, PartialEq)]
 pub struct About {
     pub format: Format,
-    /// How many pixels wide a tile is.
+    /// How many pixels wide a tile is, and one that is no picture how many points.
     pub side: u32,
-    /// The least and the most it can be zoomed to and has tiles for.
+    /// The least and the most zoom it has tiles for.
     pub zooms: [u8; 2],
     /// What of the Earth it is of, `[west, east, south, north]`, if it says so.
     pub bounds: Option<[f64; 4]>,
@@ -105,27 +119,29 @@ pub(crate) fn inspect(path: &Path) -> Result<About, Error> {
         .optional()?;
     let tile = tile.ok_or_else(|| Error::NoMap("its tiles are empty".into()))?;
     let said = Said::of(&db);
-    let Some(format) = Format::of(&tile) else {
-        let vector = matches!(said.get("format"), "pbf" | "mvt" | "application/x-protobuf")
-            || tile.starts_with(&[0x1f, 0x8b]);
-        return Err(match (vector, said.get("format")) {
-            (true, _) => Error::Vector,
-            (false, "") => Error::NoMap("its tiles are no PNG, JPEG or WebP pictures".into()),
-            (false, other) => {
-                let why = format!("its tiles are \"{other}\", not PNG, JPEG or WebP pictures");
-                Error::NoMap(why)
+    let (format, side) = match Format::of(&tile) {
+        Some(format) => (format, side_of(&tile)?),
+        None => {
+            let as_vector = matches!(said.get("format"), "pbf" | "mvt" | "application/x-protobuf");
+            match shortbread::layers(&tile) {
+                Ok(_) => is_shortbread(&db, &said)?,
+                Err(why) if as_vector => {
+                    return Err(Error::NoMap(format!("its vector tiles cannot be read: {why}")));
+                }
+                Err(_) if said.get("format").is_empty() => {
+                    let why = "its tiles are no PNG, JPEG or WebP pictures, and no vector tiles";
+                    return Err(Error::NoMap(why.into()));
+                }
+                Err(_) => {
+                    let other = said.get("format");
+                    let why = format!(
+                        "its tiles are \"{other}\", not PNG, JPEG or WebP pictures or vector tiles"
+                    );
+                    return Err(Error::NoMap(why));
+                }
             }
-        });
-    };
-    let size = Format::reader(&tile).and_then(|r| r.into_dimensions().map_err(|e| e.to_string()));
-    let side = match size {
-        Ok((w, h)) if w == h && (1..=WIDEST).contains(&w) => w,
-        Ok((w, h)) => {
-            let why =
-                format!("its tiles are {w} by {h} pixels: square ones up to 2048 can be read");
-            return Err(Error::NoMap(why));
+            (Format::Vector, TILE as u32)
         }
-        Err(e) => return Err(Error::NoMap(format!("its tiles cannot be read: {e}"))),
     };
     let credit = match (plain(said.get("attribution")), plain(said.get("author"))) {
         (credit, _) if !credit.is_empty() => credit,
@@ -140,6 +156,57 @@ pub(crate) fn inspect(path: &Path) -> Result<About, Error> {
         credit,
         license: plain(said.get("license")),
     })
+}
+
+/// How many pixels wide a picture is.
+fn side_of(tile: &[u8]) -> Result<u32, Error> {
+    let size = Format::reader(tile).and_then(|r| r.into_dimensions().map_err(|e| e.to_string()));
+    match size {
+        Ok((w, h)) if w == h && (1..=WIDEST).contains(&w) => Ok(w),
+        Ok((w, h)) => {
+            let why =
+                format!("its tiles are {w} by {h} pixels: square ones up to 2048 can be read");
+            Err(Error::NoMap(why))
+        }
+        Err(e) => Err(Error::NoMap(format!("its tiles cannot be read: {e}"))),
+    }
+}
+
+/// Whether the vector tiles of a map are in the schema that can be drawn: by the list of layers
+/// that it has, or else by those on some of its tiles.
+fn is_shortbread(db: &Connection, said: &Said) -> Result<(), Error> {
+    let listed: String = said.get("json").split_whitespace().collect();
+    if shortbread::ITS_OWN.iter().any(|name| listed.contains(&format!("\"id\":\"{name}\""))) {
+        return Ok(());
+    }
+    let mut of = db.prepare(
+        "SELECT tile_data FROM tiles WHERE zoom_level = ?1 AND length(tile_data) > 0 LIMIT 8",
+    )?;
+    let zooms: Vec<i64> = db
+        .prepare("SELECT DISTINCT zoom_level FROM tiles ORDER BY zoom_level DESC")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut names: Vec<String> = Vec::new();
+    for zoom in zooms {
+        for tile in of.query_map([zoom], |r| r.get::<_, Vec<u8>>(0))? {
+            names.extend(shortbread::layers(&tile?).unwrap_or_default());
+        }
+        names.sort();
+        names.dedup();
+        if shortbread::ITS_OWN.iter().any(|name| names.iter().any(|n| n == name)) {
+            return Ok(());
+        }
+    }
+    let has = |name: &str| names.iter().any(|n| n == name);
+    Err(Error::Schema(if has("transportation") || has("landcover") {
+        "in the OpenMapTiles schema".to_owned()
+    } else if has("earth") && has("roads") {
+        "in the Protomaps schema".to_owned()
+    } else {
+        names.truncate(5);
+        let names: Vec<_> = names.iter().map(|n| format!("\"{n}\"")).collect();
+        format!("in a schema of their own, with {}", names.join(", "))
+    }))
 }
 
 /// The table of what is said about a map. It need not be there.
@@ -262,19 +329,39 @@ fn uri_of(path: &[u8], windows: bool) -> String {
 }
 
 /// A map that is open, for as long as this is kept.
-pub(crate) struct Reader(Connection);
+pub(crate) struct Reader {
+    db: Connection,
+    vector: bool,
+    deepest: u8,
+    /// The vector tiles that were drawn last, the last one at the end.
+    scenes: Vec<(TileId, Arc<Scene>)>,
+}
 
 impl Reader {
-    pub fn open(path: &Path) -> Result<Reader, Error> {
-        open(path).map(Reader)
+    pub fn open(path: &Path, about: &About) -> Result<Reader, Error> {
+        Ok(Reader {
+            db: open(path)?,
+            vector: about.format == Format::Vector,
+            deepest: about.zooms[1],
+            scenes: Vec::new(),
+        })
     }
 
-    /// A tile as a picture. None if the map has none there, and an error if it cannot be read.
-    pub fn tile(&self, id: TileId) -> Result<Option<ColorImage>, String> {
+    /// A tile as a picture, which a vector tile is made into as the pen says. None if the map has
+    /// none there, and an error if it cannot be read.
+    pub fn tile(&mut self, id: TileId, pen: Pen) -> Result<Option<ColorImage>, String> {
+        if !self.vector {
+            return self.bytes(id)?.map(|b| picture(&b)).transpose();
+        }
+        let Some((of, scene)) = self.scene(id)? else { return Ok(None) };
+        draw::draw(&scene, of, id, pen).map(Some).ok_or_else(|| "it cannot be drawn".to_owned())
+    }
+
+    fn bytes(&self, id: TileId) -> Result<Option<Vec<u8>>, String> {
         // They are numbered from the south, and those of the web from the north.
         let row = (1u64 << id.zoom) - 1 - u64::from(id.y);
         let bytes = self
-            .0
+            .db
             .prepare_cached(
                 "SELECT tile_data FROM tiles
                  WHERE zoom_level = ?1 AND tile_column = ?2 AND tile_row = ?3",
@@ -284,7 +371,33 @@ impl Reader {
                 of.query_row(at, |r| r.get::<_, Option<Vec<u8>>>(0)).optional()
             })
             .map_err(|e| e.to_string())?;
-        bytes.flatten().filter(|b| !b.is_empty()).map(|b| picture(&b)).transpose()
+        Ok(bytes.flatten().filter(|b| !b.is_empty()))
+    }
+
+    /// What is on a vector tile, and on which: it may be one that the one asked for is a part of.
+    fn scene(&mut self, id: TileId) -> Result<Option<(TileId, Arc<Scene>)>, String> {
+        let mut at = id;
+        while at.zoom > self.deepest {
+            at = at.parent().unwrap_or(at);
+        }
+        for _ in 0..=UP {
+            if let Some(i) = self.scenes.iter().position(|(of, _)| *of == at) {
+                let found = self.scenes.remove(i);
+                self.scenes.push(found.clone());
+                return Ok(Some(found));
+            }
+            if let Some(bytes) = self.bytes(at)? {
+                let found = (at, Arc::new(Scene::read(&bytes)?));
+                if self.scenes.len() >= SCENES {
+                    self.scenes.remove(0);
+                }
+                self.scenes.push(found.clone());
+                return Ok(Some(found));
+            }
+            let Some(over) = at.parent() else { break };
+            at = over;
+        }
+        Ok(None)
     }
 }
 
@@ -301,6 +414,14 @@ fn picture(tile: &[u8]) -> Result<ColorImage, String> {
 mod tests {
     use super::*;
     use crate::sample::{self, Sample};
+    use crate::shortbread::made;
+    use egui::Theme;
+
+    const PEN: Pen = Pen { theme: Theme::Light, side: 256 };
+
+    fn reader(path: &Path) -> Reader {
+        Reader::open(path, &inspect(path).unwrap()).unwrap()
+    }
 
     fn why(sample: &Sample) -> String {
         inspect(&sample.path).unwrap_err().to_string()
@@ -367,7 +488,7 @@ mod tests {
             .unwrap();
         assert_eq!(inspect(&s.path).unwrap().zooms, [0, 2]);
         let id = TileId { zoom: 2, x: 3, y: 1 };
-        let tile = Reader::open(&s.path).unwrap().tile(id).unwrap().unwrap();
+        let tile = reader(&s.path).tile(id, PEN).unwrap().unwrap();
         assert_eq!(tile.pixels[0], sample::colour(id));
     }
 
@@ -388,13 +509,11 @@ mod tests {
         s.db().execute_batch("DROP TABLE tiles").unwrap();
         assert!(why(&s).contains("no map tiles"), "{}", why(&s));
 
-        // Vector tiles, packed and not, and something else altogether.
-        for (bytes, format) in [(&[0x1f, 0x8b, 8][..], ""), (&[0x1a, 2, 3][..], "pbf")] {
-            let s = Sample::new();
-            s.tile(TileId { zoom: 0, x: 0, y: 0 }, bytes);
-            s.says("format", format);
-            assert!(matches!(inspect(&s.path), Err(Error::Vector)), "{}", why(&s));
-        }
+        // It says it has vector tiles, but they are none; and something else altogether.
+        let s = Sample::new();
+        s.tile(TileId { zoom: 0, x: 0, y: 0 }, &[0x1f, 0x8b, 8]);
+        s.says("format", "pbf");
+        assert!(why(&s).contains("vector tiles cannot be read"), "{}", why(&s));
         let s = Sample::new();
         s.tile(TileId { zoom: 0, x: 0, y: 0 }, b"....ftypavif");
         s.says("format", "avif");
@@ -407,17 +526,92 @@ mod tests {
     #[test]
     fn a_tile_is_found_by_where_it_is_and_one_that_is_not_there_is_none() {
         let s = Sample::new().tiles(0..=3, ImageFormat::Png, 256);
-        let reader = Reader::open(&s.path).unwrap();
+        let about = inspect(&s.path).unwrap();
+        let mut reader = Reader::open(&s.path, &about).unwrap();
         for id in
             [(0, 0, 0), (1, 1, 0), (3, 5, 2), (3, 0, 7)].map(|(zoom, x, y)| TileId { zoom, x, y })
         {
-            let tile = reader.tile(id).unwrap().unwrap();
+            let tile = reader.tile(id, PEN).unwrap().unwrap();
             assert_eq!((tile.size, tile.pixels[0]), ([256, 256], sample::colour(id)), "{id:?}");
         }
-        assert_eq!(reader.tile(TileId { zoom: 4, x: 0, y: 0 }), Ok(None));
+        assert_eq!(reader.tile(TileId { zoom: 4, x: 0, y: 0 }, PEN), Ok(None));
         let bad = TileId { zoom: 5, x: 1, y: 1 };
         s.tile(bad, &[0x89, b'P', b'N', b'G', 1, 2, 3]);
-        assert!(Reader::open(&s.path).unwrap().tile(bad).is_err());
+        let mut reader = Reader::open(&s.path, &about).unwrap();
+        assert!(reader.tile(bad, PEN).is_err());
+    }
+
+    /// A map with a forest all over each tile of some zooms, and a street through its middle.
+    fn vector(zooms: std::ops::RangeInclusive<u8>) -> Sample {
+        let all: &[[i32; 2]] = &[[-80, -80], [4176, -80], [4176, 4176], [-80, 4176]];
+        let tile = made::tile(vec![
+            made::Layer::new("land").with(&[("kind", "forest")], true, &[all]),
+            made::Layer::new("streets").with(
+                &[("kind", "motorway")],
+                false,
+                &[&[[-80, 2048], [4176, 2048]]],
+            ),
+        ]);
+        let s = Sample::new();
+        for zoom in zooms {
+            for (x, y) in (0..1 << zoom).flat_map(|x| (0..1 << zoom).map(move |y| (x, y))) {
+                s.tile(TileId { zoom, x, y }, &made::packed(&tile));
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn a_vector_map_is_drawn_also_closer_than_it_has_tiles() {
+        let s = vector(0..=2);
+        let about = inspect(&s.path).unwrap();
+        assert_eq!((about.format, about.side, about.zooms), (Format::Vector, 512, [0, 2]));
+        let mut reader = reader(&s.path);
+        let mut at = |zoom, x, y, theme| {
+            let tile = reader.tile(TileId { zoom, x, y }, Pen { theme, side: 256 });
+            tile.unwrap().map(|tile| tile[(128, 0)])
+        };
+        let forest = at(2, 1, 1, Theme::Light).unwrap();
+        assert_ne!(at(2, 1, 1, Theme::Dark).unwrap(), forest);
+        // A half below the middle of a tile begins with the road there.
+        let road = at(3, 2, 1, Theme::Light).unwrap();
+        assert_ne!(road, forest);
+        assert_eq!(at(3, 2, 2, Theme::Light).unwrap(), forest);
+        assert_eq!(at(20, 1 << 17, 1 << 16, Theme::Light).unwrap(), forest);
+
+        // Where it has none, it is drawn from one over it, but not from any far up.
+        let s = vector(0..=0);
+        s.tile(TileId { zoom: 9, x: 0, y: 0 }, &made::tile(vec![made::Layer::new("ocean")]));
+        let mut reader = Reader::open(&s.path, &inspect(&s.path).unwrap()).unwrap();
+        for (zoom, there) in [(1, true), (3, true), (4, false), (8, false)] {
+            let tile = reader.tile(TileId { zoom, x: 1, y: 1 }, PEN).unwrap();
+            assert_eq!(tile.is_some(), there, "{zoom}");
+        }
+        assert!(reader.scenes.len() <= SCENES);
+    }
+
+    #[test]
+    fn a_vector_map_in_another_schema_is_refused() {
+        let with = |names: &[&str]| {
+            let s = Sample::new();
+            let layers = names.iter().map(|name| made::Layer::new(name)).collect();
+            s.tile(TileId { zoom: 3, x: 0, y: 0 }, &made::packed(&made::tile(layers)));
+            s
+        };
+        let other = |names: &[&str]| why(&with(names));
+        assert!(other(&["transportation", "water"]).contains("OpenMapTiles"));
+        assert!(other(&["earth", "roads"]).contains("Protomaps"));
+        assert!(other(&["wells", "land"]).contains("with \"land\", \"wells\""));
+        assert!(inspect(&with(&["land", "streets"]).path).is_ok());
+        // A tile of nothing but fields: there is more on others, or the map says so itself.
+        let s = with(&["land"]);
+        assert!(matches!(inspect(&s.path), Err(Error::Schema(_))));
+        let sea = made::tile(vec![made::Layer::new("ocean")]);
+        s.tile(TileId { zoom: 0, x: 0, y: 0 }, &sea);
+        assert!(inspect(&s.path).is_ok());
+        let s = with(&["land"]);
+        s.says("json", "{\"vector_layers\": [{\"fields\": {}, \"id\": \"streets\"}]}");
+        assert!(inspect(&s.path).is_ok());
     }
 
     #[test]
@@ -429,7 +623,7 @@ mod tests {
         let about = inspect(&town).unwrap();
         assert_eq!((about.side, about.zooms), (256, [11, 16]));
         assert_eq!(about.credit, "© Nobody: a made-up town");
-        let reader = Reader::open(&town).unwrap();
+        let mut reader = reader(&town);
         for place in [
             [11.575602437131533, 48.13758782048933],
             [11.57591735277423, 48.13816522449532],
@@ -437,10 +631,36 @@ mod tests {
         ] {
             for zoom in 14..=16 {
                 let [x, y] = crate::world(place).map(|v| v * f64::from(1u32 << zoom));
-                let tile = reader.tile(TileId { zoom, x: x as u32, y: y as u32 });
+                let tile = reader.tile(TileId { zoom, x: x as u32, y: y as u32 }, PEN);
                 let pixel = [x, y].map(|v| (v.fract() * 256.0) as usize);
                 let is = tile.unwrap().unwrap()[(pixel[0], pixel[1])];
                 assert_eq!(is, egui::Color32::from_rgb(250, 205, 100), "{place:?} {zoom}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_road_is_there_in_the_vector_map_of_that_town() {
+        let town = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/generated/geo/made_up_vector.mbtiles");
+        let about = inspect(&town).unwrap();
+        assert_eq!((about.format, about.zooms), (Format::Vector, [11, 14]));
+        assert_eq!(about.credit, "© Nobody: a made-up town");
+        let mut reader = reader(&town);
+        for place in [
+            [11.575602437131533, 48.13758782048933],
+            [11.57591735277423, 48.13816522449532],
+            [11.581187743100497, 48.141692517409666],
+        ] {
+            // Closer than it has tiles for as well.
+            for zoom in 13..=20 {
+                let [x, y] = crate::world(place).map(|v| v * f64::from(1u32 << zoom));
+                let id = TileId { zoom, x: x as u32, y: y as u32 };
+                let pen = Pen { theme: Theme::Light, side: 512 };
+                let tile = reader.tile(id, pen).unwrap().unwrap();
+                let pixel = [x, y].map(|v| (v.fract() * 512.0) as usize);
+                let is = tile[(pixel[0], pixel[1])];
+                assert_eq!(is, egui::Color32::from_rgb(252, 228, 164), "{place:?} {zoom}");
             }
         }
     }
@@ -451,8 +671,8 @@ mod tests {
         let s = Sample::new().tiles(0..=1, ImageFormat::Png, 256);
         s.db().pragma_update(None, "journal_mode", "wal").unwrap();
         inspect(&s.path).unwrap();
-        let reader = Reader::open(&s.path).unwrap();
-        assert!(reader.tile(TileId { zoom: 1, x: 0, y: 0 }).unwrap().is_some());
+        let mut reader = reader(&s.path);
+        assert!(reader.tile(TileId { zoom: 1, x: 0, y: 0 }, PEN).unwrap().is_some());
         let beside = std::fs::read_dir(s.path.parent().unwrap()).unwrap().count();
         assert_eq!(beside, 1);
     }

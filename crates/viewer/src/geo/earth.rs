@@ -66,12 +66,12 @@ impl Earth {
     }
 
     /// The map with the paths on it, moved by the pointer first. Where it is. `layer` is the map
-    /// under them, where there is one and its file is there.
+    /// under them, where there is one and its file is there, and in what colours it is.
     pub fn draw(
         &mut self,
         ui: &mut Ui,
         app: &App,
-        layer: Option<&mut Layer>,
+        layer: Option<(&mut Layer, egui::Theme)>,
         rect: Rect,
         shown: &[Shown],
     ) -> Rect {
@@ -118,12 +118,12 @@ impl Earth {
             let map = app.shown_map();
             self.sight = layer.as_ref().map(|_| Sight::Nothing);
             let mut failure = None;
-            if let Some(layer) = layer {
-                self.sight = Some(layer.paint(&p, view));
+            if let Some((layer, theme)) = layer {
+                self.sight = Some(layer.paint(&p, view, theme));
                 failure = layer.failure().map(str::to_owned);
             }
             self.lines(app, view, shown, t.background);
-            let on_map = self.sight == Some(Sight::Map);
+            let on_map = matches!(self.sight, Some(Sight::Map | Sight::Rough));
             let under = t.background.gamma_multiply(0.8);
             for (line, stroke, colour) in self.drawn.iter().flat_map(|d| &d.lines) {
                 let faint = stroke.color != *colour;
@@ -145,7 +145,7 @@ impl Earth {
             self.scale = Some(basemap::paint_scale(&p, view, &look, Corner::SouthWest));
             let mut credit = None;
             if let Some(map) = map {
-                if self.sight == Some(Sight::Map) && !map.about.credit.is_empty() {
+                if on_map && !map.about.credit.is_empty() {
                     let says = &map.about.credit;
                     let corner = (Corner::SouthEast, None);
                     credit = Some(basemap::paint_note(&p, view, &words, corner, says));
@@ -159,7 +159,10 @@ impl Earth {
                         Some(format!("Zoom in to see {name}"))
                     }
                     (Some(Sight::Nothing), Some(why)) => Some(format!("{name}: {why}")),
-                    (Some(Sight::Nothing | Sight::TooFar), _) => {
+                    (Some(Sight::Rough), _) if !elsewhere => {
+                        Some(format!("{name} has no closer look at this"))
+                    }
+                    (Some(Sight::Nothing | Sight::TooFar | Sight::Rough), _) => {
                         Some(format!("{name} has nothing here"))
                     }
                     (Some(Sight::Map | Sight::Loading), _) => None,

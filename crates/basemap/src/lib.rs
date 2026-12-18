@@ -22,11 +22,13 @@
 //! ```
 
 //!
-//! What the map is of comes from files of tiles ([`Library`]): pictures of the world, the whole of
-//! it in one and ever more of them for a closer look. A [`Layer`] is one such map that is open,
-//! and paints what is in view. Nothing here asks the network for anything.
+//! What the map is of comes from files of tiles ([`Library`]): the whole world on one, and ever
+//! more of them for a closer look. They are pictures, or say what there is and where, and are
+//! drawn here in light or dark colours. A [`Layer`] is one such map that is open, and paints what
+//! is in view. Nothing here asks the network for anything.
 
 mod camera;
+mod draw;
 mod globe;
 mod layer;
 mod library;
@@ -34,6 +36,7 @@ mod mbtiles;
 #[cfg(test)]
 mod sample;
 mod scale;
+mod shortbread;
 
 use std::path::{Path, PathBuf};
 
@@ -50,11 +53,12 @@ pub enum Error {
     /// The file is no map, or none that can be read.
     #[error("{0}")]
     NoMap(String),
+    /// What its vector tiles are made for, or what is on them.
     #[error(
-        "it has vector tiles, which cannot be drawn yet: only maps whose tiles are PNG, JPEG or \
-         WebP pictures can"
+        "its vector tiles are {0}: only those in the Shortbread schema can be drawn, as Geofabrik \
+         and VersaTiles have them"
     )]
-    Vector,
+    Schema(String),
     #[error(
         "another program is not done with it: some of it is in a file beside it that ends in -wal"
     )]

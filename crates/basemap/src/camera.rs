@@ -9,7 +9,7 @@ use crate::globe::{degrees, metres_across, world};
 pub const TILE: f64 = 512.0;
 
 /// A tile of this zoom is some two metres wide.
-const MOST_ZOOM: f64 = 24.0;
+pub(crate) const MOST_ZOOM: f64 = 24.0;
 
 /// How much of the room is left empty around what all of is to be seen.
 const AROUND: f64 = 0.1;

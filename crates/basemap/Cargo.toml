@@ -14,7 +14,11 @@ egui.workspace = true
 thiserror.workspace = true
 # The tiles: pictures, in a database of their own for each map. SQLite is compiled in.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+# Vector tiles: what they are packed in, how they are written, and what draws them.
+flate2.workspace = true
+prost = "0.14"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 
 [lints]
 workspace = true

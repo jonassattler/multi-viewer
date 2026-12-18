@@ -4,11 +4,14 @@ is drawn over the map has to be on that road.
 
 Run from the repository root:  python3 -I tools/gen_map_fixture.py
 
-It needs numpy. testdata/generated/geo/made_up.mbtiles is an MBTiles 1.3 file with PNG tiles.
+It needs numpy. testdata/generated/geo/made_up.mbtiles is an MBTiles 1.3 file with PNG tiles, and
+made_up_vector.mbtiles one of the same town with vector tiles (MVT 2) in the Shortbread schema.
 Where a place is on a tile is worked out here, and not by the viewer's own code. Nothing in it
 comes from OpenStreetMap or any other map: that data has a licence of its own.
 """
 
+import gzip
+import json
 import math
 import sqlite3
 import struct
@@ -17,11 +20,12 @@ from pathlib import Path
 
 import numpy as np
 
-OUT = Path(__file__).resolve().parent.parent / "testdata" / "generated" / "geo" / "made_up.mbtiles"
+OUT = Path(__file__).resolve().parent.parent / "testdata" / "generated" / "geo"
 # West, south, east, north: what the streets are in, and what there are tiles of.
 TOWN = (11.5700, 48.1345, 11.5880, 48.1450)
 AREA = (11.5600, 48.1300, 11.5980, 48.1490)
 ZOOMS = range(11, 17)
+VECTOR_ZOOMS = range(11, 15)
 SIDE = 256
 GROUND, PARK, WATER, STREET, CASING, ROAD, BLOCK = range(7)
 COLOURS = [(238, 236, 228), (190, 220, 170), (165, 200, 225), (255, 255, 255), (150, 120, 60),
@@ -100,51 +104,161 @@ def png(pixels):
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
-def draw(zoom):
-    sheet = Sheet(zoom)
+def blocks():
+    """The blocks between the streets: where each is, and whether it is a park."""
     west, south, east, north = TOWN
     for i, lon in enumerate(np.arange(west, east - 1e-9, 0.0015)):
         for k, lat in enumerate(np.arange(south, north - 1e-9, 0.00105)):
-            kind = PARK if (i * 7 + k * 3) % 11 == 0 else BLOCK
-            sheet.box(lon + 0.0002, lat + 0.00013, lon + 0.0013, lat + 0.00092, kind)
+            yield (lon + 0.0002, lat + 0.00013, lon + 0.0013, lat + 0.00092), (i * 7 + k * 3) % 11 == 0
+
+
+def streets():
+    """The lines of the streets, without the main road."""
+    west, south, east, north = TOWN
+    yield from (([lon, lon], [south, north]) for lon in np.arange(west, east + 1e-9, 0.0015))
+    yield from (([west, east], [lat, lat]) for lat in np.arange(south, north + 1e-9, 0.00105))
+
+
+def river():
     lon = np.linspace(AREA[0], AREA[2], 60)
-    sheet.line(lon, 48.1337 + 0.0008 * np.sin((lon - AREA[0]) * 400), 60, WATER, 2)
-    for lon in np.arange(west, east + 1e-9, 0.0015):
-        sheet.line([lon, lon], [south, north], 8, STREET, 1)
-    for lat in np.arange(south, north + 1e-9, 0.00105):
-        sheet.line([west, east], [lat, lat], 8, STREET, 1)
+    return lon, 48.1337 + 0.0008 * np.sin((lon - AREA[0]) * 400)
+
+
+def draw(zoom):
+    sheet = Sheet(zoom)
+    for box, park in blocks():
+        sheet.box(*box, PARK if park else BLOCK)
+    sheet.line(*river(), 60, WATER, 2)
+    for lon, lat in streets():
+        sheet.line(lon, lat, 8, STREET, 1)
     for metres, colour, least in [(22, CASING, 4), (16, ROAD, 2)]:
         sheet.line(*drive(), metres, colour, least)
     return sheet
 
 
-def main():
-    OUT.unlink(missing_ok=True)
-    db = sqlite3.connect(OUT)
+# --- vector tiles --------------------------------------------------------------------------
+
+
+def varint(n):
+    out = bytearray()
+    while n > 127:
+        out.append(n & 127 | 128)
+        n >>= 7
+    return bytes(out + bytes([n]))
+
+
+def field(number, value):
+    """A field of a protobuf message: a number, or bytes."""
+    if isinstance(value, int):
+        return varint(number << 3) + varint(value)
+    return varint(number << 3 | 2) + varint(len(value)) + value
+
+
+def vector_layer(name, things, zoom, x, y):
+    """Those of some things that are on a tile. Each is whether it is an area, where it is and what
+    is said of it."""
+    keys, values, features = [], [], b""
+    for area, (lon, lat), said in things:
+        tx, ty = on_tiles(lon, lat, zoom)
+        px, py = np.rint((tx - x) * 4096).astype(int), np.rint((ty - y) * 4096).astype(int)
+        if px.max() < -64 or px.min() > 4160 or py.max() < -64 or py.min() > 4160:
+            continue
+        # An area is written without its last place, which is its first.
+        places = [(int(a), int(b)) for a, b in zip(px, py)][: -1 if area else None]
+        steps, at = [1 << 3 | 1], (0, 0)
+        for i, place in enumerate(places):
+            if i == 1:
+                steps.append(len(places) - 1 << 3 | 2)
+            steps += [v * 2 if v >= 0 else -v * 2 - 1 for v in (place[0] - at[0], place[1] - at[1])]
+            at = place
+        steps += [1 << 3 | 7] if area else []
+        tags = []
+        for key, value in said.items():
+            keys += [key] if key not in keys else []
+            values += [value] if value not in values else []
+            tags += [keys.index(key), values.index(value)]
+        features += field(2, field(2, b"".join(map(varint, tags))) + field(3, 3 if area else 2)
+                          + field(4, b"".join(map(varint, steps))))
+    if not features:
+        return b""
+    return field(3, field(1, name.encode()) + features + b"".join(field(3, k.encode()) for k in keys)
+                 + b"".join(field(4, field(1, v.encode())) for v in values) + field(5, 4096) + field(15, 2))
+
+
+def box_of(west, south, east, north):
+    """Around it as it is seen on a map: to the east along the north, and back along the south."""
+    return np.array([west, east, east, west, west]), np.array([north, north, south, south, north])
+
+
+def vector_tile(zoom, x, y):
+    lon, lat = river()
+    water = np.concatenate([lon, lon[::-1], lon[:1]]), np.concatenate([lat + 0.00027, lat[::-1] - 0.00027, lat[:1] + 0.00027])
+    land = [(True, box_of(*TOWN), {"kind": "residential"})]
+    land += [(True, box_of(*box), {"kind": "park"}) for box, park in blocks() if park]
+    houses = [box for box, park in blocks() if not park]
+    half = lambda box: ((box[0], box[1], box[0] + 0.0005, box[3]), (box[0] + 0.0006, box[1], box[2], box[3]))
+    ways = [(False, (np.array(a), np.array(b)), {"kind": "residential"}) for a, b in streets()] if zoom >= 12 else []
+    layers = {
+        "land": land,
+        "water_polygons": [(True, water, {"kind": "river"})],
+        "streets": ways + [(False, drive(), {"kind": "primary"})],
+        "buildings": [(True, box_of(*part), {}) for box in houses for part in half(box)] if zoom >= 14 else [],
+    }
+    tile = b"".join(vector_layer(name, things, zoom, x, y) for name, things in layers.items())
+    return gzip.compress(tile, 9, mtime=0)
+
+
+# --- the files -----------------------------------------------------------------------------
+
+
+def write(name, zooms, said, tiles):
+    path = OUT / name
+    path.unlink(missing_ok=True)
+    db = sqlite3.connect(path)
     db.executescript(
         """CREATE TABLE metadata (name TEXT, value TEXT);
            CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
            CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);"""
     )
-    said = {"name": "Made up", "format": "png", "type": "baselayer", "version": "1",
+    said = {"name": "Made up", "format": said["format"], "type": "baselayer", "version": "1",
             "description": "A town that does not exist, for tests",
-            "bounds": ",".join(str(v) for v in AREA), "minzoom": ZOOMS[0], "maxzoom": ZOOMS[-1],
+            "bounds": ",".join(str(v) for v in AREA), "minzoom": zooms[0], "maxzoom": zooms[-1],
             "attribution": '<a href="https://github.com/jonassattler/multi-viewer">&copy; Nobody: a made-up town</a>',
-            "license": "BSD-3-Clause"}
+            "license": "BSD-3-Clause"} | said
     db.executemany("INSERT INTO metadata VALUES (?, ?)", [(k, str(v)) for k, v in said.items()])
     count = 0
+    for zoom, x, y, data in tiles:
+        db.execute("INSERT INTO tiles VALUES (?, ?, ?, ?)", (zoom, x, 2**zoom - 1 - y, data))
+        count += 1
+    db.commit()
+    db.execute("VACUUM")
+    db.close()
+    print(name, count, "tiles,", path.stat().st_size, "bytes")
+
+
+def pictures():
     for zoom in ZOOMS:
         sheet = draw(zoom)
         for row in range(sheet.rows):
             for column in range(sheet.columns):
                 part = sheet.pixels[row * SIDE : (row + 1) * SIDE, column * SIDE : (column + 1) * SIDE]
-                south_up = 2**zoom - 1 - (sheet.y0 + row)
-                db.execute("INSERT INTO tiles VALUES (?, ?, ?, ?)", (zoom, sheet.x0 + column, south_up, png(part)))
-                count += 1
-    db.commit()
-    db.execute("VACUUM")
-    db.close()
-    print(OUT.name, count, "tiles,", OUT.stat().st_size, "bytes")
+                yield zoom, sheet.x0 + column, sheet.y0 + row, png(part)
+
+
+def vectors():
+    west, south, east, north = AREA
+    for zoom in VECTOR_ZOOMS:
+        (x0, x1), (y0, y1) = on_tiles([west, east], [north, south], zoom)
+        for y in range(math.floor(y0), math.ceil(y1)):
+            for x in range(math.floor(x0), math.ceil(x1)):
+                yield zoom, x, y, vector_tile(zoom, x, y)
+
+
+def main():
+    write("made_up.mbtiles", ZOOMS, {"format": "png"}, pictures())
+    names = ["land", "water_polygons", "streets", "buildings"]
+    said = {"format": "pbf", "json": json.dumps({"vector_layers": [{"id": name, "fields": {}} for name in names]})}
+    write("made_up_vector.mbtiles", VECTOR_ZOOMS, said, vectors())
 
 
 if __name__ == "__main__":

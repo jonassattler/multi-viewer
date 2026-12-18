@@ -1,5 +1,5 @@
-//! The tiles of a map under a view of it: which of them are in view, how they are read on threads
-//! of their own, and what is seen until they are there.
+//! The tiles of a map under a view of it: which of them are in view, how they are read, or drawn,
+//! on threads of their own, and what is seen until they are there.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -8,11 +8,13 @@ use std::thread::JoinHandle;
 
 use egui::{
     Color32, ColorImage, Context, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions,
+    Theme,
 };
 
-use crate::camera::View;
+use crate::camera::{View, MOST_ZOOM, TILE};
+use crate::draw::Pen;
 use crate::library::Map;
-use crate::mbtiles::Reader;
+use crate::mbtiles::{About, Format, Reader};
 
 /// How many bytes of tiles are kept, beside those in view.
 const KEPT: usize = 128 << 20;
@@ -20,8 +22,17 @@ const KEPT: usize = 128 << 20;
 const REMEMBERED: usize = 20_000;
 /// More tiles than this are never in view at once: a map that begins closer is not drawn.
 const MOST: f64 = 1000.0;
-/// So many tiles are taken in with a frame, for it not to take long.
+/// So many tiles, and so many bytes of them, are taken in with a frame, for it not to take long.
 const A_FRAME: usize = 12;
+const BYTES_A_FRAME: usize = 24 << 20;
+/// A vector tile is drawn so much larger than it is seen at the zoom it is for. It is seen from
+/// 0.7 to 1.4 times as large as there, and so never larger than it is.
+const LARGER: f32 = std::f32::consts::SQRT_2;
+/// The widest a vector tile is drawn, whatever the screen.
+const WIDEST: f32 = 2048.0;
+/// A map has only a rough picture of a place if the closest tile it has there is for a zoom so
+/// much less than the one wanted.
+const ROUGH: u8 = 4;
 const THREADS: usize = 4;
 
 /// A tile, as they are numbered on the web: at zoom 0 one is the world, at each further zoom there
@@ -35,7 +46,7 @@ pub struct TileId {
 
 impl TileId {
     /// The one that this is a quarter of.
-    fn parent(self) -> Option<TileId> {
+    pub(crate) fn parent(self) -> Option<TileId> {
         let zoom = self.zoom.checked_sub(1)?;
         Some(TileId { zoom, x: self.x / 2, y: self.y / 2 })
     }
@@ -55,6 +66,8 @@ impl TileId {
 pub enum Sight {
     /// Some of it, or all.
     Map,
+    /// Only what is on a tile of a much larger part of the world, such as one of the whole of it.
+    Rough,
     /// Nothing yet.
     Loading,
     /// Nothing: it has no tiles there.
@@ -78,19 +91,23 @@ struct Kept {
 
 type Read = Result<Option<ColorImage>, String>;
 
+/// A tile, and the how manieth pen it is drawn with: with another it is another.
+type Job = (TileId, u64);
+
 /// What the threads are asked for, and what they found.
-#[derive(Default)]
 struct Desk {
+    /// How tiles are to be drawn now, and how many times that was said.
+    pen: Pen,
+    round: u64,
     /// The tiles that are missed, the most wanted one first.
     wanted: Vec<TileId>,
-    doing: Vec<TileId>,
+    doing: Vec<Job>,
     done: Vec<(TileId, Read)>,
     /// Why the file cannot be read at all.
     failure: Option<String>,
     closed: bool,
 }
 
-#[derive(Default)]
 struct Shared {
     desk: Mutex<Desk>,
     news: Condvar,
@@ -102,16 +119,16 @@ impl Shared {
     }
 
     /// The next tile that is to be read, once there is one. None once there will be no more.
-    fn next(&self) -> Option<TileId> {
+    fn next(&self) -> Option<(Job, Pen)> {
         let mut desk = self.desk();
         loop {
             if desk.closed {
                 return None;
             }
             if !desk.wanted.is_empty() {
-                let id = desk.wanted.remove(0);
-                desk.doing.push(id);
-                return Some(id);
+                let job = (desk.wanted.remove(0), desk.round);
+                desk.doing.push(job);
+                return Some((job, desk.pen));
             }
             desk = self.news.wait(desk).unwrap_or_else(PoisonError::into_inner);
         }
@@ -132,7 +149,9 @@ impl Shared {
 /// A map whose file is open, to be painted under what is drawn on a [`View`]. Dropped, it closes
 /// the file before it returns: on Windows one that is open cannot be deleted.
 pub struct Layer {
+    vector: bool,
     side: f64,
+    /// The zooms there are tiles for. A vector tile is there for any that is closer, too.
     zooms: [u8; 2],
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
@@ -140,6 +159,7 @@ pub struct Layer {
     frame: u64,
     waiting: bool,
     failure: Option<String>,
+    pen: Pen,
     /// The tiles that were painted last: what part of each, and where.
     painted: Vec<(TileId, Rect, Rect)>,
 }
@@ -154,8 +174,8 @@ impl Drop for Layer {
 }
 
 /// Read tiles until there is no more to do, and have a frame drawn for each.
-fn work(path: &Path, shared: &Shared, ctx: &Context) {
-    let reader = match Reader::open(path) {
+fn work(path: &Path, about: &About, shared: &Shared, ctx: &Context) {
+    let mut reader = match Reader::open(path, about) {
         Ok(reader) => reader,
         Err(e) => {
             shared.close(Some(e.to_string()));
@@ -163,13 +183,17 @@ fn work(path: &Path, shared: &Shared, ctx: &Context) {
             return;
         }
     };
-    while let Some(id) = shared.next() {
+    while let Some((job, pen)) = shared.next() {
         // A tile that no decoder should have fallen over is one that cannot be read.
-        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.tile(id)));
+        let tile = std::panic::AssertUnwindSafe(|| reader.tile(job.0, pen));
+        let read = std::panic::catch_unwind(tile);
         let read = read.unwrap_or_else(|_| Err("its reader failed on it (a bug)".to_owned()));
         let mut desk = shared.desk();
-        desk.doing.retain(|&other| other != id);
-        desk.done.push((id, read));
+        desk.doing.retain(|&other| other != job);
+        // It may be wanted in other colours by now.
+        if job.1 == desk.round {
+            desk.done.push((job.0, read));
+        }
         drop(desk);
         ctx.request_repaint();
     }
@@ -178,24 +202,39 @@ fn work(path: &Path, shared: &Shared, ctx: &Context) {
 impl Layer {
     /// Open a map. Whether that went well is known once it was painted: [`Layer::failure`].
     pub fn open(map: &Map, ctx: &Context) -> Layer {
-        let shared = Arc::new(Shared::default());
+        let pen = Pen { theme: Theme::Light, side: TILE as u32 };
+        let desk = Desk {
+            pen,
+            round: 0,
+            wanted: Vec::new(),
+            doing: Vec::new(),
+            done: Vec::new(),
+            failure: None,
+            closed: false,
+        };
+        let shared = Arc::new(Shared { desk: Mutex::new(desk), news: Condvar::new() });
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let threads = (0..cores.clamp(1, THREADS))
             .filter_map(|_| {
-                let (path, shared, ctx) = (map.path.clone(), shared.clone(), ctx.clone());
+                let (path, about) = (map.path.clone(), map.about.clone());
+                let (shared, ctx) = (shared.clone(), ctx.clone());
                 let thread = std::thread::Builder::new().name("map tiles".into());
-                thread.spawn(move || work(&path, &shared, &ctx)).ok()
+                thread.spawn(move || work(&path, &about, &shared, &ctx)).ok()
             })
             .collect();
+        let vector = map.about.format == Format::Vector;
+        let [least, most] = map.about.zooms;
         Layer {
+            vector,
             side: f64::from(map.about.side.max(1)),
-            zooms: map.about.zooms,
+            zooms: [least, if vector { most.max(MOST_ZOOM as u8) } else { most }],
             shared,
             threads,
             tiles: HashMap::new(),
             frame: 0,
             waiting: true,
             failure: None,
+            pen,
             painted: Vec::new(),
         }
     }
@@ -216,16 +255,34 @@ impl Layer {
     }
 
     /// The zoom whose tiles are drawn: the one at which a pixel of theirs is the nearest to one
-    /// of the screen, of those the map has.
+    /// of the screen, of those the map has. A vector tile has as many as it takes.
     fn zoom(&self, view: &View, pixels_per_point: f32) -> u8 {
-        let tiles = view.world_width() * f64::from(pixels_per_point) / self.side;
+        let per = if self.vector { 1.0 } else { f64::from(pixels_per_point) };
+        let tiles = view.world_width() * per / self.side;
         let [least, most] = self.zooms.map(f64::from);
         tiles.log2().round().max(least).min(most) as u8
     }
 
+    /// Draw vector tiles like this from now on.
+    fn with(&mut self, pen: Pen) {
+        if !self.vector || pen == self.pen {
+            return;
+        }
+        self.pen = pen;
+        self.tiles.clear();
+        let mut desk = self.shared.desk();
+        desk.pen = pen;
+        desk.round += 1;
+        desk.wanted.clear();
+        desk.done.clear();
+    }
+
     /// Paint what is in view, and have read what is missing of it. Until a tile is there, what is
-    /// known of it from others is in its place.
-    pub fn paint(&mut self, p: &Painter, view: &View) -> Sight {
+    /// known of it from others is in its place. A map of pictures is as it is, and one of vector
+    /// tiles in the colours of `theme`.
+    pub fn paint(&mut self, p: &Painter, view: &View, theme: Theme) -> Sight {
+        let side = self.side as f32 * LARGER * p.pixels_per_point();
+        self.with(Pen { theme, side: side.ceil().clamp(64.0, WIDEST) as u32 });
         self.take_in(p.ctx());
         self.frame += 1;
         self.painted.clear();
@@ -274,7 +331,9 @@ impl Layer {
         self.waiting = !wanted.is_empty() && self.failure_of_all().is_none();
         self.want(wanted);
         self.forget();
+        let rough = |(id, ..): &(TileId, Rect, Rect)| id.zoom + ROUGH <= zoom;
         match (self.painted.is_empty(), self.waiting) {
+            (false, false) if self.painted.iter().all(rough) => Sight::Rough,
             (false, _) => Sight::Map,
             (true, true) => Sight::Loading,
             (true, false) => Sight::Nothing,
@@ -331,7 +390,8 @@ impl Layer {
         }
         let news = {
             let there = |id: &TileId| {
-                desk.doing.contains(id) || desk.done.iter().any(|(done, _)| done == id)
+                desk.doing.contains(&(*id, desk.round))
+                    || desk.done.iter().any(|(done, _)| done == id)
             };
             wanted.into_iter().filter(|id| !there(id) && once.insert(*id)).collect::<Vec<_>>()
         };
@@ -350,7 +410,13 @@ impl Layer {
     /// Take what the threads read.
     fn take_in(&mut self, ctx: &Context) {
         let mut desk = self.shared.desk();
-        let n = desk.done.len().min(A_FRAME);
+        let mut bytes = 0;
+        let few = desk.done.iter().take(A_FRAME).take_while(|(_, read)| {
+            let before = bytes;
+            bytes += read.as_ref().ok().and_then(Option::as_ref).map_or(0, bytes_of);
+            before < BYTES_A_FRAME
+        });
+        let n = few.count();
         let done: Vec<_> = desk.done.drain(..n).collect();
         let more = !desk.done.is_empty();
         if let Some(failure) = &desk.failure {
@@ -363,7 +429,7 @@ impl Layer {
         for (id, read) in done {
             let (slot, bytes) = match read {
                 Ok(Some(image)) => {
-                    let bytes = image.pixels.len() * size_of::<Color32>();
+                    let bytes = bytes_of(&image);
                     let name = format!("map tile {}/{}/{}", id.zoom, id.x, id.y);
                     (Slot::Ready(ctx.load_texture(name, image, TextureOptions::LINEAR)), bytes)
                 }
@@ -404,12 +470,17 @@ impl Layer {
     }
 }
 
+fn bytes_of(image: &ColorImage) -> usize {
+    image.pixels.len() * size_of::<Color32>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::camera::Camera;
     use crate::library::{Library, Progress};
     use crate::sample::{self, Folder, Sample};
+    use crate::shortbread::made;
     use egui::{RawInput, Vec2};
     use image::ImageFormat;
     use std::time::{Duration, Instant};
@@ -433,12 +504,16 @@ mod tests {
         }
 
         fn frame(&mut self, view: &View) -> Sight {
+            self.in_theme(view, Theme::Light)
+        }
+
+        fn in_theme(&mut self, view: &View, theme: Theme) -> Sight {
             let mut sight = Sight::Nothing;
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, ROOM));
             let input = RawInput { screen_rect, ..RawInput::default() };
             let layer = &mut self.layer;
             self.ctx
-                .run_ui(input, |ui| sight = layer.paint(ui.painter(), view))
+                .run_ui(input, |ui| sight = layer.paint(ui.painter(), view, theme))
                 .drop_without_applying_deltas();
             sight
         }
@@ -540,6 +615,51 @@ mod tests {
         assert_eq!(run.frame(&view([11.5755, 48.1374], 13.0)), Sight::Loading);
         assert_eq!(run.settle(&view([11.5755, 48.1374], 13.0)), Sight::Nothing);
         assert_eq!(run.settle(&view([11.5755, 48.1374], 4.0)), Sight::TooFar);
+    }
+
+    #[test]
+    fn a_map_that_has_only_a_rough_picture_there_says_so() {
+        let s = Sample::new().tiles(0..=1, ImageFormat::Png, 256);
+        let far = TileId { zoom: 9, x: 5, y: 5 };
+        s.tile(far, &sample::picture(far, ImageFormat::Png, 256));
+        let mut run = Run::new(s);
+        let at = [11.5755, 48.1374];
+        assert_eq!(run.settle(&view(at, 9.0)), Sight::Rough);
+        assert!(run.layer.painted() > 0);
+        assert_eq!(run.settle(&view(at, 2.0)), Sight::Map);
+    }
+
+    #[test]
+    fn vector_tiles_are_drawn_in_the_colours_that_are_asked_for_and_as_large_as_seen() {
+        let all: &[[i32; 2]] = &[[-80, -80], [4176, -80], [4176, 4176], [-80, 4176]];
+        let forest = made::Layer::new("land").with(&[("kind", "forest")], true, &[all]);
+        let tile = made::packed(&made::tile(vec![forest, made::Layer::new("ocean")]));
+        let s = Sample::new();
+        for (zoom, x, y) in [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 0, 1), (1, 1, 1)] {
+            s.tile(TileId { zoom, x, y }, &tile);
+        }
+        let mut run = Run::new(s);
+        // Much closer than it has tiles for, it is still drawn for the zoom that is seen.
+        let v = view([11.5755, 48.1374], 12.0);
+        assert_eq!(run.settle(&v), Sight::Map);
+        assert!(run.layer.painted.iter().all(|(id, part, rect)| {
+            // A zoom there is of tiles half as wide.
+            id.zoom == 11 && part.width() == 1.0 && (rect.width() - 512.0).abs() < 1.5
+        }));
+        let sides = |run: &Run| {
+            let of = |id: &TileId| match &run.layer.tiles[id].slot {
+                Slot::Ready(texture) => texture.size(),
+                Slot::None => [0, 0],
+            };
+            run.layer.painted.iter().map(|(id, ..)| of(id)).collect::<HashSet<_>>()
+        };
+        assert_eq!(sides(&run), HashSet::from([[725, 725]]));
+        // In other colours it is drawn anew, and nothing of the former ones is left.
+        assert_eq!(run.in_theme(&v, Theme::Dark), Sight::Loading);
+        assert_eq!(run.in_theme(&v, Theme::Light), Sight::Loading);
+        assert_eq!(run.settle(&v), Sight::Map);
+        assert_eq!(run.layer.failure(), None);
+        assert!(run.layer.shared.desk().doing.is_empty());
     }
 
     #[test]

@@ -188,6 +188,8 @@ pub enum Action {
     RemoveMap(i64),
     ClearMaps,
     ShowMap(Option<i64>),
+    /// And in what colours, if it has none of its own.
+    ColourMap(crate::geo::maps::Colours),
     /// The right panel down to a bar, or open again.
     CollapseInfo(bool),
 }
@@ -1176,6 +1178,7 @@ impl App {
             Action::RemoveMap(id) => self.remove_maps(Some(id)),
             Action::ClearMaps => self.remove_maps(None),
             Action::ShowMap(id) => self.settings.map = id,
+            Action::ColourMap(colours) => self.settings.map_colours = colours,
             Action::WantScripts => self.want_scripts(),
             Action::AddResult(source, script) => {
                 if let Some(key) = self.add_result(source, &script) {

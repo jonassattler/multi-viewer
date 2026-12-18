@@ -104,11 +104,16 @@ by spreading two fingers on a touchpad. Latitudes and longitudes are on a map as
 (Web Mercator), with a scale in its corner and the coordinates under the pointer. Distances along
 a path are those on the globe. A position is forgotten when its file is closed.
 
-Under the paths there can be a map of yours. *Options ▸ Maps* adds one from an MBTiles file whose
-tiles are PNG, JPEG or WebP pictures, and the list at the top right of the map picks which one is
-shown. *Add a copy* puts it into the viewer's own folder, *Use in place* leaves a large one where
-it is. *Clear all* deletes the copies, and never the files they came from. Nothing is loaded from
-the network, and who made a map is named on it, as most of them ask for.
+Under the paths there can be a map of yours. *Options ▸ Maps* adds one from an MBTiles file, and
+the list at the top right of the map picks which one is shown. *Add a copy* puts it into the
+viewer's own folder, *Use in place* leaves a large one where it is. *Clear all* deletes the copies,
+and never the files they came from. Nothing is loaded from the network, and who made a map is named
+on it, as most of them ask for.
+
+The tiles of a map are PNG, JPEG or WebP pictures, or vector tiles in the
+[Shortbread](https://shortbread-tiles.org/) schema, as Geofabrik and VersaTiles have them. Vector
+tiles are sharp however near they are, and light or dark: like the viewer, or as it is picked
+beside the list of maps. There are no names on them yet.
 
 ## Building
 

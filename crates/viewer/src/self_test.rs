@@ -37,6 +37,7 @@ use crate::carbon;
 use crate::controls::{Axes, Controls, Key, Role};
 use crate::export::{Board, Choices, Format};
 use crate::files::{DbcSource, FileId, SeriesKey, Status};
+use crate::geo::maps::Colours;
 use crate::geo::{Kind, Tab};
 use crate::layout::{Dragged, GroupMode};
 use crate::names::{FilePart, Legend, Named, SeriesPart};
@@ -1403,7 +1404,7 @@ fn maps(walk: &mut Walk, dir: &Path) {
     walk.app.act(Action::Plot(speed));
     walk.app.act(Action::ShowTab(Tab::Geospatial));
     walk.act(Action::SetPosition(file, time, Some(position), true));
-    let switcher = walk.app.map.last.switcher;
+    let switcher = walk.app.map.last.lists.map;
     walk.check(
         switcher.is_some() && walk.app.map.last.sight.is_none() && !folder.exists(),
         "there is no map at first, and no folder made for any",
@@ -1477,8 +1478,8 @@ fn maps(walk: &mut Walk, dir: &Path) {
 
     // --- the list over the map
     let pick = |walk: &mut Walk, id: Option<i64>| {
-        click(walk, walk.app.map.last.switcher);
-        let entries = walk.app.map.last.maps.clone();
+        click(walk, walk.app.map.last.lists.map);
+        let entries = walk.app.map.last.lists.maps.clone();
         click(walk, entries.iter().find(|(other, _)| *other == id).map(|(_, at)| *at));
     };
     let id = map.map(|m| m.id);
@@ -1527,6 +1528,23 @@ fn maps(walk: &mut Walk, dir: &Path) {
     walk.frame(vec![key(egui::Key::Escape)]);
     walk.settle();
     walk.check(walk.app.maps.dialog.is_none(), "Escape closes the dialog");
+
+    // --- a map of vector tiles
+    walk.act(Action::AddMap(dir.join("made_up_vector.mbtiles"), true));
+    let seen = [Colours::Dark, Colours::Light, Colours::Viewer].map(|of| {
+        click(walk, walk.app.map.last.lists.colour);
+        let entries = walk.app.map.last.lists.colours.clone();
+        click(walk, entries.iter().find(|(other, _)| *other == of).map(|(_, at)| *at));
+        (walk.app.map.last.sight, walk.app.map.last.theme)
+    });
+    let viewer = if walk.app.dark { egui::Theme::Dark } else { egui::Theme::Light };
+    let all = [egui::Theme::Dark, egui::Theme::Light, viewer];
+    walk.check(
+        seen == all.map(|theme| (Some(basemap::Sight::Map), Some(theme))),
+        &format!("a map of vector tiles is drawn in the colours that are picked: {seen:?}"),
+    );
+    walk.act(Action::ClearMaps);
+    walk.check(walk.app.maps.list.is_empty(), "…and is deleted as any other");
     let failure = walk.app.notices.iter().find(|n| n.text.contains("map")).cloned();
     walk.check(failure.is_none(), &format!("nothing went wrong with the maps: {failure:?}"));
     walk.act(Action::ShowTab(Tab::TimeSeries));

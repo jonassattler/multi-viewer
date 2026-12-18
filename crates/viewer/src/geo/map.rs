@@ -130,12 +130,12 @@ pub struct Geometry {
     /// pointer, as it is written.
     pub scale: Option<(Rect, basemap::ScaleBar)>,
     pub says: Option<String>,
-    /// There too: the list of the maps that can be under the paths, with its entries while it is
-    /// open; what there is of the one that is, and whether there is more to come; whom it names,
+    /// There too: the lists of what can be under the paths; what there is of the map that is, and
+    /// in what colours if it has none of its own; whether there is more to come; whom it names,
     /// and why there is nothing of it.
-    pub switcher: Option<Rect>,
-    pub maps: Vec<(Option<i64>, Rect)>,
+    pub lists: super::maps::Lists,
     pub sight: Option<basemap::Sight>,
+    pub theme: Option<egui::Theme>,
     pub loading: bool,
     pub credit: Option<String>,
     pub note: Option<String>,
@@ -363,8 +363,11 @@ impl MapState {
             Kind::LatLon => {
                 app.maps.show(ui.ctx(), app.settings.map);
                 let mut open = app.maps.open.take();
-                let layer = open.as_mut().map(|(_, layer)| layer);
+                let theme = app.settings.map_colours.theme(app.dark);
+                let layer = open.as_mut().map(|(_, layer)| (layer, theme));
                 let pane = self.earth.draw(ui, app, layer, figure, &shown);
+                let vector = self.last.lists.colour.is_some();
+                self.last.theme = open.as_ref().filter(|_| vector).map(|_| theme);
                 self.last.loading = open.as_ref().is_some_and(|(_, layer)| layer.loading());
                 app.maps.open = open;
                 pane
@@ -423,9 +426,9 @@ impl MapState {
         fit.hint("Show all of every path, as a double click on the map does");
         let mut end = bar.right() - pane::MARGIN;
         if kind == Some(Kind::LatLon) {
-            let (rect, entries) = super::maps::switcher(ui, app, bar);
-            (self.last.switcher, self.last.maps) = (Some(rect), entries);
-            end = rect.left() - 8.0;
+            let lists = super::maps::switcher(ui, app, bar);
+            end = lists.colour.or(lists.map).map_or(end, |list| list.left() - 8.0);
+            self.last.lists = lists;
         }
         let of_kind = |p: &&PathKey| Some(p.channels.kind) == kind;
         let paths: Vec<&PathKey> = app.geo.shown().iter().filter(of_kind).collect();

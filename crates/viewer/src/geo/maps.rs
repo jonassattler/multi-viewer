@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{vec2, Context, CornerRadius, Id, Rect, RichText, Sense, Ui};
+use serde::{Deserialize, Serialize};
 
-use basemap::{Layer, Library, Map, Progress};
+use basemap::{Format, Layer, Library, Map, Progress};
 
 use crate::app::{Action, App};
 use crate::carbon::{self, Button, Hint, Severity, Size};
@@ -22,6 +23,36 @@ use crate::text;
 /// Windows carries from one to another.
 pub fn default_folder() -> PathBuf {
     data_folder(true).join("maps")
+}
+
+/// The colours of a map of vector tiles. One of pictures has its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Colours {
+    /// Light if the viewer is, and dark if it is.
+    #[default]
+    Viewer,
+    Light,
+    Dark,
+}
+
+impl Colours {
+    pub const ALL: [Colours; 3] = [Colours::Viewer, Colours::Light, Colours::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Colours::Viewer => "Like the viewer",
+            Colours::Light => "Light",
+            Colours::Dark => "Dark",
+        }
+    }
+
+    pub(super) fn theme(self, dark: bool) -> egui::Theme {
+        match self {
+            Colours::Light => egui::Theme::Light,
+            Colours::Viewer if !dark => egui::Theme::Light,
+            Colours::Dark | Colours::Viewer => egui::Theme::Dark,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -255,43 +286,83 @@ enum Pick {
 
 const PICK_W: f32 = 168.0;
 
-/// The list over the map that says which one is under the paths, at the right end of `bar`.
-/// Where it is, and its entries while it is open.
-pub(super) fn switcher(ui: &mut Ui, app: &mut App, bar: Rect) -> (Rect, Vec<(Option<i64>, Rect)>) {
-    const H: f32 = 24.0;
-    let name = app.shown_map().map_or("No map", |m| m.name.as_str());
-    let width = carbon::Dropdown::inline_width(ui, name, 8.0, carbon::LABEL).min(PICK_W);
-    let right = bar.right() - crate::pane::MARGIN;
-    let rect = Rect::from_min_size(
-        egui::pos2(right - width, (bar.center().y - H / 2.0).round()),
-        vec2(width, H),
-    );
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("map switcher"));
-    let is = Pick::Map(app.shown_map().map(|m| m.id));
-    let mut picked = is;
-    let mut entries = Vec::new();
-    carbon::Dropdown::new("map under the paths", name)
+const LIST_LINE: f32 = 24.0;
+
+/// A list over the map that ends at `right`, and where it is. `entries` are in it while it is
+/// open.
+fn list(
+    ui: &mut Ui,
+    (label, says): (&'static str, &str),
+    (right, middle): (f32, f32),
+    hint: &str,
+    entries: impl FnOnce(&mut Ui),
+) -> Rect {
+    let width = carbon::Dropdown::inline_width(ui, says, 8.0, carbon::LABEL).min(PICK_W);
+    let at = egui::pos2(right - width, (middle - LIST_LINE / 2.0).round());
+    let rect = Rect::from_min_size(at, vec2(width, LIST_LINE));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(label));
+    carbon::Dropdown::new(label, says)
         .inline()
         .width(width)
-        .height(H)
+        .height(LIST_LINE)
         .font(carbon::LABEL)
-        .show(&mut child, |ui| {
-            let none = carbon::option(ui, &mut picked, Pick::Map(None), "No map");
-            entries.push((None, none.rect));
-            for map in &app.maps.list {
-                let pick = Pick::Map(Some(map.id));
-                let entry = carbon::option(ui, &mut picked, pick, map.name.as_str());
-                entries.push((Some(map.id), entry.rect));
-            }
-            carbon::option(ui, &mut picked, Pick::Dialog, "Maps…");
-        })
-        .hint("The map under the paths. Options › Maps adds others");
+        .show(&mut child, entries)
+        .hint(hint);
+    rect
+}
+
+/// Where the lists over the map are, and their entries while they are open.
+#[derive(Clone, Debug, Default)]
+pub struct Lists {
+    pub map: Option<Rect>,
+    pub maps: Vec<(Option<i64>, Rect)>,
+    /// Only a map of vector tiles has any colours to pick.
+    pub colour: Option<Rect>,
+    pub colours: Vec<(Colours, Rect)>,
+}
+
+/// The lists at the right end of `bar`: which map is under the paths, and in what colours.
+pub(super) fn switcher(ui: &mut Ui, app: &mut App, bar: Rect) -> Lists {
+    let mut lists = Lists::default();
+    let name = app.shown_map().map_or("No map", |m| m.name.as_str());
+    let is = Pick::Map(app.shown_map().map(|m| m.id));
+    let mut picked = is;
+    let right = bar.right() - crate::pane::MARGIN;
+    let hint = "The map under the paths. Options › Maps adds others";
+    let at = (right, bar.center().y);
+    let rect = list(ui, ("map under the paths", name), at, hint, |ui| {
+        let none = carbon::option(ui, &mut picked, Pick::Map(None), "No map");
+        lists.maps.push((None, none.rect));
+        for map in &app.maps.list {
+            let pick = Pick::Map(Some(map.id));
+            let entry = carbon::option(ui, &mut picked, pick, map.name.as_str());
+            lists.maps.push((Some(map.id), entry.rect));
+        }
+        carbon::option(ui, &mut picked, Pick::Dialog, "Maps…");
+    });
+    lists.map = Some(rect);
     match picked {
         Pick::Dialog => app.act(Action::MapsDialog),
         Pick::Map(id) if picked != is => app.act(Action::ShowMap(id)),
         Pick::Map(_) => {}
     }
-    (rect, entries)
+    if app.shown_map().is_some_and(|m| m.about.format == Format::Vector) {
+        let is = app.settings.map_colours;
+        let mut picked = is;
+        let at = (rect.left() - 8.0, bar.center().y);
+        let hint = "The colours of the map";
+        let rect = list(ui, ("colours of the map", is.label()), at, hint, |ui| {
+            for colours in Colours::ALL {
+                let entry = carbon::option(ui, &mut picked, colours, colours.label());
+                lists.colours.push((colours, entry.rect));
+            }
+        });
+        lists.colour = Some(rect);
+        if picked != is {
+            app.act(Action::ColourMap(picked));
+        }
+    }
+    lists
 }
 
 // --- the dialog ----------------------------------------------------------------------------
@@ -372,8 +443,9 @@ fn small(text: impl Into<String>) -> RichText {
 
 fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
     let t = carbon::of(ui);
-    let about = "What paths in degrees are drawn over: files of map tiles (MBTiles) that you \
-                 bring. Nothing is loaded from the network.";
+    let about =
+        "What paths in degrees are drawn over: MBTiles files that you bring, of pictures or \
+                 of vector tiles in the Shortbread schema. Nothing is loaded from the network.";
     ui.label(small(about).color(t.text_helper));
     ui.add_space(4.0);
 
@@ -590,7 +662,10 @@ fn says(map: &Map) -> String {
     let about = &map.about;
     let [least, most] = about.zooms;
     let mut parts = vec![
-        format!("{} pictures", about.format.label()),
+        match about.format {
+            Format::Vector => "Vector tiles".to_owned(),
+            pictures => format!("{} pictures", pictures.label()),
+        },
         if least == most { format!("zoom {most}") } else { format!("zoom {least} to {most}") },
         text::bytes(map.size),
     ];
@@ -655,7 +730,7 @@ fn sure(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom, of: Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use basemap::{About, Format};
+    use basemap::About;
 
     #[test]
     fn a_map_is_told_by_what_it_is() {
@@ -682,5 +757,7 @@ mod tests {
         );
         (map.about.bounds, map.about.zooms) = (None, [3, 3]);
         assert_eq!(says(&map), "JPEG pictures · zoom 3 · 29.0 MiB");
+        map.about.format = Format::Vector;
+        assert_eq!(says(&map), "Vector tiles · zoom 3 · 29.0 MiB");
     }
 }

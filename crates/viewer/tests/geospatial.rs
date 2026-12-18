@@ -11,6 +11,7 @@ use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 use multi_viewer::app::{Action, App, Selection, SeriesData, Transform};
 use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::geo::guess::guess;
+use multi_viewer::geo::maps::Colours;
 use multi_viewer::geo::{Channels, Kind, PathKey, PathState, Tab};
 use multi_viewer::layout::GroupMode;
 use serde_json::Value;
@@ -611,6 +612,40 @@ fn a_map_is_under_the_paths_where_it_has_something() {
     }
     run.act(Action::ShowMap(None));
     assert_eq!((run.app.map.last.sight, run.app.map.last.note.clone()), (None, None));
+}
+
+#[test]
+fn a_vector_map_is_in_the_colours_that_are_picked_for_it() {
+    let folder = Folder::new("vector");
+    let mut run = Run::new();
+    run.app.keep_maps_in(&folder.0);
+    let file = run.open("decimal_degrees.mf4");
+    let speed = run.series(file, None, "VehicleSpeed");
+    run.map_of(speed);
+    run.place(speed, Kind::LatLon);
+    run.act(Action::AddMap(fixtures().join("made_up_vector.mbtiles"), true));
+    let viewer = if run.app.dark { egui::Theme::Dark } else { egui::Theme::Light };
+    for (colours, theme) in [
+        (Colours::Viewer, viewer),
+        (Colours::Light, egui::Theme::Light),
+        (Colours::Dark, egui::Theme::Dark),
+    ] {
+        run.act(Action::ColourMap(colours));
+        let last = &run.app.map.last;
+        assert_eq!((last.sight, last.theme), (Some(Sight::Map), Some(theme)), "{colours:?}");
+        assert_eq!(last.credit.as_deref(), Some("© Nobody: a made-up town"));
+        let (map, colour) = (last.lists.map.unwrap(), last.lists.colour.unwrap());
+        assert!(colour.right() < map.left() && last.fit.unwrap().right() < colour.left());
+    }
+    // As near as there is, and it is still there.
+    let pane = run.app.map.last.pane.unwrap();
+    run.wheel(pane.center(), 60.0);
+    assert_eq!((run.app.map.last.sight, run.app.map.last.note.clone()), (Some(Sight::Map), None));
+
+    // Pictures have colours of their own.
+    run.act(Action::AddMap(fixtures().join("made_up.mbtiles"), false));
+    assert_eq!((run.app.map.last.lists.colour, run.app.map.last.theme), (None, None));
+    assert!(run.app.notices.is_empty(), "{:?}", run.app.notices);
 }
 
 #[test]
