@@ -20,7 +20,9 @@
 //! that plots are copied, saved and exported as the pictures that are asked for, which are read
 //! again from what was written, with the cursors that were pinned in them; and that a file and a
 //! series get an alias, which legends say as Plot settings and the Export window have it; and
-//! that Recent opens a file again; and that Options ▸ About shows the licences to their end.
+//! that Recent opens a file again; and that Options ▸ About shows the licences to their end; and
+//! that the Geospatial tab asks where series were recorded, draws their paths on a map with what
+//! the plots show of them, and moves the plots by sliders along those.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -35,6 +37,7 @@ use crate::carbon;
 use crate::controls::{Axes, Controls, Key, Role};
 use crate::export::{Board, Choices, Format};
 use crate::files::{DbcSource, FileId, SeriesKey, Status};
+use crate::geo::{Kind, Tab};
 use crate::layout::{Dragged, GroupMode};
 use crate::names::{FilePart, Legend, Named, SeriesPart};
 use crate::pane::rows_of;
@@ -134,6 +137,7 @@ impl Walk {
                 .all(|f| !matches!(f.status, Status::Opening | Status::Loading) && !f.dbc_busy)
             && !self.app.data.values().any(|d| matches!(d, SeriesData::Loading))
             && !self.app.pane.building()
+            && (self.app.geo.tab != Tab::Geospatial || !self.app.geo.loading())
     }
 
     /// Frames until every job has reported, then a few more for the layout to settle. The
@@ -1149,6 +1153,9 @@ pub fn run(dir: &Path) -> usize {
         }
     }
 
+    // --- the Geospatial tab ----------------------------------------------------------------
+    geospatial(&mut walk, &dir.join("geo"));
+
     // --- closing ------------------------------------------------------------------------
     walk.act(Action::CloseFile(many));
     walk.check(
@@ -1163,6 +1170,199 @@ pub fn run(dir: &Path) -> usize {
     );
     println!("{} failed", walk.failed);
     walk.failed
+}
+
+/// The Geospatial tab: its dialog, which lists the channels of a file and finds those that say
+/// where it was; the map of that; the sliders along the paths, and the marks on them.
+fn geospatial(walk: &mut Walk, dir: &Path) {
+    walk.act(Action::RemoveAll);
+    let names = ["decimal_degrees.mf4", "two_drives.h5", "displacement.rsp"];
+    let files = names.map(|n| walk.app.open(dir.join(n)));
+    walk.settle();
+    let find = |walk: &Walk, file: FileId, name: &str| {
+        let ds = walk.app.dataset(file)?;
+        let s = ds.series.iter().find(|s| s.name == name)?;
+        Some(SeriesKey { file, series: s.id })
+    };
+    let [drive, two, rig] = files;
+    let found = [(drive, "VehicleSpeed"), (two, "speed"), (rig, "Force_Z")]
+        .map(|(file, name)| find(walk, file, name));
+    let [Some(speed), Some(other), Some(force)] = found else {
+        walk.check(false, "the files with positions are open");
+        return;
+    };
+    walk.act(Action::Plot(speed));
+    let before = walk.app.pane.last.stack;
+    let [plots, map] = walk.app.chrome.tabs;
+    walk.click(map.center(), PointerButton::Primary);
+    let last = walk.app.map.last.clone();
+    walk.check(
+        walk.app.geo.tab == Tab::Geospatial
+            && walk.app.pane.last.stack.height() < before.height()
+            && last.pane.is_none()
+            && last.dialog.is_some(),
+        "the Geospatial tab has a map over the plots, and asks where the series was recorded",
+    );
+    let says: Vec<String> = walk.written().into_iter().map(|(text, _)| text).collect();
+    walk.check(
+        says.iter().any(|t| t == "No position")
+            && says.iter().any(|t| t.starts_with("VehicleSpeed: it has no position")),
+        "…which the plot says too",
+    );
+
+    // Another latitude, from the list, by its name; and back.
+    let Some(asks) = walk.app.geo.last.map.clone() else { return };
+    let latitude = asks.fields[1][0].center();
+    walk.click(latitude, PointerButton::Primary);
+    let options = walk.app.geo.last.map.as_ref().map_or(0, |g| g.options.len());
+    walk.frame(vec![Event::Text("Lat_".into())]);
+    walk.settle();
+    let listed = walk.app.geo.last.map.as_ref().map(|g| g.options.clone()).unwrap_or_default();
+    let name = |walk: &Walk, series| {
+        walk.app.info(SeriesKey { file: drive, series }).map(|s| s.name.clone())
+    };
+    walk.check(
+        options > listed.len()
+            && listed.len() == 1
+            && name(walk, listed[0].0).as_deref() == Some("Lat_Acceleration"),
+        &format!("its lists of channels are searched by typing: {options}, then {listed:?}"),
+    );
+    if let Some((_, at)) = listed.first() {
+        walk.click(at.center(), PointerButton::Primary);
+    }
+    let set = |walk: &Walk| walk.app.geo.last.map.as_ref().and_then(|g| g.set);
+    if let Some((at, _)) = set(walk) {
+        walk.click(at.center(), PointerButton::Primary);
+    }
+    let says: Vec<String> = walk.written().into_iter().map(|(text, _)| text).collect();
+    walk.check(
+        walk.app.path_of(speed).is_some()
+            && walk.app.map.last.dialog.is_some()
+            && says.iter().any(|t| t.contains("no angle")),
+        "an acceleration is no latitude, which is said",
+    );
+    // What it says now is longer, and the field further down.
+    let Some(asks) = walk.app.geo.last.map.clone() else { return };
+    walk.click(asks.fields[1][0].center(), PointerButton::Primary);
+    walk.frame(vec![Event::Text("GPS_Lat".into())]);
+    walk.settle();
+    let listed = walk.app.geo.last.map.as_ref().map(|g| g.options.clone()).unwrap_or_default();
+    if let Some((_, at)) = listed.first() {
+        walk.click(at.center(), PointerButton::Primary);
+    }
+    if let Some((at, _)) = set(walk) {
+        walk.click(at.center(), PointerButton::Primary);
+    }
+    let last = walk.app.map.last.clone();
+    walk.check(
+        last.dialog.is_none() && last.kind == Some(Kind::LatLon) && last.sliders.len() == 1,
+        "with a latitude and a longitude there is a map, and a slider along the path",
+    );
+    let Some((pane, slider)) = last.pane.zip(last.sliders.first().cloned()) else { return };
+
+    // One slider moves the others.
+    let top = Pos2::new(slider.window.center().x, slider.window.top());
+    let half = Pos2::new(top.x, slider.track.center().y);
+    walk.drag(top, half);
+    let now = walk.app.map.last.sliders[0].clone();
+    let view = walk.app.pane.x_view.unwrap_or_default();
+    let whole = walk.app.pane.extent.unwrap_or_default();
+    walk.check(
+        (now.window.top() - half.y).abs() < 1.5
+            && view[0] == whole[0]
+            && view[1] < whole[1]
+            && now.says.is_some(),
+        &format!("the slider along the path moves the plots' window to {view:?} of {whole:?}"),
+    );
+    let track = walk.app.pane.last.track;
+    walk.double_click(track.center());
+    let now = walk.app.map.last.sliders[0].clone();
+    walk.check(
+        (now.window.height() - slider.window.height()).abs() < 0.5,
+        "…and a double click on the timeline shows all of the path again",
+    );
+
+    // Where it was at the time that is pointed at.
+    let row = walk.app.pane.last.rows().next().and_then(|r| r.pane);
+    if let Some(row) = row {
+        walk.frame(vec![Event::PointerMoved(row.center())]);
+        walk.settle();
+        let marks = walk.app.map.last.marks.clone();
+        walk.check(
+            marks.len() == 1 && marks[0].2 && pane.contains(marks[0].1),
+            &format!("pointing at a plot marks where that was: {marks:?}"),
+        );
+    }
+
+    // Two more files: another path beside this one, and a map of its own for an x and a y.
+    walk.app.act(Action::Plot(other));
+    walk.act(Action::Plot(force));
+    for _ in 0..2 {
+        if let Some((at, true)) = set(walk) {
+            walk.click(at.center(), PointerButton::Primary);
+        }
+    }
+    let last = walk.app.map.last.clone();
+    walk.check(
+        last.legend.len() == 2 && last.sliders.len() == 2 && last.tabs.len() == 2,
+        "two drives are on one map, and what moved in metres is on another",
+    );
+    let outlined: Vec<bool> =
+        walk.app.pane.last.items.iter().map(|i| !i.outlines.is_empty()).collect();
+    let all = !outlined.is_empty() && outlined.iter().all(|&o| o);
+    walk.check(all, "…and every plot has an outline in the colour of its path");
+    if let Some((_, at)) = last.tabs.get(1) {
+        walk.click(at.center(), PointerButton::Primary);
+    }
+    let view = walk.app.map.view(Kind::Plane).zip(walk.app.map.last.pane);
+    let per = view.map(|([x0, x1, y0, y1], pane)| {
+        [f64::from(pane.width()) / (x1 - x0), f64::from(pane.height()) / (y1 - y0)]
+    });
+    walk.check(
+        walk.app.map.last.kind == Some(Kind::Plane)
+            && per.is_some_and(|[x, y]| (x / y - 1.0).abs() < 1e-3),
+        &format!("a metre is as long across as up: {per:?} points"),
+    );
+
+    // The right panel has where a series was recorded beside its time.
+    walk.size = Vec2::new(SIZE.x, 1300.0);
+    walk.act(Action::Select(Selection::Series(speed)));
+    if let Some((at, false)) = walk.app.inspector.position {
+        walk.click(at.center(), PointerButton::Primary);
+    }
+    let remove = walk.app.geo.last.panel.as_ref().and_then(|g| g.remove);
+    walk.check(remove.is_some(), "the right panel has the position beside the time");
+    if let Some(at) = remove {
+        walk.click(at.center(), PointerButton::Primary);
+    }
+    walk.check(
+        walk.app.path_of(speed).is_none() && walk.app.map.last.dialog.is_some(),
+        "…where it is taken away again",
+    );
+
+    // In a narrow window the tabs are icons.
+    let wide = walk.app.chrome.tabs;
+    walk.size = Vec2::new(620.0, SIZE.y);
+    walk.settle();
+    let narrow = walk.app.chrome.tabs;
+    let buttons = walk.app.chrome.window_buttons;
+    walk.check(
+        narrow[0].width() < wide[0].width() && narrow[1].right() <= buttons[0].left(),
+        "the tabs are icons alone where there is no room for their names",
+    );
+    walk.size = SIZE;
+    walk.settle();
+    walk.click(plots.center(), PointerButton::Primary);
+    walk.check(
+        walk.app.geo.tab == Tab::TimeSeries
+            && walk.app.unplaced(speed).is_none()
+            && walk.app.pane.last.stack.height() == before.height(),
+        "Time Series has the plots alone, wherever they were recorded",
+    );
+    for file in files {
+        walk.act(Action::CloseFile(file));
+    }
+    walk.check(walk.app.geo.shown().is_empty(), "closed files leave no path");
 }
 
 /// A series in the right panel as the window gets shorter: its name stays at the top; the

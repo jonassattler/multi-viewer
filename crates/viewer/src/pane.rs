@@ -60,10 +60,12 @@ use crate::controls::{self, Axes};
 use crate::cursor::{self, Hairs, Line, Note, Readout};
 use crate::export::{LineLook, Plot, Row, Subject};
 use crate::files::{FileId, Prepared, SeriesKey};
+use crate::geo::{self, Tab};
 use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
 use crate::names::{FilePart, Name};
 use crate::post;
 use crate::settings::LineMode;
+use crate::slider::{Hold, Slider, STEP_INSET};
 use crate::style::{self, Interp, Marks};
 use crate::text;
 use crate::units;
@@ -92,7 +94,7 @@ const ROW_GAP: f32 = 5.0;
 const GROUP_EDGE: f32 = 3.0;
 /// The overview: the track, and a line of times under it.
 const OVERVIEW_H: f32 = 42.0;
-const TRACK_H: f32 = 22.0;
+pub(crate) const TRACK_H: f32 = 22.0;
 const SCROLL_W: f32 = 10.0;
 /// plotcore's gutter right of a pane (its `s9`, 24 by default): the handle sits close.
 const RIGHT_GUTTER: f32 = 14.0;
@@ -191,6 +193,8 @@ pub struct ItemRects {
     /// The icon on a group's chip that takes its plot out of the group.
     pub detach: Vec<(SeriesKey, Rect)>,
     pub rows: Vec<RowRects>,
+    /// What is outlined of it in the colour of a path on the map.
+    pub outlines: Vec<(Rect, Color32)>,
 }
 
 /// A plot's cursor as drawn: the sample its crosshair is on, at `at` in the window and `x` in
@@ -243,21 +247,6 @@ pub(crate) struct Built {
     members: Vec<(SeriesKey, usize, [u64; 4], bool)>,
     /// Several series in one figure, and how.
     shared: Option<GroupMode>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Grab {
-    Window,
-    Left,
-    Right,
-}
-
-/// A drag on the overview: what was grabbed, the view then, and where the pointer was.
-#[derive(Clone, Copy, Debug)]
-struct OverviewGrab {
-    grab: Grab,
-    view: [f64; 2],
-    x: f32,
 }
 
 /// A plot being moved by hand, with the transform modifier: what was taken hold of is kept
@@ -349,7 +338,8 @@ pub struct PaneState {
     pub last: Geometry,
     /// An item to page into view: one just plotted, or the selected series'.
     pub reveal: Option<ItemId>,
-    grab: Option<OverviewGrab>,
+    /// The drag on the overview.
+    hold: Option<Hold>,
     /// Where the left button went down for a drag that plotcore is to have.
     pressed: Option<Pos2>,
     /// The x window as that drag began.
@@ -428,7 +418,7 @@ fn figures_of(item: &Item) -> Vec<RowId> {
 }
 
 /// The series a row draws.
-fn row_members(item: &Item, row: RowId) -> Vec<SeriesKey> {
+pub(crate) fn row_members(item: &Item, row: RowId) -> Vec<SeriesKey> {
     match row.member {
         Some(k) => vec![k],
         None => item.members.clone(),
@@ -664,6 +654,7 @@ fn signature(
         .iter()
         .map(|&key| {
             let data = match app.data.get(&key) {
+                _ if app.unplaced(key).is_some() => 2,
                 Some(SeriesData::Ready(p)) => std::sync::Arc::as_ptr(p) as usize,
                 Some(SeriesData::Loading) => 1,
                 _ => 0,
@@ -690,7 +681,7 @@ fn build_cost(app: &App, members: &[SeriesKey]) -> u64 {
     members
         .iter()
         .map(|k| match app.data.get(k) {
-            Some(SeriesData::Ready(p)) => {
+            Some(SeriesData::Ready(p)) if app.unplaced(*k).is_none() => {
                 let n = p.len() as u64;
                 // Samples that are not f64 are made so first.
                 let convert = if p.is_f64() { 0 } else { n };
@@ -739,7 +730,7 @@ pub(crate) fn base_figure() -> Figure {
 const EXPONENT: f32 = 10.0;
 
 /// A figure as it is shown: numbers in Plex Mono, names in Plex Sans.
-fn view_of(figure: Figure) -> PlotView {
+pub(crate) fn view_of(figure: Figure) -> PlotView {
     let mut view = PlotView::new(figure);
     for role in TextRole::ALL {
         view.set_family(role, font_of(role).family);
@@ -1052,6 +1043,9 @@ fn recipe(
         .filter_map(|&key| {
             let Some(SeriesData::Ready(p)) = app.data.get(&key) else { return None };
             app.info(key)?;
+            if app.unplaced(key).is_some() {
+                return None;
+            }
             let transform = app.transform(key);
             Some(LineRecipe {
                 key,
@@ -1146,7 +1140,7 @@ pub(crate) fn rgba(c: Color32, alpha: f64) -> plotcore::Rgba {
 }
 
 /// How much of the interactive blue is over what a drag would select or drop into.
-const SELECTS: f32 = 0.12;
+pub(crate) const SELECTS: f32 = 0.12;
 
 /// `rect` as where a drag would drop what it holds.
 fn paint_target(p: &egui::Painter, t: &carbon::Tokens, rect: Rect) {
@@ -1224,19 +1218,29 @@ impl Default for Makers {
 /// as it was until they are there; shorter ones in the frame, under [`BUILD_BUDGET_NS`].
 const INLINE_NS: u64 = 6_000_000;
 
+/// The plots; and in Geospatial the map over them, of where they were recorded. The plots are
+/// drawn first: what they say is under the pointer is marked on the map in the same frame.
 pub fn show(ui: &mut Ui, app: &mut App) {
+    let full = ui.available_rect_before_wrap();
+    let mapped = app.geo.tab == Tab::Geospatial;
+    let room = if mapped { geo::map::split(full, app.settings.map_share)[2] } else { full };
     let mut pane = std::mem::take(&mut app.pane);
     let mut acts = Vec::new();
-    let full = ui.available_rect_before_wrap();
     // From edge to edge of the panel.
-    let bar = Rect::from_min_size(full.min, Vec2::new(full.width(), BAR_H));
+    let bar = Rect::from_min_size(room.min, Vec2::new(room.width(), BAR_H));
     let bar = bar.expand2(Vec2::new(MARGIN, 0.0));
     pane.last.bar = top_bar(ui, app, bar, pane.model.is_empty(), &mut acts);
-    let stack = full.with_min_y(bar.bottom() + BAR_GAP);
+    let stack = room.with_min_y(bar.bottom() + BAR_GAP);
     let mut below = ui.new_child(UiBuilder::new().max_rect(stack).id_salt("stack"));
     pane.frame(&mut below, app, &mut acts);
-    ui.advance_cursor_after_rect(full);
     app.pane = pane;
+    app.geo.last.map = None;
+    if mapped {
+        geo::map::show(ui, app, full);
+    } else {
+        app.map.last = geo::map::Geometry::default();
+    }
+    ui.advance_cursor_after_rect(full);
     for a in acts {
         app.act(a);
     }
@@ -1682,6 +1686,7 @@ impl PaneState {
                 chips: Vec::new(),
                 detach: Vec::new(),
                 rows: rects,
+                outlines: Vec::new(),
             });
             y += SEP;
         }
@@ -1889,6 +1894,15 @@ impl PaneState {
                     None => fig.marked.clear(),
                 }
                 overlay(ui, app, &members, row);
+            }
+            it.outlines = outlines(app, &item, it);
+            for &(rect, colour) in &it.outlines {
+                // A chip is as round as it is tall.
+                let chip = it.chips.iter().any(|(_, r)| *r == rect);
+                let round = if chip { (rect.height() / 2.0).round() as u8 } else { 0 };
+                let line = Stroke::new(1.0, colour);
+                let round = CornerRadius::same(round);
+                ui.painter().rect_stroke(rect, round, line, StrokeKind::Inside);
             }
         }
         let pinned = self.pinned(ui, app, &items, &offsets);
@@ -2595,134 +2609,25 @@ impl PaneState {
         self.last.track = track;
         self.last.steps.clear();
         self.last.shown = None;
-        ui.painter().rect_filled(track, CornerRadius::ZERO, t.field_01);
+        let [e0, e1] = self.extent.unwrap_or([0.0, 1.0]);
+        let slider = Slider { track, upright: false, whole: [e0, e1] };
+        slider.paint_ground(ui);
         let weak = t.text_secondary;
-        let Some([e0, e1]) = self.extent else {
+        if self.extent.is_none() {
             let font = carbon::sans(carbon::LABEL);
             ui.painter().text(track.center(), Align2::CENTER_CENTER, "time range", font, weak);
             return;
-        };
+        }
         let span = e1 - e0;
         let width = track.width();
-        let to_px = |x: f64| left + ((x - e0) / span) as f32 * width;
-        let from_px = |p: f32| e0 + f64::from((p - left) / width) * span;
-        // Within the whole range: what the overview can show and move.
-        let inside = |[a, b]: [f64; 2]| -> [f64; 2] {
-            if b - a >= span {
-                [e0, e1]
-            } else if a < e0 {
-                [e0, e0 + (b - a)]
-            } else if b > e1 {
-                [e1 - (b - a), e1]
-            } else {
-                [a, b]
-            }
-        };
         let [v0, v1] = self.x_view.unwrap_or([e0, e1]);
-        let mut wl = to_px(v0).clamp(left, right);
-        let mut wr = to_px(v1).clamp(left, right);
-        if wr - wl < 3.0 {
-            let c = (wl + wr) / 2.0;
-            wl = (c - 1.5).max(left);
-            wr = (c + 1.5).min(right);
+        let window = slider.window([v0, v1]);
+        let controls = &app.settings.controls;
+        let (response, moved) =
+            slider.interact(ui, Id::unique("overview"), [v0, v1], &mut self.hold, controls);
+        if let Some((_, view)) = moved {
+            self.show_window(ui, view);
         }
-        let window = Rect::from_min_max(Pos2::new(wl, track.top()), Pos2::new(wr, track.bottom()));
-
-        let response = ui.interact(
-            track.expand2(Vec2::new(4.0, 3.0)),
-            Id::unique("overview"),
-            Sense::click_and_drag(),
-        );
-        let pointer = response.interact_pointer_pos().or(response.hover_pos());
-        // An edge when the pointer is near one -- the nearer, for a narrow window -- else
-        // the window when it is in it.
-        let near = |p: Pos2| {
-            let (dl, dr) = ((p.x - wl).abs(), (p.x - wr).abs());
-            if dl.min(dr) <= 5.0 {
-                Some(if dl < dr || (dl == dr && p.x < (wl + wr) / 2.0) {
-                    Grab::Left
-                } else {
-                    Grab::Right
-                })
-            } else if p.x > wl && p.x < wr {
-                Some(Grab::Window)
-            } else {
-                None
-            }
-        };
-        let min = span * 1e-9;
-        let mut view = [v0, v1];
-        if response.drag_started() {
-            // Where the button went down: egui calls it a drag only once the pointer has
-            // moved some pixels, by when it may be off the edge that was grabbed.
-            let origin = ui.input(|i| i.pointer.press_origin());
-            if let Some(p) = origin.or(pointer) {
-                // What the window shows of the range, as it is drawn: an edge drawn at the
-                // end of the track is moved from there, not from past it.
-                let mut start = [from_px(wl).max(e0), from_px(wr).min(e1)];
-                if start[1] - start[0] < min {
-                    start = inside([v0, v1]);
-                }
-                let grab = match near(p) {
-                    Some(g) => g,
-                    None => {
-                        // Outside the window: centre it there, then drag it.
-                        let half = (start[1] - start[0]) / 2.0;
-                        let c = from_px(p.x);
-                        start = inside([c - half, c + half]);
-                        view = start;
-                        Grab::Window
-                    }
-                };
-                self.grab = Some(OverviewGrab { grab, view: start, x: p.x });
-            }
-        }
-        if response.dragged() {
-            if let (Some(g), Some(p)) = (self.grab, pointer) {
-                let d = f64::from((p.x - g.x) / width) * span;
-                let [s0, s1] = g.view;
-                view = match g.grab {
-                    Grab::Window => {
-                        let d = d.clamp(e0 - s0, e1 - s1);
-                        [s0 + d, s1 + d]
-                    }
-                    Grab::Left => [(s0 + d).clamp(e0, s1 - min), s1],
-                    Grab::Right => [s0, (s1 + d).clamp(s0 + min, e1)],
-                };
-            }
-        }
-        if response.drag_stopped() {
-            self.grab = None;
-        }
-        if response.clicked() {
-            if let Some(p) = pointer.filter(|p| near(*p).is_none()) {
-                let half = (v1 - v0).min(span) / 2.0;
-                let c = from_px(p.x);
-                view = inside([c - half, c + half]);
-            }
-        }
-        if response.double_clicked() {
-            view = [e0, e1];
-        }
-        if response.hovered() {
-            let notches = app.settings.controls.turned(wheel_notches(ui));
-            if notches.abs() > 0.01 {
-                let about = pointer.map_or((v0 + v1) / 2.0, |p| from_px(p.x));
-                let factor = 0.85f64.powf(f64::from(notches));
-                view = inside([about + (v0 - about) * factor, about + (v1 - about) * factor]);
-            }
-        }
-        if !same_window(view, [v0, v1]) && view[1] > view[0] {
-            self.x_view = Some(view);
-            self.x_follow = same_window(view, [e0, e1]);
-            ui.ctx().request_repaint();
-        }
-        let cursor = match pointer.and_then(near) {
-            Some(Grab::Left | Grab::Right) => CursorIcon::ResizeHorizontal,
-            Some(Grab::Window) => CursorIcon::Grab,
-            None => CursorIcon::PointingHand,
-        };
-        let response = response.on_hover_cursor(cursor);
         let _ = response.hint(
             "The whole time range, and the part the plots show.\n\
              Drag the window to move it, its edges to resize it, the wheel to zoom; double click: everything",
@@ -2737,41 +2642,8 @@ impl PaneState {
 
         // The window: Carbon's highlight, its edges the handles in the interactive blue.
         let p = ui.painter();
-        p.rect_filled(window, CornerRadius::ZERO, t.highlight);
-        let ys = (track.top() + 5.0)..=(track.bottom() - 5.0);
-        for (value, _) in &steps {
-            let x = to_px(*value).clamp(left + 0.5, right - 0.5);
-            p.vline(x, ys.clone(), Stroke::new(1.0, t.border_strong_01));
-        }
-        // A bracket at `x`, opening to the right with `way` 1 and to the left with -1, its arms
-        // `arm` long.
-        let bracket = |x: f32, way: f32, arm: f32, stroke: Stroke| {
-            let half = stroke.width / 2.0;
-            p.vline(x + way * half, track.y_range(), stroke);
-            for y in [track.top() + half, track.bottom() - half] {
-                p.hline(egui::Rangef::new(x.min(x + way * arm), x.max(x + way * arm)), y, stroke);
-            }
-        };
-        // The window's brackets merge as they near one another: their arms meet in a frame, and
-        // with no room in that they are one bar. An end of the track that one of them is at, or
-        // over, is told by it.
-        let rest = Stroke::new(1.0, t.icon_secondary);
-        for (x, way) in [(track.left(), 1.0), (track.right(), -1.0)] {
-            let clear = [window.left(), window.right()].iter().all(|w| (w - x).abs() > ARM + 2.0);
-            if clear {
-                bracket(x, way, ARM, rest);
-            }
-        }
-        match merged(window.width()) {
-            Brackets::Bar => {
-                p.rect_filled(window, CornerRadius::ZERO, t.interactive);
-            }
-            Brackets::Arms(arm) => {
-                let stroke = Stroke::new(2.0, t.interactive);
-                bracket(window.left(), 1.0, arm, stroke);
-                bracket(window.right(), -1.0, arm, stroke);
-            }
-        }
+        let marks = steps.iter().map(|(value, _)| *value);
+        slider.paint(ui, [v0, v1], marks, t.highlight, t.interactive);
 
         let galley = |s: &str, ink: Color32| {
             ui.fonts_mut(|f| f.layout_job(carbon::numbers_in(s, carbon::LABEL, ink)))
@@ -2789,7 +2661,7 @@ impl PaneState {
         let ends = [under(&end_time(e0), left), under(&end_time(e1), right)];
         let mut free = ends[0].0.right() + 8.0;
         for (value, text) in &steps {
-            let (r, g) = under(text, to_px(*value));
+            let (r, g) = under(text, slider.at(*value));
             if r.left() >= free && r.right() + 8.0 <= ends[1].0.left() {
                 free = r.right() + 8.0;
                 p.galley(r.min, g, weak);
@@ -2822,7 +2694,8 @@ impl PaneState {
             let on =
                 Rect::from_min_size(Pos2::new(x, track.center().y - g.size().y / 2.0), g.size());
             let ground = if window.contains_rect(on) { t.highlight } else { t.field_01 };
-            let clear = Rect::from_x_y_ranges(on.x_range().expand(2.0), ys.clone());
+            let between = track.y_range().shrink(STEP_INSET);
+            let clear = Rect::from_x_y_ranges(on.x_range().expand(2.0), between);
             p.rect_filled(clear, CornerRadius::ZERO, ground);
             p.galley(on.min, g, ink);
         };
@@ -2854,6 +2727,16 @@ impl PaneState {
             }
         }
         self.last.shown = Some(shown);
+    }
+
+    /// Show another time window, if it is one.
+    pub(crate) fn show_window(&mut self, ui: &Ui, view: [f64; 2]) {
+        let is = self.x_view.or(self.extent);
+        if is.is_some_and(|is| !same_window(view, is)) && view[1] > view[0] {
+            self.x_view = Some(view);
+            self.x_follow = self.extent.is_some_and(|whole| same_window(view, whole));
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Where a drag would land.
@@ -3321,31 +3204,6 @@ pub(crate) fn hairs_of(chrome: &plotcore::Chrome) -> Hairs {
     }
 }
 
-/// The arms of the overview's brackets.
-const ARM: f32 = 5.0;
-
-/// The brackets of a window on the overview.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Brackets {
-    /// Two, their arms this long.
-    Arms(f32),
-    /// One bar, the window itself.
-    Bar,
-}
-
-/// The brackets of a window `width` wide: apart while there is room between their arms, else a
-/// frame, and a bar where a frame would have nothing in it.
-fn merged(width: f32) -> Brackets {
-    // Two uprights of 2 px, and as much between them as tells them apart.
-    if width < 2.0 + 2.0 + 3.0 {
-        Brackets::Bar
-    } else if width < 2.0 * ARM + 3.0 {
-        Brackets::Arms(width / 2.0)
-    } else {
-        Brackets::Arms(ARM)
-    }
-}
-
 /// The marks on a figure's samples, line by line as their Plot Options say, painted over it
 /// in its pane. Each line's own window maps its values to pixels, so the marks sit on the
 /// lines of a group whose plots have a y axis each. How many of each line were painted is
@@ -3458,17 +3316,19 @@ fn fits(mins: &[f32], first: usize, last: usize, height: f32) -> bool {
     need <= height
 }
 
-/// Spinners and errors over a figure whose samples are not all there.
+/// Spinners and errors over a figure whose samples are not all there, or which nobody said the
+/// place of, beside a map.
 fn overlay(ui: &Ui, app: &App, members: &[SeriesKey], row: &RowRects) {
     let loading =
         members.iter().any(|k| matches!(app.data.get(k), Some(SeriesData::Loading) | None));
     let failed: Vec<String> = members
         .iter()
-        .filter_map(|k| match app.data.get(k) {
-            Some(SeriesData::Failed(e)) => {
-                Some(format!("{}: {e}", app.info(*k).map_or("?", |s| s.name.as_str())))
-            }
-            _ => None,
+        .filter_map(|k| {
+            let why = match app.data.get(k) {
+                Some(SeriesData::Failed(e)) => e.clone(),
+                _ => app.unplaced(*k)?,
+            };
+            Some(format!("{}: {why}", app.info(*k).map_or("?", |s| s.name.as_str())))
         })
         .collect();
     if loading {
@@ -3476,18 +3336,35 @@ fn overlay(ui: &Ui, app: &App, members: &[SeriesKey], row: &RowRects) {
         carbon::spinner(ui, 24.0).paint_at(ui, r);
     }
     if !failed.is_empty() {
-        ui.painter().text(
-            row.figure.left_top() + Vec2::new(8.0, 6.0),
-            Align2::LEFT_TOP,
-            failed.join("\n"),
-            carbon::sans(carbon::LABEL),
-            carbon::of(ui).text_error,
-        );
+        // In the pane, where no number of an axis is under it.
+        let room = row.pane.unwrap_or(row.figure).shrink2(Vec2::new(8.0, 6.0));
+        let (font, ink) = (carbon::sans(carbon::LABEL), carbon::of(ui).text_error);
+        let says = ui.painter().layout(failed.join("\n"), font, ink, room.width().max(40.0));
+        ui.painter().with_clip_rect(row.figure).galley(room.min, says, ink);
+    }
+}
+
+/// What of a plot or a group is outlined to say which path on the map it belongs to, where there
+/// are several: all of it, if it is of one path, else what of it is of one.
+fn outlines(app: &App, item: &Item, it: &ItemRects) -> Vec<(Rect, Color32)> {
+    if app.geo.tab != Tab::Geospatial || app.geo.shown().len() < 2 {
+        return Vec::new();
+    }
+    let dark = app.dark;
+    let colour = |key: SeriesKey| app.path_of(key).map(|p| app.geo.colour(&p, dark));
+    match app.paths_of(&item.members)[..] {
+        [] => Vec::new(),
+        [ref path] => vec![(it.rect, app.geo.colour(path, dark))],
+        _ => {
+            let chips = it.chips.iter().filter_map(|&(key, r)| Some((r, colour(key)?)));
+            let apart = it.rows.iter().filter_map(|r| Some((r.column, colour(r.id.member?)?)));
+            chips.chain(apart).collect()
+        }
     }
 }
 
 /// How many wheel notches turned this frame, up positive.
-fn wheel_notches(ui: &Ui) -> f32 {
+pub(crate) fn wheel_notches(ui: &Ui) -> f32 {
     ui.input(|i| i.events.iter().map(controls::notches).sum())
 }
 
@@ -3515,17 +3392,6 @@ fn take_hold(ui: &Ui, app: &App, fig: &mut Fig, row: &RowRects, x: bool) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_brackets_of_a_narrow_window_are_one() {
-        assert_eq!(merged(200.0), Brackets::Arms(ARM));
-        assert_eq!(merged(13.0), Brackets::Arms(ARM));
-        // Their arms meet, and never cross.
-        for w in [7.0, 9.0, 12.9] {
-            assert_eq!(merged(w), Brackets::Arms(w / 2.0));
-        }
-        assert_eq!(merged(3.0), Brackets::Bar);
-    }
 
     #[test]
     fn heights_go_by_weight_and_none_is_under_its_least() {

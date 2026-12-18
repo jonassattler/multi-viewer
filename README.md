@@ -34,6 +34,8 @@ of them was sampled at.
   [how a script is written](crates/viewer/assets/scripts/README.md).
 - **Aliases.** A file or a series can be given another name, which is shown in italics
   before its own. Legends say the names or the aliases, as *Options ▸ Plot settings* has it.
+- **A map of where it was recorded,** over the plots, from a latitude and a longitude or an x
+  and a y that the file has. What the plots show is highlighted on it.
 - **Cursors** in one plot or all of them, which can be pinned.
 - **Plots as pictures:** copied to the clipboard, or saved as PNG, JPG, SVG or PDF.
 
@@ -83,6 +85,22 @@ not kept when the file is closed.
 
 Ctrl confines a drag or a zoom to the vertical, Shift to the horizontal; with the wheel,
 Shift zooms both. The keys can be changed, and are all listed, under *Options ▸ Controls*.
+
+### The map
+
+The *Geospatial* tab at the top puts a map over the plots. It asks which channels of a file say
+where it was, and proposes those that look like it; a coordinate can be the sum of several
+channels, such as whole degrees in one and the rest in another. One answer does for all series of
+a file, whatever they were sampled at: between two positions they are on the line from one to the
+other. It can be changed later, or taken away, under *Position* in the panel on the right.
+
+The slider beside the map is how far along the path the plots' window is. It and the timeline
+move one another. Pointing at a plot marks the place on the map. Of paths from several files or
+channels each has a colour, which outlines its plots too; a click on one in the line over the map
+shows it alone.
+
+The map is moved and zoomed with the same mouse buttons as a plot, always both ways at once. It
+has no streets or borders on it, and a position is forgotten when its file is closed.
 
 ## Building
 

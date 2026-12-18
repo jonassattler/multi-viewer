@@ -43,4 +43,45 @@ proptest! {
         prop_assert_eq!(b.clone(), Bitmap::from_bools(&bits));
         prop_assert_eq!(b.count_set(), bits.iter().filter(|x| **x).count());
     }
+
+    /// However it goes, stands and is lost: the way only gets longer, a distance is reached
+    /// before it is left, and at both times it is that far.
+    #[test]
+    fn a_track_is_as_far_as_it_was_at_the_times_it_says(
+        steps in prop::collection::vec((0.0f64..3.0, -5i8..5, -5i8..5, 0u8..6), 1..60),
+        parts in prop::collection::vec(-0.1f64..1.1, 1..20),
+    ) {
+        let (mut t, mut x, mut y) = (0.0, 0.0, 0.0);
+        let samples: Vec<(f64, f64, f64)> = steps
+            .iter()
+            .map(|&(dt, dx, dy, kind)| {
+                t += dt;
+                // A third of them stand still.
+                if kind > 1 {
+                    x += f64::from(dx);
+                    y += f64::from(dy);
+                }
+                (t, if kind == 5 { f64::NAN } else { x }, y)
+            })
+            .collect();
+        let Some(track) = Track::new(samples, |_| [1.0, 1.0]) else { return Ok(()) };
+        let [first, last] = track.times();
+        let mut before = 0.0;
+        let mut parts = parts;
+        parts.sort_by(f64::total_cmp);
+        for part in parts {
+            let time = first + (last - first) * part;
+            let far = track.distance_at(time);
+            prop_assert!(far >= before && far <= track.length());
+            before = far;
+            let (reached, left) = (track.time_at(far, Stay::Reached), track.time_at(far, Stay::Left));
+            prop_assert!(reached <= left);
+            let hair = 1e-6 * (1.0 + track.length());
+            prop_assert!((track.distance_at(reached) - far).abs() <= hair);
+            prop_assert!((track.distance_at(left) - far).abs() <= hair);
+            if (0.0..=1.0).contains(&part) {
+                prop_assert!(reached <= time + 1e-6 && left >= time - 1e-6);
+            }
+        }
+    }
 }

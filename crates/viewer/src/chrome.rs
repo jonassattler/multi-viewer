@@ -11,14 +11,15 @@ use crate::carbon::{self, Checkbox, Hint, Icon, Severity, Tag, Tokens};
 use crate::controls;
 use crate::export::ui::legend_fields;
 use crate::files::{name_of, FileKind, Status};
+use crate::geo::Tab;
 use crate::names::Name;
 use crate::settings::{LineMode, Recent, Theme};
 use crate::text;
 use crate::units;
 use crate::watermark::{self, Watermark};
 
-/// The header: the product's name, Open…, Recent and Options at the left, the window's own buttons
-/// at the right. The window has no title bar but this: dragged by what is free of it, it moves
+/// The header: the product's name, Open…, Recent and Options at the left, the tabs in the middle,
+/// the window's own buttons at the right. The window has no title bar but this: dragged by what is free of it, it moves
 /// the window, and a double click there maximises it, as a window manager has it.
 pub fn top_bar(ui: &mut Ui, app: &mut App) {
     ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -33,6 +34,7 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
         ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximised));
     }
     let mut buttons = [Rect::NOTHING; 3];
+    let mut left = bar.left();
     ui.horizontal(|ui| {
         carbon::header_name(ui, "multi-viewer");
         if carbon::header_item(ui, "Open…", false)
@@ -44,6 +46,7 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
         let recent = recent_menu(ui, app);
         options_menu(ui, app);
         app.chrome.recent = recent;
+        left = ui.cursor().left();
         // From the right: close in the window's corner.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let close = carbon::window_button(ui, Icon::Close, "Close", true);
@@ -65,6 +68,39 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
         });
     });
     app.chrome.window_buttons = buttons;
+    app.chrome.tabs = tabs(ui, app, bar.with_min_x(left).with_max_x(buttons[0].left()), bar);
+}
+
+/// The tabs, which say what the middle of the window shows: in the middle of the `bar`, or as near
+/// to it as `free` has the room for them; without their names where it has not.
+fn tabs(ui: &mut Ui, app: &mut App, free: Rect, bar: Rect) -> [Rect; 2] {
+    let tabs = [
+        (Tab::TimeSeries, Icon::ChartLine, carbon::header::TIME_SERIES, "Time Series"),
+        (Tab::Geospatial, Icon::Map, carbon::header::GEOSPATIAL, "Geospatial"),
+    ];
+    let hints = ["The plots", "The plots, and a map of where they were recorded"];
+    let widths = tabs.map(|(.., name)| carbon::header_tab_width(ui, Some(name)));
+    /// What is left free beside them, to drag the window by.
+    const APART: f32 = 8.0;
+    let named = widths.iter().sum::<f32>() + 2.0 * APART <= free.width();
+    let widths = if named { widths } else { [carbon::header_tab_width(ui, None); 2] };
+    let all: f32 = widths.iter().sum();
+    let most = (free.right() - APART - all).max(free.left());
+    let mut x = (bar.center().x - all / 2.0).clamp((free.left() + APART).min(most), most).round();
+    let mut rects = [Rect::NOTHING; 2];
+    for (i, (tab, icon, colour, name)) in tabs.into_iter().enumerate() {
+        let size = Vec2::new(widths[i], bar.height());
+        let rect = Rect::from_min_size(egui::pos2(x, bar.top()), size);
+        x += widths[i];
+        rects[i] = rect;
+        let open = app.geo.tab == tab;
+        let response = carbon::header_tab(ui, rect, icon, colour, (name, named), open);
+        let hint = if named { hints[i].to_owned() } else { format!("{name}: {}", hints[i]) };
+        if response.hint(hint).clicked() && !open {
+            app.act(Action::ShowTab(tab));
+        }
+    }
+    rects
 }
 
 /// How far in from the window's edge a press resizes it, and along an edge from a corner.
@@ -412,6 +448,8 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
 pub struct Last {
     /// The Options button in the header.
     pub options: Option<egui::Rect>,
+    /// The tabs in its middle: Time Series and Geospatial.
+    pub tabs: [Rect; 2],
     /// Minimise, maximise and close, at the header's right.
     pub window_buttons: [Rect; 3],
     /// What files held over the window can be dropped on, while there are any.
@@ -450,6 +488,7 @@ impl Default for Last {
     fn default() -> Last {
         Last {
             options: None,
+            tabs: [Rect::NOTHING; 2],
             window_buttons: [Rect::NOTHING; 3],
             drop: None,
             only_seconds: None,

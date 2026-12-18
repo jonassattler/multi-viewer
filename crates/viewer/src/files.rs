@@ -314,6 +314,12 @@ pub enum Msg {
         stamp: u64,
         result: Result<Arc<Prepared>, String>,
     },
+    /// The path a file was on, for request `stamp`.
+    Path {
+        key: crate::geo::PathKey,
+        stamp: u64,
+        result: Result<tsmodel::Track, String>,
+    },
     /// What a file says about one of its groups or series.
     Attributes {
         file: FileId,

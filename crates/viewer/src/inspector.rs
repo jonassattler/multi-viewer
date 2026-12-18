@@ -1,8 +1,9 @@
 //! The right panel: what is selected on the left, in detail. For a series, under its name:
 //! the transform of its plot ("Transform Data": shift, offset, scale), everything known about
 //! it ("Information"), and what is wrong with it or missing ("Issues", only when something is:
-//! a time the file left unclear, and the editor that sets it; why a script made nothing; the
-//! unit the file does not give, to be assigned). For a file, its header, its warnings, DBC
+//! a time the file left unclear, and the editor that sets it; why a script made nothing; where
+//! it was recorded, once there is a map to show that on; the unit the file does not give, to be
+//! assigned). For a file, its header, its warnings, DBC
 //! decoding and the Parquet layout.
 //!
 //! The button at the end of the first line, in the corner of the window, collapses the panel to
@@ -25,6 +26,7 @@ use tsmodel::{
 
 use crate::app::{groups_to, Action, App, Selection, Transform};
 use crate::files::{DbcSource, FileId, OpenFile, SeriesKey, Status};
+use crate::geo::{dialog, distance};
 use crate::layout::GroupMode;
 use crate::names::{Name, Named};
 use crate::post::{self, Failure};
@@ -68,6 +70,8 @@ pub struct Drawn {
     pub head: Option<egui::Rect>,
     /// What is folded: Post processing, Time and Metadata; their rows, and whether each is open.
     pub folds: [Option<(egui::Rect, bool)>; 3],
+    /// And where it was recorded.
+    pub position: Option<(egui::Rect, bool)>,
     /// How far what is in it reaches past its width, where it is cut off.
     pub over: f32,
     /// The button that collapses the panel, or opens it again.
@@ -186,6 +190,7 @@ fn title(ui: &mut Ui, app: &mut App, name: &Name) -> egui::Response {
 /// that width on its own, and what did not keep to it would be cut off, not make the panel wider.
 pub fn show(ui: &mut Ui, app: &mut App) {
     app.inspector = Drawn::default();
+    app.geo.last.panel = None;
     count(app);
     let full = ui.available_rect_before_wrap();
     let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(full).id_salt("details"));
@@ -448,7 +453,8 @@ fn issues(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesIn
     let failure = app.result(key.file).and_then(|d| d.failure.clone());
     let unclear = ds.time_base(s.time_base).filter(|t| t.confidence.needs_attention());
     let no_unit = lacks_unit(app, key, s);
-    if failure.is_none() && unclear.is_none() && !no_unit {
+    let no_place = app.unplaced(key).is_some();
+    if failure.is_none() && unclear.is_none() && !no_unit && !no_place {
         return;
     }
     let header = section(ui, "Issues", |ui| {
@@ -458,6 +464,10 @@ fn issues(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesIn
         }
         if let Some(tb) = unclear {
             time_issue(ui, app, ds, key, tb);
+            ui.add_space(8.0);
+        }
+        if no_place {
+            position_issue(ui, app, key);
             ui.add_space(8.0);
         }
         if no_unit {
@@ -572,6 +582,48 @@ fn time_issue(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Tim
     });
     ui.add_space(4.0);
     time_editor(ui, app, ds, key, tb);
+}
+
+/// Nobody said where a series was recorded, or what was said will not do: what the dialog on the
+/// map says, and the same fields. What a script made was recorded where what it was made from was.
+fn position_issue(ui: &mut Ui, app: &mut App, key: SeriesKey) {
+    let Some((file, time)) = app.time_of(key) else { return };
+    let failure = dialog::failure(app, key);
+    dialog::notice(ui, failure.as_deref(), &"It is not drawn beside the map.".into());
+    ui.add_space(4.0);
+    app.geo.last.panel = dialog::editor(ui, app, "issues", file, time);
+}
+
+/// Where a series was recorded: which channels say so, to be set, changed and taken away.
+fn position(ui: &mut Ui, app: &mut App, key: SeriesKey) {
+    let Some((file, time)) = app.time_of(key) else { return };
+    let unplaced = app.unplaced(key).is_some();
+    let path = app.path_of(key);
+    let (row, body) = carbon::accordion("Position").shared("position").show(ui, |ui| {
+        if unplaced {
+            issues_link(ui, "Missing: see Issues below");
+            return;
+        }
+        if let Some(path) = &path {
+            let names =
+                [&path.channels.x, &path.channels.y].map(|ids| app.channel_names(file, ids));
+            let [x, y] = path.channels.kind.axes();
+            table(ui, |ui| {
+                name_row(ui, y, &names[1]);
+                name_row(ui, x, &names[0]);
+                // It is known once the map is shown.
+                let Some(track) = app.geo.track(path) else { return };
+                nrow(ui, "Length", &distance(track.length(), app.geo.in_metres(path)));
+                nrow(ui, "Positions", &track.len().to_string());
+                if track.gaps() > 0 {
+                    nrow(ui, "Gaps", &track.gaps().to_string());
+                }
+            });
+            ui.add_space(4.0);
+        }
+        app.geo.last.panel = dialog::editor(ui, app, "position", file, time);
+    });
+    app.inspector.position = Some((row.rect, body.is_some()));
 }
 
 fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
@@ -833,6 +885,7 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
 
     if let Some(tb) = ds.time_base(s.time_base) {
         time_base(ui, app, ds, key, s, tb);
+        position(ui, app, key);
     }
     if let Some(values) = &s.value_table {
         carbon::accordion(format!("Value table ({})", values.entries.len()))

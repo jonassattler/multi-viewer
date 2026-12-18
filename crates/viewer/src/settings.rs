@@ -123,6 +123,8 @@ pub struct Settings {
     pub recent: Vec<Recent>,
     /// The right panel is a bar with a button that opens it.
     pub info_collapsed: bool,
+    /// How much of the height the map has over the plots, of 1.
+    pub map_share: f32,
     /// What is over the whole application, from the Watermarking dialog.
     pub watermark: crate::watermark::Watermark,
     /// The Units menu: which quantities convert to which units.
@@ -150,6 +152,7 @@ impl Default for Settings {
             legend: Legend::default(),
             recent: Vec::new(),
             info_collapsed: false,
+            map_share: crate::geo::map::SHARE,
             watermark: crate::watermark::Watermark::default(),
             units: crate::units::UnitsSettings::default(),
             controls: crate::controls::Controls::default(),

@@ -2,6 +2,8 @@
 //!
 //! - [`app`]: state, actions and the frame;
 //! - [`tree`]: the left panel, [`pane`]: the plots, [`inspector`]: the right panel;
+//! - [`geo`]: where series were recorded: the map over the plots, and what asks for it;
+//! - [`slider`]: the range slider the timeline is, and those of the map;
 //! - [`layout`]: the plot stack as a model, [`search`]: wildcards;
 //! - [`files`]: opened files and the jobs that read them, [`names`]: what files and series are
 //!   called, by their aliases too;
@@ -25,6 +27,7 @@ pub mod controls;
 pub mod cursor;
 pub mod export;
 pub mod files;
+pub mod geo;
 pub mod inspector;
 pub mod layout;
 pub mod lettering;
@@ -34,6 +37,7 @@ pub mod post;
 pub mod search;
 pub mod self_test;
 pub mod settings;
+pub mod slider;
 pub mod style;
 pub mod text;
 pub mod tree;

@@ -298,6 +298,9 @@ pub mod header {
     pub const TEXT_HOVER: Color32 = hex(0xf4f4f4);
     pub const FOCUS: Color32 = hex(0xffffff);
     pub const ACCENT: Color32 = hex(0x4589ff);
+    /// The icons of the tabs: Blue 50 and Green 40.
+    pub const TIME_SERIES: Color32 = ACCENT;
+    pub const GEOSPATIAL: Color32 = hex(0x42be65);
     /// The close button's ground under the pointer, and pressed: `button-danger`.
     pub const DANGER: Color32 = hex(0xda1e28);
     pub const DANGER_ACTIVE: Color32 = hex(0x750e13);
@@ -339,6 +342,14 @@ pub const CATEGORICAL: [[Color32; 14]; 2] = [
         hex(0xba4e00),
         hex(0xd4bbff),
     ],
+];
+
+/// The colours of paths on the map, for a light ground and a dark one, out of the same families:
+/// each on its ground is told from the one before it and the one after it by those who do not see
+/// red or green too. None is the teal of what is made by post processing.
+pub const PATHS: [[Color32; 5]; 2] = [
+    [hex(0x24a148), hex(0x8a3ffc), hex(0xeb6200), hex(0x0072c3), hex(0xd02670)],
+    [hex(0x24a148), hex(0xa56eff), hex(0xeb6200), hex(0x1192e8), hex(0xee5396)],
 ];
 
 /// What Carbon calls those colours.
@@ -585,9 +596,12 @@ pub fn install(ctx: &Context) {
 /// The Carbon icons the app shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
+    Add,
     ArrowsHorizontal,
     CaretDown,
     CaretRight,
+    /// A line over two axes.
+    ChartLine,
     Checkmark,
     CheckmarkFilled,
     ChevronDown,
@@ -606,6 +620,8 @@ pub enum Icon {
     InformationFilled,
     /// An arrow out of a box: what takes something out to stand on its own.
     Launch,
+    /// A pin over a map.
+    Map,
     /// A line, upright, level, up and down to the right: which way lines run.
     LineVertical,
     LineHorizontal,
@@ -636,6 +652,9 @@ macro_rules! icon {
 impl Icon {
     fn svg(self) -> &'static [u8] {
         match self {
+            Icon::Add => icon!("add"),
+            Icon::ChartLine => icon!("chart--line"),
+            Icon::Map => icon!("map"),
             Icon::ArrowsHorizontal => icon!("arrows--horizontal"),
             Icon::CaretDown => icon!("caret--down"),
             Icon::CaretRight => icon!("caret--right"),
@@ -2192,6 +2211,56 @@ pub fn header_item(ui: &mut Ui, text: &str, menu: bool) -> Response {
         );
     }
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
+    response
+}
+
+/// How wide a tab of the header is, without its name or with it.
+pub fn header_tab_width(ui: &Ui, name: Option<&str>) -> f32 {
+    let font = semibold(BODY);
+    let name = name.map(|n| ui.painter().layout_no_wrap(n.to_owned(), font, Color32::WHITE));
+    (2.0 * TOOL_PAD + 16.0 + name.map_or(0.0, |g| TOOL_GAP + g.size().x)).ceil()
+}
+
+/// A tab of the header at `rect`: its icon in the tab's colour and, if it has the room, its name.
+/// The one that is open has a line under it.
+pub fn header_tab(
+    ui: &mut Ui,
+    rect: Rect,
+    icon: Icon,
+    colour: Color32,
+    (name, named): (&str, bool),
+    open: bool,
+) -> Response {
+    let response = ui.interact(rect, Id::unique(("header tab", name)), Sense::click());
+    let p = ui.painter();
+    let fill = if response.is_pointer_button_down_on() {
+        header::ACTIVE
+    } else if response.hovered() {
+        header::HOVER
+    } else if open {
+        header::OPEN
+    } else {
+        header::BACKGROUND
+    };
+    p.rect_filled(rect, CornerRadius::ZERO, fill);
+    let at = Pos2::new(rect.left() + TOOL_PAD + 8.0, rect.center().y);
+    paint_icon(p, Rect::from_center_size(at, Vec2::splat(16.0)), icon, colour);
+    let ink = if open || response.hovered() { header::TEXT_HOVER } else { header::TEXT };
+    if named {
+        let font = if open { semibold(BODY) } else { sans(BODY) };
+        let galley = p.layout_no_wrap(name.to_owned(), font, ink);
+        let x = rect.left() + TOOL_PAD + 16.0 + TOOL_GAP;
+        p.galley(Pos2::new(x, rect.center().y - galley.size().y / 2.0), galley, ink);
+    }
+    if open {
+        let line = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 2.0), rect.max);
+        p.rect_filled(line, CornerRadius::ZERO, colour);
+    }
+    if response.has_focus() {
+        let line = Stroke::new(2.0, header::FOCUS);
+        p.rect_stroke(rect, CornerRadius::ZERO, line, StrokeKind::Inside);
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::Tab, true, open, name));
     response
 }
 

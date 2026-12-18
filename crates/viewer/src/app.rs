@@ -22,6 +22,7 @@ use crate::files::{
     attributes_job, dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId,
     FileKind, Jobs, Msg, OpenFile, Pick, Prepared, SeriesKey, Status,
 };
+use crate::geo::{map::MapState, Channels, Geo, Tab};
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
 use crate::names::{Aliases, Named};
 use crate::pane::{PaneState, Pin};
@@ -95,6 +96,11 @@ pub enum Action {
     OpenDialog,
     /// Empty the Recent menu.
     ForgetRecent,
+    /// One of the tabs in the header.
+    ShowTab(Tab),
+    /// The channels that say where a file was at one of its times, or None to take them away;
+    /// for the other times that had the same, or none, too.
+    SetPosition(FileId, TimeBaseId, Option<Channels>, bool),
     Toggle(SeriesKey),
     Plot(SeriesKey),
     /// Plot every one of these not plotted yet, each on its own (Select All).
@@ -211,6 +217,10 @@ pub struct App {
     pub jobs: Jobs,
     pub tree: TreeState,
     pub pane: PaneState,
+    /// Where series were recorded, and which tab is open.
+    pub geo: Geo,
+    /// The map of that.
+    pub map: MapState,
     /// Where the right panel drew a series' parts last frame.
     pub inspector: crate::inspector::Drawn,
     /// What it counted of what is selected.
@@ -287,6 +297,8 @@ impl App {
             jobs: Jobs::default(),
             tree: TreeState::default(),
             pane: PaneState::default(),
+            geo: Geo::default(),
+            map: MapState::default(),
             inspector: crate::inspector::Drawn::default(),
             counted: crate::inspector::Counted::default(),
             chrome: crate::chrome::Last::default(),
@@ -585,6 +597,7 @@ impl App {
         self.unit_overrides.retain(|k, _| stays(k));
         self.unit_picks.retain(|k, _| stays(k));
         self.styles.retain(|k, _| stays(k));
+        self.geo.forget(ids);
         self.stamps.retain(|k, _| stays(k));
         self.colours.retain(|k, _| stays(k));
         if self.assign.as_ref().is_some_and(|(k, _)| !stays(k)) {
@@ -684,6 +697,7 @@ impl App {
                     }
                 }
             }
+            Msg::Path { key, stamp, result } => self.path_made(key, stamp, result),
             Msg::Attributes { file, of, result } => {
                 if let Some(a) = &mut self.attributes {
                     if (a.file, a.of) == (file, of) {
@@ -829,6 +843,7 @@ impl App {
         self.data.retain(|k, _| plotted.contains(k));
         self.stamps.retain(|k, _| plotted.contains(k));
         self.flush_wanted();
+        self.want_paths(&plotted);
         if self.within_for.0 != self.generation || self.within_for.1 != plotted {
             self.within = self.groups_of_namesakes(&plotted);
             self.within_for = (self.generation, plotted);
@@ -916,6 +931,10 @@ impl App {
                 pick_job(&self.jobs, Pick::Open, start.as_deref());
             }
             Action::ForgetRecent => self.settings.recent.clear(),
+            Action::ShowTab(tab) => self.geo.tab = tab,
+            Action::SetPosition(file, time, channels, others) => {
+                self.set_position(file, time, channels, others);
+            }
             Action::Toggle(key) => {
                 if self.pane.model.contains(key) {
                     self.pane.model.remove(key);
