@@ -1,0 +1,16 @@
+[package]
+name = "basemap"
+description = "A map of the Earth in egui to draw on: its projection, what of it is in view, and its scale."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+egui.workspace = true
+
+[lints]
+workspace = true

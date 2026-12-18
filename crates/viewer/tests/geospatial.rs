@@ -216,8 +216,13 @@ fn paths_are_where_they_were_made_to_be() {
             panic!("{name}: no path");
         };
         assert!(run.app.geo.in_metres(&path), "{name}");
-        let far = track["length"].as_f64().unwrap();
-        assert!(near(is.length(), far, far * 1e-3), "{name}: {} for {far}", is.length());
+        // Between degrees it is the way over the globe.
+        let (far, off) = match kind {
+            Kind::LatLon => (&track["haversine"], 1e-6),
+            Kind::Plane => (&track["length"], 1e-3),
+        };
+        let far = far.as_f64().unwrap();
+        assert!(near(is.length(), far, far * off), "{name}: {} for {far}", is.length());
         let span = |s: &Value| [0, 1].map(|i| s[i].as_f64().unwrap());
         let unknown: Vec<[f64; 2]> =
             track["unknown"].as_array().into_iter().flatten().map(span).collect();
@@ -437,6 +442,105 @@ fn the_map_is_moved_and_zoomed_both_ways_at_once() {
     }
 }
 
+/// How many points a metre is in the middle of the map of the Earth, across and up.
+fn points_a_metre(run: &Run) -> [f64; 2] {
+    let [west, east, south, north] = run.view(Kind::LatLon);
+    let pane = run.app.map.last.pane.unwrap();
+    let (lon, lat) = ((west + east) / 2.0, (south + north) / 2.0);
+    let across = basemap::distance([west, lat], [east, lat]);
+    let up = basemap::distance([lon, south], [lon, north]);
+    [f64::from(pane.width()) / across, f64::from(pane.height()) / up]
+}
+
+#[test]
+fn the_map_of_the_earth_is_moved_and_zoomed_as_the_other_one() {
+    let mut run = Run::new();
+    let file = run.open("decimal_degrees.mf4");
+    let speed = run.series(file, None, "VehicleSpeed");
+    run.map_of(speed);
+    let path = run.place(speed, Kind::LatLon);
+    let pane = run.app.map.last.pane.unwrap();
+    let per = |run: &Run| {
+        let [x, y] = points_a_metre(run);
+        assert!(near(x / y, 1.0, 1e-3), "{x} points a metre across, {y} up");
+        x
+    };
+    // All of the path is in view at first, and fills it one way or the other.
+    let all = run.view(Kind::LatLon);
+    let [x0, x1, y0, y1] = run.app.geo.track(&path).unwrap().bounds();
+    assert!(all[0] < x0 && all[1] > x1 && all[2] < y0 && all[3] > y1, "{all:?}");
+    let fills = ((x1 - x0) / (all[1] - all[0])).max((y1 - y0) / (all[3] - all[2]));
+    assert!(near(fills, 0.9, 1e-3), "{fills}");
+
+    // What is under the pointer stays there.
+    let before = per(&run);
+    let part = Vec2::new(0.8, 0.3);
+    let at = pane.min + pane.size() * part;
+    let under = |run: &Run| {
+        let [west, east, south, north] = run.view(Kind::LatLon);
+        let (x, y) = (f64::from(part.x), f64::from(part.y));
+        [west + (east - west) * x, north - (north - south) * y]
+    };
+    let was = under(&run);
+    run.wheel(at, 1.0);
+    assert!(near(per(&run) / before, 1.25, 1e-4));
+    assert!(basemap::distance(was, under(&run)) < 1.0);
+    // Two fingers on a touchpad do that too.
+    run.hover(at);
+    run.events.push(Event::Zoom(1.5));
+    run.settle();
+    assert!(near(per(&run) / before, 1.25 * 1.5, 1e-4));
+    assert!(basemap::distance(was, under(&run)) < 1.0);
+
+    let [west, east, ..] = run.view(Kind::LatLon);
+    run.drag(pane.center(), pane.center() + Vec2::new(40.0, 0.0), PointerButton::Primary);
+    let moved = west - run.view(Kind::LatLon)[0];
+    let points = moved / (east - west) * f64::from(pane.width());
+    assert!(near(points, 40.0, 0.5), "{points}");
+    let wide = per(&run);
+    let half = Vec2::splat(50.0);
+    run.drag(pane.center() - half, pane.center() + half, PointerButton::Secondary);
+    let side = f64::from(pane.size().min_elem());
+    assert!(near(per(&run) / wide, side / 100.0, 0.05), "{}", per(&run) / wide);
+
+    run.click(run.app.map.last.fit.unwrap().center());
+    for (a, b) in run.view(Kind::LatLon).iter().zip(all) {
+        assert!(near(*a, b, 1e-9), "{a} {b}");
+    }
+}
+
+#[test]
+fn the_map_of_the_earth_says_how_long_and_where_something_is() {
+    let mut run = Run::new();
+    let file = run.open("decimal_degrees.mf4");
+    let speed = run.series(file, None, "VehicleSpeed");
+    run.map_of(speed);
+    run.place(speed, Kind::LatLon);
+    let pane = run.app.map.last.pane.unwrap();
+    for notches in [0.0, 5.0, -12.0] {
+        run.wheel(pane.center(), notches);
+        let (rect, bar) = run.app.map.last.scale.unwrap();
+        assert!(pane.contains_rect(rect) && rect.width() > bar.points, "{rect} {bar:?}");
+        let [across, _] = points_a_metre(&run);
+        let long = f64::from(bar.points) / across;
+        assert!(near(long / bar.metres, 1.0, 1e-3), "{bar:?} is {long} m long");
+    }
+    run.hover(pane.center());
+    let says = run.app.map.last.says.clone().expect("where the pointer is");
+    let said: Vec<f64> = says
+        .split(", ")
+        .map(|v| v.split('°').next().unwrap().parse().unwrap_or_else(|_| panic!("{says}")))
+        .collect();
+    let [west, east, south, north] = run.view(Kind::LatLon);
+    let is = [(west + east) / 2.0, (south + north) / 2.0];
+    assert!(says.contains("° N, ") && says.ends_with("° E"), "{says}");
+    let [across, _] = points_a_metre(&run);
+    let off = basemap::distance(is, [said[1], said[0]]) * across;
+    assert!(off < 2.0, "{says} is {off} points from where the pointer is");
+    run.hover(pane.max + Vec2::splat(200.0));
+    assert_eq!(run.app.map.last.says, None);
+}
+
 #[test]
 fn every_path_has_a_mark_at_the_time_pointed_at() {
     let mut run = Run::new();
@@ -458,7 +562,10 @@ fn every_path_has_a_mark_at_the_time_pointed_at() {
     let at = |x: f64, y: f64| {
         let part = |v: f64, lo: f64, hi: f64| ((v - lo) / (hi - lo)) as f32;
         let x = map.left() + part(x, view[0], view[1]) * map.width();
-        Pos2::new(x, map.bottom() - part(y, view[2], view[3]) * map.height())
+        // The two drives are in Munich and in Sydney: on the map between them a degree of
+        // latitude is not as long everywhere.
+        let [y, south, north] = [y, view[2], view[3]].map(|v| v.to_radians().tan().asinh());
+        Pos2::new(x, map.bottom() - part(y, south, north) * map.height())
     };
     let [x, y] = run.app.geo.track(&a).unwrap().at(time).unwrap();
     assert!(marks[1].1.distance(at(x, y)) < 0.5);

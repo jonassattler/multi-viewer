@@ -12,11 +12,11 @@
 //! many times and series are on it: it has one line on the map, one slider and one colour. Paths
 //! are made on another thread, of what is plotted alone, and only once the map is looked at.
 //!
-//! Degrees are taken as they are, as x and y on a plane on which a degree of longitude is as
-//! much shorter than one of latitude as it is in the middle of the path. What projects them
-//! properly one day has [`scale`] and [`map`] to change, and nothing else here.
+//! Distances between degrees are those on the globe, from each position to the next, and the map
+//! of them is the one every map on the web is ([`earth`]). An x and a y are on a plane.
 
 pub mod dialog;
+pub mod earth;
 pub mod guess;
 pub mod map;
 
@@ -462,18 +462,15 @@ fn to_metres(unit: &Unit) -> Result<Option<f64>, &'static str> {
     factor.map(Some).ok_or("length")
 }
 
-/// The mean radius of the Earth, in metres.
-const EARTH: f64 = 6_371_008.8;
-
 /// What x and y are multiplied by to be distances -- in metres, if they are in degrees -- for
 /// positions in the range `[x0, x1, y0, y1]`. A degree of longitude is as long as it is in the
-/// middle of them: over a drive of some 100 km to the north and back, that is right to about a
-/// percent.
+/// middle of them, which is near enough for what cannot be told apart on a map; how far it is
+/// from one to another is for [`basemap::distance`] to say.
 pub fn scale(kind: Kind, [.., y0, y1]: [f64; 4]) -> [f64; 2] {
     match kind {
         Kind::Plane => [1.0, 1.0],
         Kind::LatLon => {
-            let degree = EARTH.to_radians();
+            let degree = basemap::EARTH.to_radians();
             // At a pole there would be no east and west at all.
             let across = ((y0 + y1) / 2.0).to_radians().cos().max(1e-3);
             [degree * across, degree]
@@ -497,15 +494,17 @@ fn track_of(handle: &DatasetHandle, channels: &Channels, of: &MadeOf) -> Result<
     if let Some((_, e)) = handle.load_many(&ids).into_iter().next() {
         return Err(text::quoted(e));
     }
-    let (tx, x) = summed(handle, &channels.x, &of.factors[0])?;
+    let (tx, mut x) = summed(handle, &channels.x, &of.factors[0])?;
     let (ty, y) = summed(handle, &channels.y, &of.factors[1])?;
     let time = |id| handle.time(id).map_err(text::quoted);
     let kind = channels.kind;
+    if kind == Kind::LatLon {
+        go_on(&mut x);
+    }
     // A receiver that does not know where it is says so, in a file that tells, by samples that
     // are not valid; else by what is nowhere, or by 0, 0, which is in the sea off Ghana.
     let known = |(t, x, y): (f64, f64, f64)| {
-        let nowhere =
-            kind == Kind::LatLon && (y.abs() > 90.0 || x.abs() > 360.0 || (x == 0.0 && y == 0.0));
+        let nowhere = kind == Kind::LatLon && (y.abs() > 90.0 || (x == 0.0 && y == 0.0));
         if nowhere {
             (t, f64::NAN, f64::NAN)
         } else {
@@ -513,10 +512,15 @@ fn track_of(handle: &DatasetHandle, channels: &Channels, of: &MadeOf) -> Result<
         }
     };
     let scale = |bounds| scale(kind, bounds);
+    let apart = |[sx, sy]: [f64; 2], a: [f64; 2], b: [f64; 2]| match kind {
+        Kind::LatLon => basemap::distance(a, b),
+        Kind::Plane => ((b[0] - a[0]) * sx).hypot((b[1] - a[1]) * sy),
+    };
     let track = if tx == ty {
         let t = time(tx)?;
         let t = (0..x.len()).map(|i| t.get(i as u64).unwrap_or(f64::NAN));
-        Track::new(t.zip(x.iter().zip(&y)).map(|(t, (&x, &y))| known((t, x, y))), scale)
+        let samples = t.zip(x.iter().zip(&y)).map(|(t, (&x, &y))| known((t, x, y)));
+        Track::measured(samples, scale, apart)
     } else {
         // Each with times of its own: at those of the one that has more of them, the other is
         // between its samples.
@@ -531,7 +535,7 @@ fn track_of(handle: &DatasetHandle, channels: &Channels, of: &MadeOf) -> Result<
             let t = t.get(i as u64).unwrap_or(f64::NAN);
             known(if x_has { (t, v, at(t)) } else { (t, at(t), v) })
         });
-        Track::new(samples, scale)
+        Track::measured(samples, scale, apart)
     };
     track.ok_or_else(|| match kind {
         Kind::LatLon => "none of its samples is a place: a latitude is within 90 degrees, and a \
@@ -539,6 +543,23 @@ fn track_of(handle: &DatasetHandle, channels: &Channels, of: &MadeOf) -> Result<
             .to_owned(),
         Kind::Plane => "at none of its times there are both an x and a y".to_owned(),
     })
+}
+
+/// Have longitudes go on where they jump from 180° east to 180° west, or from 360° to 0°: what
+/// drives over that would be between the two on the way, once around the Earth. The first of
+/// them is within 180°, whichever of the two its file counts by. What is no longitude is none
+/// after that, and a 0 stays one: it may be said for not knowing.
+fn go_on(longitudes: &mut [f64]) {
+    let mut last = 0.0;
+    for x in longitudes {
+        if x.abs() > 360.0 {
+            *x = f64::NAN;
+        }
+        if *x != 0.0 && x.is_finite() {
+            *x -= 360.0 * ((*x - last) / 360.0).round();
+            last = *x;
+        }
+    }
 }
 
 /// The sum of some channels that share a time, each times its factor, and that time. It is not
@@ -614,6 +635,25 @@ mod tests {
         assert!((y - 111_195.08).abs() < 0.01, "{y}");
         assert!((x / y - 0.5).abs() < 1e-12);
         assert!(scale(Kind::LatLon, [0.0, 1.0, 90.0, 90.0])[0] > 0.0);
+    }
+
+    #[test]
+    fn longitudes_go_on_over_the_other_side_of_the_earth() {
+        let of = |v: &[f64]| {
+            let mut v = v.to_vec();
+            go_on(&mut v);
+            v
+        };
+        assert_eq!(of(&[179.5, 180.0, -179.5, -179.0]), [179.5, 180.0, 180.5, 181.0]);
+        assert_eq!(of(&[-179.5, 179.5, -179.5]), [-179.5, -180.5, -179.5]);
+        // Counted from 0 to 360, over Greenwich; and that is where a file that counts from -180
+        // has it.
+        assert_eq!(of(&[359.5, 0.5, 359.0]), [-0.5, 0.5, -1.0]);
+        // What is no place leaves the others where they are.
+        let v = of(&[179.5, 0.0, f64::NAN, 1e10, f64::INFINITY, -179.5]);
+        assert_eq!((v[0], v[1], v[5]), (179.5, 0.0, 180.5));
+        assert!(v[2..5].iter().all(|x| x.is_nan()), "{v:?}");
+        assert_eq!(of(&[11.5, 11.6]), [11.5, 11.6]);
     }
 
     #[test]

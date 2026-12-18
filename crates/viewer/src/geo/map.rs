@@ -11,8 +11,9 @@
 //! their recording start. A series that was shifted by hand is at other places than it was: that
 //! is what it is shifted for.
 //!
-//! The map is drawn by plotcore, as the plots are. That an x is as long as a y is kept here: a
-//! map is moved and zoomed both ways at once, and not by the figure.
+//! There are two of them. What is given in degrees is on the Earth ([`super::earth`]). What is
+//! given by an x and a y is drawn by plotcore, as the plots are; that an x is as long as a y is
+//! kept here: a map is moved and zoomed both ways at once, and not by the figure.
 
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ use plotcore::{Axis, Figure};
 use plotcore_egui::{PlotView, Strokes};
 use tsmodel::{Stay, Track};
 
+use super::earth::Earth;
 use super::{dialog, length_unit, Kind, PathKey, PathState};
 use crate::app::App;
 use crate::carbon::{self, Hint, Icon};
@@ -73,7 +75,8 @@ pub fn split(full: Rect, share: f32) -> [Rect; 3] {
 pub struct MapState {
     /// The map that was picked, where there are both.
     kind: Option<Kind>,
-    maps: [Map; 2],
+    earth: Earth,
+    plane: Map,
     /// The drag on a slider.
     hold: Option<(PathKey, Hold)>,
     /// What numbers the distances.
@@ -85,12 +88,27 @@ pub struct MapState {
 impl MapState {
     /// Show all of every path again.
     pub fn fit(&mut self) {
-        self.maps.iter_mut().for_each(|map| map.place = None);
+        self.earth.fit();
+        self.plane.place = None;
     }
 
     /// The range of x and of y a map shows, `[x0, x1, y0, y1]`.
     pub fn view(&self, kind: Kind) -> Option<[f64; 4]> {
-        Some(self.maps[super::dialog::index(kind)].view.as_ref()?.figure.view())
+        match kind {
+            Kind::LatLon => Some(self.earth.view()?.bounds()),
+            Kind::Plane => Some(self.plane.view.as_ref()?.figure.view()),
+        }
+    }
+
+    /// Where on the screen an x and a y are, on a map that is in `pane`.
+    fn at(&self, kind: Kind, pane: Rect, [x, y]: [f64; 2]) -> Option<Pos2> {
+        if kind == Kind::LatLon {
+            return Some(self.earth.view()?.place([x, y]));
+        }
+        let [x0, x1, y0, y1] = self.view(kind)?;
+        let across = ((x - x0) / (x1 - x0)) as f32 * pane.width();
+        let up = ((y - y0) / (y1 - y0)) as f32 * pane.height();
+        Some(Pos2::new(pane.left() + across, pane.bottom() - up))
     }
 }
 
@@ -108,6 +126,10 @@ pub struct Geometry {
     pub sliders: Vec<SliderRects>,
     /// The mark of each path at the time that is pointed at, and whether it has a ring.
     pub marks: Vec<(PathKey, Pos2, bool)>,
+    /// On the map of the Earth: what says how long something is, and the place under the
+    /// pointer, as it is written.
+    pub scale: Option<(Rect, basemap::ScaleBar)>,
+    pub says: Option<String>,
     pub divider: Option<Rect>,
     /// What asks for a position.
     pub dialog: Option<Rect>,
@@ -123,7 +145,7 @@ pub struct SliderRects {
     pub says: Option<[String; 2]>,
 }
 
-/// What a map shows: what is in the middle of it, and how many points a metre is.
+/// What the map of x and y shows: what is in the middle of it, and how many points a metre is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Place {
     middle: [f64; 2],
@@ -132,56 +154,76 @@ struct Place {
 
 impl Place {
     /// All of `bounds`, and a little around it, in a pane this large.
-    fn of([x0, x1, y0, y1]: [f64; 4], [sx, sy]: [f64; 2], pane: Vec2) -> Place {
+    fn of([x0, x1, y0, y1]: [f64; 4], pane: Vec2) -> Place {
         let room = |points: f32, length: f64| f64::from(points.max(1.0)) * 0.9 / length;
-        let per = room(pane.x, (x1 - x0) * sx).min(room(pane.y, (y1 - y0) * sy));
+        let per = room(pane.x, x1 - x0).min(room(pane.y, y1 - y0));
         // Where it only ever stood, some metres around that.
         let per = if per.is_finite() { per } else { f64::from(pane.min_elem().max(1.0)) / 20.0 };
         Place { middle: [(x0 + x1) / 2.0, (y0 + y1) / 2.0], per }
     }
 
     /// The range of x and of y it is in a pane this large.
-    fn view(&self, [sx, sy]: [f64; 2], pane: Vec2) -> [f64; 4] {
+    fn view(&self, pane: Vec2) -> [f64; 4] {
         let [x, y] = self.middle;
-        let half = |points: f32, s: f64| f64::from(points.max(1.0)) / 2.0 / self.per / s;
-        let (w, h) = (half(pane.x, sx), half(pane.y, sy));
+        let half = |points: f32| f64::from(points.max(1.0)) / 2.0 / self.per;
+        let (w, h) = (half(pane.x), half(pane.y));
         [x - w, x + w, y - h, y + h]
     }
 
     /// Zoomed by `factor` about a point `from` the middle of the pane.
-    fn zoomed(&self, factor: f64, from: Vec2, [sx, sy]: [f64; 2], per: [f64; 2]) -> Place {
+    fn zoomed(&self, factor: f64, from: Vec2, per: [f64; 2]) -> Place {
         let to = (self.per * factor).clamp(per[0], per[1]);
         let moved = 1.0 / self.per - 1.0 / to;
         let [x, y] = self.middle;
-        let middle = [x + f64::from(from.x) * moved / sx, y - f64::from(from.y) * moved / sy];
+        let middle = [x + f64::from(from.x) * moved, y - f64::from(from.y) * moved];
         Place { middle, per: to }
     }
 
-    fn panned(&self, by: Vec2, [sx, sy]: [f64; 2]) -> Place {
+    fn panned(&self, by: Vec2) -> Place {
         let [x, y] = self.middle;
-        let middle = [x - f64::from(by.x) / self.per / sx, y + f64::from(by.y) / self.per / sy];
+        let middle = [x - f64::from(by.x) / self.per, y + f64::from(by.y) / self.per];
         Place { middle, ..*self }
     }
 }
 
+/// What the pointer did to a map.
+pub(super) enum Move {
+    /// What is on it is so many points further.
+    By(Vec2),
+    /// It is nearer by a factor, and what is so many points from its middle stays there.
+    Nearer(f64, Vec2),
+    /// Everything is to be seen again.
+    All,
+}
+
 /// A path as it goes on a map.
-struct Shown {
-    key: PathKey,
-    track: Arc<Track>,
-    colour: Color32,
+pub(super) struct Shown {
+    pub key: PathKey,
+    pub track: Arc<Track>,
+    pub colour: Color32,
     /// What a time of its file is moved by on the plots' axis.
-    offset: f64,
+    pub offset: f64,
 }
 
 /// What the lines of a map were made of: they are made again once that differs, or they are too
 /// coarse for what is shown, or not there where that is.
 #[derive(PartialEq)]
-struct Lines {
+pub(super) struct Lines {
     /// The path, by where it is in memory, its colour, and the window of its times.
     of: Vec<(usize, Color32, [f64; 2])>,
     ground: Color32,
 }
 
+impl Lines {
+    pub fn of(app: &App, shown: &[Shown], ground: Color32) -> Lines {
+        Lines {
+            of: shown.iter().map(|s| (track_id(s), s.colour, window(app, s))).collect(),
+            ground,
+        }
+    }
+}
+
+/// The map of x and y.
 #[derive(Default)]
 struct Map {
     view: Option<PlotView>,
@@ -308,8 +350,14 @@ impl MapState {
             return;
         }
         let metres = shown.iter().all(|s| app.geo.in_metres(&s.key));
-        let map = &mut self.maps[dialog::index(kind)];
-        let pane = map.draw(ui, app, figure, kind, metres, &shown);
+        let pane = match kind {
+            Kind::LatLon => self.earth.draw(ui, app, figure, &shown),
+            Kind::Plane => self.plane.draw(ui, app, figure, metres, &shown),
+        };
+        if kind == Kind::LatLon {
+            self.last.scale = self.earth.scale;
+            self.last.says = self.earth.says.clone();
+        }
         self.last.figure = Some(figure);
         self.last.pane = Some(pane);
         let loading = app.geo.shown().iter().any(|p| {
@@ -404,7 +452,11 @@ impl MapState {
             let response = ui.interact(rect, id, Sense::click());
             if response.clicked() {
                 // It may be a dot among paths that are far from one another.
-                self.maps[dialog::index(path.channels.kind)].only = Some(path.clone());
+                let only = match path.channels.kind {
+                    Kind::LatLon => &mut self.earth.only,
+                    Kind::Plane => &mut self.plane.only,
+                };
+                *only = Some(path.clone());
                 ui.ctx().request_repaint();
             }
             response.on_hover_cursor(CursorIcon::PointingHand).hint(hint);
@@ -478,7 +530,6 @@ impl MapState {
     /// the pointer has a ring, if it is one.
     fn marks(&mut self, ui: &Ui, app: &App, pane: Rect, kind: Kind, shown: &[Shown]) {
         let Some(said) = app.pane.last.cursors.first() else { return };
-        let Some([x0, x1, y0, y1]) = self.view(kind) else { return };
         let item = app.pane.model.item(said.row.item);
         let of = item.map(|item| app.paths_of(&pane::row_members(item, said.row)));
         let own = of.as_deref().and_then(|of| match of {
@@ -489,12 +540,7 @@ impl MapState {
         let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
         let mut marks: Vec<(&Shown, Pos2)> = shown
             .iter()
-            .filter_map(|s| {
-                let [x, y] = s.track.at(said.x - s.offset)?;
-                let across = ((x - x0) / (x1 - x0)) as f32 * pane.width();
-                let up = ((y - y0) / (y1 - y0)) as f32 * pane.height();
-                Some((s, Pos2::new(pane.left() + across, pane.bottom() - up)))
-            })
+            .filter_map(|s| Some((s, self.at(kind, pane, s.track.at(said.x - s.offset)?)?)))
             .collect();
         // Its own over the others.
         marks.sort_by_key(|(s, _)| Some(&s.key) == own);
@@ -663,15 +709,7 @@ fn times_of(
 
 impl Map {
     /// The figure with the paths on it, moved by the pointer first. Its pane.
-    fn draw(
-        &mut self,
-        ui: &mut Ui,
-        app: &App,
-        rect: Rect,
-        kind: Kind,
-        metres: bool,
-        shown: &[Shown],
-    ) -> Rect {
+    fn draw(&mut self, ui: &mut Ui, app: &App, rect: Rect, metres: bool, shown: &[Shown]) -> Rect {
         let t = carbon::of(ui);
         let view = self.view.get_or_insert_with(|| {
             let mut figure = pane::base_figure();
@@ -692,12 +730,8 @@ impl Map {
             paint.apply(&mut view.figure);
             self.paint = Some(paint);
         }
-        let unit = match (kind, metres) {
-            (Kind::LatLon, _) => " [°]",
-            (Kind::Plane, true) => " [m]",
-            (Kind::Plane, false) => "",
-        };
-        let labels = kind.axes().map(|axis| format!("{axis}{unit}"));
+        let unit = if metres { " [m]" } else { "" };
+        let labels = Kind::Plane.axes().map(|axis| format!("{axis}{unit}"));
         if self.labels.as_ref() != Some(&labels) {
             let _ = view.figure.set_text("xLabel", &labels[0]);
             let _ = view.figure.set_text("yLabel", &labels[1]);
@@ -719,33 +753,36 @@ impl Map {
             }
             self.had = shown.iter().map(|s| s.key.clone()).collect();
         }
-        let bounds = shown
-            .iter()
-            .map(|s| s.track.bounds())
-            .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].max(b[3])]);
-        let bounds = bounds.unwrap_or([0.0, 1.0, 0.0, 1.0]);
-        let scale = super::scale(kind, bounds);
+        let bounds = bounds(shown).unwrap_or([0.0, 1.0, 0.0, 1.0]);
 
-        let builder = UiBuilder::new().max_rect(rect).id_salt(("map", kind));
+        let builder = UiBuilder::new().max_rect(rect).id_salt("map");
         let mut child = ui.new_child(builder);
         // What the pointer did to it in this frame, before it is drawn.
         let id = child.next_auto_id();
         let response = ui.ctx().read_response(id).filter(|_| !shown.is_empty());
-        let all = Place::of(bounds, scale, pane.size());
+        let all = Place::of(bounds, pane.size());
         if let Some(only) = self.only.take() {
             let one = shown.iter().find(|s| s.key == only);
-            self.place = one.map(|s| Place::of(s.track.bounds(), scale, pane.size()));
+            self.place = one.map(|s| Place::of(s.track.bounds(), pane.size()));
         }
         if let Some(response) = &response {
-            self.gestures(ui, app, response, pane, all, scale, bounds);
+            // As close as numbers go that far from 0, and so far off that the paths are a dot.
+            let far = bounds.iter().fold(1e-6f64, |far, d| far.max(d.abs()));
+            let most = f64::from(pane.size().min_elem().max(1.0)) / (far * 1e-9);
+            let per = [(all.per / 1000.0).min(most), most.max(all.per)];
+            for moved in moves(ui, app, response, pane, &mut self.band) {
+                let is = self.place.unwrap_or(all);
+                self.place = match moved {
+                    Move::By(by) => Some(is.panned(by)),
+                    Move::Nearer(factor, from) => Some(is.zoomed(factor, from, per)),
+                    Move::All => None,
+                };
+            }
         }
         let place = self.place.unwrap_or(all);
-        let sees = place.view(scale, pane.size());
+        let sees = place.view(pane.size());
 
-        let lines = Lines {
-            of: shown.iter().map(|s| (track_id(s), s.colour, window(app, s))).collect(),
-            ground: t.background,
-        };
+        let lines = Lines::of(app, shown, t.background);
         let there = |[x0, x1, y0, y1]: &[f64; 4]| {
             sees[0] >= *x0 && sees[1] <= *x1 && sees[2] >= *y0 && sees[3] <= *y1
         };
@@ -785,86 +822,84 @@ impl Map {
         }
         let pane = pane_in(self.around.unwrap_or(around));
         if let Some((from, to)) = self.band.zip(response.interact_pointer_pos()) {
-            let band = band(app, ui, pane, from, to);
-            let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
-            let fill = t.interactive.gamma_multiply(pane::SELECTS);
-            let edge = Stroke::new(1.0, t.interactive);
-            p.rect(band, CornerRadius::ZERO, fill, edge, StrokeKind::Inside);
+            paint_band(app, ui, pane, from, to);
         }
         pane
     }
+}
 
-    /// The mouse on the map, as on a plot: the left button moves it, the wheel zooms it, the
-    /// right button zooms to what it is dragged over, and a double click shows everything.
-    #[allow(clippy::too_many_arguments)]
-    fn gestures(
-        &mut self,
-        ui: &Ui,
-        app: &App,
-        response: &egui::Response,
-        pane: Rect,
-        all: Place,
-        scale: [f64; 2],
-        bounds: [f64; 4],
-    ) {
-        let controls = &app.settings.controls;
-        let axes = controls.axes(ui.input(|i| i.modifiers));
-        let is = self.place.unwrap_or(all);
-        // As close as numbers go that far from 0, and so far off that the paths are a dot.
-        let far = [
-            bounds[0] * scale[0],
-            bounds[1] * scale[0],
-            bounds[2] * scale[1],
-            bounds[3] * scale[1],
-        ];
-        let far = far.iter().fold(1e-6f64, |far, d| far.max(d.abs()));
-        let most = f64::from(pane.size().min_elem().max(1.0)) / (far * 1e-9);
-        let per = [(all.per / 1000.0).min(most), most.max(all.per)];
-        if response.dragged_by(PointerButton::Primary) {
-            let by = axes.confine(Pos2::ZERO, response.drag_delta().to_pos2());
-            if by != Pos2::ZERO {
-                self.place = Some(is.panned(by.to_vec2(), scale));
-            }
-        }
-        if response.hovered() {
-            let notches = controls.turned(pane::wheel_notches(ui));
-            if let Some(p) = response.hover_pos().filter(|_| notches.abs() > 0.01) {
-                let factor = NOTCH.powf(f64::from(notches));
-                self.place = Some(is.zoomed(factor, p - pane.center(), scale, per));
-            }
-        }
-        if response.drag_started_by(PointerButton::Secondary) {
-            self.band = ui.input(|i| i.pointer.press_origin());
-        }
-        if response.drag_stopped_by(PointerButton::Secondary) {
-            let to = response.interact_pointer_pos();
-            if let Some((from, to)) = self.band.take().zip(to) {
-                let band = band(app, ui, pane, from, to);
-                let pulled = to - from;
-                // As a plot has it, a band of next to nothing is none.
-                let wide = !axes.x() || pulled.x.abs() >= 4.0;
-                let high = !axes.y() || pulled.y.abs() >= 4.0;
-                if wide && high {
-                    let off = is.panned(pane.center() - band.center(), scale);
-                    let factor = (pane.width() / band.width()).min(pane.height() / band.height());
-                    // Along one axis it is all of the other that is dragged over.
-                    let factor = match axes {
-                        controls::Axes::X => pane.width() / band.width(),
-                        controls::Axes::Y => pane.height() / band.height(),
-                        controls::Axes::Both => factor,
-                    };
-                    self.place = Some(off.zoomed(f64::from(factor), Vec2::ZERO, scale, per));
-                }
-            }
-        }
-        if response.double_clicked_by(PointerButton::Primary) {
-            self.place = None;
+/// The mouse on a map, as on a plot: the left button moves it, the wheel zooms it, the right
+/// button zooms to what it is dragged over, and a double click shows everything. Two fingers
+/// spread on a touchpad zoom it too. `from` is where a drag with the right button began.
+pub(super) fn moves(
+    ui: &Ui,
+    app: &App,
+    response: &egui::Response,
+    pane: Rect,
+    from: &mut Option<Pos2>,
+) -> Vec<Move> {
+    let controls = &app.settings.controls;
+    let axes = controls.axes(ui.input(|i| i.modifiers));
+    let mut out = Vec::new();
+    if response.dragged_by(PointerButton::Primary) {
+        // It is no drag before it is some points long: those are not lost, or what was taken
+        // hold of would not be under the pointer.
+        let by = match response.drag_started_by(PointerButton::Primary) {
+            true => response.total_drag_delta().unwrap_or_default(),
+            false => response.drag_delta(),
+        };
+        let by = axes.confine(Pos2::ZERO, by.to_pos2());
+        if by != Pos2::ZERO {
+            out.push(Move::By(by.to_vec2()));
         }
     }
+    if let Some(p) = response.hover_pos().filter(|_| response.hovered()) {
+        let notches = controls.turned(pane::wheel_notches(ui));
+        let spread = ui.input(|i| {
+            let spread = i.events.iter().map(|e| match e {
+                egui::Event::Zoom(factor) => f64::from(*factor),
+                _ => 1.0,
+            });
+            spread.product::<f64>()
+        });
+        let turned = if notches.abs() > 0.01 { NOTCH.powf(f64::from(notches)) } else { 1.0 };
+        let factor = turned * spread;
+        if factor != 1.0 && factor.is_finite() && factor > 0.0 {
+            out.push(Move::Nearer(factor, p - pane.center()));
+        }
+    }
+    if response.drag_started_by(PointerButton::Secondary) {
+        *from = ui.input(|i| i.pointer.press_origin());
+    }
+    if response.drag_stopped_by(PointerButton::Secondary) {
+        let to = response.interact_pointer_pos();
+        if let Some((from, to)) = from.take().zip(to) {
+            let band = band(app, ui, pane, from, to);
+            let pulled = to - from;
+            // As a plot has it, a band of next to nothing is none.
+            let wide = !axes.x() || pulled.x.abs() >= 4.0;
+            let high = !axes.y() || pulled.y.abs() >= 4.0;
+            if wide && high {
+                let (across, up) = (pane.width() / band.width(), pane.height() / band.height());
+                // Along one axis it is all of the other that is dragged over.
+                let factor = match axes {
+                    controls::Axes::X => across,
+                    controls::Axes::Y => up,
+                    controls::Axes::Both => across.min(up),
+                };
+                out.push(Move::By(pane.center() - band.center()));
+                out.push(Move::Nearer(f64::from(factor), Vec2::ZERO));
+            }
+        }
+    }
+    if response.double_clicked_by(PointerButton::Primary) {
+        out.push(Move::All);
+    }
+    out
 }
 
 /// The numbers of an x axis from `x0` to `x1`, if those plotcore writes would not fit: it reckons
-/// with those of a time, and a longitude to a metre has twice the digits. None if they do.
+/// with those of a time, and an x that is counted from far off has more digits. None if they do.
 fn numbers(ui: &Ui, figure: &Figure, [x0, x1]: [f64; 2], width: f32) -> Vec<(f64, String)> {
     let ticks = figure.ticks_between(Axis::X, x0, x1, f64::from(width)).unwrap_or_default();
     let font = pane::font_of(plotcore::TextRole::Tick);
@@ -926,7 +961,45 @@ fn window(app: &App, s: &Shown) -> [f64; 2] {
     app.pane.x_view.or(app.pane.extent).unwrap_or(all).map(|t| t - s.offset)
 }
 
-/// The lines of the paths: all of each, faint, and over those of every path what the plots show.
+/// The range of x and of y all paths are in, `[x0, x1, y0, y1]`.
+pub(super) fn bounds(shown: &[Shown]) -> Option<[f64; 4]> {
+    shown
+        .iter()
+        .map(|s| s.track.bounds())
+        .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].max(b[3])])
+}
+
+/// What a drag with the right button is over.
+pub(super) fn paint_band(app: &App, ui: &Ui, pane: Rect, from: Pos2, to: Pos2) {
+    let t = carbon::of(ui);
+    let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
+    let fill = t.interactive.gamma_multiply(pane::SELECTS);
+    let edge = Stroke::new(1.0, t.interactive);
+    p.rect(band(app, ui, pane, from, to), CornerRadius::ZERO, fill, edge, StrokeKind::Inside);
+}
+
+/// Every line of the paths, by its path, the times it is from and to, and how it is drawn: all
+/// of each, faint, and over those of every path what the plots show.
+pub(super) fn each_line(
+    app: &App,
+    shown: &[Shown],
+    ground: Color32,
+    mut line: impl FnMut(&Shown, [f64; 2], Stroke),
+) {
+    for s in shown {
+        let faint = ground.lerp_to_gamma(s.colour, FAINT);
+        line(s, s.track.times(), Stroke::new(FAINT_W as f32, faint));
+    }
+    for s in shown {
+        let [a, b] = window(app, s);
+        let [t0, t1] = s.track.times();
+        if a <= t1 && b >= t0 {
+            line(s, [a.max(t0), b.min(t1)], Stroke::new(BRIGHT_W as f32, s.colour));
+        }
+    }
+}
+
+/// Those lines on a figure.
 fn draw_lines(
     figure: &mut Figure,
     app: &App,
@@ -936,23 +1009,13 @@ fn draw_lines(
     fine: f64,
 ) {
     let _ = figure.clear();
-    let mut add = |s: &Shown, times: [f64; 2], colour: Color32, width: f64| {
+    each_line(app, shown, ground, |s, times, stroke| {
         let (x, y) = s.track.drawn(times, area, fine);
         if let Ok(line) = figure.add_path(&x, &y, "") {
-            let _ = figure.set_line_colour(line, Some(pane::rgba(colour, 1.0)));
-            let _ = figure.set_line_number(line, "width", width);
+            let _ = figure.set_line_colour(line, Some(pane::rgba(stroke.color, 1.0)));
+            let _ = figure.set_line_number(line, "width", f64::from(stroke.width));
         }
-    };
-    for s in shown {
-        add(s, s.track.times(), ground.lerp_to_gamma(s.colour, FAINT), FAINT_W);
-    }
-    for s in shown {
-        let [a, b] = window(app, s);
-        let [t0, t1] = s.track.times();
-        if a <= t1 && b >= t0 {
-            add(s, [a.max(t0), b.min(t1)], s.colour, BRIGHT_W);
-        }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -987,37 +1050,36 @@ mod tests {
     #[test]
     fn a_map_is_as_long_one_way_as_the_other() {
         let pane = Vec2::new(400.0, 200.0);
-        let scale = [0.5, 1.0];
-        let place = Place::of([0.0, 10.0, 0.0, 10.0], scale, pane);
-        let [x0, x1, y0, y1] = place.view(scale, pane);
+        let place = Place::of([0.0, 10.0, 0.0, 10.0], pane);
+        let [x0, x1, y0, y1] = place.view(pane);
         assert!(x0 < 0.0 && x1 > 10.0 && y0 < 0.0 && y1 > 10.0);
         // Points a metre, across and up.
-        let (across, up) = (400.0 / ((x1 - x0) * 0.5), 200.0 / (y1 - y0));
+        let (across, up) = (400.0 / (x1 - x0), 200.0 / (y1 - y0));
         assert!((across - up).abs() < 1e-9 && (up - place.per).abs() < 1e-9);
         // Where it stood still there is a view of it as well.
-        let still = Place::of([5.0, 5.0, 7.0, 7.0], scale, pane).view(scale, pane);
+        let still = Place::of([5.0, 5.0, 7.0, 7.0], pane).view(pane);
         assert!(still[0] < 5.0 && still[1] > 5.0 && still.iter().all(|v| v.is_finite()));
     }
 
     #[test]
     fn what_is_under_the_pointer_stays_there_when_it_is_zoomed() {
-        let (pane, scale) = (Vec2::new(400.0, 200.0), [0.5, 1.0]);
+        let pane = Vec2::new(400.0, 200.0);
         let place = Place { middle: [3.0, 4.0], per: 10.0 };
         let from = Vec2::new(100.0, -50.0);
         let at = |p: &Place| {
-            let [x0, x1, y0, y1] = p.view(scale, pane);
+            let [x0, x1, y0, y1] = p.view(pane);
             let (x, y) = (0.5 + f64::from(from.x / pane.x), 0.5 - f64::from(from.y / pane.y));
             [x0 + (x1 - x0) * x, y0 + (y1 - y0) * y]
         };
-        let zoomed = place.zoomed(1.25, from, scale, [0.0, 1e9]);
+        let zoomed = place.zoomed(1.25, from, [0.0, 1e9]);
         assert_eq!(zoomed.per, 12.5);
         for (a, b) in at(&place).iter().zip(at(&zoomed)) {
             assert!((a - b).abs() < 1e-12, "{a} {b}");
         }
-        assert_eq!(place.zoomed(100.0, from, scale, [1.0, 20.0]).per, 20.0);
+        assert_eq!(place.zoomed(100.0, from, [1.0, 20.0]).per, 20.0);
         // Moved to the right, what is in the middle is what was left of it.
-        let moved = place.panned(Vec2::new(10.0, 10.0), scale);
-        assert_eq!(moved.middle, [1.0, 5.0]);
+        let moved = place.panned(Vec2::new(10.0, 10.0));
+        assert_eq!(moved.middle, [2.0, 5.0]);
     }
 
     #[test]

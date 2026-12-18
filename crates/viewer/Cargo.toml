@@ -21,9 +21,10 @@ path = "src/main.rs"
 tsmodel.workspace = true
 tsio.workspace = true
 dbc.workspace = true
+basemap.workspace = true
 # The self-test writes a long series to check plots that are made on another thread.
 rpc3.workspace = true
-egui = { version = "0.37", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 # Pinned to a commit, newer than the last tag. For work on both at once, uncomment the [patch] in the workspace Cargo.toml.
 plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "aeedfda" }

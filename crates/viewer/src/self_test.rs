@@ -1259,6 +1259,15 @@ fn geospatial(walk: &mut Walk, dir: &Path) {
         "with a latitude and a longitude there is a map, and a slider along the path",
     );
     let Some((pane, slider)) = last.pane.zip(last.sliders.first().cloned()) else { return };
+    walk.frame(vec![Event::PointerMoved(pane.center())]);
+    walk.settle();
+    let last = walk.app.map.last.clone();
+    let written: Vec<String> = walk.written().into_iter().map(|(text, _)| text).collect();
+    let long = last.scale.map(|(_, bar)| bar.label());
+    walk.check(
+        [&long, &last.says].into_iter().all(|s| s.as_ref().is_some_and(|s| written.contains(s))),
+        &format!("the map says how long something is and where: {long:?}, {:?}", last.says),
+    );
 
     // One slider moves the others.
     let top = Pos2::new(slider.window.center().x, slider.window.top());

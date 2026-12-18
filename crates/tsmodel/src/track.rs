@@ -60,6 +60,19 @@ impl Track {
         samples: impl IntoIterator<Item = (f64, f64, f64)>,
         scale: impl FnOnce([f64; 4]) -> [f64; 2],
     ) -> Option<Track> {
+        Track::measured(samples, scale, |[sx, sy], [x0, y0], [x1, y1]| {
+            ((x1 - x0) * sx).hypot((y1 - y0) * sy)
+        })
+    }
+
+    /// The same where a distance is not the same everywhere: `apart` is asked for that from each
+    /// sample to the next, given what `scale` said and the x and y of both. What `scale` says is
+    /// near enough then for what is to be left out in drawing.
+    pub fn measured(
+        samples: impl IntoIterator<Item = (f64, f64, f64)>,
+        scale: impl FnOnce([f64; 4]) -> [f64; 2],
+        apart: impl Fn([f64; 2], [f64; 2], [f64; 2]) -> f64,
+    ) -> Option<Track> {
         let (mut time, mut x, mut y) = (Vec::new(), Vec::new(), Vec::new());
         // The samples kept that come after some without a position.
         let mut after_none: Vec<usize> = Vec::new();
@@ -104,7 +117,7 @@ impl Track {
         let mut along = Vec::with_capacity(time.len());
         along.push(0.0);
         for i in 1..time.len() {
-            far += ((x[i] - x[i - 1]) * scale[0]).hypot((y[i] - y[i - 1]) * scale[1]);
+            far += apart(scale, [x[i - 1], y[i - 1]], [x[i], y[i]]);
             along.push(far);
         }
         let mut track =
@@ -451,6 +464,17 @@ mod tests {
         });
         let t = t.unwrap();
         assert_eq!((t.length(), t.at(1.0)), (2.0, Some([4.0, 10.0])));
+    }
+
+    #[test]
+    fn distances_can_be_others_elsewhere() {
+        let samples = [(0., 0., 0.), (1., 1., 0.), (2., 1., 5.), (3., 2., 5.)];
+        // Further to the north x is half as long.
+        let apart = |_: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+            ((b[0] - a[0]) * if a[1] > 1.0 { 0.5 } else { 1.0 }).hypot(b[1] - a[1])
+        };
+        let t = Track::measured(samples, |_| [1.0, 1.0], apart).unwrap();
+        assert_eq!([1.0, 2.0, 3.0].map(|at| t.distance_at(at)), [1.0, 6.0, 6.5]);
     }
 
     #[test]

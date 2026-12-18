@@ -99,8 +99,11 @@ move one another. Pointing at a plot marks the place on the map. Of paths from s
 channels each has a colour, which outlines its plots too; a click on one in the line over the map
 shows it alone.
 
-The map is moved and zoomed with the same mouse buttons as a plot, always both ways at once. It
-has no streets or borders on it, and a position is forgotten when its file is closed.
+The map is moved and zoomed with the same mouse buttons as a plot, always both ways at once, and
+by spreading two fingers on a touchpad. Latitudes and longitudes are on a map as the web has it
+(Web Mercator), with a scale in its corner and the coordinates under the pointer. Distances along
+a path are those on the globe. It has no streets or borders on it, and a position is forgotten
+when its file is closed.
 
 ## Building
 
@@ -120,6 +123,7 @@ that needs is said in `packaging/windows/build-cross.sh`. The test data is descr
 | `mdf` | Reader for ASAM MDF 3.x and 4.x |
 | `rpc3` | Reader and writer for MTS RPC III |
 | `dbc` | DBC parser, and CAN and CAN FD frame decoder |
+| `basemap` | The map of the Earth that paths are drawn on |
 | `tsmodel` | The model every format is read into: series, shared time bases, units |
 | `tsio` | Opens files of every format as that model |
 | `viewer` | The application |
