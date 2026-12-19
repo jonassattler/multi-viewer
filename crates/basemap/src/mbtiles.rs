@@ -11,7 +11,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::camera::TILE;
 use crate::draw::{self, Pen};
-use crate::shortbread::{self, Scene};
+use crate::shortbread::{self, Name, Scene};
 use crate::{Error, TileId};
 
 /// The deepest zoom there can be: a tile there is some centimetres wide.
@@ -328,6 +328,14 @@ fn uri_of(path: &[u8], windows: bool) -> String {
     uri + "?mode=ro&immutable=1"
 }
 
+/// A tile as it is seen.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Tile {
+    pub picture: ColorImage,
+    /// What is to be written on a vector tile, and on which: it may be one that this is a part of.
+    pub names: Option<(TileId, Arc<Vec<Name>>)>,
+}
+
 /// A map that is open, for as long as this is kept.
 pub(crate) struct Reader {
     db: Connection,
@@ -349,12 +357,14 @@ impl Reader {
 
     /// A tile as a picture, which a vector tile is made into as the pen says. None if the map has
     /// none there, and an error if it cannot be read.
-    pub fn tile(&mut self, id: TileId, pen: Pen) -> Result<Option<ColorImage>, String> {
+    pub fn tile(&mut self, id: TileId, pen: Pen) -> Result<Option<Tile>, String> {
         if !self.vector {
-            return self.bytes(id)?.map(|b| picture(&b)).transpose();
+            let Some(bytes) = self.bytes(id)? else { return Ok(None) };
+            return Ok(Some(Tile { picture: picture(&bytes)?, names: None }));
         }
         let Some((of, scene)) = self.scene(id)? else { return Ok(None) };
-        draw::draw(&scene, of, id, pen).map(Some).ok_or_else(|| "it cannot be drawn".to_owned())
+        let picture = draw::draw(&scene, of, id, pen).ok_or("it cannot be drawn")?;
+        Ok(Some(Tile { picture, names: Some((of, scene.names.clone())) }))
     }
 
     fn bytes(&self, id: TileId) -> Result<Option<Vec<u8>>, String> {
@@ -489,7 +499,7 @@ mod tests {
         assert_eq!(inspect(&s.path).unwrap().zooms, [0, 2]);
         let id = TileId { zoom: 2, x: 3, y: 1 };
         let tile = reader(&s.path).tile(id, PEN).unwrap().unwrap();
-        assert_eq!(tile.pixels[0], sample::colour(id));
+        assert_eq!(tile.picture.pixels[0], sample::colour(id));
     }
 
     #[test]
@@ -532,7 +542,11 @@ mod tests {
             [(0, 0, 0), (1, 1, 0), (3, 5, 2), (3, 0, 7)].map(|(zoom, x, y)| TileId { zoom, x, y })
         {
             let tile = reader.tile(id, PEN).unwrap().unwrap();
-            assert_eq!((tile.size, tile.pixels[0]), ([256, 256], sample::colour(id)), "{id:?}");
+            assert_eq!(
+                (tile.picture.size, tile.picture.pixels[0]),
+                ([256, 256], sample::colour(id)),
+                "{id:?}"
+            );
         }
         assert_eq!(reader.tile(TileId { zoom: 4, x: 0, y: 0 }, PEN), Ok(None));
         let bad = TileId { zoom: 5, x: 1, y: 1 };
@@ -569,7 +583,7 @@ mod tests {
         let mut reader = reader(&s.path);
         let mut at = |zoom, x, y, theme| {
             let tile = reader.tile(TileId { zoom, x, y }, Pen { theme, side: 256 });
-            tile.unwrap().map(|tile| tile[(128, 0)])
+            tile.unwrap().map(|tile| tile.picture[(128, 0)])
         };
         let forest = at(2, 1, 1, Theme::Light).unwrap();
         assert_ne!(at(2, 1, 1, Theme::Dark).unwrap(), forest);
@@ -633,7 +647,7 @@ mod tests {
                 let [x, y] = crate::world(place).map(|v| v * f64::from(1u32 << zoom));
                 let tile = reader.tile(TileId { zoom, x: x as u32, y: y as u32 }, PEN);
                 let pixel = [x, y].map(|v| (v.fract() * 256.0) as usize);
-                let is = tile.unwrap().unwrap()[(pixel[0], pixel[1])];
+                let is = tile.unwrap().unwrap().picture[(pixel[0], pixel[1])];
                 assert_eq!(is, egui::Color32::from_rgb(250, 205, 100), "{place:?} {zoom}");
             }
         }
@@ -659,7 +673,7 @@ mod tests {
                 let pen = Pen { theme: Theme::Light, side: 512 };
                 let tile = reader.tile(id, pen).unwrap().unwrap();
                 let pixel = [x, y].map(|v| (v.fract() * 512.0) as usize);
-                let is = tile[(pixel[0], pixel[1])];
+                let is = tile.picture[(pixel[0], pixel[1])];
                 assert_eq!(is, egui::Color32::from_rgb(252, 228, 164), "{place:?} {zoom}");
             }
         }

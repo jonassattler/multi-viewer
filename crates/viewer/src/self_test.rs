@@ -1543,6 +1543,11 @@ fn maps(walk: &mut Walk, dir: &Path) {
         seen == all.map(|theme| (Some(basemap::Sight::Map), Some(theme))),
         &format!("a map of vector tiles is drawn in the colours that are picked: {seen:?}"),
     );
+    let names: Vec<&str> = walk.app.map.last.names.iter().map(|(text, _)| text.as_str()).collect();
+    walk.check(
+        ["Made-up Town", "East Side", "Main Road"].iter().all(|name| names.contains(name)),
+        &format!("the names of places and streets are on it: {names:?}"),
+    );
     walk.act(Action::ClearMaps);
     walk.check(walk.app.maps.list.is_empty(), "…and is deleted as any other");
     let failure = walk.app.notices.iter().find(|n| n.text.contains("map")).cloned();

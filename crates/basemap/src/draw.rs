@@ -19,9 +19,14 @@ pub struct Pen {
 // --- the colours ---------------------------------------------------------------------------
 
 /// A colour of the light map, and the one of the dark map.
-type Ink = [u32; 2];
+pub(crate) type Ink = [u32; 2];
 
-const GROUND: Ink = [0xf5f4f0, 0x1f2123];
+pub(crate) fn colour(ink: Ink, theme: Theme) -> Color32 {
+    let [_, r, g, b] = ink[usize::from(theme == Theme::Dark)].to_be_bytes();
+    Color32::from_rgb(r, g, b)
+}
+
+pub(crate) const GROUND: Ink = [0xf5f4f0, 0x1f2123];
 
 fn of_area(area: Area) -> Ink {
     match area {
@@ -63,7 +68,7 @@ fn of_line(line: Line) -> Ink {
 }
 
 /// The colour of a way, and that of its edges if it has any.
-fn of_way(way: Way) -> (Ink, Option<Ink>) {
+pub(crate) fn of_way(way: Way) -> (Ink, Option<Ink>) {
     let edges = |ink, edge| (ink, Some(edge));
     match way {
         Way::Path => ([0xcdbfa8, 0x454138], None),
@@ -211,9 +216,9 @@ pub fn draw(scene: &Scene, of: TileId, id: TileId, pen: Pen) -> Option<ColorImag
 
 impl Sheet {
     fn paint(&self, ink: Ink) -> Paint<'static> {
-        let [_, r, g, b] = ink[usize::from(self.theme == Theme::Dark)].to_be_bytes();
+        let [r, g, b, a] = colour(ink, self.theme).to_array();
         let mut paint = Paint::default();
-        paint.set_color_rgba8(r, g, b, 255);
+        paint.set_color_rgba8(r, g, b, a);
         paint
     }
 

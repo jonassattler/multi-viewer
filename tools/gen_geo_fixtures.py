@@ -284,6 +284,35 @@ def stops_and_gaps():
           stands=[70.0, 110.0], unknown=[[12.0, 13.4], [130.0, 135.9], [160.0, 161.9]])
 
 
+def bremen():
+    """A way through Bremen, to be looked at over a map of it. It is a curve through a few points
+    and keeps to no street: nothing in it comes from a map."""
+    way = np.array([(8.778, 53.0665), (8.790, 53.0725), (8.7985, 53.0745), (8.8065, 53.0775),
+                    (8.8125, 53.0832), (8.822, 53.0812), (8.8345, 53.0835)])
+    i = np.arange(1501)
+    u = i / i[-1] * (len(way) - 1)
+    k = np.minimum(u.astype(int), len(way) - 2)
+    u = (u - k)[:, None]
+    # Catmull and Rom's curve, which goes through every one of them.
+    a, b, c, d = (way[np.clip(k + by, 0, len(way) - 1)] for by in (-1, 0, 1, 2))
+    at = b + 0.5 * u * (c - a + u * (2 * a - 5 * b + 4 * c - d + u * (3 * (b - c) + d - a)))
+    t, lon, lat = i / 4, at[:, 0], at[:, 1]
+    path = OUT / "bremen.h5"
+    with h5py.File(path, "w") as f:
+        g = f.create_group("drive")
+        for channel, values, unit in (
+            ("Time", t, "s"),
+            ("latitude", lat, "deg"),
+            ("longitude", lon, "deg"),
+            ("speed", 42 + 11 * np.sin(i / 90), "km/h"),
+        ):
+            g[channel] = values
+            g[channel].attrs["unit"] = unit
+    print(path.name, path.stat().st_size, "bytes")
+    track("bremen", path.name, "lat_lon",
+          {"group": "drive", "x": ["longitude"], "y": ["latitude"]}, t, lon, lat)
+
+
 def no_position():
     """A drive, and nothing that says where."""
     n = 2000
@@ -321,6 +350,7 @@ def main():
     displacement()
     two_drives()
     stops_and_gaps()
+    bremen()
     no_position()
     (OUT / "tracks.json").write_text(json.dumps(tracks, indent=1) + "\n")
 

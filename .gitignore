@@ -1,6 +1,9 @@
 /target
 /tools/.venv
 /testdata/external/
+# Maps of real places are large and have a licence of their own: only the made-up town is kept.
+/testdata/generated/geo/*.mbtiles
+!/testdata/generated/geo/made_up*.mbtiles
 *.swp
 /dist
 /.appimage-tools/

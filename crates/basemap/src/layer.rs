@@ -7,14 +7,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use egui::{
-    Color32, ColorImage, Context, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions,
-    Theme,
+    Color32, Context, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions, Theme,
 };
 
 use crate::camera::{View, MOST_ZOOM, TILE};
 use crate::draw::Pen;
 use crate::library::Map;
-use crate::mbtiles::{About, Format, Reader};
+use crate::mbtiles::{About, Format, Reader, Tile};
+use crate::names::{Faces, Names, Over, Part};
+use crate::shortbread::Name;
 
 /// How many bytes of tiles are kept, beside those in view.
 const KEPT: usize = 128 << 20;
@@ -76,8 +77,14 @@ pub enum Sight {
     TooFar,
 }
 
+/// A tile that can be painted, and which names are on it, or on the one that it is a part of.
+struct Ready {
+    texture: TextureHandle,
+    names: Option<(TileId, Arc<Vec<Name>>)>,
+}
+
 enum Slot {
-    Ready(TextureHandle),
+    Ready(Ready),
     /// The map has none there, or one that cannot be read.
     None,
 }
@@ -89,7 +96,7 @@ struct Kept {
     seen: u64,
 }
 
-type Read = Result<Option<ColorImage>, String>;
+type Read = Result<Option<Tile>, String>;
 
 /// A tile, and the how manieth pen it is drawn with: with another it is another.
 type Job = (TileId, u64);
@@ -160,8 +167,19 @@ pub struct Layer {
     waiting: bool,
     failure: Option<String>,
     pen: Pen,
-    /// The tiles that were painted last: what part of each, and where.
-    painted: Vec<(TileId, Rect, Rect)>,
+    /// The tiles that were painted last.
+    painted: Vec<Painted>,
+    names: Names,
+}
+
+/// A tile, or a part of one, that was painted.
+#[derive(Clone, Copy, Debug)]
+struct Painted {
+    id: TileId,
+    part: Rect,
+    rect: Rect,
+    /// What of the world it is: `[west, north, east, south]`, and past 1 to the east of it.
+    world: [f64; 4],
 }
 
 impl Drop for Layer {
@@ -236,6 +254,7 @@ impl Layer {
             failure: None,
             pen,
             painted: Vec::new(),
+            names: Names::default(),
         }
     }
 
@@ -286,6 +305,7 @@ impl Layer {
         self.take_in(p.ctx());
         self.frame += 1;
         self.painted.clear();
+        self.names.clear();
         self.waiting = false;
         let zoom = self.zoom(view, p.pixels_per_point());
         let many = (1u64 << zoom) as f64;
@@ -302,28 +322,29 @@ impl Layer {
             let at = view.on_screen([x / many, y / many]);
             Pos2::new((at.x * pixel).round() / pixel, (at.y * pixel).round() / pixel)
         };
-        let mut cells: Vec<(TileId, Rect)> = Vec::new();
+        let mut cells: Vec<(TileId, Rect, [f64; 4])> = Vec::new();
         for y in y0 as i64..y1 as i64 {
             for x in x0 as i64..x1 as i64 {
                 // East of the world there is the world again.
                 let id = TileId { zoom, x: x.rem_euclid(1 << zoom) as u32, y: y as u32 };
                 let (x, y) = (x as f64, y as f64);
-                cells.push((id, Rect::from_min_max(at(x, y), at(x + 1.0, y + 1.0))));
+                let world = [x, y, x + 1.0, y + 1.0].map(|v| v / many);
+                cells.push((id, Rect::from_min_max(at(x, y), at(x + 1.0, y + 1.0)), world));
             }
         }
         // What is in the middle is looked at.
         let middle = view.rect().center();
-        cells.sort_by(|(_, a), (_, b)| {
+        cells.sort_by(|(_, a, _), (_, b, _)| {
             let off = |r: &Rect| r.center().distance_sq(middle);
             off(a).total_cmp(&off(b))
         });
         let mut wanted = Vec::new();
-        for (id, rect) in cells {
-            self.cell(id, rect, &mut wanted);
+        for (id, rect, world) in cells {
+            self.cell(id, rect, world, &mut wanted);
         }
-        for (id, part, rect) in &self.painted {
-            if let Some(Kept { slot: Slot::Ready(texture), .. }) = self.tiles.get(id) {
-                let mut mesh = Mesh::with_texture(texture.id());
+        for Painted { id, part, rect, .. } in &self.painted {
+            if let Some(Kept { slot: Slot::Ready(tile), .. }) = self.tiles.get(id) {
+                let mut mesh = Mesh::with_texture(tile.texture.id());
                 mesh.add_rect_with_uv(*rect, *part, Color32::WHITE);
                 p.add(Shape::mesh(mesh));
             }
@@ -331,7 +352,7 @@ impl Layer {
         self.waiting = !wanted.is_empty() && self.failure_of_all().is_none();
         self.want(wanted);
         self.forget();
-        let rough = |(id, ..): &(TileId, Rect, Rect)| id.zoom + ROUGH <= zoom;
+        let rough = |painted: &Painted| painted.id.zoom + ROUGH <= zoom;
         match (self.painted.is_empty(), self.waiting) {
             (false, false) if self.painted.iter().all(rough) => Sight::Rough,
             (false, _) => Sight::Map,
@@ -340,9 +361,30 @@ impl Layer {
         }
     }
 
+    /// Write what is called something on what was painted last, in the colours it is in, and beside
+    /// what is drawn over it. Pictures have their names on them.
+    pub fn paint_names(&mut self, p: &Painter, view: &View, faces: &Faces, over: &Over) {
+        let named = self.painted.iter().filter_map(|painted| {
+            let Some(Kept { slot: Slot::Ready(tile), .. }) = self.tiles.get(&painted.id) else {
+                return None;
+            };
+            let (of, names) = tile.names.clone()?;
+            Some((Part { of, world: painted.world }, names))
+        });
+        let named: Vec<_> = named.collect();
+        if !named.is_empty() {
+            self.names.paint(p, view, self.pen.theme, faces, over, named);
+        }
+    }
+
+    /// What was written last, and where.
+    pub fn names(&self) -> impl Iterator<Item = (&str, Rect)> {
+        self.names.seen()
+    }
+
     /// What is seen where a tile belongs: the tile, or else the part of one over it, larger, with
     /// those of its quarters on it that are there.
-    fn cell(&mut self, id: TileId, rect: Rect, wanted: &mut Vec<TileId>) {
+    fn cell(&mut self, id: TileId, rect: Rect, world: [f64; 4], wanted: &mut Vec<TileId>) {
         let frame = self.frame;
         let mut asked = false;
         let mut next = Some(id);
@@ -351,7 +393,7 @@ impl Layer {
                 Some(kept) => {
                     kept.seen = frame;
                     if matches!(kept.slot, Slot::Ready(_)) {
-                        self.painted.push((tile, id.within(tile), rect));
+                        self.painted.push(Painted { id: tile, part: id.within(tile), rect, world });
                         break;
                     }
                 }
@@ -375,7 +417,11 @@ impl Layer {
                     let at = |p: Pos2| rect.lerp_inside(p.to_vec2());
                     let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                     let rect = Rect::from_min_max(at(part.min), at(part.max));
-                    self.painted.push((quarter, whole, rect));
+                    let [west, north, east, south] = world;
+                    let (w, h) = ((east - west) / 2.0, (south - north) / 2.0);
+                    let (west, north) = (west + f64::from(x) * w, north + f64::from(y) * h);
+                    let world = [west, north, west + w, north + h];
+                    self.painted.push(Painted { id: quarter, part: whole, rect, world });
                 }
             }
         }
@@ -428,10 +474,11 @@ impl Layer {
         }
         for (id, read) in done {
             let (slot, bytes) = match read {
-                Ok(Some(image)) => {
-                    let bytes = bytes_of(&image);
+                Ok(Some(tile)) => {
+                    let bytes = bytes_of(&tile);
                     let name = format!("map tile {}/{}/{}", id.zoom, id.x, id.y);
-                    (Slot::Ready(ctx.load_texture(name, image, TextureOptions::LINEAR)), bytes)
+                    let texture = ctx.load_texture(name, tile.picture, TextureOptions::LINEAR);
+                    (Slot::Ready(Ready { texture, names: tile.names }), bytes)
                 }
                 Ok(None) => (Slot::None, 0),
                 Err(e) => {
@@ -470,8 +517,8 @@ impl Layer {
     }
 }
 
-fn bytes_of(image: &ColorImage) -> usize {
-    image.pixels.len() * size_of::<Color32>()
+fn bytes_of(tile: &Tile) -> usize {
+    tile.picture.pixels.len() * size_of::<Color32>()
 }
 
 #[cfg(test)]
@@ -545,14 +592,10 @@ mod tests {
         let v = view([11.5755, 48.1374], 4.2);
         assert_eq!(run.settle(&v), Sight::Map);
         // Those that are drawn are of the zoom that is the nearest, and cover all of the room.
-        let covered: f32 = run
-            .layer
-            .painted
-            .iter()
-            .map(|(_, _, rect)| rect.intersect(v.rect()).area().max(0.0))
-            .sum();
+        let covered: f32 =
+            run.layer.painted.iter().map(|p| p.rect.intersect(v.rect()).area().max(0.0)).sum();
         assert!((covered - v.rect().area()).abs() < 1.0, "{covered}");
-        for (id, part, rect) in &run.layer.painted {
+        for Painted { id, part, rect, .. } in &run.layer.painted {
             assert_eq!((id.zoom, part.min, part.size()), (4, Pos2::ZERO, Vec2::splat(1.0)));
             // By the formula there is for the numbers of tiles.
             let [lon, lat] = v.under(rect.center());
@@ -574,18 +617,18 @@ mod tests {
         assert_eq!(run.frame(&closer), Sight::Map);
         let covered = |run: &Run| {
             let parts = run.layer.painted.iter();
-            parts.map(|(_, _, rect)| rect.intersect(closer.rect()).area()).sum::<f32>()
+            parts.map(|p| p.rect.intersect(closer.rect()).area()).sum::<f32>()
         };
-        assert!(run.layer.painted.iter().any(|(id, part, _)| id.zoom == 3 && part.width() == 0.25));
+        assert!(run.layer.painted.iter().any(|p| p.id.zoom == 3 && p.part.width() == 0.25));
         assert!((covered(&run) - closer.rect().area()).abs() < 1.0);
         run.settle(&closer);
-        assert!(run.layer.painted.iter().all(|(id, _, _)| id.zoom == 5));
+        assert!(run.layer.painted.iter().all(|p| p.id.zoom == 5));
         // And from a little farther again their quarters.
         let farther = view(at, 4.0);
         run.frame(&farther);
-        assert!(run.layer.painted.iter().any(|(id, _, _)| id.zoom == 5));
+        assert!(run.layer.painted.iter().any(|p| p.id.zoom == 5));
         run.settle(&farther);
-        assert!(run.layer.painted.iter().all(|(id, _, _)| id.zoom == 4));
+        assert!(run.layer.painted.iter().all(|p| p.id.zoom == 4));
     }
 
     #[test]
@@ -596,9 +639,9 @@ mod tests {
         s.tile(more, &sample::picture(more, ImageFormat::Png, 256));
         let mut run = Run::new(s);
         assert_eq!(run.settle(&view([11.5755, 48.1374], 7.0)), Sight::Map);
-        assert!(run.layer.painted.iter().all(|(id, _, _)| *id == more), "{:?}", run.layer.painted);
+        assert!(run.layer.painted.iter().all(|p| p.id == more), "{:?}", run.layer.painted);
         assert_eq!(run.settle(&view([100.0, -30.0], 7.0)), Sight::Map);
-        for (id, part, _) in &run.layer.painted {
+        for Painted { id, part, .. } in &run.layer.painted {
             assert_eq!((id.zoom, part.width()), (3, 0.5));
         }
         // Nothing was asked for a second time.
@@ -642,16 +685,16 @@ mod tests {
         // Much closer than it has tiles for, it is still drawn for the zoom that is seen.
         let v = view([11.5755, 48.1374], 12.0);
         assert_eq!(run.settle(&v), Sight::Map);
-        assert!(run.layer.painted.iter().all(|(id, part, rect)| {
+        assert!(run.layer.painted.iter().all(|Painted { id, part, rect, .. }| {
             // A zoom there is of tiles half as wide.
             id.zoom == 11 && part.width() == 1.0 && (rect.width() - 512.0).abs() < 1.5
         }));
         let sides = |run: &Run| {
             let of = |id: &TileId| match &run.layer.tiles[id].slot {
-                Slot::Ready(texture) => texture.size(),
+                Slot::Ready(tile) => tile.texture.size(),
                 Slot::None => [0, 0],
             };
-            run.layer.painted.iter().map(|(id, ..)| of(id)).collect::<HashSet<_>>()
+            run.layer.painted.iter().map(|p| of(&p.id)).collect::<HashSet<_>>()
         };
         assert_eq!(sides(&run), HashSet::from([[725, 725]]));
         // In other colours it is drawn anew, and nothing of the former ones is left.
@@ -667,9 +710,9 @@ mod tests {
         let mut run = Run::new(Sample::new().tiles(0..=2, ImageFormat::Png, 256));
         let v = view([179.9, 0.0], 2.0);
         assert_eq!(run.settle(&v), Sight::Map);
-        let columns: HashSet<u32> = run.layer.painted.iter().map(|(id, _, _)| id.x).collect();
+        let columns: HashSet<u32> = run.layer.painted.iter().map(|p| p.id.x).collect();
         assert!(columns.contains(&3) && columns.contains(&0));
-        for (id, _, rect) in &run.layer.painted {
+        for Painted { id, rect, .. } in &run.layer.painted {
             let [lon, _] = v.under(rect.center());
             assert_eq!(id.x, ((lon + 180.0) / 90.0) as u32);
         }

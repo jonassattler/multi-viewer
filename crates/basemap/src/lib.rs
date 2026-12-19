@@ -24,8 +24,9 @@
 //!
 //! What the map is of comes from files of tiles ([`Library`]): the whole world on one, and ever
 //! more of them for a closer look. They are pictures, or say what there is and where, and are
-//! drawn here in light or dark colours. A [`Layer`] is one such map that is open, and paints what
-//! is in view. Nothing here asks the network for anything.
+//! drawn here in light or dark colours, with the names of places and streets over them. A
+//! [`Layer`] is one such map that is open, and paints what is in view. Nothing here asks the
+//! network for anything.
 
 mod camera;
 mod draw;
@@ -33,6 +34,7 @@ mod globe;
 mod layer;
 mod library;
 mod mbtiles;
+mod names;
 #[cfg(test)]
 mod sample;
 mod scale;
@@ -45,6 +47,7 @@ pub use globe::{degrees, distance, world, EARTH, MOST_NORTH};
 pub use layer::{Layer, Sight, TileId};
 pub use library::{Library, Map, Progress};
 pub use mbtiles::{About, Format};
+pub use names::{Faces, Over};
 pub use scale::{coordinates, paint_note, paint_scale, Corner, Look, ScaleBar};
 
 /// Why something could not be done with a map, as it can be read by who wanted it.

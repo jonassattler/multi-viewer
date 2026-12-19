@@ -649,6 +649,71 @@ fn a_vector_map_is_in_the_colours_that_are_picked_for_it() {
 }
 
 #[test]
+fn the_names_on_a_vector_map_are_written_beside_the_paths() {
+    let folder = Folder::new("names");
+    let mut run = Run::new();
+    run.app.keep_maps_in(&folder.0);
+    let file = run.open("decimal_degrees.mf4");
+    let speed = run.series(file, None, "VehicleSpeed");
+    run.map_of(speed);
+    let path = run.place(speed, Kind::LatLon);
+    // A map of pictures has its names on them.
+    run.act(Action::AddMap(fixtures().join("made_up.mbtiles"), false));
+    assert!(run.app.map.last.names.is_empty());
+
+    run.act(Action::AddMap(fixtures().join("made_up_vector.mbtiles"), false));
+    let last = run.app.map.last.clone();
+    let pane = last.pane.unwrap();
+    let at = |name: &str| {
+        let of = last.names.iter().find(|(text, _)| text == name);
+        of.unwrap_or_else(|| panic!("no {name} in {:?}", last.names)).1
+    };
+    // One of them is in letters that the viewer has none for, and has another name abroad.
+    for name in ["Made-up Town", "Old Side", "East Side", "Main Road", "B 1", "Seventh Street"] {
+        assert!(pane.intersects(at(name)), "{name} at {}", at(name));
+    }
+    let [west, east, south, north] = run.view(Kind::LatLon);
+    let on_screen = |[lon, lat]: [f64; 2]| {
+        // A town is so small that a degree is as long all over it.
+        let (x, y) = ((lon - west) / (east - west), (north - lat) / (north - south));
+        pane.min + pane.size() * Vec2::new(x as f32, y as f32)
+    };
+    let town = at("Made-up Town").center().distance(on_screen([11.5790, 48.1400]));
+    assert!(town < 60.0, "the town's name is {town} points from where the town is");
+    // The main road is under the path, and no name is on that.
+    let track = run.app.geo.track(&path).unwrap();
+    let places: Vec<Pos2> =
+        (0..=1200).filter_map(|i| track.at(f64::from(i) / 10.0)).map(on_screen).collect();
+    for name in ["Made-up Town", "Old Side", "East Side", "B 1"] {
+        assert!(!places.iter().any(|&p| at(name).contains(p)), "{name} is on the path");
+    }
+    let road = at("Main Road");
+    let off = places.iter().map(|p| road.distance_to_pos(*p)).fold(f32::INFINITY, f32::min);
+    assert!(off < 15.0, "its name is {off} points from the main road");
+
+    // They go with the map, and none is under what is written in its corners.
+    run.drag(pane.center(), pane.center() + Vec2::new(0.0, -60.0), PointerButton::Primary);
+    let moved = &run.app.map.last;
+    let b1 = moved.names.iter().find(|(text, _)| text == "B 1").unwrap().1;
+    let by = b1.min - at("B 1").min;
+    assert!((by - Vec2::new(0.0, -60.0)).length() < 1.5, "{by}");
+    let (scale, _) = moved.scale.unwrap();
+    assert!(!moved.names.iter().any(|(_, at)| at.intersects(scale)));
+    // The road somebody drove on says what it is called, from where all of it is half as large as
+    // it can be to where it is twice as large.
+    run.click(run.app.map.last.fit.unwrap().center());
+    run.wheel(pane.center(), -3.0);
+    for _ in 0..13 {
+        let names = &run.app.map.last.names;
+        let zoom = run.app.map.last.scale.unwrap().1;
+        assert!(names.iter().any(|(text, _)| text == "Main Road"), "{zoom:?}: {names:?}");
+        run.wheel(pane.center(), 0.5);
+    }
+    run.act(Action::ShowMap(None));
+    assert!(run.app.map.last.names.is_empty());
+}
+
+#[test]
 fn a_map_whose_file_is_gone_says_so() {
     let folder = Folder::new("gone");
     let maps = folder.0.join("maps");

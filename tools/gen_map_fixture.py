@@ -156,7 +156,7 @@ def field(number, value):
 
 def vector_layer(name, things, zoom, x, y):
     """Those of some things that are on a tile. Each is whether it is an area, where it is and what
-    is said of it."""
+    is said of it. One that is in one place only is no line, but that place."""
     keys, values, features = [], [], b""
     for area, (lon, lat), said in things:
         tx, ty = on_tiles(lon, lat, zoom)
@@ -177,17 +177,39 @@ def vector_layer(name, things, zoom, x, y):
             keys += [key] if key not in keys else []
             values += [value] if value not in values else []
             tags += [keys.index(key), values.index(value)]
-        features += field(2, field(2, b"".join(map(varint, tags))) + field(3, 3 if area else 2)
+        features += field(2, field(2, b"".join(map(varint, tags))) + field(3, 3 if area else min(len(places), 2))
                           + field(4, b"".join(map(varint, steps))))
     if not features:
         return b""
     return field(3, field(1, name.encode()) + features + b"".join(field(3, k.encode()) for k in keys)
-                 + b"".join(field(4, field(1, v.encode())) for v in values) + field(5, 4096) + field(15, 2))
+                 + b"".join(field(4, field(5, v) if isinstance(v, int) else field(1, v.encode())) for v in values) + field(5, 4096) + field(15, 2))
 
 
 def box_of(west, south, east, north):
     """Around it as it is seen on a map: to the east along the north, and back along the south."""
     return np.array([west, east, east, west, west]), np.array([north, north, south, south, north])
+
+
+def names(zoom):
+    """What is called something, by layer. One place is called what not every font has letters for."""
+    place = lambda lon, lat: (np.array([lon]), np.array([lat]))
+    west, south, east, north = TOWN
+    of = lambda lon, lat, kind, people, name, english=None: (
+        False, place(lon, lat), {"kind": kind, "name": name, "name_en": english or name, "population": people})
+    places = [of(11.5790, 48.1400, "town", 12000, "Made-up Town"),
+              of(11.5762, 48.1408, "suburb", 4000, "Old Side"),
+              of(11.5832, 48.1392, "suburb", 3000, "\u6771\u753a", "East Side")]
+    road = [(False, drive(), {"kind": "primary", "name": "Main Road", "ref": "B 1"})]
+    # A street is in pieces, from one corner to the next.
+    ways = []
+    for lat, name in [(south + 4 * 0.00105, "Fourth Street"), (south + 7 * 0.00105, "Seventh Street")]:
+        lon = np.arange(west, east + 1e-9, 0.0015)
+        ways += [(False, (lon[i : i + 2], np.array([lat, lat])), {"kind": "residential", "name": name}) for i in range(len(lon) - 1)]
+    return {
+        "place_labels": places,
+        "street_labels": road + (ways if zoom >= 14 else []),
+        "water_lines_labels": [(False, river(), {"kind": "river", "name": "Blue River"})] if zoom >= 13 else [],
+    }
 
 
 def vector_tile(zoom, x, y):
@@ -203,7 +225,7 @@ def vector_tile(zoom, x, y):
         "water_polygons": [(True, water, {"kind": "river"})],
         "streets": ways + [(False, drive(), {"kind": "primary"})],
         "buildings": [(True, box_of(*part), {}) for box in houses for part in half(box)] if zoom >= 14 else [],
-    }
+    } | names(zoom)
     tile = b"".join(vector_layer(name, things, zoom, x, y) for name, things in layers.items())
     return gzip.compress(tile, 9, mtime=0)
 
@@ -256,8 +278,8 @@ def vectors():
 
 def main():
     write("made_up.mbtiles", ZOOMS, {"format": "png"}, pictures())
-    names = ["land", "water_polygons", "streets", "buildings"]
-    said = {"format": "pbf", "json": json.dumps({"vector_layers": [{"id": name, "fields": {}} for name in names]})}
+    layers = ["land", "water_polygons", "streets", "buildings", *names(VECTOR_ZOOMS[-1])]
+    said = {"format": "pbf", "json": json.dumps({"vector_layers": [{"id": name, "fields": {}} for name in layers]})}
     write("made_up_vector.mbtiles", VECTOR_ZOOMS, said, vectors())
 
 

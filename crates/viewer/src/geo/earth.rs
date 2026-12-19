@@ -4,7 +4,7 @@
 
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use basemap::{Camera, Corner, Layer, Look, Sight, View};
+use basemap::{Camera, Corner, Faces, Layer, Look, Over, Sight, View};
 
 use super::map::{self, Move, Shown};
 use super::PathKey;
@@ -41,6 +41,8 @@ pub(super) struct Earth {
     /// What it showed last, and where.
     view: Option<View>,
     drawn: Option<Drawn>,
+    /// How many times the lines were made.
+    round: u64,
     /// Where a drag with the right button began.
     band: Option<Pos2>,
     /// The paths that were on it.
@@ -53,6 +55,8 @@ pub(super) struct Earth {
     pub sight: Option<Sight>,
     pub credit: Option<String>,
     pub note: Option<String>,
+    /// What is written on it, and where.
+    pub names: Vec<(String, Rect)>,
 }
 
 impl Earth {
@@ -112,14 +116,16 @@ impl Earth {
         self.view = view;
         (self.scale, self.says) = (None, None);
         (self.sight, self.credit, self.note) = (None, None, None);
+        self.names.clear();
         let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
         p.rect_filled(pane, CornerRadius::ZERO, t.background);
         if let Some(view) = &view {
             let map = app.shown_map();
             self.sight = layer.as_ref().map(|_| Sight::Nothing);
             let mut failure = None;
-            if let Some((layer, theme)) = layer {
-                self.sight = Some(layer.paint(&p, view, theme));
+            let mut layer = layer;
+            if let Some((layer, theme)) = &mut layer {
+                self.sight = Some(layer.paint(&p, view, *theme));
                 failure = layer.failure().map(str::to_owned);
             }
             self.lines(app, view, shown, t.background);
@@ -142,13 +148,16 @@ impl Earth {
                 font: carbon::mono(carbon::LABEL),
             };
             let words = Look { font: carbon::sans(carbon::LABEL), ..look.clone() };
-            self.scale = Some(basemap::paint_scale(&p, view, &look, Corner::SouthWest));
+            let scale = basemap::paint_scale(&p, view, &look, Corner::SouthWest);
+            self.scale = Some(scale);
+            let mut notes = vec![scale.0];
             let mut credit = None;
             if let Some(map) = map {
                 if on_map && !map.about.credit.is_empty() {
                     let says = &map.about.credit;
                     let corner = (Corner::SouthEast, None);
                     credit = Some(basemap::paint_note(&p, view, &words, corner, says));
+                    notes.extend(credit);
                     self.credit = Some(says.clone());
                 }
                 let name = &map.name;
@@ -168,14 +177,26 @@ impl Earth {
                     (Some(Sight::Map | Sight::Loading), _) => None,
                 };
                 if let Some(note) = &self.note {
-                    basemap::paint_note(&p, view, &words, (Corner::NorthWest, None), note);
+                    let corner = (Corner::NorthWest, None);
+                    notes.push(basemap::paint_note(&p, view, &words, corner, note));
                 }
             }
             if let Some(at) = response.hover_pos().filter(|&at| pane.contains(at)) {
                 let place = view.under(at);
                 let says = basemap::coordinates(place, view.metres_per_point(place[1]));
-                basemap::paint_note(&p, view, &look, (Corner::SouthEast, credit), &says);
+                let corner = (Corner::SouthEast, credit);
+                notes.push(basemap::paint_note(&p, view, &look, corner, &says));
                 self.says = Some(says);
+            }
+            if let Some((layer, _)) = layer {
+                let plain = carbon::sans(carbon::LABEL);
+                let slanted = carbon::italic(&plain).family;
+                let strong = carbon::semibold(carbon::LABEL).family;
+                let faces = Faces { plain: plain.family, strong, slanted };
+                let lines = self.drawn.iter().flat_map(|d| &d.lines).map(|(line, ..)| &line[..]);
+                let over = Over { lines: lines.collect(), round: self.round, notes };
+                layer.paint_names(&p, view, &faces, &over);
+                self.names.extend(layer.names().map(|(text, at)| (text.to_owned(), at)));
             }
         }
         if let Some((from, to)) = self.band.zip(response.interact_pointer_pos()) {
@@ -212,6 +233,7 @@ impl Earth {
             lines.push((on_world(&x, &y, FINE / per), stroke, s.colour));
         });
         self.drawn = Some(Drawn { of, area, per, lines });
+        self.round += 1;
     }
 }
 

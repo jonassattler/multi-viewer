@@ -132,13 +132,14 @@ pub struct Geometry {
     pub says: Option<String>,
     /// There too: the lists of what can be under the paths; what there is of the map that is, and
     /// in what colours if it has none of its own; whether there is more to come; whom it names,
-    /// and why there is nothing of it.
+    /// and why there is nothing of it; and what is written on it, and where.
     pub lists: super::maps::Lists,
     pub sight: Option<basemap::Sight>,
     pub theme: Option<egui::Theme>,
     pub loading: bool,
     pub credit: Option<String>,
     pub note: Option<String>,
+    pub names: Vec<(String, Rect)>,
     pub divider: Option<Rect>,
     /// What asks for a position.
     pub dialog: Option<Rect>,
@@ -380,6 +381,7 @@ impl MapState {
             self.last.sight = self.earth.sight;
             self.last.credit = self.earth.credit.clone();
             self.last.note = self.earth.note.clone();
+            self.last.names = self.earth.names.clone();
         }
         self.last.figure = Some(figure);
         self.last.pane = Some(pane);

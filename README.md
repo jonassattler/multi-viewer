@@ -113,7 +113,9 @@ on it, as most of them ask for.
 The tiles of a map are PNG, JPEG or WebP pictures, or vector tiles in the
 [Shortbread](https://shortbread-tiles.org/) schema, as Geofabrik and VersaTiles have them. Vector
 tiles are sharp however near they are, and light or dark: like the viewer, or as it is picked
-beside the list of maps. There are no names on them yet.
+beside the list of maps. The names of places, streets and water are written over them, and the
+numbers of roads, but not over a path. A name is as it is written there, and in English or German
+where the viewer has no letters for that.
 
 ## Building
 
