@@ -104,11 +104,11 @@ by spreading two fingers on a touchpad. Latitudes and longitudes are on a map as
 (Web Mercator), with a scale in its corner and the coordinates under the pointer. Distances along
 a path are those on the globe. A position is forgotten when its file is closed.
 
-Under the paths there can be a map of yours. *Options ▸ Maps* adds one from an MBTiles file, and
-the list at the top right of the map picks which one is shown. *Add a copy* puts it into the
-viewer's own folder, *Use in place* leaves a large one where it is. *Clear all* deletes the copies,
-and never the files they came from. Nothing is loaded from the network, and who made a map is named
-on it, as most of them ask for.
+Under the paths there can be a map of yours: [where to get one](#getting-a-map) is said below.
+*Options ▸ Maps* adds one from an MBTiles file, and the list at the top right of the map picks
+which one is shown. *Add a copy* puts it into the viewer's own folder, *Use in place* leaves a
+large one where it is. *Clear all* deletes the copies, and never the files they came from. Nothing
+is loaded from the network, and who made a map is named on it, as most of them ask for.
 
 The tiles of a map are PNG, JPEG or WebP pictures, or vector tiles in the
 [Shortbread](https://shortbread-tiles.org/) schema, as Geofabrik and VersaTiles have them. Vector
@@ -116,6 +116,43 @@ tiles are sharp however near they are, and light or dark: like the viewer, or as
 beside the list of maps. The names of places, streets and water are written over them, and the
 numbers of roads, but not over a path. A name is as it is written there, and in English or German
 where the viewer has no letters for that.
+
+### Getting a map
+
+The viewer comes without a map and downloads none. These are free, and once one of them is on your
+disk no network is needed:
+
+**A country or a part of one,** as vector tiles, from
+[Geofabrik](https://download.geofabrik.de). Go to the region there and download the *vector tiles
+package conforming to Shortbread schema* under *Other Formats and Auxiliary Files*, a file such as
+`bremen-shortbread-1.0.mbtiles`. Large countries, such as Germany or France, have only maps of their
+parts. Bremen is 27 MB, Switzerland 580 MB and Australia 2.8 GB.
+
+**Any rectangle of the Earth,** from [VersaTiles](https://download.versatiles.org). *Download* on
+that page puts a command together for a bounding box and the format `.mbtiles`, which
+[their program](https://docs.versatiles.org/guides/install_versatiles) runs. It gets only the tiles
+in that box, which is west, south, east and north in degrees:
+
+```sh
+versatiles convert --bbox "8.4,53.0,9.0,53.7" \
+  https://download.versatiles.org/osm-vector/osm-vector.versatiles bremen.mbtiles
+```
+
+`satellite-raster` in place of both `osm-vector` is a map of satellite pictures, which they call
+an alpha version.
+
+**Your own,** from [QGIS](https://qgis.org): *Generate XYZ tiles (MBTiles)* in its processing
+toolbox writes what a project shows as pictures. Whether you may do that with a map that is not
+yours is for its owner to say; OpenStreetMap's own servers do not allow it.
+
+Then *Options ▸ Maps ▸ Add a copy…* takes the file. Others are refused with the reason: `.pmtiles`,
+`.versatiles` and `.osm.pbf` files are no MBTiles, and vector tiles in other schemas, such as
+OpenMapTiles or Protomaps, cannot be drawn.
+
+The first two are made of [OpenStreetMap](https://www.openstreetmap.org/copyright)'s data, which is
+free to use if its contributors are named: leave the line in the corner of the map on a picture that
+you pass on. The satellite pictures are of others, and a map that does not say whose it is has no
+such line.
 
 ## Building
 

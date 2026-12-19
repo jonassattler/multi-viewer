@@ -145,6 +145,11 @@ pub(crate) fn inspect(path: &Path) -> Result<About, Error> {
     };
     let credit = match (plain(said.get("attribution")), plain(said.get("author"))) {
         (credit, _) if !credit.is_empty() => credit,
+        // Not every program that cuts a map out of a larger one keeps whose it is. The schema is
+        // made for the data of these, and they ask to be named.
+        (_, author) if author.is_empty() && format == Format::Vector => {
+            "© OpenStreetMap contributors".to_owned()
+        }
         (_, author) if author.is_empty() || author.contains('©') => author,
         (_, author) => format!("© {author}"),
     };
@@ -580,6 +585,8 @@ mod tests {
         let s = vector(0..=2);
         let about = inspect(&s.path).unwrap();
         assert_eq!((about.format, about.side, about.zooms), (Format::Vector, 512, [0, 2]));
+        // It does not say whose it is, and whose those in this schema are is known.
+        assert_eq!(about.credit, "© OpenStreetMap contributors");
         let mut reader = reader(&s.path);
         let mut at = |zoom, x, y, theme| {
             let tile = reader.tile(TileId { zoom, x, y }, Pen { theme, side: 256 });

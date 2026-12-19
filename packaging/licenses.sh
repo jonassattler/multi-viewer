@@ -36,6 +36,11 @@ found = [p for p in json.load(sys.stdin)["packages"] if p["name"] == crate]
 print(pathlib.Path(found[0]["manifest_path"]).parent / file)' "$1" "$2"
 }
 
+# SQLite is in the public domain, and says so at the top of its source.
+sed -n '/disclaims copyright/,/taking more than/{s/^\*\* \{0,1\}//p;/taking more than/q}' \
+    "$(of libsqlite3-sys sqlite3/sqlite3.c)" > "$work/sqlite.txt"
+[ -s "$work/sqlite.txt" ] || { echo "error: SQLite says something else of itself now" >&2; exit 1; }
+
 section() { # <title> <file>
     printf '%s\n%s\n\n' "$rule" "$1"
     cat "$2"
@@ -52,6 +57,7 @@ section() { # <title> <file>
     section "Apache Arrow and Parquet (https://github.com/apache/arrow-rs), their notice" "$(of parquet NOTICE.txt)"
     section "Parts of hdf5-pure that follow HDF5 (https://github.com/HDFGroup/hdf5)" "$(of hdf5-pure LICENSE-HDF5)"
     section "Parts of hdf5-pure that follow zfp (https://github.com/LLNL/zfp)" "$(of hdf5-pure LICENSE-ZFP)"
+    section "SQLite (https://sqlite.org), in the public domain" "$work/sqlite.txt"
     section "Parts of dpi that follow libm" "$(of dpi LICENSE-LIBM-MIT)"
     section "Parts of parking that follow the Rust standard library" "$(of parking LICENSE-THIRD-PARTY)"
     section "The Rust standard library and the libraries in it (https://github.com/rust-lang/rust), Copyright (c) The Rust Project Contributors, MIT or Apache-2.0" "$sysroot/share/doc/cargo/LICENSE-MIT"

@@ -33,8 +33,8 @@ town in vector tiles, with names. No map data of anybody else is in them.
 
 Maps of real places are not committed, and git ignores them here: they are large, and
 OpenStreetMap's data has a licence of its own (ODbL 1.0). No test needs one. The map for
-`bremen.h5` is Geofabrik's, 27 MB of vector tiles that are made anew every day. To get it, from
-the repository root:
+`bremen.h5` is Geofabrik's, 27 MB of vector tiles that are made anew often. To get it, from the
+repository root:
 
 ```sh
 curl -fL -o testdata/generated/geo/bremen.mbtiles \
