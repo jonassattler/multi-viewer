@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+use egui::epaint::Vertex;
 use egui::{
     Color32, Context, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions, Theme,
 };
@@ -177,9 +178,28 @@ pub struct Layer {
 struct Painted {
     id: TileId,
     part: Rect,
-    rect: Rect,
     /// What of the world it is: `[west, north, east, south]`, and past 1 to the east of it.
     world: [f64; 4],
+    /// Where on the screen its corners are, from that in the north west by the north east.
+    corners: [Pos2; 4],
+}
+
+/// The corners of a part of the world.
+fn corners([west, north, east, south]: [f64; 4]) -> [[f64; 2]; 4] {
+    [[west, north], [east, north], [east, south], [west, south]]
+}
+
+impl Painted {
+    fn mesh(&self, texture: &TextureHandle) -> Mesh {
+        let part = self.part;
+        let parts = [part.left_top(), part.right_top(), part.right_bottom(), part.left_bottom()];
+        let mut mesh = Mesh::with_texture(texture.id());
+        let vertex = |(pos, uv)| Vertex { pos, uv, color: Color32::WHITE };
+        mesh.vertices.extend(self.corners.into_iter().zip(parts).map(vertex));
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        mesh
+    }
 }
 
 impl Drop for Layer {
@@ -317,10 +337,15 @@ impl Layer {
             return Sight::TooFar;
         }
         let pixel = p.pixels_per_point();
-        // Tiles beside one another end at the same pixel: no line is seen between them.
-        let at = |x: f64, y: f64| {
-            let at = view.on_screen([x / many, y / many]);
-            Pos2::new((at.x * pixel).round() / pixel, (at.y * pixel).round() / pixel)
+        // Tiles beside one another end at the same pixel: no line is seen between them. Those of a
+        // map that is turned end nowhere at pixels, and at the very same places as each other.
+        let square = view.camera().turn().is_square();
+        let at = |place: [f64; 2]| {
+            let at = view.on_screen(place);
+            match square {
+                true => Pos2::new((at.x * pixel).round() / pixel, (at.y * pixel).round() / pixel),
+                false => at,
+            }
         };
         let mut cells: Vec<(TileId, Rect, [f64; 4])> = Vec::new();
         for y in y0 as i64..y1 as i64 {
@@ -329,7 +354,11 @@ impl Layer {
                 let id = TileId { zoom, x: x.rem_euclid(1 << zoom) as u32, y: y as u32 };
                 let (x, y) = (x as f64, y as f64);
                 let world = [x, y, x + 1.0, y + 1.0].map(|v| v / many);
-                cells.push((id, Rect::from_min_max(at(x, y), at(x + 1.0, y + 1.0)), world));
+                // Of a map that is turned these are more than there are in view.
+                let rect = Rect::from_points(&corners(world).map(|at| view.on_screen(at)));
+                if square || rect.intersects(view.rect()) {
+                    cells.push((id, rect, world));
+                }
             }
         }
         // What is in the middle is looked at.
@@ -339,14 +368,13 @@ impl Layer {
             off(a).total_cmp(&off(b))
         });
         let mut wanted = Vec::new();
-        for (id, rect, world) in cells {
-            self.cell(id, rect, world, &mut wanted);
+        for (id, _, world) in cells {
+            self.cell(id, world, &mut wanted);
         }
-        for Painted { id, part, rect, .. } in &self.painted {
-            if let Some(Kept { slot: Slot::Ready(tile), .. }) = self.tiles.get(id) {
-                let mut mesh = Mesh::with_texture(tile.texture.id());
-                mesh.add_rect_with_uv(*rect, *part, Color32::WHITE);
-                p.add(Shape::mesh(mesh));
+        for painted in &mut self.painted {
+            painted.corners = corners(painted.world).map(at);
+            if let Some(Kept { slot: Slot::Ready(tile), .. }) = self.tiles.get(&painted.id) {
+                p.add(Shape::mesh(painted.mesh(&tile.texture)));
             }
         }
         self.waiting = !wanted.is_empty() && self.failure_of_all().is_none();
@@ -384,8 +412,10 @@ impl Layer {
 
     /// What is seen where a tile belongs: the tile, or else the part of one over it, larger, with
     /// those of its quarters on it that are there.
-    fn cell(&mut self, id: TileId, rect: Rect, world: [f64; 4], wanted: &mut Vec<TileId>) {
+    fn cell(&mut self, id: TileId, world: [f64; 4], wanted: &mut Vec<TileId>) {
         let frame = self.frame;
+        // Where that is on the screen is known once all of them are.
+        let corners = [Pos2::ZERO; 4];
         let mut asked = false;
         let mut next = Some(id);
         while let Some(tile) = next {
@@ -393,7 +423,8 @@ impl Layer {
                 Some(kept) => {
                     kept.seen = frame;
                     if matches!(kept.slot, Slot::Ready(_)) {
-                        self.painted.push(Painted { id: tile, part: id.within(tile), rect, world });
+                        let part = id.within(tile);
+                        self.painted.push(Painted { id: tile, part, world, corners });
                         break;
                     }
                 }
@@ -413,15 +444,12 @@ impl Layer {
                 let Some(kept) = self.tiles.get_mut(&quarter) else { continue };
                 kept.seen = frame;
                 if matches!(kept.slot, Slot::Ready(_)) {
-                    let part = quarter.within(id);
-                    let at = |p: Pos2| rect.lerp_inside(p.to_vec2());
                     let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                    let rect = Rect::from_min_max(at(part.min), at(part.max));
                     let [west, north, east, south] = world;
                     let (w, h) = ((east - west) / 2.0, (south - north) / 2.0);
                     let (west, north) = (west + f64::from(x) * w, north + f64::from(y) * h);
                     let world = [west, north, west + w, north + h];
-                    self.painted.push(Painted { id: quarter, part: whole, rect, world });
+                    self.painted.push(Painted { id: quarter, part: whole, world, corners });
                 }
             }
         }
@@ -524,7 +552,7 @@ fn bytes_of(tile: &Tile) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::camera::Camera;
+    use crate::camera::{Camera, Turn};
     use crate::library::{Library, Progress};
     use crate::sample::{self, Folder, Sample};
     use crate::shortbread::made;
@@ -593,9 +621,10 @@ mod tests {
         assert_eq!(run.settle(&v), Sight::Map);
         // Those that are drawn are of the zoom that is the nearest, and cover all of the room.
         let covered: f32 =
-            run.layer.painted.iter().map(|p| p.rect.intersect(v.rect()).area().max(0.0)).sum();
+            run.layer.painted.iter().map(|p| p.rect().intersect(v.rect()).area().max(0.0)).sum();
         assert!((covered - v.rect().area()).abs() < 1.0, "{covered}");
-        for Painted { id, part, rect, .. } in &run.layer.painted {
+        for p in &run.layer.painted {
+            let (id, part, rect) = (p.id, p.part, p.rect());
             assert_eq!((id.zoom, part.min, part.size()), (4, Pos2::ZERO, Vec2::splat(1.0)));
             // By the formula there is for the numbers of tiles.
             let [lon, lat] = v.under(rect.center());
@@ -604,6 +633,49 @@ mod tests {
             let x = (lon + 180.0) / 360.0 * n;
             let y = (1.0 - (phi.tan() + 1.0 / phi.cos()).ln() / std::f64::consts::PI) / 2.0 * n;
             assert_eq!((id.x, id.y), (x as u32, y as u32), "{lon} {lat}");
+        }
+    }
+
+    impl Painted {
+        fn rect(&self) -> Rect {
+            Rect::from_points(&self.corners)
+        }
+
+        /// Whether a point of the screen is on it.
+        fn has(&self, at: Pos2) -> bool {
+            let sides = [0, 1, 2, 3].map(|i| {
+                let (a, b) = (self.corners[i], self.corners[(i + 1) % 4]);
+                (b - a).rot90().dot(at - a)
+            });
+            // A point at the edge of the room may be at the edge of a tile.
+            sides.iter().all(|s| *s <= 0.05)
+        }
+    }
+
+    #[test]
+    fn the_tiles_of_a_map_that_is_turned_cover_the_room_and_are_where_their_places_are() {
+        let mut run = Run::new(Sample::new().tiles(0..=5, ImageFormat::Png, 256));
+        let north = view([11.5755, 48.1374], 4.2);
+        for degrees in [30.0, 90.0, -137.0, 180.0] {
+            let camera = north.camera().turned(Turn::degrees(degrees), Vec2::ZERO, ROOM);
+            let v = View::new(camera, north.rect());
+            assert_eq!(run.settle(&v), Sight::Map);
+            for (x, y) in (0..=20).flat_map(|x| (0..=20).map(move |y| (x, y))) {
+                // Not right at an edge, where rounding to a pixel decides.
+                let at = Pos2::ZERO + ROOM * Vec2::new(x as f32 / 20.0, y as f32 / 20.0);
+                let on: Vec<&Painted> = run.layer.painted.iter().filter(|p| p.has(at)).collect();
+                assert!((1..=4).contains(&on.len()), "{degrees}: {at} is on {}", on.len());
+                let [lon, _] = v.under(at);
+                let many = f64::from(1u32 << on[0].id.zoom);
+                let x = (lon + 180.0) / 360.0 * many;
+                let near = |p: &&Painted| {
+                    let off = x - f64::from(p.id.x);
+                    (-0.01..=1.01).contains(&off)
+                };
+                assert!(on.iter().all(near), "{degrees}: {at}");
+            }
+            // None is read or drawn that is not in view.
+            assert!(run.layer.painted.iter().all(|p| p.rect().intersects(v.rect())));
         }
     }
 
@@ -617,7 +689,7 @@ mod tests {
         assert_eq!(run.frame(&closer), Sight::Map);
         let covered = |run: &Run| {
             let parts = run.layer.painted.iter();
-            parts.map(|p| p.rect.intersect(closer.rect()).area()).sum::<f32>()
+            parts.map(|p| p.rect().intersect(closer.rect()).area()).sum::<f32>()
         };
         assert!(run.layer.painted.iter().any(|p| p.id.zoom == 3 && p.part.width() == 0.25));
         assert!((covered(&run) - closer.rect().area()).abs() < 1.0);
@@ -685,9 +757,9 @@ mod tests {
         // Much closer than it has tiles for, it is still drawn for the zoom that is seen.
         let v = view([11.5755, 48.1374], 12.0);
         assert_eq!(run.settle(&v), Sight::Map);
-        assert!(run.layer.painted.iter().all(|Painted { id, part, rect, .. }| {
+        assert!(run.layer.painted.iter().all(|p| {
             // A zoom there is of tiles half as wide.
-            id.zoom == 11 && part.width() == 1.0 && (rect.width() - 512.0).abs() < 1.5
+            p.id.zoom == 11 && p.part.width() == 1.0 && (p.rect().width() - 512.0).abs() < 1.5
         }));
         let sides = |run: &Run| {
             let of = |id: &TileId| match &run.layer.tiles[id].slot {
@@ -712,9 +784,9 @@ mod tests {
         assert_eq!(run.settle(&v), Sight::Map);
         let columns: HashSet<u32> = run.layer.painted.iter().map(|p| p.id.x).collect();
         assert!(columns.contains(&3) && columns.contains(&0));
-        for Painted { id, rect, .. } in &run.layer.painted {
-            let [lon, _] = v.under(rect.center());
-            assert_eq!(id.x, ((lon + 180.0) / 90.0) as u32);
+        for p in &run.layer.painted {
+            let [lon, _] = v.under(p.rect().center());
+            assert_eq!(p.id.x, ((lon + 180.0) / 90.0) as u32);
         }
     }
 

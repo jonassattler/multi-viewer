@@ -4,9 +4,9 @@
 //! the *world*: the square that Web Mercator makes of the Earth, from 0 to 1 to the east and to
 //! the south, as the tiles of every map on the web are numbered ([`world`], [`degrees`]).
 //!
-//! A [`Camera`] is what part of the world is looked at, and is moved and zoomed. With the room on
-//! the screen it is a [`View`], which says where on the screen a place is and what place is under
-//! a point of it; whatever egui can paint can be painted over the map by that.
+//! A [`Camera`] is what part of the world is looked at, and is moved, zoomed and turned. With the
+//! room on the screen it is a [`View`], which says where on the screen a place is and what place is
+//! under a point of it; whatever egui can paint can be painted over the map by that.
 //!
 //! ```
 //! use basemap::{Camera, View};
@@ -17,7 +17,7 @@
 //! let camera = Camera::over([marienplatz, odeonsplatz], room.size()).unwrap();
 //! let view = View::new(camera, room);
 //! assert!(room.contains(view.place(marienplatz)));
-//! // North is up.
+//! // North is up, unless the camera is turned.
 //! assert!(view.place(odeonsplatz).y < view.place(marienplatz).y);
 //! ```
 
@@ -42,7 +42,7 @@ mod shortbread;
 
 use std::path::{Path, PathBuf};
 
-pub use camera::{Camera, View, TILE};
+pub use camera::{outline, Camera, Turn, View, TILE};
 pub use globe::{degrees, distance, world, EARTH, MOST_NORTH};
 pub use layer::{Layer, Sight, TileId};
 pub use library::{Library, Map, Progress};

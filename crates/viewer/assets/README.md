@@ -12,7 +12,8 @@ Embedded in the binary with `include_bytes!` (see `src/carbon.rs`), the scripts 
   `inner-path` of the filled icon of the same name on its own, so that the two can be tinted
   apart, as Carbon does (a yellow triangle with a dark `!`). `line--falling.svg`,
   `line--vertical.svg` and `line--horizontal.svg` are Carbon's `line--thin.svg` mirrored and
-  turned: which way the lines of a watermark run.
+  turned: which way the lines of a watermark run. `pointer.svg` and `rotate-fit.svg` are the
+  viewer's own, drawn to go with them.
 - The colours of plotted series (`CATEGORICAL` in `src/carbon.rs`) are the 14 of the
   categorical palette of `@carbon/charts` 1.27.28. Apache License 2.0 too.
 - The colours of paths on the map (`PATHS`) are of the same families, of which five were picked so

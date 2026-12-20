@@ -190,6 +190,71 @@ fn a_time_column_by_name_is_a_guess_and_must_increase() {
     assert_eq!(h.dataset().time_bases[0].quantity, Quantity::Index);
 }
 
+/// A file that is gone with the test: what is opened from it reads it when it is asked.
+struct Written(std::path::PathBuf);
+
+impl Written {
+    fn new(batch: RecordBatch, name: &str) -> Written {
+        let file = format!("multi-viewer-{}-{name}.parquet", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        std::fs::write(&path, write(batch, 1000)).unwrap();
+        Written(path)
+    }
+}
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Opened with what the user says a time is called.
+fn open_named(file: &Written, names: &str) -> Arc<DatasetHandle> {
+    let time_names = Some(regex::Regex::new(names).unwrap());
+    let options = tsio::OpenOptions { time_names, ..tsio::OpenOptions::default() };
+    let (handle, errors) = tsio::open_and_load(&file.0, &options).unwrap();
+    assert!(errors.is_empty());
+    handle.dataset().validate().unwrap();
+    handle
+}
+
+#[test]
+fn a_time_is_called_what_the_user_says() {
+    let n = 20;
+    let column =
+        |f: fn(i32) -> f64| -> ArrayRef { Arc::new(Float64Array::from_iter_values((0..n).map(f))) };
+    let (t, clk) = (column(f64::from), column(|i| f64::from(i) * 0.5));
+    let back = column(|i| f64::from(-i));
+    let wide = |names: &str, file: &str| {
+        let columns =
+            vec![("clk_temp", back.clone()), ("time", t.clone()), ("ECU_clk", clk.clone())];
+        let file = Written::new(table(columns), file);
+        let h = open_named(&file, names);
+        let tb = h.dataset().time_bases[0].clone();
+        (h.time(tb.id).unwrap().last(), tb.confidence, tb.note.unwrap())
+    };
+    // Before the one that is named like time, and past one that goes back.
+    let (last, confidence, note) = wide("clk", "own");
+    assert_eq!((last, confidence), (Some(9.5), Confidence::Guessed));
+    assert!(note.contains("\"ECU_clk\" is called as your search terms"), "{note}");
+    // Where none of those can be the time, it is the one that is named like it.
+    for (names, file) in [("_temp$", "back"), ("nothing", "none")] {
+        let (last, _, note) = wide(names, file);
+        assert_eq!(last, Some(19.0));
+        assert!(note.contains("\"time\" is named like time and increases"), "{note}");
+    }
+    // In a long table it is what makes it one.
+    let long = || {
+        let names: ArrayRef = Arc::new(StringArray::from(vec!["a"; n as usize]));
+        table(vec![("signal", names), ("clk", clk.clone()), ("value", t.clone())])
+    };
+    assert_eq!(open(write(long(), 1000), Layout::Auto).dataset().series.len(), 3);
+    let file = Written::new(long(), "long");
+    let h = open_named(&file, "^clk$");
+    assert_eq!(h.dataset().series.len(), 1);
+    assert_eq!(h.time_of(SeriesId(0)).unwrap().last(), Some(9.5));
+}
+
 #[test]
 fn the_user_picks_the_time_column() {
     let t: ArrayRef = Arc::new(Float64Array::from_iter_values((0..10).map(|i| i as f64 * 2.0)));

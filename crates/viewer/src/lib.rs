@@ -8,7 +8,7 @@
 //! - [`files`]: opened files and the jobs that read them, [`names`]: what files and series are
 //!   called, by their aliases too;
 //! - [`settings`]: what the Options menu sets, [`controls`]: what the mouse does on a plot,
-//!   [`style`]: what a plot's Plot Options set;
+//!   [`style`]: what a plot's Plot Options set, [`colourmap`]: the colours of values;
 //! - [`export`]: plots as pictures, to copy and to save;
 //! - [`post`]: series made from others by the user's Python scripts;
 //! - [`watermark`]: what is over all of it, if it is to be, its text drawn by [`lettering`];
@@ -19,9 +19,11 @@
 //! - [`self_test`]: the headless walk behind `multi-viewer --self-test`.
 
 pub mod about;
+pub mod advanced;
 pub mod app;
 pub mod carbon;
 pub mod chrome;
+pub mod colourmap;
 pub mod console;
 pub mod controls;
 pub mod cursor;

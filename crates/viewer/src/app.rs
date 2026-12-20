@@ -16,13 +16,15 @@ use tsmodel::{
     Dataset, DatasetHandle, GroupId, Item, Metadata, SeriesInfo, TimeBaseId, TimeOverride, Unit,
 };
 
+use crate::advanced;
+use crate::colourmap::ColourMap;
 use crate::controls::{self, Controls};
 use crate::export::Export;
 use crate::files::{
     attributes_job, dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId,
     FileKind, Jobs, Msg, OpenFile, Pick, Prepared, SeriesKey, Status,
 };
-use crate::geo::{map::MapState, maps::Maps, Channels, Geo, Tab};
+use crate::geo::{map::MapState, maps::Maps, Channels, Geo, PathKey, Tab};
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
 use crate::names::{Aliases, Named};
 use crate::pane::{PaneState, Pin};
@@ -140,7 +142,14 @@ pub enum Action {
     SetStyle(SeriesKey, LineStyle),
     /// The colour a series is drawn in, or another than it has.
     SetColour(SeriesKey, LineColour),
+    /// The colours of a series' values, and whether its plot is drawn in them.
+    SetColourMap(SeriesKey, ColourMap),
     OtherColour(SeriesKey),
+    /// Put series on the map, each beside the path it was recorded on; or take one off it.
+    AddToMap(Vec<SeriesKey>),
+    TakeOffMap(SeriesKey),
+    /// The colour of a path on the map.
+    SetPathColour(PathKey, LineColour),
     /// Make a new series of one with a script, by its key, and plot it.
     AddResult(SeriesKey, String),
     /// Set a setting of the script that made a result, or with None all to their defaults.
@@ -245,6 +254,11 @@ pub struct App {
     pub units_draft: Option<units::UnitsSettings>,
     /// The Controls dialog while it is open, likewise.
     pub controls_draft: Option<Controls>,
+    pub controls_showing: controls::Showing,
+    /// What is written in Options ▸ Advanced while it is open.
+    pub advanced_draft: Option<advanced::Draft>,
+    /// The search terms that were set there, ready to be searched with.
+    pub terms: advanced::Terms,
     /// Whether Options ▸ About is open.
     pub about: bool,
     /// The Watermarking dialog while it is open: this is what is painted then, so that what is
@@ -272,6 +286,8 @@ pub struct App {
     pub assign: Option<(SeriesKey, units::AssignDraft)>,
     /// Plot Options changed from a series' defaults.
     pub styles: HashMap<SeriesKey, LineStyle>,
+    /// The colours of their values, for the series that were given some.
+    pub colour_maps: HashMap<SeriesKey, ColourMap>,
     pub data: HashMap<SeriesKey, SeriesData>,
     /// The groups put before the names of plotted series that share theirs with another.
     within: HashMap<SeriesKey, String>,
@@ -318,6 +334,9 @@ impl App {
             chrome: crate::chrome::Last::default(),
             units_draft: None,
             controls_draft: None,
+            controls_showing: controls::Showing::default(),
+            advanced_draft: None,
+            terms: advanced::Terms::default(),
             about: false,
             watermark_draft: None,
             picture: watermark::Picture::default(),
@@ -333,6 +352,7 @@ impl App {
             unit_picks: HashMap::new(),
             assign: None,
             styles: HashMap::new(),
+            colour_maps: HashMap::new(),
             data: HashMap::new(),
             within: HashMap::new(),
             within_for: (0, Vec::new()),
@@ -363,6 +383,12 @@ impl App {
             self.palettes = [palette(&settings.palette, false), palette(&settings.palette, true)];
         }
         let other_scripts = settings.post != self.settings.post;
+        if settings.terms != self.settings.terms {
+            self.terms = settings.terms.read();
+            self.options.time_names = self.terms.time.clone();
+            // What was guessed by the others, and not set yet.
+            self.geo.edits.clear();
+        }
         self.settings = settings;
         if other_scripts {
             self.post_settings_changed();
@@ -454,6 +480,21 @@ impl App {
     fn default_style(&self, key: SeriesKey) -> LineStyle {
         let dtype = self.info(key).map_or(tsmodel::DType::F64, |s| s.dtype);
         LineStyle::default_for(dtype)
+    }
+
+    /// The samples of a series, if they are there.
+    pub fn samples_of(&self, key: SeriesKey) -> Option<&Arc<Prepared>> {
+        match self.data.get(&key) {
+            Some(SeriesData::Ready(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Draw a plot in the one colour its series was given, and not in a colour map.
+    fn one_colour(&mut self, key: SeriesKey) {
+        if let Some(map) = self.colour_maps.get_mut(&key) {
+            map.in_plot = false;
+        }
     }
 
     /// The colour a series is drawn in; given once and kept, so a series keeps its colour.
@@ -611,6 +652,7 @@ impl App {
         self.unit_overrides.retain(|k, _| stays(k));
         self.unit_picks.retain(|k, _| stays(k));
         self.styles.retain(|k, _| stays(k));
+        self.colour_maps.retain(|k, _| stays(k));
         self.geo.forget(ids);
         self.stamps.retain(|k, _| stays(k));
         self.colours.retain(|k, _| stays(k));
@@ -848,21 +890,24 @@ impl App {
             }
         }
         self.make_results();
-        // Whatever is plotted needs its samples.
-        let plotted: Vec<SeriesKey> = self.pane.model.plotted().collect();
-        for &key in &plotted {
+        // Whatever is plotted needs its samples, and what is on the map.
+        let shown = self.shown_series();
+        let plotted = self.pane.model.count();
+        for (i, &key) in shown.iter().enumerate() {
             self.want(key);
-            self.colour(key);
+            if i < plotted {
+                self.colour(key);
+            }
         }
-        // What is no longer plotted lets go of its copy for plotting (the file's cache keeps
-        // the samples).
-        self.data.retain(|k, _| plotted.contains(k));
-        self.stamps.retain(|k, _| plotted.contains(k));
+        // What is neither any more lets go of its copy for plotting (the file's cache keeps the
+        // samples).
+        self.data.retain(|k, _| shown.contains(k));
+        self.stamps.retain(|k, _| shown.contains(k));
         self.flush_wanted();
-        self.want_paths(&plotted);
-        if self.within_for.0 != self.generation || self.within_for.1 != plotted {
-            self.within = self.groups_of_namesakes(&plotted);
-            self.within_for = (self.generation, plotted);
+        self.want_paths(&shown);
+        if self.within_for.0 != self.generation || self.within_for.1 != shown {
+            self.within = self.groups_of_namesakes(&shown);
+            self.within_for = (self.generation, shown);
         }
         self.want_attributes();
     }
@@ -895,7 +940,7 @@ impl App {
         self.attributes.as_ref().filter(|a| (a.file, a.of) == (file, of))
     }
 
-    /// The groups that tell a plotted series from another of its name.
+    /// The groups that tell a series that is shown from another of its name.
     pub(crate) fn groups_before(&self, key: SeriesKey) -> Option<&str> {
         self.within.get(&key).map(String::as_str)
     }
@@ -931,7 +976,7 @@ impl App {
         out
     }
 
-    fn plottable(&self, key: SeriesKey) -> bool {
+    pub(crate) fn plottable(&self, key: SeriesKey) -> bool {
         self.info(key).is_some_and(|s| s.dtype.is_plottable())
     }
 
@@ -984,7 +1029,10 @@ impl App {
                 }
                 self.selection = s;
             }
-            Action::RemoveAll => self.pane.model.clear(),
+            Action::RemoveAll => {
+                self.pane.model.clear();
+                self.geo.take_off(|_| true);
+            }
             Action::CloseFile(id) => self.close(id),
             Action::DbcDialog(file) => {
                 let start = self.file(file).and_then(|f| f.path.parent().map(PathBuf::from));
@@ -1028,12 +1076,11 @@ impl App {
                 match handle.set_time_override(tb, change) {
                     Ok(()) => {
                         f.refresh();
-                        // Every plotted series on that time base is read again.
+                        // Every series on that time base that is shown is read again.
                         let ds = handle.dataset();
                         let again: Vec<SeriesKey> = self
-                            .pane
-                            .model
-                            .plotted()
+                            .shown_series()
+                            .into_iter()
                             .filter(|k| {
                                 k.file == file
                                     && ds.series(k.series).is_some_and(|s| s.time_base == tb)
@@ -1144,6 +1191,14 @@ impl App {
             }
             Action::SetColour(key, colour) => {
                 self.colours.insert(key, colour);
+                self.one_colour(key);
+            }
+            Action::SetColourMap(key, map) => {
+                if map == ColourMap::default() {
+                    self.colour_maps.remove(&key);
+                } else {
+                    self.colour_maps.insert(key, map);
+                }
             }
             Action::OtherColour(key) => {
                 // From the one it has on, so that one after the other comes up.
@@ -1154,7 +1209,17 @@ impl App {
                 let place = self.free_place(key, from);
                 let place = place % self.palettes[usize::from(self.dark)].len();
                 self.colours.insert(key, LineColour::Place(place));
+                self.one_colour(key);
             }
+            Action::AddToMap(keys) => {
+                for key in keys {
+                    if self.plottable(key) {
+                        self.put_on_map(key);
+                    }
+                }
+            }
+            Action::TakeOffMap(key) => self.geo.take_off(|k| k == key),
+            Action::SetPathColour(path, colour) => self.geo.set_colour(&path, colour),
             Action::FitAll => self.pane.fit_all(),
             Action::Equalize => self.pane.equalize(),
             Action::MultiCursor(on) => self.settings.multi_cursor = on,
@@ -1315,7 +1380,7 @@ impl App {
         self.chrome.controls = None;
         if let Some(mut draft) = self.controls_draft.take() {
             let mut geom = controls::Geom::default();
-            match controls::window(ui.ctx(), &mut draft, &mut geom) {
+            match controls::window(ui.ctx(), &mut draft, &mut self.controls_showing, &mut geom) {
                 None => self.controls_draft = Some(draft),
                 Some(false) => {}
                 Some(true) => {
@@ -1323,6 +1388,19 @@ impl App {
                 }
             }
             self.chrome.controls = Some(geom);
+        }
+        // Options ▸ Advanced: what a time and a position are called.
+        self.chrome.advanced = None;
+        if let Some(mut draft) = self.advanced_draft.take() {
+            let mut geom = advanced::Geom::default();
+            match advanced::window(ui.ctx(), &mut draft, &mut geom) {
+                None => self.advanced_draft = Some(draft),
+                Some(None) => {}
+                Some(Some(terms)) => {
+                    self.set_settings(Settings { terms, ..self.settings.clone() });
+                }
+            }
+            self.chrome.advanced = Some(geom);
         }
         // Options ▸ About: the version and the licences.
         self.chrome.about = None;

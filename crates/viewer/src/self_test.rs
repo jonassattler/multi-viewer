@@ -34,7 +34,8 @@ use tsmodel::{TimeKind, TimeOverride};
 
 use crate::app::{Action, App, Selection, SeriesData, Transform};
 use crate::carbon;
-use crate::controls::{Axes, Controls, Key, Role};
+use crate::colourmap::{ColourMap, Scheme, Swatch};
+use crate::controls::{Axes, Controls, Key, Role, Snap};
 use crate::export::{Board, Choices, Format};
 use crate::files::{DbcSource, FileId, SeriesKey, Status};
 use crate::geo::maps::Colours;
@@ -303,7 +304,7 @@ impl Walk {
         let (id, line) = self.app.pane.line_of(key)?;
         let row = self.app.pane.last.rows().find(|r| r.id == id)?;
         let scene = self.app.pane.scene(id)?;
-        let line = scene.lines.iter().find(|l| l.line == line)?;
+        let line = scene.lines.iter().find(|l| l.line == line && !l.casing)?;
         let at = |p: &[f64; 2]| row.figure.min + Vec2::new(p[0] as f32, p[1] as f32);
         Some((row.pane?, line.runs.iter().flatten().map(at).collect()))
     }
@@ -1091,6 +1092,7 @@ pub fn run(dir: &Path) -> usize {
 
     // --- what the mouse does, as the Controls dialog has it ----------------------------------
     controls_menu(&mut walk);
+    advanced_menu(&mut walk);
     about_menu(&mut walk);
     if let (Some(a), Some(b), Some(c)) =
         (walk.series(rpc, 0), walk.series(rpc, 1), walk.series(mdf, 0))
@@ -1103,7 +1105,12 @@ pub fn run(dir: &Path) -> usize {
         (walk.series(rpc, 0), walk.series(rpc, 1), walk.series(rpc, 2))
     {
         central_bar(&mut walk, [a, b, c]);
+        if let Some(timed) = walk.series(mdf, 0) {
+            snapping(&mut walk, [timed, a, b]);
+        }
+        cursors_by_time(&mut walk, [a, b]);
         plot_colours(&mut walk, [a, b]);
+        colour_maps(&mut walk, a);
     }
 
     // --- plots as pictures --------------------------------------------------------------------
@@ -1323,6 +1330,32 @@ fn geospatial(walk: &mut Walk, dir: &Path) {
         last.legend.len() == 2 && last.sliders.len() == 2 && last.tabs.len() == 2,
         "two drives are on one map, and what moved in metres is on another",
     );
+    // A plot dragged onto the map is beside its path there, in the colours of its values.
+    // Which of the plots is in sight does not matter, but that it is one with a path here.
+    let mut chips = walk.app.pane.last.items.iter().flat_map(|i| &i.chips);
+    let chip = chips.find(|c| [speed, other].contains(&c.0)).map(|c| (c.0, c.1));
+    let dragged = chip.map_or(speed, |(key, _)| key);
+    if let Some(((_, chip), map)) = chip.zip(last.pane) {
+        walk.drag(chip.center(), map.center());
+    }
+    let there = walk.app.map.last.clone();
+    let several = |colours: &[egui::Color32]| colours.iter().any(|c| *c != colours[0]);
+    walk.check(
+        walk.app.geo.on_map() == [dragged]
+            && there.bands.len() == 1
+            && several(&there.bands[0].colours)
+            && there.sliders.iter().all(|s| {
+                s.path != there.bands[0].path || s.track.left() > there.bands[0].track.right()
+            }),
+        "a plot dragged onto the map is beside its path, with a slider in its colours",
+    );
+    walk.check(
+        matches!(walk.app.swatch(dragged), Some(Swatch::Many(_)))
+            && walk.app.colour_map(dragged).in_plot,
+        "…which its plot and the dots beside its name are in too",
+    );
+    walk.act(Action::TakeOffMap(dragged));
+    walk.check(walk.app.map.last.bands.is_empty(), "…and it is taken off it again");
     let outlined: Vec<bool> =
         walk.app.pane.last.items.iter().map(|i| !i.outlines.is_empty()).collect();
     let all = !outlined.is_empty() && outlined.iter().all(|&o| o);
@@ -1531,17 +1564,19 @@ fn maps(walk: &mut Walk, dir: &Path) {
 
     // --- a map of vector tiles
     walk.act(Action::AddMap(dir.join("made_up_vector.mbtiles"), true));
+    open(walk);
     let seen = [Colours::Dark, Colours::Light, Colours::Viewer].map(|of| {
-        click(walk, walk.app.map.last.lists.colour);
-        let entries = walk.app.map.last.lists.colours.clone();
-        click(walk, entries.iter().find(|(other, _)| *other == of).map(|(_, at)| *at));
+        let picks = geom(walk).colours;
+        click(walk, picks.iter().find(|(other, _)| *other == of).map(|(_, at)| *at));
         (walk.app.map.last.sight, walk.app.map.last.theme)
     });
+    let close = geom(walk).close;
+    click(walk, close);
     let viewer = if walk.app.dark { egui::Theme::Dark } else { egui::Theme::Light };
     let all = [egui::Theme::Dark, egui::Theme::Light, viewer];
     walk.check(
         seen == all.map(|theme| (Some(basemap::Sight::Map), Some(theme))),
-        &format!("a map of vector tiles is drawn in the colours that are picked: {seen:?}"),
+        &format!("a map of vector tiles is drawn in the colours that the dialog picks: {seen:?}"),
     );
     let names: Vec<&str> = walk.app.map.last.names.iter().map(|(text, _)| text.as_str()).collect();
     walk.check(
@@ -2190,6 +2225,44 @@ fn controls_menu(walk: &mut Walk) {
         (d.vertical, d.horizontal, d.transform) == (Key::Ctrl, Key::Shift, Key::Alt),
         &format!("…and Alt in its place leaves Ctrl, the free one, to the vertical one: {d:?}"),
     );
+    // The other tab, as high as this one.
+    let before = geom(walk);
+    let tab = before.tabs.get(1).copied().unwrap_or(Rect::NOTHING);
+    walk.click(tab.center(), PointerButton::Primary);
+    let g = geom(walk);
+    walk.check(
+        g.table
+            .iter()
+            .any(|(k, does)| k == "Shift + Scrollwheel" && does.starts_with("Rotate Map"))
+            && (g.rect.height() - before.rect.height()).abs() < 2.0
+            && g.tabs == before.tabs,
+        &format!("the Geospatial tab lists what the mouse does on a map: {:?}", g.rect),
+    );
+    walk.click(g.rotate.button.center(), PointerButton::Primary);
+    let items = geom(walk).rotate.items;
+    if let Some((_, r)) = items.iter().find(|(text, _)| text == "Ctrl") {
+        walk.click(r.center(), PointerButton::Primary);
+    }
+    walk.check(
+        items.len() == 2
+            && walk.app.controls_draft.map(|d| d.rotate) == Some(Key::Ctrl)
+            && geom(walk).table.iter().any(|(k, _)| k == "Ctrl + Scrollwheel"),
+        "…and has Shift or Ctrl for turning it",
+    );
+    let first = geom(walk).tabs.first().copied().unwrap_or(Rect::NOTHING);
+    walk.click(first.center(), PointerButton::Primary);
+    let at = geom(walk).snap.button;
+    walk.click(at.center(), PointerButton::Primary);
+    let items = geom(walk).snap.items;
+    if let Some((_, r)) = items.last() {
+        walk.click(r.center(), PointerButton::Primary);
+    }
+    let said: Vec<&str> = items.iter().map(|(text, _)| text.as_str()).collect();
+    walk.check(
+        said == ["Cursor Snaps to Nearest", "Cursor Snaps to Time"]
+            && walk.app.controls_draft.map(|d| d.snap) == Some(Snap::Time),
+        &format!("the sample the cursor is on can be picked there: {said:?}"),
+    );
     walk.click(geom(walk).discard.center(), PointerButton::Primary);
     // In the smallest window the table scrolls, and the buttons are still there.
     let size = std::mem::replace(&mut walk.size, Vec2::new(800.0, 500.0));
@@ -2206,6 +2279,78 @@ fn controls_menu(walk: &mut Walk) {
     walk.settle();
     walk.check(walk.app.controls_draft.is_none(), "…and Escape closes it");
     set_controls(walk, Controls::default());
+}
+
+/// Options ▸ Advanced: the search terms are written, one that is none cannot be applied, and they
+/// are there again when it is opened the next time.
+fn advanced_menu(walk: &mut Walk) {
+    let left = PointerButton::Primary;
+    let open = |walk: &mut Walk| {
+        let Some(options) = walk.app.chrome.options else { return false };
+        walk.click(options.center(), left);
+        let Some(item) = walk.app.chrome.advanced_item else { return false };
+        walk.click(item.center(), left);
+        walk.app.advanced_draft.is_some() && !egui::Popup::is_any_open(&walk.ctx)
+    };
+    let geom = |walk: &Walk| walk.app.chrome.advanced.clone().unwrap_or_default();
+    let write = |walk: &mut Walk, at: Option<Rect>, text: &str| {
+        walk.click(at.unwrap_or(Rect::ZERO).center(), left);
+        walk.frame(vec![Event::Text(text.into())]);
+        walk.settle();
+    };
+    let opened = open(walk);
+    let g = geom(walk);
+    let window = Rect::from_min_size(Pos2::ZERO, walk.size);
+    walk.check(
+        opened && g.tabs.len() == 1 && g.parts.len() == 4 && window.contains_rect(g.rect.unwrap()),
+        "Options › Advanced has a tab with the search terms for a time and a position",
+    );
+    write(walk, g.time, "uhr(");
+    let wrong = geom(walk).wrong;
+    let apply = geom(walk).apply.unwrap_or(Rect::ZERO);
+    walk.click(apply.center(), left);
+    walk.check(
+        wrong.len() == 1 && walk.app.advanced_draft.is_some(),
+        &format!("one that is no regular expression is said to be, and is not applied: {wrong:?}"),
+    );
+    write(walk, geom(walk).time, "zeit)");
+    let add = geom(walk).parts[0].1;
+    walk.click(add.center(), left);
+    let fields = geom(walk).parts[0].0.clone();
+    for (at, text) in fields.iter().zip(["breite_grad", "breite_rest"]) {
+        write(walk, Some(*at), text);
+    }
+    let apply = geom(walk).apply.unwrap_or(Rect::ZERO);
+    walk.click(apply.center(), left);
+    let terms = walk.app.settings.terms.clone();
+    walk.check(
+        walk.app.advanced_draft.is_none()
+            && terms.time == "uhr(zeit)"
+            && terms.latitude == ["breite_grad", "breite_rest"]
+            && terms.longitude.is_empty()
+            && walk.app.options.time_names.as_ref().is_some_and(|t| t.is_match("Uhrzeit")),
+        &format!("Apply takes them over, two channels for a latitude: {terms:?}"),
+    );
+    let opened = open(walk);
+    let again = walk.app.advanced_draft.as_ref().map(|d| d.terms.part((Kind::LatLon, 1)).clone());
+    walk.check(opened && again == Some(terms.latitude.clone()), "…and has them the next time");
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+    let kept = walk.app.settings.terms == terms;
+    walk.check(walk.app.advanced_draft.is_none() && kept, "Escape closes it");
+    // In the smallest window it scrolls.
+    let size = std::mem::replace(&mut walk.size, Vec2::new(800.0, 500.0));
+    walk.app.advanced_draft = Some(crate::advanced::Draft::new(&terms));
+    walk.settle();
+    let g = geom(walk);
+    let window = Rect::from_min_size(Pos2::ZERO, walk.size);
+    let fits =
+        g.rect.zip(g.apply).is_some_and(|(r, a)| window.contains_rect(r) && r.contains_rect(a));
+    walk.check(fits, &format!("the dialog fits a window of 800 by 500: {:?}", g.rect));
+    walk.size = size;
+    walk.app.advanced_draft = None;
+    walk.app.set_settings(crate::settings::Settings::default());
+    walk.settle();
 }
 
 /// Options ▸ About, which is where the licences are read of an executable that comes alone: they
@@ -2639,6 +2784,85 @@ fn plot_colours(walk: &mut Walk, [a, b]: [SeriesKey; 2]) {
     walk.act(Action::RemoveAll);
 }
 
+/// A plot drawn in the colours of its values, from its menu: which, which values they stand for,
+/// and back to one colour.
+fn colour_maps(walk: &mut Walk, key: SeriesKey) {
+    let left = PointerButton::Primary;
+    walk.act(Action::RemoveAll);
+    walk.act(Action::Plot(key));
+    let item = |walk: &Walk, name: &str| {
+        walk.app.pane.last.menu.iter().find(|(text, _)| text == name).map(|(_, r)| *r)
+    };
+    let click = |walk: &mut Walk, name: &str| {
+        let at = item(walk, name).map(|r| Pos2::new(r.left() + 8.0, r.center().y));
+        if let Some(at) = at {
+            walk.click(at, left);
+        }
+        at.is_some()
+    };
+    // Its line: how wide it is, and in how many colours.
+    let line = |walk: &Walk| {
+        let (row, line) = walk.app.pane.line_of(key)?;
+        let scene = walk.app.pane.scene(row)?;
+        let line = scene.lines.iter().find(|l| l.line == line && !l.casing)?;
+        Some((line.width, line.shades.len()))
+    };
+    let thin = line(walk);
+    let pane = walk.drawn(key).map(|(pane, _)| pane);
+    if let Some(pane) = pane {
+        walk.click(pane.center(), PointerButton::Secondary);
+    }
+    let there = click(walk, "Plot Settings") && click(walk, "Color Map") && click(walk, "Plasma");
+    let map = walk.app.colour_map(key);
+    let thick = line(walk);
+    let wide = |of: Option<(f64, usize)>| of.map_or(0.0, |(width, _)| width);
+    walk.check(
+        there
+            && map.in_plot
+            && map.scheme == Scheme::Plasma
+            && thin.is_some_and(|(_, colours)| colours == 0)
+            && thick.is_some_and(|(_, colours)| colours > 2)
+            && wide(thick) > wide(thin),
+        &format!("Color Map draws a plot in the colours of its values: {thin:?}, then {thick:?}"),
+    );
+    let narrower =
+        walk.drawn(key).zip(pane).is_some_and(|((now, _), was)| now.width() < was.width());
+    walk.check(narrower, "…which a bar beside the numbers of its axis says the values of");
+    let whole = walk.app.plot_scale_in(key, walk.app.dark).map(|s| s.range);
+    click(walk, "Range to");
+    walk.frame(vec![Event::Text("1".into())]);
+    walk.frame(vec![self::key(egui::Key::Enter)]);
+    walk.settle();
+    let range = walk.app.colour_map(key).range;
+    walk.check(
+        range.is_some_and(|[_, to]| (to - 1.0).abs() < 1e-9),
+        &format!("the values they stand for are typed: {range:?} in place of {whole:?}"),
+    );
+    click(walk, "Whole Series");
+    walk.check(
+        walk.app.colour_map(key).range.is_none()
+            && walk.app.plot_scale_in(key, walk.app.dark).map(|s| s.range) == whole,
+        "…and those of the whole series again",
+    );
+    click(walk, "One Color");
+    walk.check(
+        line(walk) == thin && !walk.app.colour_map(key).in_plot,
+        "One Color draws it as it was",
+    );
+    for _ in 0..4 {
+        walk.frame(vec![self::key(egui::Key::Escape)]);
+    }
+    walk.settle();
+    walk.act(Action::SetColourMap(key, ColourMap { in_plot: true, ..ColourMap::default() }));
+    let mapped = line(walk).map_or(0, |(_, colours)| colours);
+    walk.act(Action::OtherColour(key));
+    walk.check(
+        mapped > 2 && line(walk) == thin,
+        "a plot that is given a colour is in that, and in no colour map",
+    );
+    walk.act(Action::RemoveAll);
+}
+
 /// The bar over the plots: Fit, Equalize and Multi Cursor; what the cursors say; and a group's
 /// y, fitted again when its axes are others.
 fn central_bar(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
@@ -2811,6 +3035,90 @@ fn central_bar(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
         cursors.len() == 1 && Some(cursors[0].row) == first,
         "with Multi Cursor off again only the plot under the pointer says something",
     );
+    walk.act(Action::RemoveAll);
+}
+
+/// Which sample the cursor is on, in a plot of several lines: the one plotcore finds nearest, or
+/// that nearest in time, as Options ▸ Controls has it. The first of them has times of its own, so
+/// that one above another time can be nearer.
+fn snapping(walk: &mut Walk, all: [SeriesKey; 3]) {
+    walk.act(Action::RemoveAll);
+    walk.act(Action::PlotGroup(all.into(), GroupMode::Shared));
+    // With no steps in them, every point of the lines is a sample.
+    let styles = all.map(|key| (key, walk.app.style(key)));
+    for (key, style) in styles {
+        walk.act(Action::SetStyle(key, LineStyle { line: Interp::Straight, ..style }));
+    }
+    walk.act(Action::FitAll);
+    // So few samples that they are apart from one another.
+    let few = match walk.app.data.get(&all[0]) {
+        Some(SeriesData::Ready(p)) => [p.x_at(20), p.x_at(32.min(p.len() - 1))],
+        _ => [0.0, 1.0],
+    };
+    walk.app.pane.x_view = Some(few);
+    walk.app.pane.x_follow = false;
+    walk.settle();
+    let places: Vec<Vec2> = [0.07, 0.28, 0.46, 0.63, 0.81]
+        .into_iter()
+        .flat_map(|x| [0.03, 0.5, 0.97].map(|y| Vec2::new(x, y)))
+        .collect();
+    let [nearest, in_time] = Snap::ALL.map(|snap| {
+        set_controls(walk, Controls { snap, ..Controls::default() });
+        let mut taken = Vec::new();
+        for &place in &places {
+            let Some((pane, _)) = walk.drawn(all[0]) else { break };
+            let pointer = pane.min + pane.size() * place;
+            walk.frame(vec![Event::PointerMoved(pointer)]);
+            walk.frame(vec![]);
+            let row = walk.app.pane.line_of(all[0]).map(|(row, _)| row);
+            let own = row.and_then(|row| walk.app.pane.scene(row)).map(|s| s.reading.is_some());
+            let cursors = &walk.app.pane.last.cursors;
+            let at = cursors.first().filter(|_| cursors.len() == 1).map(|c| (c.key, c.at));
+            // Of each line the sample in view that is nearest in time, and of those the one that
+            // is nearest to the pointer in height.
+            let of_each = all.iter().filter_map(|key| {
+                let line =
+                    walk.drawn(*key)?.1.into_iter().filter(|p| pane.expand(0.5).contains(*p));
+                let off = |p: &Pos2| (p.x - pointer.x).abs();
+                Some((*key, line.min_by(|a, b| off(a).total_cmp(&off(b)))?))
+            });
+            let off = |p: Pos2| (p.y - pointer.y).abs();
+            let want = of_each.min_by(|a, b| off(a.1).total_cmp(&off(b.1)));
+            taken.push((own, at, want));
+        }
+        taken
+    });
+    let same = |a: Option<(SeriesKey, Pos2)>, b: Option<(SeriesKey, Pos2)>| {
+        a.zip(b).is_some_and(|(a, b)| a.0 == b.0 && a.1.distance(b.1) < 1.0)
+    };
+    let right = in_time.iter().filter(|(_, at, want)| same(*at, *want)).count();
+    walk.check(
+        right == places.len() && in_time.iter().all(|(own, ..)| *own == Some(false)),
+        &format!("Cursor Snaps to Time: {right} of {} samples are so", places.len()),
+    );
+    let others = nearest.iter().zip(&in_time).filter(|(a, b)| !same(a.1, b.1)).count();
+    walk.check(
+        nearest.len() == places.len()
+            && nearest.iter().all(|(own, at, _)| *own == Some(true) && at.is_some())
+            && others > 0,
+        &format!("Cursor Snaps to Nearest: {others} are others, and plotcore's"),
+    );
+    for (key, style) in styles {
+        walk.act(Action::SetStyle(key, style));
+    }
+    set_controls(walk, Controls::default());
+    walk.act(Action::RemoveAll);
+}
+
+/// Multi Cursor while the cursor snaps to the time.
+fn cursors_by_time(walk: &mut Walk, [a, b]: [SeriesKey; 2]) {
+    walk.act(Action::Plot(a));
+    walk.act(Action::Plot(b));
+    walk.act(Action::MultiCursor(true));
+    set_controls(walk, Controls { snap: Snap::Time, ..Controls::default() });
+    cursors_in_drags(walk, a, b);
+    set_controls(walk, Controls::default());
+    walk.act(Action::MultiCursor(false));
     walk.act(Action::RemoveAll);
 }
 
@@ -3930,6 +4238,8 @@ fn controls(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], many: FileId) {
         transform: Key::Shift,
         scroll_both: true,
         reverse_scroll: true,
+        snap: Snap::Time,
+        rotate: Key::Ctrl,
     };
     for controls in [Controls::default(), other] {
         set_controls(walk, controls);

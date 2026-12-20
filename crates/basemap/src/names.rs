@@ -14,7 +14,7 @@ use egui::{
     StrokeKind, Theme, Vec2,
 };
 
-use crate::camera::{View, TILE};
+use crate::camera::{Turn, View, TILE};
 use crate::draw::{colour, of_way, Ink};
 use crate::globe::EARTH;
 use crate::shortbread::{Called, Name, Way};
@@ -200,6 +200,7 @@ pub(crate) struct Part {
 #[derive(Clone, Debug, PartialEq)]
 struct Asked {
     per: f64,
+    turn: Turn,
     pixels_per_point: f32,
     faces: Faces,
     parts: Vec<Part>,
@@ -211,7 +212,8 @@ struct Written {
     of: Called,
     text: String,
     font: FontId,
-    /// The middle of it, in points from the first of what was asked for.
+    /// The middle of it, in points from the first of what was asked for, on the map as it is
+    /// turned.
     at: Pos2,
     /// Where the middle of each letter is from there, and how far that is turned. Without any it
     /// is a name that is not turned.
@@ -230,22 +232,37 @@ pub(crate) struct Names {
 /// A tile with the names on it, where it is.
 struct Sheet<'a> {
     names: &'a [Name],
-    /// Its corner, in points from the first of what was asked for, and how many it is wide.
+    /// Its corner, in points from the first of what was asked for, and how many it is wide: here
+    /// and in what follows on a map with north up.
     corner: [f64; 2],
     side: f64,
+    /// How far the map is turned.
+    turn: Turn,
     /// What of it is painted.
     parts: Vec<Rect>,
     all: Rect,
 }
 
+/// Where something is on a map once that is turned.
+fn turned(turn: Turn, at: Pos2) -> Pos2 {
+    let [x, y] = turn.out([f64::from(at.x), f64::from(at.y)]);
+    Pos2::new(x as f32, y as f32)
+}
+
 impl Sheet<'_> {
-    fn at(&self, [x, y]: [f32; 2]) -> Pos2 {
+    /// Where something on it is on the map as it is turned.
+    fn at(&self, at: [f32; 2]) -> Pos2 {
+        turned(self.turn, self.flat(at))
+    }
+
+    /// The same with north up.
+    fn flat(&self, [x, y]: [f32; 2]) -> Pos2 {
         let [x0, y0] = self.corner;
         let (x, y) = (x0 + f64::from(x) * self.side, y0 + f64::from(y) * self.side);
         Pos2::new(x as f32, y as f32)
     }
 
-    /// Whether this is of it, and not of another tile that is painted beside it.
+    /// Whether this, with north up, is of it, and not of another tile that is painted beside it.
     fn has(&self, at: Pos2) -> bool {
         let on = |r: &Rect| at.x >= r.min.x && at.y >= r.min.y && at.x < r.max.x && at.y < r.max.y;
         self.parts.iter().any(on)
@@ -473,6 +490,7 @@ impl Names {
         let pixels_per_point = p.pixels_per_point();
         let asked = Asked {
             per: view.world_width(),
+            turn: view.camera().turn(),
             pixels_per_point,
             faces: faces.clone(),
             parts,
@@ -560,11 +578,12 @@ fn place(p: &Painter, asked: &Asked, names: &[Arc<Vec<Name>>], over: &Over) -> V
             let rank = rank(name.of);
             match name.line[..] {
                 [at] => {
+                    let flat = sheet.flat(at);
                     let at = sheet.at(at);
                     // Water that is hardly seen is not to be called anything.
                     let across = f64::from(name.size).sqrt() / (EARTH * std::f64::consts::TAU);
                     let seen = name.of != Called::Lake || across * asked.per > LAKE;
-                    if seen && sheet.has(at) {
+                    if seen && sheet.has(flat) {
                         let size = name.size;
                         wishes.push((
                             rank,
@@ -584,10 +603,14 @@ fn place(p: &Painter, asked: &Asked, names: &[Arc<Vec<Name>>], over: &Over) -> V
     });
     let from = origin(&asked.parts);
     let local = |at: &[f64; 2]| {
-        let [x, y] = [0, 1].map(|i| (at[i] - from[i]) * asked.per);
+        let [x, y] = asked.turn.out([0, 1].map(|i| (at[i] - from[i]) * asked.per));
         Pos2::new(x as f32, y as f32)
     };
-    let room = sheets.iter().fold(Rect::NOTHING, |all, sheet| all | sheet.all);
+    let room = sheets.iter().fold(Rect::NOTHING, |all, sheet| {
+        let r = sheet.all;
+        let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+        all | Rect::from_points(&corners.map(|at| turned(asked.turn, at)))
+    });
     let lines = over.lines.iter().map(|line| line.iter().map(local).collect());
     let mut taken = Taken::by_lines(lines, room);
     let wishes = wishes.iter().take(MOST).filter_map(|(_, wish)| {
@@ -613,7 +636,8 @@ fn sheets<'a>(asked: &Asked, names: &'a [Arc<Vec<Name>>]) -> Vec<Sheet<'a>> {
             let many = (1u64 << part.of.zoom) as f64;
             let corner = local(turn + f64::from(part.of.x) / many, f64::from(part.of.y) / many);
             let side = asked.per / many;
-            sheets.push(Sheet { names, corner, side, parts: Vec::new(), all: Rect::NOTHING });
+            let (turn, parts) = (asked.turn, Vec::new());
+            sheets.push(Sheet { names, corner, side, turn, parts, all: Rect::NOTHING });
             sheets.len() - 1
         });
         sheets[i].parts.push(rect);
@@ -633,7 +657,7 @@ fn along<'a>(name: &'a Name, i: usize, sheet: &Sheet, zoom: f32, mut wish: impl 
         of => name.text.chars().count() as f32 * style(of).size(zoom) * 0.3,
     };
     let [west, east, north, south] = name.bounds;
-    let all = Rect::from_min_max(sheet.at([west, north]), sheet.at([east, south]));
+    let all = Rect::from_min_max(sheet.flat([west, north]), sheet.flat([east, south]));
     if long < f64::from(least) || !all.intersects(sheet.all) {
         return;
     }
@@ -641,7 +665,7 @@ fn along<'a>(name: &'a Name, i: usize, sheet: &Sheet, zoom: f32, mut wish: impl 
     let step = long / f64::from(1u32 << halves);
     let mut far = 0.0f64;
     for w in name.line.windows(2) {
-        let (a, b) = (sheet.at(w[0]), sheet.at(w[1]));
+        let (a, b) = (sheet.flat(w[0]), sheet.flat(w[1]));
         let by = f64::from((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])) * sheet.side;
         let begin = far;
         far += by;
@@ -655,6 +679,7 @@ fn along<'a>(name: &'a Name, i: usize, sheet: &Sheet, zoom: f32, mut wish: impl 
             if sheet.has(at) {
                 let round = halves - 1 - n.trailing_zeros();
                 let (along, gap, size) = (along as f32, step as f32, long as f32);
+                let at = turned(sheet.turn, at);
                 wish(Wish { name, sheet: i, at, along, gap, round, size });
             }
         }
@@ -873,6 +898,39 @@ mod tests {
         let again = written(names, 0.0, &Over::default());
         let texts = |all: &[Written]| all.iter().map(|w| w.text.clone()).collect::<Vec<_>>();
         assert_eq!(texts(&there), texts(&again));
+    }
+
+    #[test]
+    fn on_a_map_that_is_turned_names_are_where_their_places_are_and_read_as_ever() {
+        let at = [[0.3, 0.4], [0.7, 0.8]];
+        let names = vec![
+            name(Called::Town, "Upper Town", &[at[0]]),
+            name(Called::Town, "Lower Town", &[at[1]]),
+            street("Long Street", &[[0.1, 0.6], [0.9, 0.6]]),
+        ];
+        let north = view(0.0);
+        let [west, top, ..] = part(TILE_ID).world;
+        let many = f64::from(1u32 << TILE_ID.zoom);
+        for (degrees, upright) in [(0.0, false), (90.0, true), (-90.0, true), (180.0, false)] {
+            let camera = north.camera().turned(Turn::degrees(degrees), Vec2::ZERO, ROOM);
+            let v = View::new(camera, north.rect());
+            let mut to = Names::default();
+            let seen = paint(&mut to, names.clone(), &v, &Over::default());
+            let of = |text: &str| seen.iter().find(|(t, _)| t == text).map(|(_, rect)| *rect);
+            for (text, [x, y]) in ["Upper Town", "Lower Town"].into_iter().zip(at) {
+                let place = v.on_screen([west + f64::from(x) / many, top + f64::from(y) / many]);
+                let rect = of(text).unwrap_or_else(|| panic!("{degrees}: no {text} in {seen:?}"));
+                // Not turned itself, so wider than high.
+                assert!(rect.center().distance(place) < 1.0, "{degrees}: {rect} {place}");
+                assert!(rect.width() > rect.height());
+            }
+            let rect = of("Long Street").unwrap();
+            assert_eq!(rect.height() > rect.width(), upright, "{degrees}: {rect}");
+            // From left to right, or upwards.
+            let letters = &to.written.iter().find(|w| w.text == "Long Street").unwrap().letters;
+            let by = letters[letters.len() - 1].0 - letters[0].0;
+            assert!(if upright { by.y < 0.0 } else { by.x > 0.0 }, "{degrees}: {by}");
+        }
     }
 
     #[test]

@@ -16,13 +16,14 @@ use std::collections::HashMap;
 use egui::{pos2, vec2, Align2, Color32, Context, FontId, Pos2, RawInput, Rect, Shape, Vec2};
 use plotcore::{Axis, Figure, Scene, SceneRequest, TextRole, FORM_BARS, FORM_RUNS};
 
-use super::sheet::{bar, Extent, Fonts, Sheet};
+use super::sheet::{bar, in_the_colours, Extent, Fonts, Sheet};
 use crate::carbon;
+use crate::colourmap::{Scale, Swatch};
 use crate::cursor::{self, Note};
 use crate::files::SeriesKey;
 use crate::layout::ItemId;
 use crate::names::{self, Name};
-use crate::pane::{self, Built, Paint, Pin, Recipe, RowId, Told};
+use crate::pane::{self, Built, Dress, Paint, Pin, Recipe, RowId, Told};
 use crate::settings::LineMode;
 use crate::style::{self, LineStyle};
 use crate::text;
@@ -80,9 +81,25 @@ pub struct LineLook {
     pub parts: names::Parts,
     /// On a light ground, and on a dark one.
     pub colours: [Color32; 2],
+    /// The colours of its values as they are drawn, on each, if it is drawn in a colour map.
+    pub scales: [Option<Scale>; 2],
     pub style: LineStyle,
     /// Its samples are marked in the window.
     pub marked: bool,
+}
+
+impl LineLook {
+    /// What stands for it beside its name, on a light ground or a dark one.
+    pub fn swatch(&self, dark: bool) -> Swatch {
+        let scale = self.scales[usize::from(dark)].as_ref();
+        scale.map_or(Swatch::One(self.colours[usize::from(dark)]), Scale::swatch)
+    }
+
+    /// The colour it has where it is at a value.
+    fn colour_at(&self, y: f64, dark: bool) -> Color32 {
+        let scale = self.scales[usize::from(dark)].as_ref();
+        scale.map_or(self.colours[usize::from(dark)], |s| s.colour(y))
+    }
 }
 
 impl Subject {
@@ -360,7 +377,7 @@ impl Studio {
         let Some(Kept { figure: f, lines, .. }) = self.figures.get_mut(&row.id) else { return };
         let ground = carbon::tokens(look.dark).background;
         let Subject { drawing, clock, .. } = *subject;
-        Paint { dark: look.dark, drawing, clock, ground, pane: ground }.apply(f);
+        Paint { dark: look.dark, drawing, clock, ground, pane: ground, crosshair: false }.apply(f);
         let _ = f.set_text("grid", if look.grid { "loose" } else { "none" });
         let _ = f.set_style("lineWidth", f64::from(look.line));
         // The time is numbered once, under the last of them.
@@ -368,7 +385,9 @@ impl Studio {
         let _ = f.set_text("xLabel", if look.axes == AxisNames::All { "Time" } else { "" });
         for ((_, line), of) in lines.iter().zip(&row.looks) {
             let colour = pane::rgba(of.colours[usize::from(look.dark)], 1.0);
-            let _ = f.set_line_colour(*line, Some(colour));
+            let scale = of.scales[usize::from(look.dark)].clone();
+            let dress = Dress { colour: Some(colour), scale, width: look.line, dark: look.dark };
+            dress.put_on(f, *line);
         }
         // The names of the axes, each in its own way: see `make`.
         let units = look.axes != AxisNames::None;
@@ -483,7 +502,7 @@ fn area_of(scene: &Scene) -> Rect {
 fn hidden(scene: &Scene, rect: Rect) -> f32 {
     let at = |p: &[f64; 2]| pos2(p[0] as f32, p[1] as f32);
     let mut sum = 0.0;
-    for line in &scene.lines {
+    for line in scene.lines.iter().filter(|l| !l.casing) {
         for pair in line.runs.iter().flat_map(|run| run.windows(2)) {
             sum += within(rect, at(&pair[0]), at(&pair[1]));
         }
@@ -525,14 +544,15 @@ impl Placed<'_> {
         let mut out = Vec::new();
         for line in &self.scene.lines {
             let ink = plotcore_egui::colour(line.colour);
+            let stroke = plotcore_egui::stroke_of(line, self.rect.min.to_vec2());
             if !line.bars.is_empty() {
                 let bars = line.bars.chunks_exact(2);
                 let bars = bars.map(|c| bar(Rect::from_two_pos(at(&c[0]), at(&c[1])), ink));
-                out.push(Shape::Vec(bars.collect()));
+                let colours = (!line.shades.is_empty()).then(|| in_the_colours(stroke.clone()));
+                out.push(Shape::Vec(bars.chain(colours).collect()));
             }
             for run in &line.runs {
-                let points = run.iter().map(at).collect();
-                out.push(Shape::line(points, egui::Stroke::new(line.width as f32, ink)));
+                out.push(Shape::line(run.iter().map(at).collect(), stroke.clone()));
             }
         }
         out
@@ -542,8 +562,7 @@ impl Placed<'_> {
     fn marks(&self, kept: &mut Kept, look: &Look) -> Vec<Shape> {
         let Kept { figure, lines, .. } = kept;
         let width = self.scene.area.width as f32;
-        // On a wider line they are larger, or they would be lost in it.
-        let radius = style::MARK_RADIUS + (look.line - 1.0).max(0.0);
+        let radius = mark_radius(look);
         let mut out = Vec::new();
         for ((of, recipe), (_, line)) in
             self.row.looks.iter().zip(&self.row.recipe.lines).zip(lines)
@@ -552,7 +571,9 @@ impl Placed<'_> {
             let samples = recipe.samples();
             let at = pane::marked(figure, *line, samples, style.marks, width, *marked);
             let ink = colours[usize::from(look.dark)];
+            let drawn = pane::line_in(&self.scene, *line).filter(|l| !l.shades.is_empty());
             for v in at.into_iter().flatten() {
+                let ink = drawn.map_or(ink, |l| pane::colour_on(l, v));
                 out.extend(style::mark(self.rect.min + v, style.shape, radius, ink));
             }
         }
@@ -590,19 +611,38 @@ impl Placed<'_> {
             let at = rect.min + at;
             let middle = at.y + LEGEND_ROW / 2.0;
             if let Some(of) = of {
-                let ink = of.colours[usize::from(look.dark)];
-                let stroke = egui::Stroke::new(look.line.max(2.0), ink);
-                p.hline(at.x..=at.x + LEGEND_SWATCH, middle, stroke);
+                let wide = look.line.max(2.0);
+                let ink = match of.swatch(look.dark) {
+                    Swatch::One(ink) => {
+                        let stroke = egui::Stroke::new(wide, ink);
+                        p.hline(at.x..=at.x + LEGEND_SWATCH, middle, stroke);
+                        ink
+                    }
+                    // A piece of each of its colours, from the first to the last.
+                    Swatch::Many(colours) => {
+                        let wide = wide + pane::MAPPED_MORE;
+                        let one = vec2(LEGEND_SWATCH / colours.len() as f32, wide);
+                        for (i, &c) in colours.iter().enumerate() {
+                            let corner = pos2(at.x + one.x * i as f32, middle - wide / 2.0);
+                            p.rect_filled(Rect::from_min_size(corner, one), 0.0, c);
+                        }
+                        colours[colours.len() / 2]
+                    }
+                };
                 if of.marked {
                     let centre = pos2(at.x + LEGEND_SWATCH / 2.0, middle);
-                    let radius = style::MARK_RADIUS + (look.line - 1.0).max(0.0);
-                    p.extend(style::mark(centre, of.style.shape, radius, ink));
+                    p.extend(style::mark(centre, of.style.shape, mark_radius(look), ink));
                 }
             }
             let x = at.x + LEGEND_SWATCH + LEGEND_PAD;
             carbon::paint_centred(p, x, middle, name, 0.0, t.text_primary);
         }
     }
+}
+
+/// How large a mark is: on a wider line they are larger, or they would be lost in it.
+fn mark_radius(look: &Look) -> f32 {
+    style::MARK_RADIUS + (look.line - pane::LINE_W).max(0.0)
 }
 
 // --- the legend ---------------------------------------------------------------------------------
@@ -701,7 +741,6 @@ fn crossings(
     subject: &Subject,
     look: &Look,
 ) -> Vec<Crossing> {
-    let dark = usize::from(look.dark);
     let mut out: Vec<Crossing> = Vec::new();
     for (plot, one) in placed.iter().enumerate().rev() {
         let Some(Kept { figure, lines, .. }) = figures.get_mut(&one.row.id) else { continue };
@@ -710,13 +749,13 @@ fn crossings(
         let says = |key: SeriesKey, y: f64| {
             let i = of(key);
             let unit = i.filter(|_| subject.units).map_or("", |i| &recipe.lines[i].unit);
-            pane::line_of(i.map(|i| looks[i].colours[dark]), y, unit)
+            pane::line_of(i.map(|i| looks[i].colour_at(y, look.dark)), y, unit)
         };
         let wanted = lines.iter().filter(|(k, _)| pin.everywhere || *k == pin.key);
         let sampled: Vec<_> = wanted
             .filter_map(|&(k, line)| Some((k, line, recipe.lines[of(k)?].samples())))
             .collect();
-        let told = pane::told_at(figure, sampled, pin.time, one.rect.min, &says);
+        let told = pane::told_at(figure, sampled, pin.time, None, one.rect.min, &says);
         let Some(cross) = pane::crossed(&told, pin.time, 0.0, Some(pin.key)) else { continue };
         let [x0, x1, ..] = figure.view();
         let x = told[cross].1;

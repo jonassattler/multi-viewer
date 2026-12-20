@@ -138,6 +138,20 @@ pub fn times(
     at.iter().enumerate().map(readout).collect()
 }
 
+/// How large the box of something that is said in those colours is.
+pub fn tag_size(p: &Painter, text: &str) -> Vec2 {
+    let wide = galley(p, text, Color32::WHITE).size().x.ceil();
+    vec2(wide + 2.0 * TIME_PAD.x, LINE_H + 2.0 * TIME_PAD.y)
+}
+
+/// Say something in a box like that of a time, which is `rect`.
+pub fn tag(p: &Painter, t: &Tokens, rect: Rect, text: &str) {
+    let (ground, ink) = inverse(t);
+    p.rect_filled(rect, CornerRadius::ZERO, ground);
+    let g = galley(p, text, ink);
+    carbon::paint_centred(p, rect.left() + TIME_PAD.x, rect.center().y, g, 0.0, ink);
+}
+
 /// The left edges of boxes wanted around these places, each with its width, from left to right:
 /// off each other and inside of `span`, as long as there is room for that.
 fn side_by_side(wanted: &[(f32, f32)], span: Rangef) -> Vec<f32> {

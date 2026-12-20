@@ -35,6 +35,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aho-corasick"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2329,6 +2338,7 @@ dependencies = [
  "plotcore",
  "plotcore-egui",
  "png",
+ "regex",
  "resvg",
  "rfd",
  "ron",
@@ -2971,7 +2981,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plotcore"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=aeedfda#aeedfda9adddf3d2c40189bd9c8a4da9131ccbbe"
+source = "git+https://github.com/jonassattler/plotcore?rev=9a6244c#9a6244cc3a28615ecf65697c8a098ab87a584df1"
 dependencies = [
  "plotcore-sys",
 ]
@@ -2979,7 +2989,7 @@ dependencies = [
 [[package]]
 name = "plotcore-egui"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=aeedfda#aeedfda9adddf3d2c40189bd9c8a4da9131ccbbe"
+source = "git+https://github.com/jonassattler/plotcore?rev=9a6244c#9a6244cc3a28615ecf65697c8a098ab87a584df1"
 dependencies = [
  "egui",
  "plotcore",
@@ -2988,7 +2998,7 @@ dependencies = [
 [[package]]
 name = "plotcore-sys"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=aeedfda#aeedfda9adddf3d2c40189bd9c8a4da9131ccbbe"
+source = "git+https://github.com/jonassattler/plotcore?rev=9a6244c#9a6244cc3a28615ecf65697c8a098ab87a584df1"
 dependencies = [
  "cc",
 ]
@@ -3279,6 +3289,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-syntax",
 ]
 
 [[package]]
@@ -4033,6 +4066,7 @@ dependencies = [
  "memmap2",
  "parquet",
  "proptest",
+ "regex",
  "rpc3",
  "serde_json",
  "tsmodel",

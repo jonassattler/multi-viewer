@@ -16,6 +16,16 @@ pub enum Stay {
     Left,
 }
 
+/// Once that a track comes by a place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pass {
+    /// When it is the nearest to the place, the first time if it stays there, and how near.
+    pub time: f64,
+    pub off: f64,
+    /// From when to when it is where it is then, or so close to that that nobody can tell.
+    pub stay: [f64; 2],
+}
+
 /// Where something was, over time. What x and y are in is up to who made it; distances are in
 /// what `scale` makes of them.
 #[derive(Clone, Debug)]
@@ -32,6 +42,15 @@ pub struct Track {
     bounds: [f64; 4],
     /// Fewer and fewer of the samples, for drawing: see [`Track::drawn`].
     levels: Vec<Level>,
+}
+
+/// The way between two times, to be drawn: a time, an x and a y for each point, with NaN in all
+/// three where the line is broken.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Drawn {
+    pub time: Vec<f64>,
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
 }
 
 /// The samples that are left when those closer than `apart` to the last one kept are left out,
@@ -166,6 +185,11 @@ impl Track {
         }
     }
 
+    /// The time of the last sample before `t`, if there is one.
+    pub fn sample_before(&self, t: f64) -> Option<f64> {
+        self.time.partition_point(|&s| s < t).checked_sub(1).map(|i| self.time[i])
+    }
+
     /// Where it was at `t`, on the straight line between the samples around it. None before the
     /// first and after the last, and in a gap.
     pub fn at(&self, t: f64) -> Option<[f64; 2]> {
@@ -206,7 +230,106 @@ impl Track {
         let Some(before) = i.checked_sub(1) else { return self.time[0] };
         let Some(&next) = self.along.get(i) else { return self.time[before] };
         let part = (far - self.along[before]) / (next - self.along[before]);
-        self.time[before] + (self.time[i] - self.time[before]) * part
+        // All of the way is not rounded to a moment after it has got there.
+        (self.time[before] + (self.time[i] - self.time[before]) * part).min(self.time[i])
+    }
+
+    /// Every time it comes by a place, no farther from it than `reach`, in the order they come.
+    /// `scale` is what an x and a y are multiplied by for what `reach` is in, around there; what is
+    /// closer than `same` in that cannot be told apart.
+    pub fn passes(&self, place: [f64; 2], scale: [f64; 2], reach: f64, same: f64) -> Vec<Pass> {
+        // All of it is around the place from here on.
+        let from =
+            |i: usize| [(self.x[i] - place[0]) * scale[0], (self.y[i] - place[1]) * scale[1]];
+        let fine = same / 4.0 * (self.scale[0] / scale[0]).abs();
+        let level = self.levels.iter().rev().find(|l| l.apart <= fine).unwrap_or(&self.levels[0]);
+        let near = |&[x0, x1, y0, y1]: &[f64; 4]| {
+            let off = |v: f64, [a, b]: [f64; 2], by: f64| (a - v).max(v - b).max(0.0) * by.abs();
+            off(place[0], [x0, x1], scale[0]).hypot(off(place[1], [y0, y1], scale[1])) <= reach
+        };
+        // The line from each sample that is kept to the next: the nearest one of each time.
+        let mut found: Vec<(f64, usize)> = Vec::new();
+        let mut by = false;
+        for (chunk, seen) in level.boxes.iter().map(near).enumerate() {
+            if !seen {
+                by = false;
+                continue;
+            }
+            for k in chunk * CHUNK..((chunk + 1) * CHUNK).min(level.kept.len()) {
+                let i = level.kept[k] as usize;
+                let next = level.kept.get(k + 1).map(|&j| j as usize);
+                let next = next.filter(|j| self.gaps.binary_search(j).is_err());
+                let (off, _) = nearest(from(i), from(next.unwrap_or(i)));
+                match found.last_mut() {
+                    _ if off > reach => by = false,
+                    Some(best) if by => *best = if off < best.0 { (off, k) } else { *best },
+                    _ => {
+                        found.push((off, k));
+                        by = true;
+                    }
+                }
+                by &= next.is_some();
+            }
+        }
+        let of = |(_, k): (f64, usize)| {
+            // Among those that were left out between the two, too.
+            let first = level.kept[k] as usize;
+            let last = level.kept.get(k + 1).map_or(first, |&j| j as usize);
+            let last = if self.gaps.binary_search(&last).is_ok() { first } else { last };
+            let (mut off, mut part) = nearest(from(first), from(first));
+            let mut at = first;
+            for i in first..last {
+                let (o, p) = nearest(from(i), from(i + 1));
+                if o < off {
+                    (off, part, at) = (o, p, i);
+                }
+            }
+            let time = match self.time.get(at + 1) {
+                Some(next) if part > 0.0 => self.time[at] + (next - self.time[at]) * part,
+                _ => self.time[at],
+            };
+            Pass { time, off, stay: self.stay(at, part, scale, same) }
+        };
+        found.into_iter().map(of).collect()
+    }
+
+    /// From when to when it is no farther than `same` from where it is `part` of the way from a
+    /// sample to the next.
+    fn stay(&self, at: usize, part: f64, scale: [f64; 2], same: f64) -> [f64; 2] {
+        let there = |i: usize| [self.x[i] * scale[0], self.y[i] * scale[1]];
+        let a = there(at);
+        let b = if part > 0.0 { there(at + 1) } else { a };
+        let is = [a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part];
+        let from = |i: usize| {
+            let [x, y] = there(i);
+            [x - is[0], y - is[1]]
+        };
+        let time = |i: usize| self.time[i];
+        let now = match part > 0.0 {
+            true => time(at) + (time(at + 1) - time(at)) * part,
+            false => time(at),
+        };
+        // From a place and a time in reach to the samples one after the other, as long as they are
+        // in reach too, and to where the line to the first that is not leaves it.
+        let gone = |those: &mut dyn Iterator<Item = (usize, bool)>| {
+            let (mut last, mut when) = ([0.0, 0.0], now);
+            for (i, gap) in those {
+                if gap {
+                    break;
+                }
+                let to = from(i);
+                if to[0].hypot(to[1]) > same {
+                    return when + (time(i) - when) * leaves(last, to, same);
+                }
+                (last, when) = (to, time(i));
+            }
+            when
+        };
+        let is_gap = |i: usize| self.gaps.binary_search(&i).is_ok();
+        let before = if part > 0.0 { at + 1 } else { at };
+        let start = gone(&mut (0..before).rev().map(|i| (i, is_gap(i + 1))));
+        let end = gone(&mut (at + 1..self.len()).map(|i| (i, is_gap(i))));
+        [start, end]
     }
 
     /// Thin the samples out, level by level, each from the one before.
@@ -269,11 +392,18 @@ impl Track {
     /// The way between two times as far as it is in `view`, `[x0, x1, y0, y1]`, to be drawn where
     /// what is closer than `fine`, a distance, cannot be told apart: an x and a y for each point,
     /// with NaN in both where the line is broken. It starts and ends right at the two times.
-    pub fn drawn(&self, [t0, t1]: [f64; 2], view: [f64; 4], fine: f64) -> (Vec<f64>, Vec<f64>) {
-        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+    pub fn drawn(&self, times: [f64; 2], view: [f64; 4], fine: f64) -> (Vec<f64>, Vec<f64>) {
+        let drawn = self.timed(times, view, fine);
+        (drawn.x, drawn.y)
+    }
+
+    /// The same with the time of each point. What was left out after one was near it: until the
+    /// time of the next.
+    pub fn timed(&self, [t0, t1]: [f64; 2], view: [f64; 4], fine: f64) -> Drawn {
+        let mut out = Drawn::default();
         let [first, last] = self.times();
         if t0.is_nan() || t1.is_nan() || t0 > t1 || t1 < first || t0 > last {
-            return (xs, ys);
+            return out;
         }
         let level = self.levels.iter().rev().find(|l| l.apart <= fine).unwrap_or(&self.levels[0]);
         // The samples in those times, and the ones of the level among them.
@@ -285,16 +415,16 @@ impl Track {
             let from = level.kept.partition_point(|&i| (i as usize) < inside.start);
             from..level.kept.partition_point(|&i| (i as usize) < inside.end).max(from)
         };
-        let mut pen = Pen { xs: &mut xs, ys: &mut ys, gaps: &self.gaps, last: None };
+        let mut pen = Pen { out: &mut out, gaps: &self.gaps, last: None };
         // A place between two samples is after the first of them; it is in no gap.
         if t0 > first {
             if let Some([x, y]) = self.at(t0) {
-                pen.to(self.find(t0).0, x, y);
+                pen.to(self.find(t0).0, [t0, x, y]);
             }
         }
         // The samples the level leaves out at both ends are there: else the ends would jump
         // from one kept sample to the next as the times move.
-        let point = |i: usize| (i, self.x[i], self.y[i]);
+        let point = |i: usize| [self.time[i], self.x[i], self.y[i]];
         let (a, b) = match of_level.is_empty() {
             true => (inside.start, inside.start),
             false => {
@@ -306,8 +436,7 @@ impl Track {
             let step = (those.len() / 64).max(1);
             for i in those.clone().step_by(step).chain(those.end.checked_sub(1)) {
                 if those.contains(&i) {
-                    let (i, x, y) = point(i);
-                    pen.to(i, x, y);
+                    pen.to(i, point(i));
                 }
             }
         };
@@ -321,8 +450,7 @@ impl Track {
             if seen(&level.boxes[chunk]) {
                 // With the first of the next, which the line goes on to.
                 for &i in &level.kept[k..(end + 1).min(of_level.end)] {
-                    let (i, x, y) = point(i as usize);
-                    pen.to(i, x, y);
+                    pen.to(i as usize, point(i as usize));
                 }
             } else {
                 pen.lift();
@@ -332,27 +460,26 @@ impl Track {
         fill(&mut pen, b..inside.end);
         if t1 < last {
             if let Some([x, y]) = self.at(t1) {
-                pen.to(self.find(t1).0, x, y);
+                pen.to(self.find(t1).0, [t1, x, y]);
             }
         }
-        (xs, ys)
+        out
     }
 }
 
 /// What draws a line from sample to sample, and lifts off at the gaps.
 struct Pen<'a> {
-    xs: &'a mut Vec<f64>,
-    ys: &'a mut Vec<f64>,
+    out: &'a mut Drawn,
     gaps: &'a [usize],
     /// The sample it is at, or after.
     last: Option<usize>,
 }
 
 impl Pen<'_> {
-    fn to(&mut self, i: usize, x: f64, y: f64) {
+    fn to(&mut self, i: usize, at: [f64; 3]) {
         if let Some(last) = self.last {
             // It is there already: the first of a chunk, which the one before went on to.
-            if last == i && self.xs.last() == Some(&x) && self.ys.last() == Some(&y) {
+            if last == i && self.out.x.last() == Some(&at[1]) && self.out.y.last() == Some(&at[2]) {
                 return;
             }
             let next = self.gaps.partition_point(|&g| g <= last);
@@ -360,16 +487,43 @@ impl Pen<'_> {
                 self.lift();
             }
         }
-        self.xs.push(x);
-        self.ys.push(y);
+        self.put(at);
         self.last = Some(i);
     }
 
     fn lift(&mut self) {
         if self.last.take().is_some() {
-            self.xs.push(f64::NAN);
-            self.ys.push(f64::NAN);
+            self.put([f64::NAN; 3]);
         }
+    }
+
+    fn put(&mut self, [t, x, y]: [f64; 3]) {
+        self.out.time.push(t);
+        self.out.x.push(x);
+        self.out.y.push(y);
+    }
+}
+
+/// How far from nowhere the line from `a` to `b` is, and how much of the way along it that is.
+fn nearest(a: [f64; 2], b: [f64; 2]) -> (f64, f64) {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let long = d[0] * d[0] + d[1] * d[1];
+    let part = if long > 0.0 { -(a[0] * d[0] + a[1] * d[1]) / long } else { 0.0 };
+    let part = part.clamp(0.0, 1.0);
+    ((a[0] + d[0] * part).hypot(a[1] + d[1] * part), part)
+}
+
+/// How much of the way from `a`, which is in `reach` of nowhere, to `b`, which is not, is in it.
+fn leaves(a: [f64; 2], b: [f64; 2], reach: f64) -> f64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let long = d[0] * d[0] + d[1] * d[1];
+    let half = a[0] * d[0] + a[1] * d[1];
+    let inside = a[0] * a[0] + a[1] * a[1] - reach * reach;
+    let part = ((half * half - long * inside).max(0.0).sqrt() - half) / long;
+    if part.is_finite() {
+        part.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -387,6 +541,16 @@ mod tests {
     /// East for 4 m, still for 3 s, north for 3 m.
     fn stop() -> Track {
         track(&[(0., 0., 0.), (2., 4., 0.), (3., 4., 0.), (5., 4., 0.), (6., 4., 3.)])
+    }
+
+    #[test]
+    fn it_has_got_there_no_later_than_it_left() {
+        let start = 1.4525955251912377;
+        let end =
+            start + 1.9777080738511361 + 2.64880980548878 + 2.0708018567420714 + 2.296169034455909;
+        let track = Track::new([(start, 0.0, 0.0), (end, 0.0, -1.0)], |_| [1.0, 1.0]).unwrap();
+        let far = track.length();
+        assert_eq!([Stay::Reached, Stay::Left].map(|stay| track.time_at(far, stay)), [end, end]);
     }
 
     #[test]
@@ -420,6 +584,86 @@ mod tests {
         assert_eq!(still.time_at(0.0, Stay::Reached), 1.0);
         assert_eq!(still.time_at(0.0, Stay::Left), 3.0);
         assert_eq!(track(&[(1., 5., 5.)]).at(1.0), Some([5.0, 5.0]));
+    }
+
+    fn close(a: &[f64], b: &[f64]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9)
+    }
+
+    #[test]
+    fn it_comes_by_a_place_at_a_time_or_stays_there_for_some() {
+        let t = stop();
+        let by = |x: f64, y: f64| t.passes([x, y], [1.0, 1.0], 0.5, 0.1);
+        // On its way east at 2 m a second, it is for a tenth of one where it is.
+        let one = by(1.0, 0.3);
+        assert_eq!(one.len(), 1);
+        assert!(close(&[one[0].time, one[0].off], &[0.5, 0.3]), "{one:?}");
+        assert!(close(&one[0].stay, &[0.45, 0.55]), "{one:?}");
+        // Where it stood, for as long as it did, and the last and the first of the way there.
+        let stood = by(4.1, 0.0);
+        assert_eq!(stood.len(), 1);
+        assert_eq!(stood[0].time, 2.0);
+        assert!(close(&stood[0].stay, &[1.95, 5.0 + 0.1 / 3.0]), "{stood:?}");
+        // At its ends there is no more of it.
+        assert!(close(&by(0.0, 0.0)[0].stay, &[0.0, 0.05]));
+        assert!(close(&by(4.0, 3.2)[0].stay, &[6.0 - 0.1 / 3.0, 6.0]));
+        assert!(by(1.0, 0.6).is_empty() && by(-0.6, 0.0).is_empty());
+        // What is near is in what `scale` makes of an x and a y.
+        assert_eq!(t.passes([1.0, 0.6], [1.0, 0.5], 0.5, 0.1).len(), 1);
+        let far = t.passes([2.0, 0.0], [0.01, 0.01], 0.5, 0.1);
+        assert_eq!(far.iter().map(|p| p.stay).collect::<Vec<_>>(), [[0.0, 6.0]]);
+    }
+
+    #[test]
+    fn where_it_crosses_itself_it_comes_by_twice() {
+        // East, around and back over where it was; and a gap, beyond which it is there again.
+        let t = track(&[
+            (0., 0., 0.),
+            (10., 10., 0.),
+            (20., 10., 10.),
+            (30., 5., 10.),
+            (40., 5., -10.),
+            (41., NAN, NAN),
+            (80., 5., 0.2),
+            (90., 5., 9.),
+        ]);
+        assert_eq!(t.gaps(), 1);
+        let times = |x, y| -> Vec<f64> {
+            t.passes([x, y], [1.0, 1.0], 0.5, 0.1).iter().map(|p| p.time).collect()
+        };
+        assert!(close(&times(5.0, 0.0), &[5.0, 35.0, 80.0]), "{:?}", times(5.0, 0.0));
+        assert!(close(&times(8.0, 0.0), &[8.0]));
+        // Nobody knows that it was on the line across the gap.
+        assert!(close(&times(5.0, -5.0), &[37.5]));
+        let stay = t.passes([5.0, 0.2], [1.0, 1.0], 0.1, 0.1);
+        assert!(stay.iter().any(|p| p.stay[0] == 80.0), "{stay:?}");
+        // One that is nowhere but at one place is there.
+        let dot = track(&[(3., 1., 1.)]);
+        let there = dot.passes([1.2, 1.0], [1.0, 1.0], 0.5, 0.1);
+        assert_eq!(there.iter().map(|p| (p.time, p.stay)).collect::<Vec<_>>(), [(3.0, [3.0, 3.0])]);
+    }
+
+    #[test]
+    fn thinned_out_it_comes_by_when_it_did() {
+        let samples = spiral(60_000);
+        let t = track(&samples);
+        let across = t.bounds().iter().fold(0.0f64, |a, b| a.max(b.abs()));
+        // All of it on some hundred points: what is kept of it is few.
+        let per = 400.0 / across;
+        let known: Vec<_> = samples.iter().filter(|s| !s.1.is_nan()).collect();
+        for &&(time, x, y) in known.iter().step_by(997) {
+            let passes = t.passes([x, y], [per, per], 6.0, 1.5);
+            let of = passes.iter().find(|p| p.stay[0] <= time && time <= p.stay[1]);
+            let of = of.unwrap_or_else(|| panic!("{time}: {passes:?}"));
+            assert!(of.off < 0.5, "{of:?}");
+            assert!(passes.is_sorted_by(|a, b| a.stay[1] <= b.stay[0]), "{passes:?}");
+            // As good as there, all that while.
+            let [a, b] = of.stay;
+            let Some([px, py]) = t.at(of.time) else { panic!("{of:?}") };
+            for &&(_, x, y) in known.iter().filter(|s| s.0 >= a && s.0 <= b) {
+                assert!(((x - px) * per).hypot((y - py) * per) <= 1.5 + 1e-6);
+            }
+        }
     }
 
     #[test]
@@ -464,6 +708,10 @@ mod tests {
         });
         let t = t.unwrap();
         assert_eq!((t.length(), t.at(1.0)), (2.0, Some([4.0, 10.0])));
+        assert_eq!(
+            [0.0, 0.5, 1.0, 9.0].map(|at| t.sample_before(at)),
+            [None, Some(0.0), Some(0.0), Some(1.0),]
+        );
     }
 
     #[test]
@@ -488,6 +736,11 @@ mod tests {
         assert!(t.drawn([4.0, 9.0], ALL, 0.0).0.is_empty());
         assert!(t.drawn([-4.0, -1.0], ALL, 0.0).0.is_empty());
         assert!(t.drawn([2.0, 1.0], ALL, 0.0).0.is_empty());
+        let timed = t.timed([0.5, 2.25], ALL, 0.0);
+        assert_eq!((timed.time.len(), timed.y.len()), (timed.x.len(), timed.x.len()));
+        for (at, x) in timed.time.iter().zip(&timed.x) {
+            assert_eq!(t.at(*at).unwrap()[0], *x);
+        }
     }
 
     /// A long way round and round, with gaps.

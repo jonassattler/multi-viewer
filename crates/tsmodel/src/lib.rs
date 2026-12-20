@@ -25,6 +25,6 @@ pub use error::{check_range, Error, Result};
 pub use handle::{parallel, reader_threads, DatasetHandle, TimeOverride};
 pub use meta::{MetaValue, Metadata};
 pub use source::{Context, Item, Source, TimeData};
-pub use track::{Stay, Track};
+pub use track::{Pass, Stay, Track};
 pub use ucum::{UcumStatus, Unit};
 pub use values::{DType, Data, F64s, Stats, Values, VarArray};

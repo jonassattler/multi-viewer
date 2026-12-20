@@ -56,7 +56,8 @@ use tsmodel::TimeData;
 use crate::app::{Action, App, LineColour, Selection, SeriesData, Transform};
 use crate::carbon::{self, Dropdown, Hint, Icon};
 use crate::chrome;
-use crate::controls::{self, Axes};
+use crate::colourmap::{self, Scale, Swatch};
+use crate::controls::{self, Axes, Snap};
 use crate::cursor::{self, Hairs, Line, Note, Readout};
 use crate::export::{LineLook, Plot, Row, Subject};
 use crate::files::{FileId, Prepared, SeriesKey};
@@ -65,7 +66,7 @@ use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
 use crate::names::{FilePart, Name};
 use crate::post;
 use crate::settings::LineMode;
-use crate::slider::{Hold, Slider, STEP_INSET};
+use crate::slider::{Hold, Marked, Slider, STEP_INSET};
 use crate::style::{self, Interp, Marks};
 use crate::text;
 use crate::units;
@@ -114,7 +115,7 @@ const DIVIDER_REACH: f32 = 4.0;
 pub struct Drag {
     pub what: Dragged,
     pub label: Name,
-    pub colour: Option<Color32>,
+    pub colour: Option<Swatch>,
 }
 
 /// One figure of the stack: an item's only one (`member` none), or one plot of a group
@@ -137,6 +138,8 @@ pub struct Geometry {
     pub steps: Vec<(f64, String)>,
     /// What the overview says the window starts and stops at; None when it is everything.
     pub shown: Option<[String; 2]>,
+    /// And when the paths were there that are pointed at on the map.
+    pub marks: Vec<Marked>,
     /// Items not shown because the stack is paged.
     pub hidden: usize,
     /// The bar's buttons: Fit, Equalize, Export All, Multi Cursor.
@@ -158,6 +161,7 @@ impl Default for Geometry {
             track: Rect::NOTHING,
             steps: Vec::new(),
             shown: None,
+            marks: Vec::new(),
             hidden: 0,
             bar: [Rect::NOTHING; 4],
             cursors: Vec::new(),
@@ -228,8 +232,8 @@ struct Fig {
     gutters: Option<[f32; 2]>,
     fit: Option<[f64; 2]>,
     paint: Option<Paint>,
-    /// The colour each line was given.
-    colours: Vec<Option<plotcore::Rgba>>,
+    /// What each line was dressed in.
+    colours: Vec<Dress>,
     /// The series whose samples were marked last frame, and how many marks each had.
     marked: HashMap<SeriesKey, usize>,
     /// The window of a series' own y axis, before any zoom, where it is kept: plotcore fits
@@ -490,7 +494,7 @@ pub(crate) fn distribute(total: f32, rows: &[(f32, f32)]) -> Vec<f32> {
 }
 
 impl PaneState {
-    pub fn start_drag(&mut self, what: Dragged, label: Name, colour: Option<Color32>) {
+    pub fn start_drag(&mut self, what: Dragged, label: Name, colour: Option<Swatch>) {
         self.drag = Some(Drag { what, label, colour });
         self.target = None;
     }
@@ -597,6 +601,7 @@ impl PaneState {
             let looks = recipe.lines.iter().map(|l| LineLook {
                 parts: app.parts(l.key, &l.unit),
                 colours: [false, true].map(|dark| app.colour_in(l.key, dark)),
+                scales: [false, true].map(|dark| app.plot_scale_in(l.key, dark)),
                 style: app.style(l.key),
                 marked: fig.is_some_and(|f| f.marked.contains_key(&l.key)),
             });
@@ -627,10 +632,12 @@ impl PaneState {
     }
 }
 
-/// The whole x range of what is plotted, shifts included.
+/// The whole x range of what is plotted, shifts included; with nothing plotted, of what is on the
+/// map.
 fn extent(app: &App, model: &Pane, offsets: &HashMap<FileId, f64>) -> Option<[f64; 2]> {
     let mut out: Option<[f64; 2]> = None;
-    for key in model.plotted() {
+    let on_map = app.geo.on_map().iter().copied().filter(|_| model.is_empty());
+    for key in model.plotted().chain(on_map) {
         let Some(SeriesData::Ready(p)) = app.data.get(&key) else { continue };
         let Some([a, b]) = p.x_range else { continue };
         let shift = app.transform(key).shift + offsets.get(&key.file).copied().unwrap_or(0.0);
@@ -723,7 +730,46 @@ pub(crate) fn base_figure() -> Figure {
     let _ = figure.set_style("labelMargin", f64::from(NUMBERS_W));
     // Carbon's corners are square.
     let _ = figure.set_style("radius", 0.0);
+    let _ = figure.set_style("lineWidth", f64::from(LINE_W));
     figure
+}
+
+/// How wide the line of a plot is, and by how much one is wider that has a colour for each of its
+/// values: in a thin line they are hard to tell apart.
+pub(crate) const LINE_W: f32 = 1.5;
+pub(crate) const MAPPED_MORE: f32 = 1.0;
+/// The edge around such a line, which is seen where the line itself is hardly: how wide it is,
+/// and how much there is of it.
+const EDGE_W: f64 = 0.75;
+const EDGE: f64 = 0.4;
+
+/// What a line is drawn in.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Dress {
+    pub colour: Option<plotcore::Rgba>,
+    /// The colours of its values as they are drawn, if it has one for each.
+    pub scale: Option<Scale>,
+    /// How wide it is, if it has not.
+    pub width: f32,
+    pub dark: bool,
+}
+
+impl Dress {
+    pub fn put_on(&self, f: &mut Figure, line: i32) {
+        let mapped = self.scale.is_some();
+        // An axis of its own is written in the line's one colour, which a line in a colour map has
+        // nowhere else: the bar says whose axis it is.
+        let ink = carbon::tokens(self.dark).text_primary;
+        let colour = if mapped { Some(rgba(ink, 1.0)) } else { self.colour };
+        let _ = f.set_line_colour(line, colour);
+        let stops = self.scale.as_ref().map(Scale::stops).unwrap_or_default();
+        let _ = f.set_line_value_colours(line, &stops);
+        let _ = f.set_line_bool(line, "valueBar", mapped);
+        let more = if mapped { MAPPED_MORE } else { 0.0 };
+        let _ = f.set_line_number(line, "width", f64::from(self.width + more));
+        let edge = || (rgba(ink, EDGE), EDGE_W);
+        let _ = f.set_line_casing(line, mapped.then(edge));
+    }
 }
 
 /// The exponent of a number written as a power, beside its base of [`carbon::LABEL`].
@@ -932,6 +978,17 @@ impl<'a> Samples<'a> {
         Some(Samples { of, transform, factor, shift })
     }
 
+    /// The one nearest to a time, of those from `x0` to `x1`.
+    fn shown_near(&self, time: f64, [x0, x1]: [f64; 2]) -> Option<usize> {
+        let i = self.of.nearest(time - self.shift)?;
+        // The nearest of all can be just past the end.
+        match self.of.within(x0 - self.shift, x1 - self.shift) {
+            Some(shown) if shown.is_empty() => None,
+            Some(shown) => Some(i.clamp(shown.start, shown.end - 1)),
+            None => Some(i),
+        }
+    }
+
     /// The time and the value of one as they are drawn.
     fn x(&self, i: usize) -> f64 {
         self.of.x_at(i) + self.shift
@@ -1027,7 +1084,7 @@ impl LineRecipe {
 
 /// The unit a series' values are drawn in: a conversion replaces the file's with what the
 /// values become.
-fn unit_shown(app: &App, key: SeriesKey) -> String {
+pub(crate) fn unit_shown(app: &App, key: SeriesKey) -> String {
     let converted = app.conversion(key).map(|c| c.label);
     units::shown(&converted.unwrap_or_else(|| app.unit_of(key).label().to_owned()))
 }
@@ -1113,11 +1170,14 @@ pub(crate) struct Paint {
     pub ground: Color32,
     /// Behind the lines.
     pub pane: Color32,
+    /// Whether plotcore has its crosshair on the sample nearest to the pointer.
+    pub crosshair: bool,
 }
 
 impl Paint {
     pub fn apply(&self, f: &mut Figure) {
         let _ = f.set_bool("dark", self.dark);
+        let _ = f.set_bool("cursor", self.crosshair);
         let _ = f.set_text("drawing", self.drawing.name());
         let _ = f.set_bool("xClock", self.clock);
         let _ = f.set_colour("groundColour", rgba(self.ground, 1.0));
@@ -1224,14 +1284,21 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let full = ui.available_rect_before_wrap();
     let mapped = app.geo.tab == Tab::Geospatial;
     let room = if mapped { geo::map::split(full, app.settings.map_share)[2] } else { full };
-    let mut pane = std::mem::take(&mut app.pane);
     let mut acts = Vec::new();
     // From edge to edge of the panel.
     let bar = Rect::from_min_size(room.min, Vec2::new(room.width(), BAR_H));
     let bar = bar.expand2(Vec2::new(MARGIN, 0.0));
-    pane.last.bar = top_bar(ui, app, bar, pane.model.is_empty(), &mut acts);
+    let empty = app.pane.model.is_empty();
+    let buttons = top_bar(ui, app, bar, empty, &mut acts);
     let stack = room.with_min_y(bar.bottom() + BAR_GAP);
+    if mapped {
+        geo::map::point(ui, app);
+    } else {
+        app.map.pointed.clear();
+    }
     let mut below = ui.new_child(UiBuilder::new().max_rect(stack).id_salt("stack"));
+    let mut pane = std::mem::take(&mut app.pane);
+    pane.last.bar = buttons;
     pane.frame(&mut below, app, &mut acts);
     app.pane = pane;
     app.geo.last.map = None;
@@ -1350,7 +1417,7 @@ fn settled(to: [f64; 2], from: Option<[f64; 2]>, whole: Option<[f64; 2]>) -> [f6
 /// a line and no sample.
 fn line_under(scene: &plotcore::Scene, at: Vec2, reach: f32) -> Option<i32> {
     let mut best: Option<(f32, i32)> = None;
-    for line in &scene.lines {
+    for line in scene.lines.iter().filter(|l| !l.casing) {
         for run in &line.runs {
             let point = |p: &[f64; 2]| Vec2::new(p[0] as f32, p[1] as f32);
             for w in run.windows(2) {
@@ -1396,6 +1463,7 @@ impl PaneState {
             clock: !app.settings.only_seconds,
             ground: if item.is_group() { ink.group } else { ink.ground },
             pane: ink.pane,
+            crosshair: app.settings.controls.snap == Snap::Nearest,
         };
         let strokes = if app.settings.antialias { Strokes::Feathered } else { Strokes::Triangles };
         let rows: Vec<(usize, RowId)> = self
@@ -1561,11 +1629,16 @@ impl PaneState {
                 as_built.push(row);
             }
             // Colours as they are now: the palette or the theme may have changed.
-            let colours: Vec<Option<plotcore::Rgba>> =
-                fig.lines.iter().map(|(k, _)| app.colour_rgba(*k)).collect();
+            let dress = |&(k, _): &(SeriesKey, i32)| Dress {
+                colour: app.colour_rgba(k),
+                scale: app.plot_scale_in(k, app.dark),
+                width: LINE_W,
+                dark: app.dark,
+            };
+            let colours: Vec<Dress> = fig.lines.iter().map(dress).collect();
             if colours != fig.colours {
-                for ((_, line), c) in fig.lines.iter().zip(&colours) {
-                    let _ = fig.view.figure.set_line_colour(*line, *c);
+                for ((_, line), dress) in fig.lines.iter().zip(&colours) {
+                    dress.put_on(&mut fig.view.figure, *line);
                 }
                 fig.colours = colours;
             }
@@ -1930,13 +2003,7 @@ impl PaneState {
             } else {
                 "Tick a time series on the left to plot it, or drag it here"
             };
-            ui.painter().text(
-                stack.center(),
-                Align2::CENTER_CENTER,
-                hint,
-                carbon::sans(16.0),
-                carbon::of(ui).text_secondary,
-            );
+            carbon::say_in(ui, stack, hint);
         }
 
         self.last = Geometry {
@@ -1949,7 +2016,7 @@ impl PaneState {
             // The overview set its own, and the bar and the menus theirs.
             ..std::mem::take(&mut self.last)
         };
-        self.drag_and_drop(ui, acts);
+        self.drag_and_drop(ui, app, acts);
     }
 
     /// What the plots say of the samples under the pointer: the one it is on what the sample
@@ -1967,13 +2034,17 @@ impl PaneState {
         pinned: &[Said],
         offsets: &HashMap<FileId, f64>,
     ) -> Vec<Said> {
+        if !app.map.pointed.is_empty() {
+            return self.on_map(ui, app, items, pinned, offsets);
+        }
         let rows = || items.iter().flat_map(|i| &i.rows).filter_map(|r| Some((r, r.pane?)));
         let free =
             |p: Pos2| ui.is_enabled() && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id());
-        let (pointer, pressed, held) = ui.input(|i| {
+        let (pointer, pressed, held, banding) = ui.input(|i| {
             let upright = app.settings.controls.axes(i.modifiers) == Axes::Y;
             let held = i.pointer.any_down().then_some(upright && i.pointer.primary_down());
-            (i.pointer.latest_pos(), i.pointer.press_origin(), held)
+            let banding = i.pointer.secondary_down();
+            (i.pointer.latest_pos(), i.pointer.press_origin(), held, banding)
         });
         let Some(pointer) = pointer else { return Vec::new() };
         // The plot a drag began on: of it, or of a band in it. One that began anywhere else, of a
@@ -1983,13 +2054,23 @@ impl PaneState {
             .and_then(|p| rows().find(|(row, _)| row.figure.contains(p)).map(|(row, _)| (row, p)));
         let multi = app.settings.multi_cursor && (held.is_none() || dragged.is_some());
         // The plot the pointer is on, with nothing over it, and the sample plotcore has its
-        // crosshair on there; or in the one that is dragged, from which it may have gone.
-        let read = |row: &RowRects| {
-            let scene = self.figs.get(&row.id).and_then(|f| f.view.last_scene());
-            scene.and_then(|s| s.reading.clone())
-        };
+        // crosshair on there; or in the one that is dragged, from which it may have gone. Where the
+        // cursor snaps to the time, the crosshair is the viewer's own.
+        let by_time = app.settings.controls.snap == Snap::Time;
         let over = rows().find(|(_, r)| free(pointer) && r.contains(pointer)).map(|(row, _)| row);
         let from = dragged.filter(|_| multi).map(|(row, _)| row);
+        // Dragged up and down it stays where the drag began.
+        let upright = dragged.filter(|_| held == Some(true)).map(|(_, p)| p);
+        let mut read = |row: &RowRects| {
+            if by_time {
+                let at = Pos2::new(upright.map_or(pointer.x, |p| p.x), pointer.y);
+                return (!banding).then(|| self.in_time(app, row, at, offsets)).flatten();
+            }
+            let scene = self.figs.get(&row.id).and_then(|f| f.view.last_scene());
+            let r = scene.and_then(|s| s.reading.as_ref())?;
+            let at = Vec2::new(r.px as f32, r.py as f32);
+            Some(Taken { line: r.line, x: r.x, y: r.y, at })
+        };
         let taken = [over, from].into_iter().flatten().find_map(|row| Some((row, read(row)?)));
         let (on, taken) = match (taken, from) {
             (Some((row, taken)), _) => (row, Some(taken)),
@@ -2000,11 +2081,7 @@ impl PaneState {
         // found that way.
         let time = match &taken {
             Some(taken) => Some(taken.x),
-            None => {
-                // Dragged up and down it stays where the drag began.
-                let upright = dragged.filter(|_| held == Some(true));
-                self.sample_at(app, on, upright.map_or(pointer, |(_, p)| p).x, offsets)
-            }
+            None => self.sample_at(app, on, upright.unwrap_or(pointer).x, offsets),
         };
         let Some(time) = time else { return Vec::new() };
         let says = self.says(app);
@@ -2021,7 +2098,8 @@ impl PaneState {
                 .iter()
                 .filter(|(_, line)| !is_taken(*line) && (!here || multi))
                 .filter_map(|&(k, line)| Some((k, line, Samples::plotted(app, k, offsets)?)));
-            let mut told = told_at(&mut fig.view.figure, sampled, time, row.figure.min, &says);
+            let mut told =
+                told_at(&mut fig.view.figure, sampled, time, None, row.figure.min, &says);
             let mut cross = None;
             if let Some((taken, (key, _))) =
                 taken.zip(lines.iter().find(|(_, line)| is_taken(*line)))
@@ -2030,7 +2108,7 @@ impl PaneState {
                 let before = lines.iter().position(|(k, _)| k == key).unwrap_or(0);
                 let place = |k: &SeriesKey| lines.iter().position(|(l, _)| l == k);
                 let i = told.iter().take_while(|(k, ..)| place(k) < Some(before)).count();
-                let at = row.figure.min + Vec2::new(taken.px as f32, taken.py as f32);
+                let at = row.figure.min + taken.at;
                 told.insert(i, (*key, taken.x, Note { at, line: says(*key, taken.y) }));
                 cross = Some(i);
             }
@@ -2045,13 +2123,42 @@ impl PaneState {
             });
             let Some(cross) = cross else { continue };
             let pointer = here.then_some(pointer);
-            if taken.is_none() {
+            if taken.is_none() || by_time {
                 hairs(ui, fig, pane, told[cross].2.at);
             }
             let boxes = boxes_in(pinned, row.id);
             said.extend(say(ui, app, fig, row, pane, &[(told, cross)], pointer, &boxes));
         }
         said
+    }
+
+    /// Of the samples of a plot's lines that are nearest in time to the pointer, one of each, the
+    /// one that is nearest to it in height.
+    fn in_time(
+        &mut self,
+        app: &App,
+        row: &RowRects,
+        pointer: Pos2,
+        offsets: &HashMap<FileId, f64>,
+    ) -> Option<Taken> {
+        let pane = row.pane.filter(|pane| pane.contains(pointer))?;
+        let fig = self.figs.get_mut(&row.id)?;
+        let [x0, x1, ..] = fig.view.figure.view();
+        let part = f64::from((pointer.x - pane.left()) / pane.width().max(1.0));
+        let time = x0 + (x1 - x0) * part;
+        let high = pointer.y - row.figure.top();
+        let mut best: Option<Taken> = None;
+        for &(key, line) in &fig.lines {
+            let Some(s) = Samples::plotted(app, key, offsets) else { continue };
+            let Some(i) = s.shown_near(time, [x0, x1]) else { continue };
+            let at = mark_points(&mut fig.view.figure, line, s, i..i + 1);
+            let Some(&at) = at.first() else { continue };
+            let nearer = |b: &Taken| (at.y - high).abs() < (b.at.y - high).abs();
+            if best.as_ref().is_none_or(nearer) {
+                best = Some(Taken { line, x: s.x(i), y: s.y(i), at });
+            }
+        }
+        best
     }
 
     /// The time of the sample in view of a plot that is nearest in time to `x` in the window, or to
@@ -2069,13 +2176,7 @@ impl PaneState {
         let time = x0 + (x1 - x0) * f64::from(part);
         let times = fig.lines.iter().filter_map(|&(k, _)| {
             let s = Samples::plotted(app, k, offsets)?;
-            let i = s.of.nearest(time - s.shift)?;
-            // The nearest of all can be just past the end.
-            let i = match s.of.within(x0 - s.shift, x1 - s.shift) {
-                Some(shown) if shown.is_empty() => return None,
-                Some(shown) => i.clamp(shown.start, shown.end - 1),
-                None => i,
-            };
+            let i = s.shown_near(time, [x0, x1])?;
             Some(s.x(i)).filter(|t| (x0..=x1).contains(t))
         });
         Some(times.min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs())).unwrap_or(time))
@@ -2086,7 +2187,7 @@ impl PaneState {
         let units = app.settings.units_in_readout;
         move |key, y| {
             let unit = if units { unit_shown(app, key) } else { String::new() };
-            line_of(app.colour_of(key), y, &unit)
+            line_of(app.colour_at(key, y), y, &unit)
         }
     }
 
@@ -2098,23 +2199,65 @@ impl PaneState {
         items: &[ItemRects],
         offsets: &HashMap<FileId, f64>,
     ) -> Vec<Said> {
+        let pins = self.pins.clone();
+        let stand = |pin: Pin| Standing {
+            time: pin.time,
+            within: None,
+            chosen: Some(pin.key),
+            of: Box::new(move |key| pin.everywhere || key == pin.key),
+        };
+        let all: Vec<Standing<'_>> = pins.into_iter().map(stand).collect();
+        self.standing(ui, app, items, offsets, &all, &[])
+    }
+
+    /// The cursors of what is pointed at on the map: in the plots of what was recorded on that
+    /// path, when it was there, if they show that.
+    fn on_map(
+        &mut self,
+        ui: &Ui,
+        app: &App,
+        items: &[ItemRects],
+        pinned: &[Said],
+        offsets: &HashMap<FileId, f64>,
+    ) -> Vec<Said> {
+        let Some(window) = self.x_view.or(self.extent) else { return Vec::new() };
+        let stand = |p: &'_ geo::map::Pointed| {
+            let (time, path) = (p.came(window)?, p.path.clone());
+            let of = Box::new(move |key| app.path_of(key).as_ref() == Some(&path));
+            Some(Standing { time, within: Some(window), chosen: None, of })
+        };
+        let all: Vec<Standing<'_>> = app.map.pointed.iter().filter_map(stand).collect();
+        self.standing(ui, app, items, offsets, &all, pinned)
+    }
+
+    /// Cursors in the plots that are shown, off what `others` say there.
+    fn standing(
+        &mut self,
+        ui: &Ui,
+        app: &App,
+        items: &[ItemRects],
+        offsets: &HashMap<FileId, f64>,
+        all: &[Standing<'_>],
+        others: &[Said],
+    ) -> Vec<Said> {
         let says = self.says(app);
         let mut said: Vec<Said> = Vec::new();
         for row in items.iter().flat_map(|i| &i.rows) {
             let (Some(pane), Some(fig)) = (row.pane, self.figs.get_mut(&row.id)) else { continue };
             // All their lines first, or those of one would be over what another says.
             let mut crossing: Vec<(Vec<Told>, usize)> = Vec::new();
-            for pin in &self.pins {
-                let of_it = |k: &SeriesKey| pin.everywhere || *k == pin.key;
-                let lines = fig.lines.clone().into_iter().filter(|(k, _)| of_it(k));
+            for one in all {
+                let lines = fig.lines.clone().into_iter().filter(|(k, _)| (one.of)(*k));
                 let sampled = lines
                     .filter_map(|(k, line)| Some((k, line, Samples::plotted(app, k, offsets)?)));
-                let told = told_at(&mut fig.view.figure, sampled, pin.time, row.figure.min, &says);
-                let Some(cross) = crossed(&told, pin.time, 0.0, Some(pin.key)) else { continue };
+                let (figure, corner) = (&mut fig.view.figure, row.figure.min);
+                let told = told_at(figure, sampled, one.time, one.within, corner, &says);
+                let Some(cross) = crossed(&told, one.time, 0.0, one.chosen) else { continue };
                 hairs(ui, fig, pane, told[cross].2.at);
                 crossing.push((told, cross));
             }
-            said.extend(say(ui, app, fig, row, pane, &crossing, None, &[]));
+            let boxes = boxes_in(others, row.id);
+            said.extend(say(ui, app, fig, row, pane, &crossing, None, &boxes));
         }
         said
     }
@@ -2440,8 +2583,8 @@ impl PaneState {
             let grip =
                 Rect::from_center_size(Pos2::new(chip.left() + 6.0 + 6.0, cy), Vec2::splat(12.0));
             carbon::paint_icon(ui.painter(), grip, Icon::Draggable, ink.gamma_multiply(0.75));
-            if let Some(c) = app.colour_of(key) {
-                ui.painter().circle_filled(Pos2::new(grip.right() + 4.0 + 4.0, cy), 4.0, c);
+            if let Some(swatch) = app.swatch(key) {
+                swatch.dot(ui.painter(), Pos2::new(grip.right() + 4.0 + 4.0, cy), 4.0);
             }
             let text_x = grip.right() + 4.0 + 8.0 + 6.0;
             let name_w = galley.size().x;
@@ -2468,7 +2611,7 @@ impl PaneState {
                 } else {
                     Dragged::Item(item.id)
                 };
-                self.start_drag(what, name, app.colour_of(key));
+                self.start_drag(what, name, app.swatch(key));
             }
             hint = hint.with(if group {
                 "\nDrag it out of the group to plot it alone, or onto another plot"
@@ -2514,7 +2657,7 @@ impl PaneState {
             (Name::plain(format!("{} plots", item.members.len())), None)
         } else {
             let key = item.members[0];
-            (app.legend(key), app.colour_of(key))
+            (app.legend(key), app.swatch(key))
         };
         self.start_drag(Dragged::Item(item.id), label, colour);
     }
@@ -2609,6 +2752,7 @@ impl PaneState {
         self.last.track = track;
         self.last.steps.clear();
         self.last.shown = None;
+        self.last.marks.clear();
         let [e0, e1] = self.extent.unwrap_or([0.0, 1.0]);
         let slider = Slider { track, upright: false, whole: [e0, e1] };
         slider.paint_ground(ui);
@@ -2621,7 +2765,6 @@ impl PaneState {
         let span = e1 - e0;
         let width = track.width();
         let [v0, v1] = self.x_view.unwrap_or([e0, e1]);
-        let window = slider.window([v0, v1]);
         let controls = &app.settings.controls;
         let (response, moved) =
             slider.interact(ui, Id::unique("overview"), [v0, v1], &mut self.hold, controls);
@@ -2672,13 +2815,74 @@ impl PaneState {
         }
         self.last.steps = steps;
 
+        // When the paths that are pointed at on the map were there.
+        let when = |x: f64| text::time_about(x, only_seconds, (v1 - v0) / 500.0, false);
+        let mut tags: Vec<(Rect, String)> = Vec::new();
+        let marks: Vec<(Marked, Color32)> = app
+            .map
+            .pointed
+            .iter()
+            .map(|of| {
+                let rect = slider.marked(of.times, of.lasts());
+                (Marked { rect, says: Marked::says(of.times.map(when)) }, of.colour)
+            })
+            .collect();
+        for (i, (Marked { rect, says }, _)) in marks.iter().enumerate() {
+            let wide: Vec<Vec2> = says.iter().map(|text| cursor::tag_size(p, text)).collect();
+            let (x, widths) = (rect.x_range(), wide.iter().map(|s| s.x).collect::<Vec<_>>());
+            let y = (track.center().y - wide[0].y / 2.0).round();
+            let there = |lefts: &Vec<f32>| -> Vec<Rect> {
+                let each = lefts.iter().zip(&wide);
+                each.map(|(x, size)| Rect::from_min_size(Pos2::new(*x, y), *size)).collect()
+            };
+            let free = |rects: &Vec<Rect>| {
+                let off = |r: &Rect| !tags.iter().any(|(other, _)| other.intersects(*r));
+                rects.iter().all(|r| r.left() >= left && r.right() <= right && off(r))
+            };
+            // Off what else is marked too, if that can be.
+            let clear = |rects: &&Vec<Rect>| {
+                let others = marks.iter().enumerate().filter(|(other, _)| *other != i);
+                let mut others = others.map(|(_, (mark, _))| mark.rect);
+                !others.any(|mark| rects.iter().any(|r| r.intersects(mark)))
+            };
+            let places: Vec<Vec<Rect>> =
+                beside(x, &widths).iter().map(there).filter(free).collect();
+            if let Some(rects) = places.iter().find(clear).or(places.first()) {
+                tags.extend(rects.iter().copied().zip(says.iter().cloned()));
+            }
+        }
+        self.mark_window(ui, &slider, [v0, v1], track, &tags, when);
+        for (mark, colour) in marks {
+            slider.paint_mark(ui, mark.rect, colour);
+            self.last.marks.push(mark);
+        }
+        for (rect, text) in tags {
+            cursor::tag(ui.painter(), t, rect, &text);
+        }
+    }
+
+    /// Say from when to when the window is, on the timeline, and nothing where there is one of
+    /// `tags` already.
+    fn mark_window(
+        &mut self,
+        ui: &Ui,
+        slider: &Slider,
+        [v0, v1]: [f64; 2],
+        track: Rect,
+        tags: &[(Rect, String)],
+        say: impl Fn(f64) -> String,
+    ) {
+        let (t, p) = (carbon::of(ui), ui.painter());
+        let window = slider.window([v0, v1]);
+        let galley = |s: &str, ink: Color32| {
+            ui.fonts_mut(|f| f.layout_job(carbon::numbers_in(s, carbon::LABEL, ink)))
+        };
         // The window's times, to a pixel of the plots or so: outside its edges, inside
         // where the track ends there, and both at one side where it is too narrow for that.
         // Everything in view, they are the first and the last time, which stand below.
-        if same_window([v0, v1], [e0, e1]) {
+        if same_window([v0, v1], slider.whole) {
             return;
         }
-        let say = |x: f64| text::time_about(x, only_seconds, (v1 - v0) / 500.0, false);
         let shown = [say(v0), say(v1)];
         let ink = t.text_primary;
         let [a, b] = [galley(&shown[0], ink), galley(&shown[1], ink)];
@@ -2693,6 +2897,9 @@ impl PaneState {
             // No step marked through the digits.
             let on =
                 Rect::from_min_size(Pos2::new(x, track.center().y - g.size().y / 2.0), g.size());
+            if tags.iter().any(|(r, _)| r.intersects(on)) {
+                return;
+            }
             let ground = if window.contains_rect(on) { t.highlight } else { t.field_01 };
             let between = track.y_range().shrink(STEP_INSET);
             let clear = Rect::from_x_y_ranges(on.x_range().expand(2.0), between);
@@ -2773,7 +2980,15 @@ impl PaneState {
         None
     }
 
-    fn drag_and_drop(&mut self, ui: &mut Ui, acts: &mut Vec<Action>) {
+    /// The series that are dragged.
+    fn dragged(&self, what: Dragged) -> Vec<SeriesKey> {
+        match what {
+            Dragged::Item(id) => self.model.item(id).map_or(Vec::new(), |i| i.members.clone()),
+            Dragged::Member(_, key) | Dragged::Series(key) => vec![key],
+        }
+    }
+
+    fn drag_and_drop(&mut self, ui: &mut Ui, app: &App, acts: &mut Vec<Action>) {
         let Some(drag) = self.drag.clone() else { return };
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.drag = None;
@@ -2783,7 +2998,12 @@ impl PaneState {
         let pointer = ui.input(|i| i.pointer.latest_pos());
         let target = pointer.and_then(|p| self.target_at(p));
         self.target = target;
-        ui.ctx().set_cursor_icon(if target.is_some() {
+        // On the map they go beside the paths they were recorded on, those that are not there.
+        let over = app.map.last.room.filter(|room| pointer.is_some_and(|p| room.contains(p)));
+        let mut to_map = self.dragged(drag.what);
+        to_map.retain(|&key| app.time_of(key).is_some() && !app.geo.on_map().contains(&key));
+        let over = over.filter(|_| !to_map.is_empty());
+        ui.ctx().set_cursor_icon(if target.is_some() || over.is_some() {
             CursorIcon::Grabbing
         } else {
             CursorIcon::NoDrop
@@ -2829,6 +3049,16 @@ impl PaneState {
             }
             None => {}
         }
+        if let Some(room) = over {
+            paint_target(&painter, t, room);
+            painter.text(
+                room.center_top() + Vec2::new(0.0, carbon::HEAD_H + 8.0),
+                Align2::CENTER_TOP,
+                "Show on the map",
+                carbon::semibold(carbon::BODY),
+                t.text_primary,
+            );
+        }
         if let Some(p) = pointer {
             // What is dragged, as a Carbon popover by the pointer.
             let label = drag.label.job(&carbon::sans(carbon::BODY), t.text_primary);
@@ -2838,14 +3068,16 @@ impl PaneState {
             let r = Rect::from_min_size(at, galley.size() + Vec2::new(24.0 + dot, 12.0));
             painter.add(ui.visuals().popup_shadow.as_shape(r, CornerRadius::ZERO));
             painter.rect_filled(r, CornerRadius::ZERO, t.layer_01);
-            if let Some(c) = drag.colour {
-                painter.circle_filled(Pos2::new(r.left() + 16.0, r.center().y), 4.0, c);
+            if let Some(swatch) = drag.colour {
+                swatch.dot(&painter, Pos2::new(r.left() + 16.0, r.center().y), 4.0);
             }
             painter.galley(Pos2::new(r.left() + 12.0 + dot, r.top() + 6.0), galley, t.text_primary);
         }
         if ui.input(|i| i.pointer.any_released()) {
             if let Some(t) = target {
                 acts.push(Action::Drop(drag.what, t));
+            } else if over.is_some() {
+                acts.push(Action::AddToMap(to_map));
             }
             self.drag = None;
             self.target = None;
@@ -2955,7 +3187,7 @@ pub fn plot_options(
         let choices = app.colour_choices();
         let custom = now.filter(|c| choices.iter().all(|(.., of)| of != c));
         let mut picker = None;
-        let own = carbon::submenu(ui, "Custom", custom, |ui| {
+        let own = carbon::submenu(ui, "Custom", custom.map(Swatch::One), |ui| {
             carbon::in_menu(ui, |ui| {
                 let mut colour = now.unwrap_or(ui.visuals().text_color());
                 let opaque = egui::color_picker::Alpha::Opaque;
@@ -2981,6 +3213,10 @@ pub fn plot_options(
         }
     });
     note("Choose Color", choose.rect);
+    let mapped = carbon::submenu(ui, "Color Map", None, |ui| {
+        colourmap::menu(ui, app, key, true, acts, seen);
+    });
+    seen.push(("Color Map".to_owned(), mapped.rect));
     carbon::menu_divider(ui);
     let dtype = app.info(key).map(|s| s.dtype);
     if let Some(s) = style::options_menu(ui, app.style(key), dtype) {
@@ -3000,8 +3236,7 @@ fn group_options(
     carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
     for &key in members {
         let name = in_menu(ui, &app.label(key));
-        let colour = app.colour_of(key).unwrap_or(ui.visuals().text_color());
-        carbon::submenu(ui, name, Some(colour), |ui| plot_options(ui, app, key, acts, seen));
+        carbon::submenu(ui, name, app.swatch(key), |ui| plot_options(ui, app, key, acts, seen));
     }
 }
 
@@ -3052,7 +3287,7 @@ fn plot_menu(
             for &key in members {
                 let name = app.label(key);
                 let item = in_menu(ui, &name);
-                let of = carbon::submenu(ui, item, app.colour_of(key), |ui| {
+                let of = carbon::submenu(ui, item, app.swatch(key), |ui| {
                     seen.extend(post::ui::script_menu(ui, app, key, acts).items);
                 });
                 seen.push((name.to_string(), of.rect));
@@ -3101,22 +3336,64 @@ pub struct Pin {
     pub everywhere: bool,
 }
 
+/// The sample a crosshair is on: the line of its figure it is of, the sample as it is drawn, and
+/// where that is from the figure's corner.
+struct Taken {
+    line: i32,
+    x: f64,
+    y: f64,
+    at: Vec2,
+}
+
+/// Where what is said of a part of the timeline can be, each so wide, the best place first: after
+/// it, or before it; the start of it before it and the end after it, or both on one side; and in
+/// it.
+fn beside(part: egui::Rangef, wide: &[f32]) -> Vec<Vec<f32>> {
+    const GAP: f32 = 4.0;
+    let (before, after) = (part.min - GAP, part.max + GAP);
+    match *wide {
+        [w] => vec![vec![after], vec![before - w]],
+        [a, b] => vec![
+            vec![before - a, after],
+            vec![after, after + a + 1.0],
+            vec![before - b - 1.0 - a, before - b],
+            vec![part.min + GAP, part.max - GAP - b],
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// A cursor that is not the pointer's: at a time, in every plot with a series it is of, and on
+/// the one that is `chosen`, if that is as near.
+struct Standing<'a> {
+    time: f64,
+    /// Of the samples in this time alone, if the nearest of all may not be in it.
+    within: Option<[f64; 2]>,
+    chosen: Option<SeriesKey>,
+    of: Box<dyn Fn(SeriesKey) -> bool + 'a>,
+}
+
 /// A sample that is said: of which series it is, when it is, and what is said of it, where.
 pub(crate) type Told = (SeriesKey, f64, Note);
 
 /// The samples nearest to `time` of some lines of a figure whose corner is at `corner`, those that
-/// are in the time it shows. `line_of` is what is said of a value.
+/// are in the time it shows: the nearest of all, or of those `within` a time. `line_of` is what is
+/// said of a value.
 pub(crate) fn told_at<'a>(
     figure: &mut Figure,
     lines: impl IntoIterator<Item = (SeriesKey, i32, Samples<'a>)>,
     time: f64,
+    within: Option<[f64; 2]>,
     corner: Pos2,
     line_of: &dyn Fn(SeriesKey, f64) -> Line,
 ) -> Vec<Told> {
     let lines = lines.into_iter();
     lines
         .filter_map(|(key, line, samples)| {
-            let i = samples.of.nearest(time - samples.shift)?;
+            let i = match within {
+                Some(shown) => samples.shown_near(time, shown)?,
+                None => samples.of.nearest(time - samples.shift)?,
+            };
             // Off the plot there is nothing to stand beside.
             let at = *mark_points(figure, line, samples, i..i + 1).first()?;
             Some((key, samples.x(i), Note { at: corner + at, line: line_of(key, samples.y(i)) }))
@@ -3227,11 +3504,26 @@ fn paint_marks(
             continue;
         };
         let ink = app.colour_of(key).unwrap_or(ui.visuals().text_color());
+        // Each in the colour the line has there, if that has one for each value.
+        let drawn = fig.view.last_scene().and_then(|s| line_in(s, line));
+        let drawn = drawn.filter(|l| !l.shades.is_empty());
+        let radius = style::MARK_RADIUS + if drawn.is_some() { MAPPED_MORE / 2.0 } else { 0.0 };
         for &v in &at {
-            style::paint_mark(&painter, origin + v, style.shape, style::MARK_RADIUS, ink);
+            let ink = drawn.map_or(ink, |l| colour_on(l, v));
+            style::paint_mark(&painter, origin + v, style.shape, radius, ink);
         }
         fig.marked.insert(key, at.len());
     }
+}
+
+/// A line of a scene, and not the edge around it.
+pub(crate) fn line_in(scene: &plotcore::Scene, line: i32) -> Option<&plotcore::DrawnLine> {
+    scene.lines.iter().find(|l| l.line == line && !l.casing)
+}
+
+/// The colour a line is drawn in at a place, from the figure's corner.
+pub(crate) fn colour_on(line: &plotcore::DrawnLine, at: Vec2) -> Color32 {
+    plotcore_egui::colour(line.colour_at([f64::from(at.x), f64::from(at.y)]))
 }
 
 /// Where the samples of a figure's line are marked, from the figure's corner, its pane `width`

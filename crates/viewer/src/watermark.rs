@@ -436,7 +436,7 @@ pub fn onto(
             }
         }
         if let Some(path) = path.finish() {
-            sheet.push(What::Line(path, wide, ink), None);
+            sheet.push(What::Line(path, wide, ink.into()), None);
         }
     }
     match (mark.kind, image) {
@@ -446,7 +446,7 @@ pub fn onto(
             let (scale, angle) = diagonal(whole.size(), letters.size * TRIAL);
             let centre = whole.center().to_vec2();
             if let Some(path) = letters.across(TRIAL * scale, angle, centre) {
-                sheet.push(What::Fill(path, of(mark.ink.colour(dark), mark.opacity)), None);
+                sheet.push(What::Fill(path, of(mark.ink.colour(dark), mark.opacity).into()), None);
             }
         }
         (Kind::Image, Some(image)) => {

@@ -32,6 +32,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hdf5_pure::{AttrValue, Datatype, Layout};
+use regex::Regex;
 use tsmodel::{
     Context, Dataset, Error, GroupId, GroupKind, Item, MetaValue, Metadata, Origin, Quantity,
     Result, SeriesId, SeriesInfo, Source, TimeBase, TimeBaseId, TimeKind, Unit, Values,
@@ -70,11 +71,16 @@ fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     })
 }
 
-pub fn open(path: &Path, progress: &Progress) -> Result<(Dataset, Arc<dyn Source>)> {
+/// `names` is what its times may be called besides "Time".
+pub fn open(
+    path: &Path,
+    names: Option<&Regex>,
+    progress: &Progress,
+) -> Result<(Dataset, Arc<dyn Source>)> {
     guarded(|| {
         let mut warnings = Vec::new();
         let main = Opened::open(path, &mut warnings)?;
-        let (mut ds, clocks) = describe(&main, Origin::from_path(path, "HDF5"), progress)?;
+        let (mut ds, clocks) = describe(&main, Origin::from_path(path, "HDF5"), names, progress)?;
         ds.warnings.splice(0..0, warnings);
         let (series, groups) = (ds.series.len(), ds.groups.len());
         Ok((ds, Arc::new(Hdf5Source { main, series, groups, clocks }) as Arc<dyn Source>))
@@ -84,7 +90,12 @@ pub fn open(path: &Path, progress: &Progress) -> Result<(Dataset, Arc<dyn Source
 /// The dataset's time bases whose values need converting.
 type Clocks = HashMap<TimeBaseId, (SeriesId, Clock)>;
 
-fn describe(main: &Opened, origin: Origin, progress: &Progress) -> Result<(Dataset, Clocks)> {
+fn describe(
+    main: &Opened,
+    origin: Origin,
+    names: Option<&Regex>,
+    progress: &Progress,
+) -> Result<(Dataset, Clocks)> {
     let file = &main.file;
     let mut ds = Dataset::new(origin);
     match file.root().attrs() {
@@ -94,7 +105,7 @@ fn describe(main: &Opened, origin: Origin, progress: &Progress) -> Result<(Datas
     let version = file.superblock().version().get();
     ds.metadata.insert("HDF5 superblock version".into(), MetaValue::UInt(version.into()));
 
-    let mut tree = walk::walk(main, progress)?;
+    let mut tree = walk::walk(main, names, progress)?;
     // Members come in the order they are stored in; names are what a person looks by.
     for g in &mut tree.groups {
         g.found.sort_by(|a, b| natural(&a.name, &b.name));

@@ -173,6 +173,8 @@ pub struct Prepared {
     pub x_range: Option<[f64; 2]>,
     /// Whether x never falls: what finding the samples in a window by halving needs.
     sorted: bool,
+    /// Its least, its most and its mean, where they are known.
+    pub stats: Option<tsmodel::Stats>,
 }
 
 /// How many samples without a value [`Prepared::nearest`] goes past: it is asked in every
@@ -199,6 +201,11 @@ impl Prepared {
             TimeData::Uniform { start, step, .. } => start + step * i as f64,
             TimeData::Explicit(v) => v[i],
         }
+    }
+
+    /// Whether x never falls, so that [`Prepared::within`] finds what it is asked for.
+    pub fn in_order(&self) -> bool {
+        self.sorted
     }
 
     /// The samples whose x lies in `lo..=hi`; None where x is not in order and they cannot
@@ -309,7 +316,7 @@ impl Prepared {
             TimeData::Uniform { step, .. } => *step > 0.0,
             TimeData::Explicit(v) => v.windows(2).all(|w| w[0] <= w[1]),
         };
-        Prepared { values, time, x_range, sorted }
+        Prepared { values, time, x_range, sorted, stats: None }
     }
 }
 
@@ -612,7 +619,9 @@ fn prepare(handle: &DatasetHandle, id: SeriesId) -> Result<Arc<Prepared>, String
         return Err(format!("{} values cannot be plotted", values.dtype()));
     }
     let time = handle.time_of(id).map_err(quoted)?;
-    Ok(Arc::new(Prepared::new(values, time)))
+    // Reckoned when they were read.
+    let stats = handle.stats(id).or_else(|| values.stats());
+    Ok(Arc::new(Prepared { stats, ..Prepared::new(values, time) }))
 }
 
 /// Read what a file says about one of its groups or series.

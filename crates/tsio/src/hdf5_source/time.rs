@@ -1,5 +1,6 @@
 //! Which dataset is the time of a series, and how its values become seconds.
 
+use regex::Regex;
 use tsmodel::meta::{days_from_civil, format_utc_ns};
 use tsmodel::{timeguess, Confidence, Data, Dataset, SeriesId, Unit};
 
@@ -14,7 +15,8 @@ pub struct Candidate {
 
 /// What its name, its unit and its first value say of a dataset as a time.
 pub struct Probe {
-    /// 2 for one called "Time", 1 for one named like a time.
+    /// 3 for one called what the user says a time is, 2 for one called "Time", 1 for one named
+    /// like a time.
     pub score: u8,
     /// None where its unit is not one of time: its values are taken as they are.
     pub clock: Option<Clock>,
@@ -180,16 +182,21 @@ impl Probe {
         name: &str,
         unit: Option<&str>,
         len: u64,
+        own: Option<&Regex>,
         read: impl Fn(u64) -> tsmodel::Result<Data>,
     ) -> Option<Probe> {
-        let score = if name.trim().eq_ignore_ascii_case("time") {
+        let known = if name.trim().eq_ignore_ascii_case("time") {
             2
         } else if timeguess::name_score(name) == 2 && name != "T" {
             // `T` is a temperature as likely as a time.
             1
         } else {
-            return None;
+            0
         };
+        let own = own.is_some_and(|own| own.is_match(name));
+        if known == 0 && !own {
+            return None;
+        }
         let value = |i: u64| {
             let read = read(i).map_err(|e| e.to_string())?;
             single(&read).ok_or_else(|| "its values are out of range".to_owned())
@@ -199,7 +206,7 @@ impl Probe {
             _ => match value(0).and_then(|first| Ok((first, value(len - 1)?))) {
                 Ok(ends) => Some(ends),
                 Err(e) => {
-                    let basis = Basis::Unreadable(e);
+                    let (basis, score) = (Basis::Unreadable(e), known.max(1));
                     return Some(Probe { score, clock: None, basis, rises: false });
                 }
             },
@@ -209,9 +216,12 @@ impl Probe {
         // What stays as it is counts something else.
         let date = first.filter(|_| rises);
         let (clock, basis) = clock_of(unit.or_else(|| unit_in_name(name)), first, date);
+        // Whoever says that it is a time may know better than its unit, but a time does not go
+        // back: then it is what its name makes it.
+        let score = if own && rises { 3 } else { known };
         // Only the name speaks for one like that: what speaks against it decides.
         let refuted = !rises || clock.is_none();
-        (score == 2 || !refuted).then_some(Probe { score, clock, basis, rises })
+        (score > 1 || (score == 1 && !refuted)).then_some(Probe { score, clock, basis, rises })
     }
 
     fn is_usable(&self) -> bool {
@@ -220,7 +230,7 @@ impl Probe {
 
     pub fn confidence(&self) -> Confidence {
         match (self.score, &self.basis) {
-            (2, Basis::Unit(_) | Basis::Assumed) if self.rises => Confidence::Certain,
+            (2 | 3, Basis::Unit(_) | Basis::Assumed) if self.rises => Confidence::Certain,
             _ => Confidence::Guessed,
         }
     }
@@ -228,6 +238,10 @@ impl Probe {
     /// Why it was taken as the time, for the info panel.
     pub fn note(&self, path: &str) -> String {
         let mut note = match self.score {
+            3 => format!(
+                "\"{path}\" is called as your search terms have a time, has as many values and \
+                 increases"
+            ),
             2 => format!("\"{path}\" is called Time and has as many values"),
             _ => format!("\"{path}\" is named like a time, has as many values and increases"),
         };
@@ -321,8 +335,9 @@ fn instant(text: &str) -> Option<i64> {
     days.checked_mul(86_400_000_000_000)?.checked_add((seconds * 1e9).round() as i64)
 }
 
-/// The time of the series of `len` values in group `at`: one called "Time" with as many
-/// values, from that group up to the root, else one that is only named like a time.
+/// The time of the series of `len` values in group `at`: one called "Time", or what the user says
+/// a time is, with as many values, from that group up to the root, else one that is only named
+/// like a time.
 /// `probes` holds each group's, the best names first.
 pub fn find<'a>(
     groups: &[walk::Group],
@@ -330,10 +345,12 @@ pub fn find<'a>(
     at: usize,
     len: u64,
 ) -> Option<&'a Candidate> {
-    [2, 1].into_iter().find_map(|score| {
+    [2..=3, 1..=1].into_iter().find_map(|scores| {
         let above = std::iter::successors(Some(at), |&g| groups[g].parent);
         above.into_iter().find_map(|g| {
-            probes[g].iter().find(|c| c.probe.score == score && c.len == len && c.probe.is_usable())
+            probes[g]
+                .iter()
+                .find(|c| scores.contains(&c.probe.score) && c.len == len && c.probe.is_usable())
         })
     })
 }
@@ -352,7 +369,7 @@ pub fn none_found(
     );
     let nearest = std::iter::successors(Some(at), |&g| groups[g].parent)
         .flat_map(|g| &probes[g])
-        .find(|c| c.probe.score == 2);
+        .find(|c| c.probe.score >= 2);
     if let Some(c) = nearest {
         let path = path_of(ds, c.id);
         match &c.probe.basis {

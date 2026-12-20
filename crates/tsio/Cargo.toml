@@ -23,6 +23,8 @@ bytes = "1"
 # flate2 about as fast for both.
 hdf5-pure = "0.48"
 memmap2.workspace = true
+# What the user says a time can be called.
+regex.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

@@ -27,8 +27,8 @@ rpc3.workspace = true
 egui.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 # Pinned to a commit, newer than the last tag. For work on both at once, uncomment the [patch] in the workspace Cargo.toml.
-plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "aeedfda" }
-plotcore-egui = { git = "https://github.com/jonassattler/plotcore", rev = "aeedfda" }
+plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "9a6244c" }
+plotcore-egui = { git = "https://github.com/jonassattler/plotcore", rev = "9a6244c" }
 rfd = "0.15"
 serde.workspace = true
 # What is said to and by the Python that runs the post processing scripts.
@@ -46,6 +46,8 @@ arboard = { version = "3.7", default-features = false, features = ["image-data"]
 png = "0.18"
 pdf-writer = "0.16"
 flate2.workspace = true
+# The search terms of Options > Advanced.
+regex.workspace = true
 
 # To start under XWayland, where winit 0.30 hands files dropped onto the window on.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -31,6 +31,7 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
 };
 use parquet::arrow::ProjectionMask;
+use regex::Regex;
 use tsmodel::timeguess::{self, Candidate, Monotonic};
 use tsmodel::{
     Bitmap, Confidence, Context, DType, Data, Dataset, Error, GroupKind, MetaValue, Origin,
@@ -89,15 +90,20 @@ pub struct ParquetSource {
     cache: Mutex<HashMap<usize, ArrayRef>>,
 }
 
-pub fn open(path: &Path, layout: &Layout) -> Result<(Dataset, Arc<dyn Source>)> {
-    open_input(Input::Path(path.to_owned()), Origin::from_path(path, "Parquet"), layout)
+/// `names` is what its time may be called besides what is known.
+pub fn open(
+    path: &Path,
+    layout: &Layout,
+    names: Option<&Regex>,
+) -> Result<(Dataset, Arc<dyn Source>)> {
+    open_input(Input::Path(path.to_owned()), Origin::from_path(path, "Parquet"), layout, names)
 }
 
 /// Open Parquet bytes held in memory (tests, embedded files).
 pub fn open_bytes(bytes: Bytes, name: &str, layout: &Layout) -> Result<(Dataset, Arc<dyn Source>)> {
     let mut origin = Origin::from_path(name, "Parquet");
     origin.size = bytes.len() as u64;
-    open_input(Input::Memory(bytes), origin, layout)
+    open_input(Input::Memory(bytes), origin, layout, None)
 }
 
 fn load_meta(input: &Input) -> Result<ArrowReaderMetadata> {
@@ -171,6 +177,7 @@ fn open_input(
     input: Input,
     mut origin: Origin,
     layout: &Layout,
+    names: Option<&Regex>,
 ) -> Result<(Dataset, Arc<dyn Source>)> {
     let meta = load_meta(&input)?;
     let file_meta = meta.metadata().file_metadata().clone();
@@ -213,7 +220,7 @@ fn open_input(
     };
 
     let chosen = match layout {
-        Layout::Auto => detect_long(&columns).unwrap_or(Layout::Wide { time: None }),
+        Layout::Auto => detect_long(&columns, names).unwrap_or(Layout::Wide { time: None }),
         other => other.clone(),
     };
     let auto_time = matches!(layout, Layout::Auto);
@@ -222,7 +229,8 @@ fn open_input(
             build_long(&mut ds, &mut source, &columns, &name, &time, &value, unit.as_deref())?
         }
         Layout::Wide { time } => {
-            build_wide(&mut ds, &mut source, columns, time.as_deref(), auto_time)?
+            let names = names.filter(|_| auto_time);
+            build_wide(&mut ds, &mut source, columns, time.as_deref(), auto_time, names)?
         }
         Layout::Auto => unreachable!(),
     }
@@ -307,8 +315,9 @@ fn name_and_unit(field: &Field) -> (String, Unit) {
     (n.to_owned(), Unit::none())
 }
 
-/// A long table: a text column named like a signal name, a numeric value column, a time.
-fn detect_long(columns: &[ColumnRef]) -> Option<Layout> {
+/// A long table: a text column named like a signal name, a numeric value column, a time, which is
+/// one of `names` before it is what is named like one.
+fn detect_long(columns: &[ColumnRef], names: Option<&Regex>) -> Option<Layout> {
     let lower = |c: &ColumnRef| c.field.name().to_lowercase();
     let texty = |t: &DataType| {
         matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
@@ -346,7 +355,9 @@ fn detect_long(columns: &[ColumnRef]) -> Option<Layout> {
             is_numeric: dtype_of(c.field.data_type()).is_numeric(),
         })
         .collect();
-    let (t, _) = timeguess::pick(&candidates)?;
+    let other = |(i, _): &(usize, Confidence)| columns[*i].field.name() != value.field.name();
+    let own = names.and_then(|names| called(columns, names).find(other));
+    let (t, _) = own.or_else(|| timeguess::pick(&candidates))?;
     let time = &columns[t];
     if time.field.name() == value.field.name() {
         return None;
@@ -370,18 +381,40 @@ fn find<'a>(columns: &'a [ColumnRef], name: &str) -> Result<&'a ColumnRef> {
         .ok_or_else(|| Error::Format(format!("no column named \"{name}\"")))
 }
 
+/// So many columns that are called what the user says a time is are read to see if they are one.
+const OWN_MAX: usize = 8;
+
+/// The columns that are called what the user says a time is and that can be one, and how sure
+/// that is before their values were looked at.
+fn called<'a>(
+    columns: &'a [ColumnRef],
+    names: &'a Regex,
+) -> impl Iterator<Item = (usize, Confidence)> + 'a {
+    let is = |c: &&ColumnRef| names.is_match(c.field.name());
+    columns.iter().enumerate().filter(move |(_, c)| is(c)).filter_map(|(i, c)| {
+        let t = c.field.data_type();
+        if is_time_type(t) {
+            return Some((i, Confidence::Certain));
+        }
+        dtype_of(t).is_numeric().then_some((i, Confidence::Guessed))
+    })
+}
+
 fn build_wide(
     ds: &mut Dataset,
     source: &mut ParquetSource,
     columns: Vec<ColumnRef>,
     time: Option<&str>,
     auto: bool,
+    names: Option<&Regex>,
 ) -> Result<()> {
     let rows = source.rows() as u64;
     ds.metadata.insert("layout".into(), MetaValue::Text("wide".into()));
     let group = ds.add_group("table", GroupKind::Channels, None);
 
-    // Which column is time.
+    // Which column is time: the first of these that can be one.
+    let own: Vec<(usize, Confidence)> =
+        names.map(|names| called(&columns, names).take(OWN_MAX).collect()).unwrap_or_default();
     let pick = if auto {
         let candidates: Vec<Candidate> = columns
             .iter()
@@ -408,7 +441,12 @@ fn build_wide(
     // Read the time column now: to find the start of timestamps, and to check a guess.
     let mut time_tb = None;
     let mut note = "no column looks like time: the row index stands in".to_owned();
-    if let Some((i, mut confidence)) = pick {
+    let known = pick.filter(|(i, _)| own.iter().all(|(o, _)| o != i));
+    for (n, (i, mut confidence)) in own.iter().copied().chain(known).enumerate() {
+        let named = match n < own.len() {
+            true => "is called as your search terms have a time",
+            false => "is named like time",
+        };
         let col = &columns[i];
         let array = source.read_column(col, None)?;
         if is_time_type(col.field.data_type()) {
@@ -427,7 +465,7 @@ fn build_wide(
                 }
                 Monotonic::No => {
                     note = format!(
-                        "\"{}\" is named like time but does not increase: the row index stands in",
+                        "\"{}\" {named} but does not increase: the row index stands in",
                         col.field.name()
                     );
                     false
@@ -437,8 +475,9 @@ fn build_wide(
             None => false,
         };
         if ok {
-            if confidence == Confidence::Guessed && note.starts_with("no column") {
-                note = format!("\"{}\" is named like time and increases", col.field.name());
+            let repeats = note.ends_with("check it is the time");
+            if confidence == Confidence::Guessed && !repeats {
+                note = format!("\"{}\" {named} and increases", col.field.name());
             }
             if confidence == Confidence::Certain {
                 note = format!("\"{}\" holds timestamps", col.field.name());
@@ -448,6 +487,7 @@ fn build_wide(
                 confidence = Confidence::User;
             }
             time_tb = Some((i, confidence));
+            break;
         }
     }
 

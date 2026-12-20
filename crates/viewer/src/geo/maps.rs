@@ -311,17 +311,14 @@ fn list(
     rect
 }
 
-/// Where the lists over the map are, and their entries while they are open.
+/// Where the list over the map is, and its entries while it is open.
 #[derive(Clone, Debug, Default)]
 pub struct Lists {
     pub map: Option<Rect>,
     pub maps: Vec<(Option<i64>, Rect)>,
-    /// Only a map of vector tiles has any colours to pick.
-    pub colour: Option<Rect>,
-    pub colours: Vec<(Colours, Rect)>,
 }
 
-/// The lists at the right end of `bar`: which map is under the paths, and in what colours.
+/// The list at the right end of `bar`: which map is under the paths.
 pub(super) fn switcher(ui: &mut Ui, app: &mut App, bar: Rect) -> Lists {
     let mut lists = Lists::default();
     let name = app.shown_map().map_or("No map", |m| m.name.as_str());
@@ -346,22 +343,6 @@ pub(super) fn switcher(ui: &mut Ui, app: &mut App, bar: Rect) -> Lists {
         Pick::Map(id) if picked != is => app.act(Action::ShowMap(id)),
         Pick::Map(_) => {}
     }
-    if app.shown_map().is_some_and(|m| m.about.format == Format::Vector) {
-        let is = app.settings.map_colours;
-        let mut picked = is;
-        let at = (rect.left() - 8.0, bar.center().y);
-        let hint = "The colours of the map";
-        let rect = list(ui, ("colours of the map", is.label()), at, hint, |ui| {
-            for colours in Colours::ALL {
-                let entry = carbon::option(ui, &mut picked, colours, colours.label());
-                lists.colours.push((colours, entry.rect));
-            }
-        });
-        lists.colour = Some(rect);
-        if picked != is {
-            app.act(Action::ColourMap(picked));
-        }
-    }
     lists
 }
 
@@ -385,6 +366,8 @@ pub struct Geom {
     pub rect: Option<Rect>,
     pub none: Option<Rect>,
     pub rows: Vec<RowGeom>,
+    /// What picks the colours of vector maps.
+    pub colours: Vec<(Colours, Rect)>,
     pub add: Option<Rect>,
     pub link: Option<Rect>,
     pub cancel: Option<Rect>,
@@ -409,7 +392,7 @@ const MODAL_W: f32 = 640.0;
 const RENAME_W: f32 = 72.0;
 const REMOVE_W: f32 = 24.0;
 /// How much of the window's height the dialog needs beside its list, and what that has of it.
-const REST_H: f32 = 420.0;
+const REST_H: f32 = 456.0;
 const LIST_H: std::ops::RangeInclusive<f32> = 80.0..=320.0;
 
 /// Options ▸ Maps, if it is open: a dialog over everything else. What is done in it is done.
@@ -471,6 +454,21 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
         app.act(Action::ShowMap(picked));
     }
 
+    ui.add_space(4.0);
+    let is = app.settings.map_colours;
+    let mut colours = is;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        ui.label(carbon::key(ui, "Colours of vector maps"));
+        for of in Colours::ALL {
+            let pick = carbon::radio_value(ui, &mut colours, of, of.label());
+            geom.colours.push((of, pick.rect));
+            pick.hint("What a map of vector tiles is drawn in. One of pictures has its own");
+        }
+    });
+    if colours != is {
+        app.act(Action::ColourMap(colours));
+    }
     ui.add_space(4.0);
     ui.add_enabled_ui(idle, |ui| {
         ui.horizontal(|ui| {

@@ -16,11 +16,14 @@
 //! of them is the one every map on the web is ([`earth`]), with a map that the user has under it
 //! ([`maps`]). An x and a y are on a plane.
 
+pub mod bands;
 pub mod dialog;
 pub mod earth;
 pub mod guess;
 pub mod map;
 pub mod maps;
+pub mod path_menu;
+pub mod rose;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -28,8 +31,9 @@ use std::sync::Arc;
 use egui::Color32;
 use tsmodel::{DatasetHandle, F64s, SeriesId, TimeBase, TimeBaseId, Track, Unit};
 
-use crate::app::App;
+use crate::app::{App, LineColour};
 use crate::carbon;
+use crate::colourmap::{ColourMap, Scheme};
 use crate::files::{FileId, Jobs, Msg, SeriesKey};
 use crate::names::Name;
 use crate::text;
@@ -62,7 +66,7 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Kind::LatLon => "Lat/Lon",
-            Kind::Plane => "X-Y",
+            Kind::Plane => "X/Y",
         }
     }
 
@@ -138,10 +142,14 @@ pub struct Geo {
     pub tab: Tab,
     positions: HashMap<FileId, OfFile>,
     paths: HashMap<PathKey, Path>,
-    /// The paths of what is plotted, in the order of the plots.
+    /// The paths of what is plotted and of what is on the map, in the order of the plots.
     shown: Vec<PathKey>,
-    /// Each path's place among the colours, kept so that it keeps its colour.
+    /// Each path's place among the colours, kept so that it keeps its colour; and that of those
+    /// that were given one that is none of these.
     colours: HashMap<PathKey, usize>,
+    custom: HashMap<PathKey, Color32>,
+    /// The series on the map, beside their paths, in the order they came there.
+    on_map: Vec<SeriesKey>,
     next_stamp: u64,
     /// What is being picked for a time, in the Issues and on the map.
     pub edits: HashMap<(FileId, TimeBaseId), dialog::Edit>,
@@ -176,9 +184,45 @@ impl Geo {
         self.paths.values().any(|p| matches!(p.state, PathState::Loading))
     }
 
+    /// The series on the map, whether they are plotted or not.
+    pub fn on_map(&self) -> &[SeriesKey] {
+        &self.on_map
+    }
+
+    pub(crate) fn take_off(&mut self, gone: impl Fn(SeriesKey) -> bool) {
+        self.on_map.retain(|&key| !gone(key));
+    }
+
     pub fn colour(&self, path: &PathKey, dark: bool) -> Color32 {
+        if let Some(custom) = self.custom.get(path) {
+            return *custom;
+        }
         let colours = &carbon::PATHS[usize::from(dark)];
         colours[self.colours.get(path).copied().unwrap_or(0) % colours.len()]
+    }
+
+    /// The place a path's colour has among those there are, if it is one of them.
+    pub fn place_of_colour(&self, path: &PathKey) -> Option<usize> {
+        let place = self.colours.get(path).filter(|_| !self.custom.contains_key(path));
+        place.map(|place| place % carbon::PATHS[0].len())
+    }
+
+    /// Give a path a colour. Another that has it gets the one this had: no two have the same.
+    pub(crate) fn set_colour(&mut self, path: &PathKey, colour: LineColour) {
+        let place = match colour {
+            LineColour::Custom(colour) => {
+                self.custom.insert(path.clone(), colour);
+                return;
+            }
+            LineColour::Place(place) => place,
+        };
+        let has = |p: &&PathKey| *p != path && self.place_of_colour(p) == Some(place);
+        let other = self.shown.iter().find(has).cloned();
+        self.custom.remove(path);
+        let was = self.colours.insert(path.clone(), place);
+        if let Some((other, was)) = other.zip(was) {
+            self.colours.insert(other, was);
+        }
     }
 
     /// Forget the files `gone`, whose series are no longer what they were.
@@ -186,6 +230,8 @@ impl Geo {
         self.positions.retain(|file, _| !gone.contains(file));
         self.edits.retain(|(file, _), _| !gone.contains(file));
         self.colours.retain(|path, _| !gone.contains(&path.file));
+        self.custom.retain(|path, _| !gone.contains(&path.file));
+        self.take_off(|key| gone.contains(&key.file));
         self.shown.retain(|path| !gone.contains(&path.file));
         let there = |path: &PathKey, _: &mut Path| gone.contains(&path.file);
         let old: Vec<Path> = self.paths.extract_if(there).map(|(_, p)| p).collect();
@@ -214,6 +260,26 @@ impl Geo {
 }
 
 impl App {
+    /// What is plotted, and after it what is only on the map.
+    pub(crate) fn shown_series(&self) -> Vec<SeriesKey> {
+        let only = self.geo.on_map.iter().copied().filter(|&key| !self.pane.model.contains(key));
+        self.pane.model.plotted().chain(only).collect()
+    }
+
+    /// Put a series on the map, beside the path it was recorded on, and have its plot drawn in
+    /// the same colours. One that had no colour map yet gets one no other on the map has.
+    pub(crate) fn put_on_map(&mut self, key: SeriesKey) {
+        if self.geo.on_map.contains(&key) || self.time_of(key).is_none() {
+            return;
+        }
+        let taken: Vec<Scheme> =
+            self.geo.on_map.iter().map(|&key| self.colour_map(key).scheme).collect();
+        let free = Scheme::ALL.into_iter().find(|scheme| !taken.contains(scheme));
+        let new = ColourMap { scheme: free.unwrap_or_default(), ..ColourMap::default() };
+        self.colour_maps.entry(key).or_insert(new).in_plot = true;
+        self.geo.on_map.push(key);
+    }
+
     /// The time a series has, of the file it is in or was made from in the end: what a script
     /// makes of a series was recorded where that was.
     pub fn time_of(&self, key: SeriesKey) -> Option<(FileId, TimeBaseId)> {
@@ -310,10 +376,10 @@ impl App {
         self.geo.edits.retain(|(f, _), _| *f != file);
     }
 
-    /// Have the paths of what is plotted made, once there is a map to draw them on, and let go
-    /// of those of what is not.
-    pub(crate) fn want_paths(&mut self, plotted: &[SeriesKey]) {
-        let shown = self.paths_of(plotted);
+    /// Have the paths of some series made, once there is a map to draw them on, and let go of
+    /// those of others.
+    pub(crate) fn want_paths(&mut self, of: &[SeriesKey]) {
+        let shown = self.paths_of(of);
         let stays = |path: &PathKey| shown.contains(path);
         let gone: Vec<Path> =
             self.geo.paths.extract_if(|path, _| !stays(path)).map(|(_, p)| p).collect();
@@ -684,5 +750,17 @@ mod tests {
         // The first place was free meanwhile, and is another's now.
         assert_eq!(places(&mut geo, &[3, 4]), [2, 0]);
         assert_eq!(places(&mut geo, &[3, 4, 1]), [2, 0, 1]);
+        // One that is given another's colour changes it for its own.
+        geo.set_colour(&path(3), LineColour::Place(0));
+        assert_eq!(places(&mut geo, &[3, 4, 1]), [0, 2, 1]);
+        geo.set_colour(&path(3), LineColour::Place(4));
+        assert_eq!(places(&mut geo, &[3, 4, 1]), [4, 2, 1]);
+        geo.set_colour(&path(1), LineColour::Custom(Color32::YELLOW));
+        assert_eq!(
+            (geo.colour(&path(1), true), geo.place_of_colour(&path(1))),
+            (Color32::YELLOW, None)
+        );
+        geo.set_colour(&path(1), LineColour::Place(1));
+        assert_eq!(geo.colour(&path(1), true), carbon::PATHS[1][1]);
     }
 }

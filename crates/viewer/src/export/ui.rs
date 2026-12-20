@@ -707,10 +707,10 @@ fn names(ui: &mut Ui, window: &mut Window, width: f32, geom: &mut Geom) {
         for (key, look) in all {
             ui.horizontal(|ui| {
                 let (dot, _) = ui.allocate_exact_size(vec2(8.0, FIELD), Sense::hover());
-                let ink = look.colours[usize::from(window.choices.dark)];
                 // As it is in the picture: on the ground of the picture's theme.
                 let ground = carbon::tokens(window.choices.dark).background;
-                ui.painter().circle(dot.center(), 5.0, ink, egui::Stroke::new(1.0, ground));
+                ui.painter().circle_filled(dot.center(), 5.5, ground);
+                look.swatch(window.choices.dark).dot(ui.painter(), dot.center(), 4.5);
                 let called = look.parts.said(window.called);
                 let own = window.names.get(&key);
                 let mut name = own.map_or(called.text(), String::as_str).to_owned();

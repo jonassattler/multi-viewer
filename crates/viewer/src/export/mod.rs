@@ -20,6 +20,7 @@ use crate::app::App;
 use crate::files::{Jobs, Msg, SeriesKey};
 use crate::layout::ItemId;
 use crate::names::Name;
+use crate::pane;
 
 pub mod pdf;
 pub mod picture;
@@ -136,7 +137,7 @@ impl Default for Choices {
             grid: true,
             axes: true,
             pins: true,
-            line: 1.0,
+            line: pane::LINE_W,
             format: Format::default(),
             folder: String::new(),
             each: false,
@@ -152,7 +153,7 @@ impl Choices {
     /// As they may be, whatever was read.
     pub fn checked(mut self) -> Choices {
         self.size = self.size.checked();
-        self.line = if self.line.is_finite() { self.line } else { 1.0 };
+        self.line = if self.line.is_finite() { self.line } else { pane::LINE_W };
         self.line = self.line.clamp(*LINE.start(), *LINE.end());
         self
     }
@@ -209,7 +210,7 @@ fn as_shown(app: &App, subject: &Subject, pixels: [u32; 2], ppp: f32) -> Page {
         names: HashMap::new(),
         transparent: false,
         grid: true,
-        line: 1.0,
+        line: pane::LINE_W,
         axes: AxisNames::Units,
         pins: true,
         watermark: mark.enabled.then(|| mark.clone()),

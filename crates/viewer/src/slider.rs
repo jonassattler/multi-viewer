@@ -17,6 +17,8 @@ const ARM: f32 = 5.0;
 pub(crate) const STEP_INSET: f32 = 5.0;
 /// A window is at least as wide as this, or it could not be seen.
 const LEAST: f32 = 3.0;
+/// How thick the line is that marks something.
+const MARK_W: f32 = 2.0;
 
 /// The brackets of a window.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +64,25 @@ pub(crate) enum Moved {
     Start,
     End,
     Both,
+}
+
+/// What is marked on a slider: where that is, and what it says its start and its end are, or
+/// what it is at, where that is all there is to say.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Marked {
+    pub rect: Rect,
+    pub says: Vec<String>,
+}
+
+impl Marked {
+    /// What is said of the two ends of it: once, if it is the same.
+    pub(crate) fn says([a, b]: [String; 2]) -> Vec<String> {
+        if a == b {
+            vec![a]
+        } else {
+            vec![a, b]
+        }
+    }
 }
 
 pub(crate) struct Slider {
@@ -268,6 +289,45 @@ impl Slider {
         (response.on_hover_cursor(cursor), moved)
     }
 
+    /// Where something is that is marked: a line across the track, or all there is between two
+    /// places, if it goes from one to the other.
+    pub fn marked(&self, [a, b]: [f64; 2], lasts: bool) -> Rect {
+        let half = if lasts { 0.0 } else { MARK_W / 2.0 };
+        let end = self.length();
+        let [from, to] = match lasts {
+            true => self.drawn([a, b]),
+            false => [self.to(a).clamp(half, (end - half).max(half)); 2],
+        };
+        Rect::from_two_pos(self.point(from - half, 0.0), self.point(to + half, self.thickness()))
+    }
+
+    /// Paint that, over everything else on it.
+    pub fn paint_mark(&self, ui: &Ui, rect: Rect, ink: Color32) {
+        let (p, t) = (ui.painter(), carbon::of(ui));
+        let (along, across) =
+            if self.upright { (Vec2::Y, rect.height()) } else { (Vec2::X, rect.width()) };
+        // Off what is beside it, which may be of the same colour.
+        p.rect_filled(rect.expand2(along), CornerRadius::ZERO, t.field_01);
+        if across <= 2.0 * MARK_W {
+            p.rect_filled(rect, CornerRadius::ZERO, ink);
+            return;
+        }
+        p.rect_filled(rect, CornerRadius::ZERO, ink.gamma_multiply(0.45));
+        for end in [rect.min, rect.max - along * MARK_W] {
+            let size = if self.upright {
+                Vec2::new(rect.width(), MARK_W)
+            } else {
+                Vec2::new(MARK_W, rect.height())
+            };
+            let at = if self.upright {
+                Pos2::new(rect.left(), end.y)
+            } else {
+                Pos2::new(end.x, rect.top())
+            };
+            p.rect_filled(Rect::from_min_size(at, size), CornerRadius::ZERO, ink);
+        }
+    }
+
     /// The track itself, under everything on it.
     pub fn paint_ground(&self, ui: &Ui) {
         ui.painter().rect_filled(self.track, CornerRadius::ZERO, carbon::of(ui).field_01);
@@ -351,6 +411,18 @@ mod tests {
         let lying = Slider { track, upright: false, whole: [0.0, 11.0] };
         assert_eq!((lying.at(0.0), lying.at(11.0)), (10.0, 32.0));
         assert_eq!(lying.window([1.0, 3.0]).x_range(), egui::Rangef::new(12.0, 16.0));
+    }
+
+    #[test]
+    fn what_is_marked_is_on_the_track() {
+        let track = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(110.0, 42.0));
+        let s = Slider { track, upright: false, whole: [0.0, 50.0] };
+        assert_eq!(s.marked([25.0, 25.0], false).x_range(), egui::Rangef::new(59.0, 61.0));
+        assert_eq!(s.marked([10.0, 20.0], true).x_range(), egui::Rangef::new(30.0, 50.0));
+        for (of, lasts) in [([0.0; 2], false), ([50.0; 2], false), ([50.0; 2], true)] {
+            assert!(track.contains_rect(s.marked(of, lasts)), "{of:?}");
+        }
+        assert_eq!(Marked::says(["1".into(), "1".into()]).len(), 1);
     }
 
     #[test]

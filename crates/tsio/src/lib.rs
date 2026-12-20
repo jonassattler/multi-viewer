@@ -114,11 +114,18 @@ pub struct OpenOptions {
     pub parquet_layout: ParquetLayout,
     /// Files up to this size are read whole right after opening (by [`open_and_load`]).
     pub eager_bytes: u64,
+    /// What a time is called besides what is known: it comes before that. For formats that do not
+    /// say themselves what their time is, Parquet and HDF5.
+    pub time_names: Option<regex::Regex>,
 }
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        OpenOptions { parquet_layout: ParquetLayout::Auto, eager_bytes: 64 * 1024 * 1024 }
+        OpenOptions {
+            parquet_layout: ParquetLayout::Auto,
+            eager_bytes: 64 * 1024 * 1024,
+            time_names: None,
+        }
     }
 }
 
@@ -137,11 +144,12 @@ pub fn open_watched(
         let formats = "MDF, RPC III, Parquet or HDF5";
         Error::Unsupported(format!("{}: not an {formats} file", path.display()))
     })?;
+    let names = options.time_names.as_ref();
     let (dataset, source) = match format {
         Format::Rpc3 => rpc3_source::open(path)?,
-        Format::Parquet => parquet_source::open(path, &options.parquet_layout)?,
+        Format::Parquet => parquet_source::open(path, &options.parquet_layout, names)?,
         Format::Mdf => mdf_source::open(path)?,
-        Format::Hdf5 => hdf5_source::open(path, progress)?,
+        Format::Hdf5 => hdf5_source::open(path, names, progress)?,
     };
     Ok(DatasetHandle::new(dataset, source))
 }

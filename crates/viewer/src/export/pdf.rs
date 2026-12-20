@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::io::Write as _;
 
 use egui::{ColorImage, Rect};
-use pdf_writer::types::LineJoinStyle;
+use pdf_writer::types::{ColorSpaceOperand, FunctionShadingType, LineJoinStyle};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Ref, TextStr};
 use resvg::tiny_skia::{Path, PathSegment, Point};
 
-use super::sheet::{Drawn, Extent, Ink, Sheet, What};
+use super::sheet::{Drawn, Extent, Heights, Ink, Paint, Sheet, What};
 
 fn deflated(bytes: &[u8]) -> Vec<u8> {
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -19,13 +19,23 @@ fn deflated(bytes: &[u8]) -> Vec<u8> {
 
 /// The names of what is drawn with in the page's content, in the order they are first used.
 #[derive(Default)]
-struct Names {
+struct Names<'a> {
     /// How much of a colour there is, in thousandths.
     alphas: Vec<u16>,
     by_alpha: HashMap<u16, usize>,
+    /// What goes over from one colour into another.
+    ramps: Vec<&'a Heights>,
 }
 
-impl Names {
+impl<'a> Names<'a> {
+    fn ramp(&mut self, of: &'a Heights) -> String {
+        let n = self.ramps.iter().position(|one| *one == of).unwrap_or_else(|| {
+            self.ramps.push(of);
+            self.ramps.len() - 1
+        });
+        format!("p{n}")
+    }
+
     fn alpha(&mut self, alpha: f32) -> String {
         let a = (alpha.clamp(0.0, 1.0) * 1000.0).round() as u16;
         let n = *self.by_alpha.entry(a).or_insert_with(|| {
@@ -69,7 +79,11 @@ fn along(c: &mut Content, path: &Path) {
 }
 
 /// The content of the page: what is on the sheet, in its units, and the images in it.
-fn content<'a>(sheet: &'a Sheet, names: &mut Names, points: f32) -> (Content, Vec<&'a ColorImage>) {
+fn content<'a>(
+    sheet: &'a Sheet,
+    names: &mut Names<'a>,
+    points: f32,
+) -> (Content, Vec<&'a ColorImage>) {
     let mut c = Content::new();
     let mut images = Vec::new();
     let whole = sheet.rect();
@@ -77,7 +91,7 @@ fn content<'a>(sheet: &'a Sheet, names: &mut Names, points: f32) -> (Content, Ve
     c.transform([points, 0.0, 0.0, -points, 0.0, whole.height() * points]);
     c.set_line_join(LineJoinStyle::RoundJoin);
     let part = |v: u8| f32::from(v) / 255.0;
-    let fill = |c: &mut Content, ink: Ink, names: &mut Names| {
+    let fill = |c: &mut Content, ink: Ink, names: &mut Names<'a>| {
         let [r, g, b] = ink.rgb.map(part);
         c.set_parameters(Name(names.alpha(ink.alpha).as_bytes()));
         c.set_fill_rgb(r, g, b);
@@ -105,15 +119,31 @@ fn content<'a>(sheet: &'a Sheet, names: &mut Names, points: f32) -> (Content, Ve
             open = *clip;
         }
         match what {
-            What::Fill(path, ink) => {
-                fill(&mut c, *ink, names);
+            What::Fill(path, paint) => {
+                match paint {
+                    Paint::One(ink) => fill(&mut c, *ink, names),
+                    Paint::ByHeight(of) => {
+                        c.set_parameters(Name(names.alpha(1.0).as_bytes()));
+                        c.set_fill_color_space(ColorSpaceOperand::Pattern);
+                        c.set_fill_pattern([], Name(names.ramp(of).as_bytes()));
+                    }
+                }
                 along(&mut c, path);
                 c.fill_nonzero();
             }
-            What::Line(path, width, ink) => {
-                let [r, g, b] = ink.rgb.map(part);
-                c.set_parameters(Name(names.alpha(ink.alpha).as_bytes()));
-                c.set_stroke_rgb(r, g, b);
+            What::Line(path, width, paint) => {
+                match paint {
+                    Paint::One(ink) => {
+                        let [r, g, b] = ink.rgb.map(part);
+                        c.set_parameters(Name(names.alpha(ink.alpha).as_bytes()));
+                        c.set_stroke_rgb(r, g, b);
+                    }
+                    Paint::ByHeight(of) => {
+                        c.set_parameters(Name(names.alpha(1.0).as_bytes()));
+                        c.set_stroke_color_space(ColorSpaceOperand::Pattern);
+                        c.set_stroke_pattern([], Name(names.ramp(of).as_bytes()));
+                    }
+                }
                 c.set_line_width(*width);
                 along(&mut c, path);
                 c.stroke();
@@ -153,6 +183,7 @@ pub fn write(sheet: &Sheet) -> Vec<u8> {
     let (catalog, pages, page, info, stream) = (id(), id(), id(), id(), id());
     let alphas: Vec<Ref> = names.alphas.iter().map(|_| id()).collect();
     let pictures: Vec<[Ref; 2]> = images.iter().map(|_| [id(), id()]).collect();
+    let ramps: Vec<[Ref; 2]> = names.ramps.iter().map(|_| [id(), id()]).collect();
 
     let mut pdf = Pdf::new();
     pdf.catalog(catalog).pages(pages);
@@ -171,6 +202,11 @@ pub fn write(sheet: &Sheet) -> Vec<u8> {
         objects.pair(Name(format!("i{n}").as_bytes()), id);
     }
     objects.finish();
+    let mut patterns = resources.patterns();
+    for (n, [id, _]) in ramps.iter().enumerate() {
+        patterns.pair(Name(format!("p{n}").as_bytes()), id);
+    }
+    patterns.finish();
     resources.finish();
     p.finish();
     let mut about = pdf.document_info(info);
@@ -199,6 +235,23 @@ pub fn write(sheet: &Sheet) -> Vec<u8> {
         of.width(w).height(h).bits_per_component(8);
         of.color_space().device_gray();
         of.finish();
+    }
+    for (of, [id, function]) in names.ramps.iter().zip(&ramps) {
+        let samples: Vec<u8> = of.colours.iter().flatten().copied().collect();
+        let mut f = pdf.sampled_function(*function, &samples);
+        f.domain([0.0, 1.0]).range([0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+        f.size([of.colours.len() as i32]).bits_per_sample(8);
+        f.finish();
+        // Where it is goes by the page, and not by what the content is moved and turned by.
+        let y = |y: f32| size.y - y * points;
+        let mut pattern = pdf.shading_pattern(*id);
+        let mut shading = pattern.function_shading();
+        shading.shading_type(FunctionShadingType::Axial);
+        shading.color_space().device_rgb();
+        shading.coords([0.0, y(of.top), 0.0, y(of.bottom)]);
+        shading.function(*function).extend([true, true]);
+        shading.finish();
+        pattern.finish();
     }
     pdf.stream(stream, &deflated(&content.finish())).filter(Filter::FlateDecode);
     pdf.finish()

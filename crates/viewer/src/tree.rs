@@ -628,10 +628,10 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
                 let half = ((ui.available_width() - 1.0) / 2.0).floor();
-                let any = !plotted.is_empty();
+                let any = !plotted.is_empty() || !app.geo.on_map().is_empty();
                 if ui
                     .add_enabled(any, Button::secondary("Remove All").width(half))
-                    .hint("Untick every time series: the plot pane is emptied")
+                    .hint("Untick every time series: the plot pane and the map are emptied")
                     .clicked()
                 {
                     app.act(Action::RemoveAll);
@@ -1182,10 +1182,11 @@ fn series_row(
     let _ = tick;
     let mut x = after(box_rect);
 
-    // The colour it is drawn in, while it is.
-    if plotted {
-        if let Some(c) = app.colour_of(key) {
-            ui.painter().circle_filled(egui::pos2(x + 4.0, rect.center().y), 4.0, c);
+    // The colour it is drawn in, while it is: in its plot, or on the map alone.
+    let on_map = !plotted && app.geo.on_map().contains(&key);
+    if plotted || on_map {
+        if let Some(swatch) = if on_map { app.map_swatch(key) } else { app.swatch(key) } {
+            swatch.dot(ui.painter(), egui::pos2(x + 4.0, rect.center().y), 4.0);
         }
         x += 8.0 + 8.0;
     }
@@ -1281,7 +1282,7 @@ fn series_row(
         app.act(Action::Select(Selection::Series(key)));
     }
     if response.drag_started() && plottable {
-        app.pane.start_drag(Dragged::Series(key), app.legend(key), app.colour_of(key));
+        app.pane.start_drag(Dragged::Series(key), app.legend(key), app.swatch(key));
     }
     alias_menu(app, response, Named::Series(key));
     if !response.dragged() {

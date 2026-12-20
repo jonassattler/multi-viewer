@@ -126,6 +126,27 @@ impl Axes {
     }
 }
 
+/// Which sample of a plot the cursor is on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Snap {
+    /// The one drawn nearest to the pointer.
+    #[default]
+    Nearest,
+    /// The one nearest in time to where the pointer is, however far over or under it.
+    Time,
+}
+
+impl Snap {
+    pub const ALL: [Snap; 2] = [Snap::Nearest, Snap::Time];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Snap::Nearest => "Cursor Snaps to Nearest",
+            Snap::Time => "Cursor Snaps to Time",
+        }
+    }
+}
+
 /// What Options ▸ Controls sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -138,7 +159,14 @@ pub struct Controls {
     /// The wheel alone zooms both axes, and with the horizontal modifier only time; off, it
     /// is the other way round.
     pub scroll_both: bool,
+    /// Which sample the cursor of the plot under the pointer is on.
+    pub snap: Snap,
+    /// Held, the wheel turns the map of the Earth: one of [`ROTATE_KEYS`].
+    pub rotate: Key,
 }
+
+/// The keys the wheel may turn the map with.
+pub const ROTATE_KEYS: [Key; 2] = [Key::Shift, Key::Ctrl];
 
 impl Default for Controls {
     fn default() -> Controls {
@@ -148,6 +176,8 @@ impl Default for Controls {
             transform: Key::Alt,
             reverse_scroll: false,
             scroll_both: false,
+            snap: Snap::default(),
+            rotate: Key::Shift,
         }
     }
 }
@@ -187,7 +217,10 @@ impl Controls {
 
     /// These, or with a key for two things, or for one that may not have it -- no menu sets
     /// that, a file edited by hand may -- the keys there are by default.
-    pub fn checked(self) -> Controls {
+    pub fn checked(mut self) -> Controls {
+        if !ROTATE_KEYS.contains(&self.rotate) {
+            self.rotate = Controls::default().rotate;
+        }
         let [a, b, c] = Role::ALL.map(|r| self.key(r));
         let may = Role::ALL.iter().all(|r| r.keys().contains(&self.key(*r)));
         if may && a != b && b != c && a != c {
@@ -201,6 +234,11 @@ impl Controls {
     /// view's.
     pub fn transforms(&self, m: Modifiers, x: bool) -> bool {
         self.transform.held(m, x)
+    }
+
+    /// Whether the wheel turns the map with these keys held.
+    pub fn rotates(&self, m: Modifiers) -> bool {
+        self.rotate.held(m, false)
     }
 
     fn vertical_held(&self, m: Modifiers) -> bool {
@@ -386,6 +424,39 @@ impl Controls {
         ];
         [view, plot]
     }
+
+    /// Every gesture on a map and what it does, likewise.
+    pub fn map_table(&self) -> Vec<(String, &'static str)> {
+        let with = |key: Key, mouse: &str| format!("{} + {mouse}", key.label());
+        let mut out = Vec::new();
+        for (mouse, says) in [
+            (
+                "Left Mouse",
+                [
+                    "Drag Map",
+                    "Drag Map only in Vertical Direction",
+                    "Drag Map only in Horizontal Direction",
+                ],
+            ),
+            (
+                "Right Mouse",
+                [
+                    "Select Zoom Region",
+                    "Select Zoom Region only in Vertical Direction",
+                    "Select Zoom Region only in Horizontal Direction",
+                ],
+            ),
+        ] {
+            out.push((mouse.to_owned(), says[0]));
+            out.push((with(self.vertical, mouse), says[1]));
+            out.push((with(self.horizontal, mouse), says[2]));
+        }
+        let wheel = "Scrollwheel";
+        out.insert(3, (wheel.to_owned(), "Zoom Map"));
+        out.insert(4, (with(self.rotate, wheel), "Rotate Map around the Cursor, not on X/Y"));
+        out.push(("Double Click Left Mouse".to_owned(), "Show all Paths"));
+        out
+    }
 }
 
 /// How many notches a wheel event turns, up positive; 0 for any other event.
@@ -429,12 +500,17 @@ pub fn x_held(ctx: &egui::Context) -> bool {
 #[derive(Clone, Debug)]
 pub struct Geom {
     pub rect: Rect,
+    pub tabs: Vec<Rect>,
     pub discard: Rect,
     pub apply: Rect,
     /// The dropdown of each of [`Role::ALL`].
     pub keys: Vec<ComboGeom>,
     pub reverse: Rect,
     pub both: Rect,
+    /// The dropdown of what the cursor snaps to.
+    pub snap: ComboGeom,
+    /// The dropdown of the key that turns the map, in the other tab.
+    pub rotate: ComboGeom,
     pub table: Vec<(String, &'static str)>,
 }
 
@@ -442,7 +518,19 @@ impl Default for Geom {
     fn default() -> Geom {
         let none = Rect::NOTHING;
         let (keys, table) = (Vec::new(), Vec::new());
-        Geom { rect: none, discard: none, apply: none, keys, reverse: none, both: none, table }
+        let menu = || ComboGeom { id: None, button: none, items: Vec::new() };
+        Geom {
+            rect: none,
+            tabs: Vec::new(),
+            discard: none,
+            apply: none,
+            keys,
+            reverse: none,
+            both: none,
+            snap: menu(),
+            rotate: menu(),
+            table,
+        }
     }
 }
 
@@ -454,35 +542,51 @@ const KEY_W: f32 = 80.0;
 /// Between the gestures of the view and those of a plot.
 const PART_GAP: f32 = 12.0;
 /// What of the dialog is not its table: in a window too short for both, the table scrolls.
-const AROUND: f32 = 300.0;
+const AROUND: f32 = 388.0;
+/// The dropdown of what the cursor snaps to.
+const SNAP_W: f32 = 232.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    TimeSeries,
+    Geospatial,
+}
+
+/// Which tab of the dialog is open, and how high the first one is: the other is no less, for the
+/// tabs to stay where they are.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Showing {
+    pub tab: Tab,
+    height: f32,
+}
 
 /// Options ▸ Controls: a dialog over everything else. `draft` is what is picked in it, which
 /// Apply takes over and Discard, or Escape, throws away.
 ///
 /// Some(true) when it is to be applied, Some(false) when it is to be discarded, and None
 /// while it is open.
-pub fn window(ctx: &egui::Context, draft: &mut Controls, geom: &mut Geom) -> Option<bool> {
+pub fn window(
+    ctx: &egui::Context,
+    draft: &mut Controls,
+    showing: &mut Showing,
+    geom: &mut Geom,
+) -> Option<bool> {
     let mut answer = None;
     let modal = carbon::modal(ctx, "controls", MODAL_W, |ui| {
         carbon::modal_body(ui, "Controls", |ui| {
-            ui.add_space(8.0);
-            keys(ui, draft, geom);
-            ui.add_space(8.0);
-            let most = (ui.ctx().content_rect().height() - AROUND).max(4.0 * ROW_H);
-            egui::ScrollArea::vertical().max_height(most).show(ui, |ui| table(ui, draft, geom));
-            ui.add_space(8.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let reverse = carbon::checkbox(ui, &mut draft.reverse_scroll, "Reverse Scrolling");
-            geom.reverse = reverse.rect;
-            reverse.hint("Turns the wheel the other way round, on the plots and on the timeline");
-            let both =
-                carbon::checkbox(ui, &mut draft.scroll_both, "Scrollwheel also scrolls Vertical");
-            geom.both = both.rect;
-            both.hint(format!(
-                "The wheel alone zooms both directions, and {} with it only the horizontal one. \
-                 Off, it is the other way round.",
-                draft.horizontal.label()
-            ));
+            let tabs = [(Tab::TimeSeries, "Time Series"), (Tab::Geospatial, "Geospatial")];
+            geom.tabs = carbon::tabs(ui, &mut showing.tab, &tabs);
+            let room = ui.ctx().content_rect().height();
+            if showing.tab == Tab::Geospatial {
+                ui.scope(|ui| {
+                    ui.set_min_height(showing.height.min(room - AROUND + 4.0 * ROW_H));
+                    of_map(ui, draft, geom);
+                });
+                return;
+            }
+            let all = ui.scope(|ui| of_plots(ui, draft, geom)).response.rect;
+            showing.height = all.height();
         });
         let [discard, apply] = carbon::modal_buttons(ui, MODAL_W, "Discard", "Apply");
         if discard.clicked() {
@@ -503,6 +607,50 @@ pub fn window(ctx: &egui::Context, draft: &mut Controls, geom: &mut Geom) -> Opt
     }
     geom.rect = modal.response.rect;
     answer
+}
+
+/// What the mouse does on a map.
+fn of_map(ui: &mut Ui, draft: &mut Controls, geom: &mut Geom) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.add(egui::Label::new("Rotate Modifier").extend())
+            .hint("Held, the wheel turns the map of the Earth around where the cursor is");
+        let choices = ROTATE_KEYS.map(|key| (key, key.label().to_owned()));
+        let at = Some(&mut geom.rotate);
+        pick_menu(ui, "rotate", &mut draft.rotate, &choices, KEY_W, at);
+    });
+    ui.add_space(8.0);
+    let most = (ui.ctx().content_rect().height() - AROUND).max(4.0 * ROW_H);
+    egui::ScrollArea::vertical()
+        .max_height(most)
+        .show(ui, |ui| table(ui, vec![draft.map_table()], geom));
+}
+
+/// What it does on a plot.
+fn of_plots(ui: &mut Ui, draft: &mut Controls, geom: &mut Geom) {
+    ui.add_space(8.0);
+    keys(ui, draft, geom);
+    ui.add_space(8.0);
+    let most = (ui.ctx().content_rect().height() - AROUND).max(4.0 * ROW_H);
+    egui::ScrollArea::vertical()
+        .max_height(most)
+        .show(ui, |ui| table(ui, draft.table().into(), geom));
+    ui.add_space(8.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let reverse = carbon::checkbox(ui, &mut draft.reverse_scroll, "Reverse Scrolling");
+    geom.reverse = reverse.rect;
+    reverse.hint("Turns the wheel the other way round, on the plots and on the timeline");
+    let both = carbon::checkbox(ui, &mut draft.scroll_both, "Scrollwheel also scrolls Vertical");
+    geom.both = both.rect;
+    both.hint(format!(
+        "The wheel alone zooms both directions, and {} with it only the horizontal one. \
+                 Off, it is the other way round.",
+        draft.horizontal.label()
+    ));
+    ui.add_space(8.0);
+    let choices = Snap::ALL.map(|snap| (snap, snap.label().to_owned()));
+    pick_menu(ui, "snap", &mut draft.snap, &choices, SNAP_W, Some(&mut geom.snap));
 }
 
 /// The key of each role, side by side.
@@ -526,13 +674,12 @@ fn keys(ui: &mut Ui, draft: &mut Controls, geom: &mut Geom) {
     });
 }
 
-/// The gestures and what they do, as `draft` has them: a Carbon structured list for those of
-/// the view and one for those of a plot, a strong line above and below each.
-fn table(ui: &mut Ui, draft: &Controls, geom: &mut Geom) {
+/// Gestures and what they do: a Carbon structured list for each part of them -- those of the view
+/// and those of a plot -- with a strong line above and below it.
+fn table(ui: &mut Ui, parts: Vec<Vec<(String, &'static str)>>, geom: &mut Geom) {
     let t = carbon::of(ui);
     ui.spacing_mut().item_spacing.y = 0.0;
     let width = ui.available_width();
-    let parts = draft.table();
     for (n, rows) in parts.iter().enumerate() {
         if n > 0 {
             ui.add_space(PART_GAP);
@@ -617,6 +764,24 @@ mod tests {
         // As only a file edited by hand has it: the keys go back, the rest stays.
         let twice = Controls { horizontal: Key::Alt, reverse_scroll: true, ..c };
         assert_eq!(twice.checked(), Controls { reverse_scroll: true, ..Controls::default() });
+    }
+
+    #[test]
+    fn the_wheel_turns_the_map_with_shift_or_ctrl() {
+        let c = Controls::default();
+        assert!(c.rotates(Modifiers::SHIFT) && !c.rotates(Modifiers::CTRL) && !c.rotates(T));
+        assert!(!c.rotates(Modifiers::NONE));
+        let rows = c.map_table();
+        assert_eq!(rows[3], ("Scrollwheel".to_owned(), "Zoom Map"));
+        assert!(rows[4].0 == "Shift + Scrollwheel" && rows[4].1.starts_with("Rotate Map"));
+        // It is the plots' keys that these go by.
+        assert!(rows[1].0 == "Ctrl + Left Mouse" && rows[1].1.contains("Vertical"));
+        let c = Controls { rotate: Key::Ctrl, ..c };
+        assert_eq!(c.map_table()[4].0, "Ctrl + Scrollwheel");
+        assert_eq!(c.checked(), c);
+        // Others are only in a file that was edited by hand, and the rest of that stays.
+        let wrong = Controls { rotate: Key::X, reverse_scroll: true, ..c };
+        assert_eq!(wrong.checked(), Controls { rotate: Key::Shift, ..wrong });
     }
 
     #[test]

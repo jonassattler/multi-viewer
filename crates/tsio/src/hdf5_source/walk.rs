@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Condvar, Mutex};
 
 use hdf5_pure::AttrValue;
+use regex::Regex;
 use tsmodel::{DType, Error, Result, ValueTable};
 
 use super::decode::{self, Codec};
@@ -134,10 +135,12 @@ struct Walk<'a> {
     files: Files,
     state: Mutex<State>,
     changed: Condvar,
+    /// What a time may be called besides "Time".
+    names: Option<&'a Regex>,
     progress: &'a Progress,
 }
 
-pub fn walk(at: &Opened, progress: &Progress) -> Result<Tree> {
+pub fn walk(at: &Opened, names: Option<&Regex>, progress: &Progress) -> Result<Tree> {
     let root = at.file.root();
     // The root itself must be readable; what is below it may fail by parts.
     root.groups().map_err(err)?;
@@ -155,6 +158,7 @@ pub fn walk(at: &Opened, progress: &Progress) -> Result<Tree> {
         files: Files::default(),
         state: Mutex::new(state),
         changed: Condvar::new(),
+        names,
         progress,
     };
     std::thread::scope(|s| {
@@ -357,7 +361,7 @@ impl Walk<'_> {
         let path = format!("{folder}/{name}");
         match Stored::of(&self.files, self.at, &path, data, 0) {
             Ok(stored) => {
-                let found = look(name, &stored, &self.files)?;
+                let found = look(name, &stored, &self.files, self.names)?;
                 if matches!(found, Look::Series(_)) {
                     missing.extend(stored.missing(&self.files).map(str::to_owned));
                 }
@@ -395,6 +399,7 @@ fn look(
     name: String,
     stored: &Stored,
     files: &Files,
+    names: Option<&Regex>,
 ) -> std::result::Result<Look, (String, Error)> {
     let (data, shape) = (&stored.data, &stored.shape);
     let Some(axis) = axis(shape) else {
@@ -429,7 +434,8 @@ fn look(
     let (dtype, table) = codec.describe();
     let numeric = dtype.is_numeric() && dtype != DType::Bool && table.is_none();
     let value = |i: u64| stored.read(files, Some(i..i + 1));
-    let probe = if numeric { time::Probe::of(&name, unit.as_deref(), len, value) } else { None };
+    let probe =
+        numeric.then(|| time::Probe::of(&name, unit.as_deref(), len, names, value)).flatten();
     Ok(Look::Series(Found { name, dtype, len, unit, comment, table, probe }))
 }
 

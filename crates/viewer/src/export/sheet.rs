@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use egui::epaint::{ClippedShape, ColorMode, RectShape, TextShape};
+use egui::epaint::{ClippedShape, ColorMode, PathShape, PathStroke, RectShape, TextShape};
 use egui::text::LayoutSection;
 use egui::{pos2, Color32, ColorImage, FontFamily, Pos2, Rangef, Rect, Shape, StrokeKind, Vec2};
 use resvg::tiny_skia::{self, Path, PathBuilder, PathSegment, Pixmap, Transform};
@@ -35,11 +35,58 @@ impl From<Color32> for Ink {
     }
 }
 
+/// What something is drawn in: one colour, or one for every height.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Paint {
+    One(Ink),
+    ByHeight(Arc<Heights>),
+}
+
+/// Colours from one height of the sheet to another, as far from one another, each going over into
+/// the next.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heights {
+    pub top: f32,
+    pub bottom: f32,
+    pub colours: Vec<[u8; 3]>,
+}
+
+impl Heights {
+    /// So many that nobody sees that what is between two of them is made up.
+    const SO_MANY: usize = 257;
+
+    fn of(rect: Rect, colour: impl Fn(Pos2) -> Color32) -> Heights {
+        let at = |i: usize| i as f32 / (Self::SO_MANY - 1) as f32;
+        let y = |i: usize| rect.top() + rect.height() * at(i);
+        let colours = (0..Self::SO_MANY).map(|i| colour(pos2(rect.center().x, y(i))));
+        let colours = colours.map(|c| [c.r(), c.g(), c.b()]).collect();
+        Heights { top: rect.top(), bottom: rect.bottom(), colours }
+    }
+}
+
+impl From<Ink> for Paint {
+    fn from(ink: Ink) -> Paint {
+        Paint::One(ink)
+    }
+}
+
+impl From<Color32> for Paint {
+    fn from(c: Color32) -> Paint {
+        Paint::One(c.into())
+    }
+}
+
+impl Paint {
+    fn is_clear(&self) -> bool {
+        matches!(self, Paint::One(ink) if ink.alpha <= 0.0)
+    }
+}
+
 /// What is drawn.
 #[derive(Clone, Debug)]
 pub enum What {
-    Fill(Path, Ink),
-    Line(Path, f32, Ink),
+    Fill(Path, Paint),
+    Line(Path, f32, Paint),
     /// An image over a rectangle, and how much of it there is.
     Image(Rect, Arc<ColorImage>, f32),
 }
@@ -112,8 +159,8 @@ impl Sheet {
     /// Put something on it, seen inside `clip` only.
     pub fn push(&mut self, what: What, clip: Option<Rect>) {
         let nothing = match &what {
-            What::Fill(_, ink) => ink.alpha <= 0.0,
-            What::Line(_, width, ink) => ink.alpha <= 0.0 || *width <= 0.0,
+            What::Fill(_, paint) => paint.is_clear(),
+            What::Line(_, width, paint) => paint.is_clear() || *width <= 0.0,
             What::Image(rect, _, alpha) => *alpha <= 0.0 || !rect.is_positive(),
         };
         if nothing {
@@ -136,15 +183,27 @@ impl Sheet {
         }
     }
 
-    fn fill(&mut self, path: Option<Path>, colour: Color32, clip: Rect) {
+    fn fill(&mut self, path: Option<Path>, paint: impl Into<Paint>, clip: Rect) {
         if let Some(path) = path {
-            self.push(What::Fill(path, colour.into()), Some(clip));
+            self.push(What::Fill(path, paint.into()), Some(clip));
         }
     }
 
-    fn line(&mut self, path: Option<Path>, width: f32, colour: Color32, clip: Rect) {
+    fn line(&mut self, path: Option<Path>, width: f32, paint: impl Into<Paint>, clip: Rect) {
         if let Some(path) = path {
-            self.push(What::Line(path, width, colour.into()), Some(clip));
+            self.push(What::Line(path, width, paint.into()), Some(clip));
+        }
+    }
+
+    /// What a stroke is drawn in. One that says the colour of a place says it by its height: as
+    /// the line of a plot does that is in the colours of its values.
+    fn paint_of(&self, stroke: &PathStroke, clip: Rect) -> Paint {
+        match &stroke.color {
+            ColorMode::Solid(colour) => (*colour).into(),
+            ColorMode::UV(of) => {
+                let seen = clip.intersect(self.rect());
+                Paint::ByHeight(Arc::new(Heights::of(seen, |at| of(seen, at))))
+            }
         }
     }
 
@@ -152,7 +211,10 @@ impl Sheet {
         match shape {
             // The bars of a line are one thing, and nothing is seen between two of them.
             Shape::Vec(all) => match bars(all) {
-                Some((path, colour)) => self.fill(path, colour, clip),
+                Some((path, stroke)) => {
+                    let paint = self.paint_of(&stroke, clip);
+                    self.fill(path, paint, clip);
+                }
                 None => all.iter().for_each(|s| self.shape(s, clip, fonts)),
             },
             Shape::Circle(c) => {
@@ -174,21 +236,37 @@ impl Sheet {
             Shape::Path(p) => {
                 let path = through(&p.points, p.closed);
                 self.fill(path.clone(), p.fill, clip);
-                if let ColorMode::Solid(colour) = p.stroke.color {
-                    self.line(path, p.stroke.width, colour, clip);
-                }
+                let paint = self.paint_of(&p.stroke, clip);
+                self.line(path, p.stroke.width, paint, clip);
             }
+            Shape::Mesh(m) => self.ramp(m, clip),
             Shape::Rect(r) => self.rectangle(r, clip),
             Shape::Text(t) => self.text(t, clip, fonts),
             // Nothing a plot is made of.
             Shape::Noop
-            | Shape::Mesh(_)
             | Shape::Ellipse(_)
             | Shape::Band(_)
             | Shape::QuadraticBezier(_)
             | Shape::CubicBezier(_)
             | Shape::Callback(_) => {}
         }
+    }
+
+    /// A rectangle that goes from a colour at its top over to one at its foot, as plotcore has the
+    /// pieces of a bar of colours; no other mesh is in a plot. Its edges are on whole pixels: there
+    /// is nothing between two of them.
+    fn ramp(&mut self, mesh: &egui::Mesh, clip: Rect) {
+        let [a, b, c, d] = &mesh.vertices[..] else { return };
+        let rect = Rect::from_points(&[a.pos, b.pos, c.pos, d.pos]);
+        let whole = Rect::from_min_max(
+            pos2(self.between(rect.left()), self.between(rect.top())),
+            pos2(self.between(rect.right()), self.between(rect.bottom())),
+        );
+        let at = |y: f32| [a, b, c, d].into_iter().find(|v| v.pos.y == y).map(|v| v.color);
+        let (Some(top), Some(foot)) = (at(rect.top()), at(rect.bottom())) else { return };
+        let colours = [top, foot].map(|c| [c.r(), c.g(), c.b()]).to_vec();
+        let heights = Heights { top: whole.top(), bottom: whole.bottom(), colours };
+        self.fill(of_rect(whole), Paint::ByHeight(Arc::new(heights)), clip);
     }
 
     /// A rectangle on whole pixels, its edge inside it: no corner of Carbon's is round. One that is
@@ -280,6 +358,7 @@ impl Sheet {
         let name = self.name();
         let mut open: Option<Rect> = None;
         let mut clips: Vec<Rect> = Vec::new();
+        let mut ramps: Vec<&Heights> = Vec::new();
         for Drawn { what, clip } in &self.drawn {
             if *clip != open {
                 if open.is_some() {
@@ -304,18 +383,34 @@ impl Sheet {
                 }
                 open = *clip;
             }
+            let ramp = match what {
+                What::Fill(_, Paint::ByHeight(of)) | What::Line(_, _, Paint::ByHeight(of)) => {
+                    Some(ramps.iter().position(|one| **one == **of).unwrap_or_else(|| {
+                        going_over(&mut s, &format!("{name}-ramp-{}", ramps.len()), of);
+                        ramps.push(of);
+                        ramps.len() - 1
+                    }))
+                }
+                _ => None,
+            };
+            let painted = |s: &mut String, with: &str, paint: &Paint| match (paint, ramp) {
+                (Paint::One(ink), _) => painted(s, with, *ink),
+                (Paint::ByHeight(_), n) => {
+                    let _ = write!(s, " {with}=\"url(#{name}-ramp-{})\"", n.unwrap_or(0));
+                }
+            };
             match what {
                 What::Fill(path, ink) => {
                     s.push_str("<path d=\"");
                     along(&mut s, path);
                     s.push('"');
-                    painted(&mut s, "fill", *ink);
+                    painted(&mut s, "fill", ink);
                 }
                 What::Line(path, width, ink) => {
                     s.push_str("<path d=\"");
                     along(&mut s, path);
                     s.push_str("\" fill=\"none\"");
-                    painted(&mut s, "stroke", *ink);
+                    painted(&mut s, "stroke", ink);
                     let _ =
                         write!(s, " stroke-width=\"{}\" stroke-linejoin=\"round\"", Num(*width));
                 }
@@ -384,11 +479,20 @@ impl Sheet {
 /// The most pixels a picture may have: half a gigabyte of them.
 pub const MOST_PIXELS: u64 = 125_000_000;
 
-/// The bars a dense line is drawn as, as one path: the rectangles that are not put on whole
-/// pixels, all in one colour.
-fn bars(shapes: &[Shape]) -> Option<(Option<Path>, Color32)> {
+/// The bars a dense line is drawn as, as one path, and what that is drawn in: the rectangles that
+/// are not put on whole pixels, all in one colour, or in that of a stroke after them
+/// ([`in_the_colours`]).
+fn bars(shapes: &[Shape]) -> Option<(Option<Path>, PathStroke)> {
     let mut path = PathBuilder::new();
     let mut colour = None;
+    let mut by = None;
+    let shapes = match shapes.split_last() {
+        Some((Shape::Path(p), rest)) if p.points.is_empty() => {
+            by = Some(p.stroke.clone());
+            rest
+        }
+        _ => shapes,
+    };
     for s in shapes {
         let Shape::Rect(r) = s else { return None };
         if r.round_to_pixels != Some(false) || colour.is_some_and(|c| c != r.fill) {
@@ -400,7 +504,13 @@ fn bars(shapes: &[Shape]) -> Option<(Option<Path>, Color32)> {
             path.push_rect(rect);
         }
     }
-    Some((path.finish(), colour?))
+    let one = colour.map(|c| PathStroke::new(0.0, c));
+    Some((path.finish(), by.or(one)?))
+}
+
+/// What says the colours of the bars before it: a stroke of nothing.
+pub fn in_the_colours(of: PathStroke) -> Shape {
+    Shape::Path(PathShape::line(Vec::new(), of))
 }
 
 /// The shape of a line's bar, for [`bars`].
@@ -458,6 +568,27 @@ fn along(s: &mut String, path: &Path) {
             PathSegment::Close => to('Z', &[]),
         }
     }
+}
+
+/// Colours by height, as an SVG has them: those that go on as they are are said once.
+fn going_over(s: &mut String, name: &str, of: &Heights) {
+    let _ = write!(
+        s,
+        "<linearGradient id=\"{name}\" gradientUnits=\"userSpaceOnUse\" x1=\"0\" y1=\"{}\" \
+         x2=\"0\" y2=\"{}\">",
+        Num(of.top),
+        Num(of.bottom)
+    );
+    let last = of.colours.len().saturating_sub(1).max(1);
+    for (i, [r, g, b]) in of.colours.iter().enumerate() {
+        let same = |k: Option<usize>| k.and_then(|k| of.colours.get(k)) == Some(&[*r, *g, *b]);
+        if same(i.checked_sub(1)) && same(Some(i + 1)) {
+            continue;
+        }
+        let at = i as f32 / last as f32;
+        let _ = write!(s, "<stop offset=\"{at:.4}\" stop-color=\"#{r:02x}{g:02x}{b:02x}\"/>");
+    }
+    s.push_str("</linearGradient>\n");
 }
 
 fn painted(s: &mut String, with: &str, Ink { rgb: [r, g, b], alpha }: Ink) {
@@ -641,7 +772,7 @@ mod tests {
         let [Drawn { what: What::Fill(path, ink), .. }] = &sheet.drawn[..] else {
             panic!("{:?}", sheet.drawn)
         };
-        assert_eq!(*ink, Ink { rgb: [0; 3], alpha: 1.0 });
+        assert_eq!(*ink, Paint::One(Ink { rgb: [0; 3], alpha: 1.0 }));
         let reach = of_skia(path.bounds());
         assert!((reach.left() - 10.0).abs() < 3.0, "{reach:?}");
         assert!((reach.width() - width).abs() < 4.0, "{reach:?}, set {width} wide");
@@ -674,6 +805,29 @@ mod tests {
         assert_eq!(file[13..18], [1, 1, 44, 1, 44], "300 dots an inch");
         let jpeg = image::load_from_memory(&file).unwrap().to_rgb8();
         assert!(jpeg.get_pixel(0, 0)[0] > 250 && jpeg.get_pixel(50, 25)[0] < 5);
+    }
+
+    #[test]
+    fn a_line_can_have_a_colour_for_every_height() {
+        let of = |_: Rect, at: Pos2| match at.y < 25.0 {
+            true => Color32::RED,
+            false => Color32::BLUE,
+        };
+        let stroke = PathStroke::new_uv(4.0, of);
+        let line = Shape::line(vec![pos2(20.0, 0.0), pos2(20.0, 50.0)], stroke.clone());
+        // Bars are in the colours of what is after them.
+        let rect = Rect::from_min_max(pos2(60.0, 0.0), pos2(64.0, 50.0));
+        let bars = Shape::Vec(vec![bar(rect, BLACK), in_the_colours(stroke)]);
+        let mut sheet = sheet(2.0);
+        put(&mut sheet, line);
+        put(&mut sheet, bars);
+        let svg = sheet.svg();
+        assert_eq!(svg.matches("<linearGradient").count(), 1, "one for both: {svg}");
+        let map = sheet.pixels().unwrap();
+        for x in [40, 124] {
+            let at = |y| map.pixel(x, y).map(|p| [p.red(), p.green(), p.blue()]).unwrap();
+            assert_eq!([at(4), at(96)], [[255, 0, 0], [0, 0, 255]], "at {x}");
+        }
     }
 
     #[test]

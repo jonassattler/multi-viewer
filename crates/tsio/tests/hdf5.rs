@@ -257,6 +257,41 @@ fn links_are_followed_but_not_in_circles() {
 }
 
 #[test]
+fn a_time_is_called_what_the_user_says() {
+    let open = |names: &str| {
+        let time_names = Some(regex::Regex::new(names).unwrap());
+        let options = OpenOptions { time_names, ..OpenOptions::default() };
+        tsio::open(&folder().join("runs.h5"), &options).unwrap()
+    };
+    let h = open("^(T|value|column)$");
+    let ds = h.dataset();
+    ds.validate().unwrap();
+    // One that no name says it of, and one that is there beside what is named like a time.
+    assert_eq!(time_path(&ds, "/misleading/value").as_deref(), Some("/misleading/T"));
+    assert_eq!(times(&h, "/misleading/value")[1], 294.0);
+    assert_eq!(time_path(&ds, "/guess/timestamp_ms").as_deref(), Some("/guess/value"));
+    let base = |ds: &Dataset, path: &str| {
+        ds.time_base(ds.series(id(ds, path)).unwrap().time_base).unwrap().clone()
+    };
+    let is = base(&ds, "/misleading/value");
+    assert_eq!(is.confidence, Confidence::Certain);
+    assert!(is.note.as_ref().unwrap().contains("as your search terms"), "{:?}", is.note);
+    // Its unit can be another than one of time, which is said.
+    assert_eq!(time_path(&ds, "/shapes/row").as_deref(), Some("/shapes/column"));
+    let is = base(&ds, "/shapes/row");
+    assert_eq!(is.confidence, Confidence::Guessed);
+    assert!(is.note.as_ref().unwrap().contains("is not one of time"), "{:?}", is.note);
+    // Others are found as ever.
+    assert_eq!(time_path(&ds, "/run_2/Engine/slow").as_deref(), Some("/TIME"));
+
+    // One that is called Time as well and stands still is what it is without the terms.
+    let ds = open("(?i)time").dataset();
+    let constant = base(&ds, "/constant/value");
+    assert!(constant.note.as_ref().unwrap().contains("does not increase"), "{:?}", constant.note);
+    assert_eq!(time_path(&ds, "/run_1/speed_1").as_deref(), Some("/run_1/Time"));
+}
+
+#[test]
 fn absolute_times_count_from_the_start_of_the_recording() {
     let h = compare("dates");
     let ds = h.dataset();

@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 
+use regex::Regex;
+
 use tsmodel::{Dataset, SeriesId, SeriesInfo, TimeBaseId, Unit};
 
 use super::{to_degrees, to_metres, Channels, Kind};
@@ -128,14 +130,21 @@ pub fn possible(s: &SeriesInfo) -> bool {
 
 /// What channels are likely to be of a position of one kind. There may be hundreds of thousands
 /// of them, in a few units: what each unit says is found out once.
-pub struct Likely {
+pub struct Likely<'a> {
     kind: Kind,
     units: HashMap<String, Says>,
+    /// What the user says those of x and of y are called.
+    own: Option<&'a [Vec<Regex>; 2]>,
 }
 
-impl Likely {
-    pub fn new(kind: Kind) -> Likely {
-        Likely { kind, units: HashMap::new() }
+impl<'a> Likely<'a> {
+    pub fn new(kind: Kind) -> Likely<'a> {
+        Likely { kind, units: HashMap::new(), own: None }
+    }
+
+    /// With what the user says they are called.
+    pub fn with(kind: Kind, own: &'a [Vec<Regex>; 2]) -> Likely<'a> {
+        Likely { own: Some(own), ..Likely::new(kind) }
     }
 
     fn says(&mut self, unit: &Unit) -> Says {
@@ -197,6 +206,18 @@ impl Likely {
     /// How far down a channel is in the list of what an x (`axis` 0) or a y is picked from.
     /// `added` is for what is added to one that is picked already.
     pub fn rank(&mut self, name: &str, unit: &Unit, axis: usize, added: bool) -> u8 {
+        if let Some(own) = self.own.map(|own| &own[axis]).filter(|own| !own.is_empty()) {
+            // Of those that are added up the first is what the others are added to.
+            let is = own.iter().position(|term| term.is_match(name));
+            return match is {
+                Some(i) => u8::from((i > 0) != added),
+                None => 2 + self.known_rank(name, unit, axis, added),
+            };
+        }
+        self.known_rank(name, unit, axis, added)
+    }
+
+    fn known_rank(&mut self, name: &str, unit: &Unit, axis: usize, added: bool) -> u8 {
         match self.part(&words(name), unit, axis) {
             Some((Part::Rest, _)) => u8::from(!added),
             Some((_, sure)) if self.kind == Kind::Plane => sure,
@@ -293,10 +314,105 @@ pub fn guess(
     best.map(|(_, channels)| channels)
 }
 
+/// [`guess`], by what the user says the channels are called first. An axis nothing is said of is
+/// that of the guess.
+pub fn guess_by(
+    ds: &Dataset,
+    time: TimeBaseId,
+    kind: Kind,
+    own: &[Vec<Regex>; 2],
+    unit: impl Fn(&SeriesInfo) -> Unit,
+) -> Option<Channels> {
+    let y = of_terms(ds, time, &own[1], None);
+    let beside = y.as_ref().and_then(|y| ds.series(*y.first()?));
+    let x = of_terms(ds, time, &own[0], beside);
+    let guessed = match (&x, &y) {
+        (Some(_), Some(_)) => None,
+        _ => guess(ds, time, kind, unit),
+    };
+    let (gx, gy) = guessed.map_or((None, None), |g| (Some(g.x), Some(g.y)));
+    Some(Channels { kind, x: x.or(gx)?, y: y.or(gy)? })
+}
+
+/// For each of some terms a channel that is called that, all with the same times, as they are
+/// added up: those with `time` before others, or with that of `beside`, what they go with. Of
+/// several in those times the one in the group of the first, or of that.
+fn of_terms(
+    ds: &Dataset,
+    time: TimeBaseId,
+    terms: &[Regex],
+    beside: Option<&SeriesInfo>,
+) -> Option<Vec<SeriesId>> {
+    if terms.is_empty() {
+        return None;
+    }
+    let mut found: HashMap<TimeBaseId, Vec<Vec<&SeriesInfo>>> = HashMap::new();
+    for s in ds.series.iter().filter(|s| possible(s)) {
+        for (i, term) in terms.iter().enumerate() {
+            if term.is_match(&s.name) {
+                let of = found.entry(s.time_base).or_insert_with(|| vec![Vec::new(); terms.len()]);
+                of[i].push(s);
+            }
+        }
+    }
+    let mut times: Vec<_> = found.into_iter().collect();
+    let first = beside.map_or(time, |s| s.time_base);
+    times.sort_by_key(|(t, _)| (*t != first, *t != time, *t));
+    times.into_iter().find_map(|(_, of)| {
+        let mut picked: Vec<&SeriesInfo> = Vec::new();
+        for each in of {
+            let group = picked.first().copied().or(beside).map(|s| s.group);
+            let free = each.into_iter().filter(|s| picked.iter().all(|p| p.id != s.id));
+            picked.push(free.min_by_key(|s| group.is_some_and(|group| s.group != group))?);
+        }
+        Some(picked.into_iter().map(|s| s.id).collect())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tsmodel::{DType, Origin, TimeBase};
+
+    #[test]
+    fn what_the_user_calls_a_position_comes_first() {
+        let ds = dataset(&[
+            ("GPS_Latitude", "deg", 0),
+            ("GPS_Longitude", "deg", 0),
+            ("B_Grad", "", 1),
+            ("B_Rest", "", 1),
+            ("L_Grad", "", 1),
+            ("L_Rest", "", 1),
+            ("B_Grad", "", 2),
+        ]);
+        let regex = |term: &&str| Regex::new(term).unwrap();
+        let of = |x: &[&str], y: &[&str], time| {
+            let own = [x, y].map(|terms| terms.iter().map(regex).collect::<Vec<_>>());
+            let c = guess_by(&ds, TimeBaseId(time), Kind::LatLon, &own, |s| s.unit.clone())?;
+            let name = |id: &SeriesId| ds.series(*id).unwrap().name.clone();
+            let names = |ids: &[SeriesId]| ids.iter().map(name).collect::<Vec<_>>().join("+");
+            assert!(c.y.iter().all(|id| ds.series(*id).unwrap().time_base != TimeBaseId(2)));
+            Some([names(&c.x), names(&c.y)])
+        };
+        let (x, y) = (["^L_G", "^L_R"], ["^B_G", "^B_R"]);
+        let sum = pair("L_Grad+L_Rest", "B_Grad+B_Rest");
+        assert_eq!(of(&x, &y, 0), sum);
+        // Those with the time that is asked for come first, if all that is added up is there.
+        assert_eq!(of(&x, &y, 2), sum);
+        // Of what nothing is said, or nothing is found, it is what is known.
+        assert_eq!(of(&[], &[], 0), pair("GPS_Longitude", "GPS_Latitude"));
+        assert_eq!(of(&["nothing"], &["nothing"], 0), pair("GPS_Longitude", "GPS_Latitude"));
+        // One channel is not added to itself.
+        assert_eq!(of(&["L_"], &["B_", "B_"], 1), pair("L_Grad", "B_Grad+B_Rest"));
+
+        let own = [x, y].map(|terms| terms.iter().map(regex).collect::<Vec<_>>());
+        let mut likely = Likely::with(Kind::LatLon, &own);
+        let none = Unit::none();
+        let mut rank = |name, added| likely.rank(name, &none, 1, added);
+        assert_eq!([rank("B_Grad", false), rank("B_Rest", false)], [0, 1]);
+        assert_eq!([rank("B_Grad", true), rank("B_Rest", true)], [1, 0]);
+        assert_eq!([rank("Latitude", false), rank("Speed", false)], [2, 5]);
+    }
 
     /// A dataset of channels, each a name, a unit and which time it has.
     fn dataset(channels: &[(&str, &str, u32)]) -> Dataset {

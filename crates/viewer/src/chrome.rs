@@ -265,6 +265,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     let mut open_post = false;
     let mut open_maps = false;
     let mut open_watermark = false;
+    let mut open_advanced = false;
     let mut open_about = false;
     let dark = app.dark;
     let align = &mut app.pane.align_starts;
@@ -348,6 +349,13 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         last.watermark_item = Some(watermark_item.rect);
         open_watermark = watermark_item.clicked();
         if open_watermark {
+            ui.close();
+        }
+        let advanced_item = carbon::menu_item(ui, "Advanced")
+            .hint("What channels are called in your files that are a time or a position");
+        last.advanced_item = Some(advanced_item.rect);
+        open_advanced = advanced_item.clicked();
+        if open_advanced {
             ui.close();
         }
         carbon::in_menu(ui, |ui| {
@@ -434,6 +442,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     }
     if open_controls {
         app.controls_draft = Some(app.settings.controls);
+        app.controls_showing = crate::controls::Showing::default();
     }
     if open_post {
         app.act(Action::PostDialog);
@@ -444,6 +453,9 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     if open_watermark {
         // On, whatever it was: what is picked in the dialog is to be seen.
         app.watermark_draft = Some(Watermark { enabled: true, ..app.settings.watermark.clone() });
+    }
+    if open_advanced {
+        app.advanced_draft = Some(crate::advanced::Draft::new(&app.settings.terms));
     }
     if open_about {
         app.about = true;
@@ -490,6 +502,9 @@ pub struct Last {
     pub watermark_item: Option<egui::Rect>,
     pub watermark: Option<watermark::Geom>,
     pub watermark_on: Option<egui::Rect>,
+    /// The "Advanced" item, and the dialog it opens.
+    pub advanced_item: Option<egui::Rect>,
+    pub advanced: Option<crate::advanced::Geom>,
     /// The "About" item, and the dialog it opens.
     pub about_item: Option<egui::Rect>,
     pub about: Option<crate::about::Geom>,
@@ -519,6 +534,8 @@ impl Default for Last {
             watermark_item: None,
             watermark: None,
             watermark_on: None,
+            advanced_item: None,
+            advanced: None,
             about_item: None,
             about: None,
             export: None,

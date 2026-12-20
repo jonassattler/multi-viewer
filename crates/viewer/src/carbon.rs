@@ -24,6 +24,7 @@ use egui::{
     Ui, Vec2, Visuals, Widget, WidgetInfo, WidgetText,
 };
 
+use crate::colourmap::Swatch;
 use crate::names::Name;
 
 // --- colour --------------------------------------------------------------------------------
@@ -352,7 +353,13 @@ pub const PATHS: [[Color32; 5]; 2] = [
     [hex(0x24a148), hex(0xa56eff), hex(0xeb6200), hex(0x1192e8), hex(0xee5396)],
 ];
 
-/// What Carbon calls those colours.
+/// What Carbon calls them.
+pub const PATH_NAMES: [[&str; 5]; 2] = [
+    ["Green 50", "Purple 60", "Orange 50", "Cyan 60", "Magenta 60"],
+    ["Green 50", "Purple 50", "Orange 50", "Cyan 50", "Magenta 50"],
+];
+
+/// What Carbon calls the colours of the plots.
 pub const CATEGORICAL_NAMES: [[&str; 14]; 2] = [
     [
         "Purple 70",
@@ -628,6 +635,9 @@ pub enum Icon {
     LineRising,
     LineFalling,
     Maximize,
+    /// The mouse's arrow. Not one of Carbon's.
+    Pointer,
+    RotateFit,
     /// Two windows, one over the other: a maximised window back to its size.
     Popup,
     /// An arrow in a circle: back to what it was.
@@ -677,6 +687,8 @@ impl Icon {
             Icon::LineRising => icon!("line--thin"),
             Icon::LineFalling => icon!("line--falling"),
             Icon::Maximize => icon!("maximize"),
+            Icon::Pointer => icon!("pointer"),
+            Icon::RotateFit => icon!("rotate-fit"),
             Icon::Popup => icon!("popup"),
             Icon::Reset => icon!("reset"),
             Icon::RightPanelClose => icon!("right-panel--close"),
@@ -1325,6 +1337,52 @@ pub fn icon_switcher<V: PartialEq + Copy, const N: usize>(
     rects
 }
 
+/// Carbon's line tabs, for `current`: one of `choices`, each what it is called. Where each is.
+pub fn tabs<V: PartialEq + Copy>(ui: &mut Ui, current: &mut V, choices: &[(V, &str)]) -> Vec<Rect> {
+    const HEIGHT: f32 = 40.0;
+    const PAD: f32 = 16.0;
+    let t = of(ui);
+    let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+    let id = ui.scope_id().with("tabs");
+    let p = painter(ui);
+    p.hline(all.x_range(), all.bottom() - 1.0, Stroke::new(2.0, t.border_subtle_01));
+    let mut left = all.left();
+    let tab = |&(choice, name): &(V, &str)| {
+        // As wide as it is when it is open, so that none moves when another is opened.
+        let wide = p.layout_no_wrap(name.to_owned(), semibold(BODY), t.text_primary).size().x;
+        let rect =
+            Rect::from_min_size(Pos2::new(left, all.top()), vec2(wide.ceil() + 2.0 * PAD, HEIGHT));
+        left = rect.right() + 1.0;
+        let response = ui.interact(rect, id.with(name), Sense::click());
+        if response.clicked() {
+            *current = choice;
+        }
+        let open = *current == choice;
+        let (font, ink) = match (open, response.hovered()) {
+            (true, _) => (semibold(BODY), t.text_primary),
+            (false, true) => (sans(BODY), t.text_primary),
+            (false, false) => (sans(BODY), t.text_secondary),
+        };
+        p.text(
+            Pos2::new(rect.left() + PAD, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            name,
+            font,
+            ink,
+        );
+        if open {
+            let line = Stroke::new(2.0, t.interactive);
+            p.hline(rect.x_range(), rect.bottom() - 1.0, line);
+        }
+        if response.has_focus() {
+            focus_ring(&p, t, rect, false);
+        }
+        response.widget_info(|| WidgetInfo::selected(Role::Tab, true, open, name));
+        rect
+    };
+    choices.iter().map(tab).collect()
+}
+
 /// The most of the window's width a dropdown's list takes for a long entry.
 const LIST_MAX: f32 = 480.0;
 /// Right of an option's text: a gap and the checkmark of the one selected, which is where
@@ -1666,7 +1724,7 @@ impl Hint for Response {
 /// What is before the text of an item of a menu.
 enum Lead {
     Nothing,
-    Dot(Color32),
+    Dot(Swatch),
     /// Room for an icon, which is put there by who asked for it.
     Icon,
 }
@@ -1704,8 +1762,8 @@ fn menu_row(ui: &mut Ui, text: impl Into<WidgetText>, lead: Lead, submenu: bool)
             (true, true) => t.text_primary,
             (true, false) => t.text_secondary,
         };
-        if let Lead::Dot(c) = lead {
-            p.circle_filled(Pos2::new(rect.left() + pad + 4.0, rect.center().y), 4.0, c);
+        if let Lead::Dot(swatch) = lead {
+            swatch.dot(&p, Pos2::new(rect.left() + pad + 4.0, rect.center().y), 4.0);
         }
         let x = rect.left() + pad + dot;
         p.galley(Pos2::new(x, rect.center().y - galley.size().y / 2.0), galley, ink);
@@ -1750,7 +1808,7 @@ pub fn menu_icon_item(
 /// A colour to pick in a Carbon menu: a dot of it before its name, and a checkmark at the end of
 /// the one that is picked.
 pub fn menu_colour(ui: &mut Ui, name: &str, colour: Color32, picked: bool) -> Response {
-    let response = menu_row(ui, name, Lead::Dot(colour), false);
+    let response = menu_row(ui, name, Lead::Dot(colour.into()), false);
     if picked && ui.is_rect_visible(response.rect) {
         let at = Pos2::new(response.rect.right() - 16.0, response.rect.center().y);
         let at = Rect::from_center_size(at, Vec2::splat(16.0));
@@ -1763,7 +1821,7 @@ pub fn menu_colour(ui: &mut Ui, name: &str, colour: Color32, picked: bool) -> Re
 pub fn submenu<R>(
     ui: &mut Ui,
     text: impl Into<WidgetText>,
-    swatch: Option<Color32>,
+    swatch: Option<Swatch>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Response {
     let response = menu_row(ui, text, swatch.map_or(Lead::Nothing, Lead::Dot), true);
@@ -1888,6 +1946,18 @@ pub fn name_field(
 pub fn in_menu<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let inset = Margin::symmetric(MENU_INSET as i8, 2);
     egui::Frame::new().inner_margin(inset).show(ui, add).inner
+}
+
+/// Say in the middle of `room` what can be done to have something there, in as many lines as that
+/// takes.
+pub fn say_in(ui: &Ui, room: Rect, text: &str) {
+    let ink = of(ui).text_secondary;
+    let wide = (room.width() - 32.0).max(80.0);
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), sans(16.0), ink, wide);
+    job.halign = egui::Align::Center;
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let at = room.center() - vec2(0.0, galley.size().y / 2.0);
+    ui.painter().galley(at, galley, ink);
 }
 
 /// A tag's ground: a pill.

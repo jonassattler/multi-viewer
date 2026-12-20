@@ -34,8 +34,11 @@ of them was sampled at.
   [how a script is written](crates/viewer/assets/scripts/README.md).
 - **Aliases.** A file or a series can be given another name, which is shown in italics
   before its own. Legends say the names or the aliases, as *Options ▸ Plot settings* has it.
+- **Colour maps.** A plot can be drawn in the colours of its values, with a bar beside its axis
+  that says which is which.
 - **A map of where it was recorded,** over the plots, from a latitude and a longitude or an x
-  and a y that the file has. What the plots show is highlighted on it.
+  and a y that the file has. What the plots show is highlighted on it, and time series can be
+  drawn beside the path in the colours of their values.
 - **Cursors** in one plot or all of them, which can be pinned.
 - **Plots as pictures:** copied to the clipboard, or saved as PNG, JPG, SVG or PDF.
 
@@ -86,23 +89,42 @@ not kept when the file is closed.
 Ctrl confines a drag or a zoom to the vertical, Shift to the horizontal; with the wheel,
 Shift zooms both. The keys can be changed, and are all listed, under *Options ▸ Controls*.
 
+*Color Map*, in the settings of a plot, draws it in the colours of its values. They go from the
+least to the most of the whole series, or between two values that are typed there.
+
+The cursor is on the sample nearest to the pointer, or with *Cursor Snaps to Time*, under
+*Options ▸ Controls*, on the one nearest in time.
+
 ### The map
 
 The *Geospatial* tab at the top puts a map over the plots. It asks which channels of a file say
 where it was, and proposes those that look like it; a coordinate can be the sum of several
 channels, such as whole degrees in one and the rest in another. One answer does for all series of
 a file, whatever they were sampled at: between two positions they are on the line from one to the
-other. It can be changed later, or taken away, under *Position* in the panel on the right.
+other. It can be changed later, or taken away, under *Position* in the panel on the right. What
+your files call a time, a latitude, a longitude, an x or a y can be added under *Options ▸
+Advanced*, as regular expressions.
 
 The slider beside the map is how far along the path the plots' window is. It and the timeline
-move one another. Pointing at a plot marks the place on the map. Of paths from several files or
-channels each has a colour, which outlines its plots too; a click on one in the line over the map
-shows it alone.
+move one another. Pointing at a plot marks the place on the map. Pointing at a path says when it
+was there, on the timeline and in its plots, and how far along it that is; where it stood for a
+while, from when to when. Of paths from several files or channels each has a colour, which outlines
+its plots too; a click on one in the line over the map shows it alone.
+
+A time series dragged onto the map, from the list on the left or from its plot, is drawn beside the
+path it was recorded on, to the right of the way it went, in the colours of its values. Where many
+of its samples are in one place it has the colour of the one that is the farthest from its mean, so
+that nothing out of the ordinary is lost. It has a slider of its own in these colours. The button
+below the slider of a path adds and removes such series, sets their colour maps, and gives the path
+another colour.
 
 The map is moved and zoomed with the same mouse buttons as a plot, always both ways at once, and
 by spreading two fingers on a touchpad. Latitudes and longitudes are on a map as the web has it
-(Web Mercator), with a scale in its corner and the coordinates under the pointer. Distances along
-a path are those on the globe. A position is forgotten when its file is closed.
+(Web Mercator), with a scale in its corner and the coordinates under the pointer. Shift and the
+wheel turn it, or the key that *Options ▸ Controls* has for that; a letter of the wind rose is up
+once it is clicked, and *Rotate & Fit* turns the map for the paths to be as large as they can be.
+Distances along a path are those on the globe. A position is forgotten when its file is closed, and
+so are colour maps.
 
 Under the paths there can be a map of yours: [where to get one](#getting-a-map) is said below.
 *Options ▸ Maps* adds one from an MBTiles file, and the list at the top right of the map picks
@@ -113,7 +135,7 @@ is loaded from the network, and who made a map is named on it, as most of them a
 The tiles of a map are PNG, JPEG or WebP pictures, or vector tiles in the
 [Shortbread](https://shortbread-tiles.org/) schema, as Geofabrik and VersaTiles have them. Vector
 tiles are sharp however near they are, and light or dark: like the viewer, or as it is picked
-beside the list of maps. The names of places, streets and water are written over them, and the
+under *Options ▸ Maps*. The names of places, streets and water are written over them, and the
 numbers of roads, but not over a path. A name is as it is written there, and in English or German
 where the viewer has no letters for that.
 

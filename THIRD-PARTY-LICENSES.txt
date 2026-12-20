@@ -3812,6 +3812,9 @@ Used by:
   - num-complex 0.4.6 (https://github.com/rust-num/num-complex)
   - num-integer 0.1.47 (https://github.com/rust-num/num-integer)
   - num-traits 0.2.19 (https://github.com/rust-num/num-traits)
+  - regex-automata 0.4.19 (https://github.com/rust-lang/regex)
+  - regex-syntax 0.8.12 (https://github.com/rust-lang/regex)
+  - regex 1.13.2 (https://github.com/rust-lang/regex)
 --------------------------------------------------------------------------------
 
 Copyright (c) 2014 The Rust Project Developers
@@ -7137,6 +7140,7 @@ SOFTWARE.
 MIT License
 
 Used by:
+  - aho-corasick 1.1.5 (https://github.com/BurntSushi/aho-corasick)
   - byteorder-lite 0.1.0 (https://github.com/image-rs/byteorder-lite)
   - byteorder 1.5.1 (https://github.com/BurntSushi/byteorder)
   - memchr 2.8.4 (https://github.com/BurntSushi/memchr)

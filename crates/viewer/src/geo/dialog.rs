@@ -88,9 +88,13 @@ impl Edit {
             |s: &tsmodel::SeriesInfo| app.unit_of(SeriesKey { file, series: s.id }).into_owned();
         let found = Kind::ALL.map(|kind| match &is {
             Some(is) if is.kind == kind => Some(is.clone()),
-            _ => guess::guess(ds, time, kind, unit),
+            _ => guess::guess_by(ds, time, kind, app.terms.of(kind), unit),
         });
-        let first = found.iter().flatten().next().map_or(Kind::LatLon, |c| c.kind);
+        // Of two kinds the one that the user has said what it is called in.
+        let said = |c: &&Channels| app.terms.of(c.kind).iter().any(|terms| !terms.is_empty());
+        let mut likely = found.iter().flatten();
+        let first = likely.clone().find(said).or_else(|| likely.next());
+        let first = first.map_or(Kind::LatLon, |c| c.kind);
         let picks = found.map(|found| match found {
             Some(c) => [c.x, c.y].map(|ids| ids.into_iter().map(Some).collect()),
             None => [vec![None], vec![None]],
@@ -120,7 +124,7 @@ impl Edit {
                 && of.with.is_none_or(|time| s.time_base == time)
                 && (pattern.is_empty() || pattern.matches(&s.name))
         };
-        let mut likely = guess::Likely::new(of.kind);
+        let mut likely = guess::Likely::with(of.kind, app.terms.of(of.kind));
         let mut found: Vec<(u8, SeriesId)> = ds
             .series
             .iter()
@@ -139,7 +143,7 @@ impl Edit {
 
 /// A channel as the fields and the lists say it: its name and its unit, and the group it is in
 /// where a file has several.
-fn said(app: &App, ds: &Dataset, file: FileId, series: SeriesId) -> Name {
+pub(super) fn said(app: &App, ds: &Dataset, file: FileId, series: SeriesId) -> Name {
     let key = SeriesKey { file, series };
     let name = app.series_name(key).with(&units::in_brackets(app.unit_of(key).label()));
     let group = ds.series(series).and_then(|s| ds.group(s.group?));
@@ -346,7 +350,7 @@ fn channel(
     }
 }
 
-/// A time of a file some plotted series have that are not drawn beside the map.
+/// A time of a file some series have that are plotted or on the map, that are not drawn beside the map.
 pub struct Missing {
     pub file: FileId,
     pub time: TimeBaseId,
@@ -358,7 +362,7 @@ pub struct Missing {
 /// The times without a position, in the order of the plots.
 pub fn missing(app: &App) -> Vec<Missing> {
     let mut out: Vec<Missing> = Vec::new();
-    for key in app.pane.model.plotted() {
+    for key in app.shown_series() {
         let Some((file, time)) = app.time_of(key).filter(|_| app.unplaced(key).is_some()) else {
             continue;
         };
