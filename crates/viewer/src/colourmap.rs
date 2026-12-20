@@ -6,11 +6,9 @@
 //! whole series until they are set: so a colour means the same however far a plot is zoomed in,
 //! and whatever the plot makes of the values, as another unit.
 //!
-//! No colour is as bright as the ground it is drawn on, or it would not be seen there: a map that
-//! goes from dark to bright ends before that, and of the others the colours that come too near
-//! are made darker or brighter.
-
-use std::sync::LazyLock;
+//! The colours are the same on a light ground and on a dark one, and all of those a map has: one that
+//! is as bright as the ground is told from that by the edge around the line. Who does not want them
+//! picks the part of the map that is used, and whichever way round.
 
 use egui::{vec2, Color32, Mesh, Painter, Rect, Shape, Ui, Vec2};
 use plotcore::Rgba;
@@ -18,6 +16,8 @@ use plotcore::Rgba;
 use crate::app::{Action, App};
 use crate::carbon::{self, Hint};
 use crate::files::SeriesKey;
+use crate::pixels::Pixels;
+use crate::slider::{Hold, Moved, Slider};
 
 /// How many colours a map is given by, evenly along it; between two of them it goes over.
 pub const COLOURS: usize = 17;
@@ -32,7 +32,13 @@ pub enum Scheme {
     Plasma,
     Inferno,
     Turbo,
+    Blue,
+    Purple,
+    Cyan,
+    Teal,
     BlueRed,
+    RedCyan,
+    PurpleTeal,
 }
 
 const fn hex(c: u32) -> Color32 {
@@ -95,20 +101,134 @@ const TURBO: &[Color32] = &[
     hex(0xb11901),
     hex(0x7a0402),
 ];
-/// Out of Carbon's blues, greys and reds, on a light ground and on a dark one: the middle is what
-/// is the nearest to the ground.
-const BLUE_RED: [&[Color32]; 2] = [
-    &[hex(0x002d9c), hex(0x4589ff), hex(0xa8a8a8), hex(0xfa4d56), hex(0x750e13)],
-    &[hex(0xa6c8ff), hex(0x4589ff), hex(0x6f6f6f), hex(0xfa4d56), hex(0xffb3b8)],
+/// The families of Carbon's colours, each from its lightest to its darkest: its palettes for data
+/// that is all one way.
+const BLUE: &[Color32] = &[
+    hex(0xedf5ff),
+    hex(0xd0e2ff),
+    hex(0xa6c8ff),
+    hex(0x78a9ff),
+    hex(0x4589ff),
+    hex(0x0f62fe),
+    hex(0x0043ce),
+    hex(0x002d9c),
+    hex(0x001d6c),
+    hex(0x001141),
+];
+const PURPLE: &[Color32] = &[
+    hex(0xf6f2ff),
+    hex(0xe8daff),
+    hex(0xd4bbff),
+    hex(0xbe95ff),
+    hex(0xa56eff),
+    hex(0x8a3ffc),
+    hex(0x6929c4),
+    hex(0x491d8b),
+    hex(0x31135e),
+    hex(0x1c0f30),
+];
+const CYAN: &[Color32] = &[
+    hex(0xe5f6ff),
+    hex(0xbae6ff),
+    hex(0x82cfff),
+    hex(0x33b1ff),
+    hex(0x1192e8),
+    hex(0x0072c3),
+    hex(0x00539a),
+    hex(0x003a6d),
+    hex(0x012749),
+    hex(0x061727),
+];
+const TEAL: &[Color32] = &[
+    hex(0xd9fbfb),
+    hex(0x9ef0f0),
+    hex(0x3ddbd9),
+    hex(0x08bdba),
+    hex(0x009d9a),
+    hex(0x007d79),
+    hex(0x005d5d),
+    hex(0x004144),
+    hex(0x022b30),
+    hex(0x081a1c),
+];
+/// Carbon's palettes for data that goes either way from a middle, which is where they are the
+/// lightest: those it has, and the blues and the reds put together as it does that.
+const BLUE_RED: &[Color32] = &[
+    hex(0x002d9c),
+    hex(0x0043ce),
+    hex(0x0f62fe),
+    hex(0x4589ff),
+    hex(0x78a9ff),
+    hex(0xa6c8ff),
+    hex(0xd0e2ff),
+    hex(0xedf5ff),
+    hex(0xfff1f1),
+    hex(0xffd7d9),
+    hex(0xffb3b8),
+    hex(0xff8389),
+    hex(0xfa4d56),
+    hex(0xda1e28),
+    hex(0xa2191f),
+    hex(0x750e13),
+];
+const RED_CYAN: &[Color32] = &[
+    hex(0x750e13),
+    hex(0xa2191f),
+    hex(0xda1e28),
+    hex(0xfa4d56),
+    hex(0xff8389),
+    hex(0xffb3b8),
+    hex(0xffd7d9),
+    hex(0xfff1f1),
+    hex(0xe5f6ff),
+    hex(0xbae6ff),
+    hex(0x82cfff),
+    hex(0x33b1ff),
+    hex(0x1192e8),
+    hex(0x0072c3),
+    hex(0x00539a),
+    hex(0x003a6d),
+];
+const PURPLE_TEAL: &[Color32] = &[
+    hex(0x491d8b),
+    hex(0x6929c4),
+    hex(0x8a3ffc),
+    hex(0xa56eff),
+    hex(0xbe95ff),
+    hex(0xd4bbff),
+    hex(0xe8daff),
+    hex(0xf6f2ff),
+    hex(0xd9fbfb),
+    hex(0x9ef0f0),
+    hex(0x3ddbd9),
+    hex(0x08bdba),
+    hex(0x009d9a),
+    hex(0x007d79),
+    hex(0x005d5d),
+    hex(0x004144),
 ];
 
-/// The least contrast a colour has to the ground, as the web's guidelines reckon it. An edge
-/// around the line helps the colours that have no more.
-const LEAST: f32 = 2.0;
-
 impl Scheme {
-    pub const ALL: [Scheme; 5] =
-        [Scheme::Viridis, Scheme::Plasma, Scheme::Inferno, Scheme::Turbo, Scheme::BlueRed];
+    pub const ALL: [Scheme; 11] = [
+        Scheme::Viridis,
+        Scheme::Plasma,
+        Scheme::Inferno,
+        Scheme::Turbo,
+        Scheme::Blue,
+        Scheme::Purple,
+        Scheme::Cyan,
+        Scheme::Teal,
+        Scheme::BlueRed,
+        Scheme::RedCyan,
+        Scheme::PurpleTeal,
+    ];
+
+    /// How they are listed: those of many colours, those of one, and those around a middle.
+    pub const GROUPS: [(&str, &[Scheme]); 3] = [
+        ("Many Colors", &[Scheme::Viridis, Scheme::Plasma, Scheme::Inferno, Scheme::Turbo]),
+        ("One Color, Light to Dark", &[Scheme::Blue, Scheme::Purple, Scheme::Cyan, Scheme::Teal]),
+        ("Around a Middle", &[Scheme::BlueRed, Scheme::RedCyan, Scheme::PurpleTeal]),
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -116,7 +236,13 @@ impl Scheme {
             Scheme::Plasma => "Plasma",
             Scheme::Inferno => "Inferno",
             Scheme::Turbo => "Turbo",
+            Scheme::Blue => "Carbon Blue",
+            Scheme::Purple => "Carbon Purple",
+            Scheme::Cyan => "Carbon Cyan",
+            Scheme::Teal => "Carbon Teal",
             Scheme::BlueRed => "Blue to Red",
+            Scheme::RedCyan => "Red to Cyan",
+            Scheme::PurpleTeal => "Purple to Teal",
         }
     }
 
@@ -126,45 +252,41 @@ impl Scheme {
             Scheme::Plasma => "From blue over purple to yellow, ever brighter",
             Scheme::Inferno => "From purple over red to yellow, ever brighter",
             Scheme::Turbo => "A rainbow: it tells the most values apart",
-            Scheme::BlueRed => "From blue over gray to red: for values around a middle",
+            Scheme::Blue | Scheme::Purple | Scheme::Cyan | Scheme::Teal => {
+                "One hue of Carbon's, the darker the more"
+            }
+            Scheme::BlueRed => "From blue over white to red: for values around a middle",
+            Scheme::RedCyan => "From red over white to cyan: for values around a middle",
+            Scheme::PurpleTeal => "From purple over white to teal: for values around a middle",
         }
     }
 
-    /// Its colours on a light ground or on a dark one.
-    pub fn ramp(self, dark: bool) -> &'static Ramp {
-        static ALL: LazyLock<[[Ramp; 2]; Scheme::ALL.len()]> =
-            LazyLock::new(|| Scheme::ALL.map(|s| [false, true].map(|dark| s.fitted(dark))));
-        &ALL[self as usize][usize::from(dark)]
-    }
-
-    /// Its colours as far as they can be seen on the ground.
-    fn fitted(self, dark: bool) -> Ramp {
-        let ground = carbon::tokens(dark).background;
-        let seen = |c: Color32| contrast(c, ground) >= LEAST;
-        let even = |i: usize, n: usize| i as f32 / (n - 1) as f32;
-        let colours = match self {
+    /// All of its colours, as far from one another as they are here.
+    fn colours(self) -> &'static [Color32] {
+        match self {
             Scheme::Viridis => VIRIDIS,
             Scheme::Plasma => PLASMA,
             Scheme::Inferno => INFERNO,
-            Scheme::Turbo | Scheme::BlueRed => {
-                let colours = match self {
-                    Scheme::Turbo => TURBO,
-                    _ => BLUE_RED[usize::from(dark)],
-                };
-                let away = if dark { Color32::WHITE } else { Color32::BLACK };
-                return std::array::from_fn(|i| {
-                    let colour = along(colours, even(i, COLOURS));
-                    let mut steps = (0..=20).map(|k| along(&[colour, away], even(k, 21)));
-                    steps.find(|c| seen(*c)).unwrap_or(colour)
-                });
-            }
-        };
-        // From dark to bright: one of its ends is too near to the ground.
-        const FINE: usize = 201;
-        let mut good = (0..FINE).map(|i| even(i, FINE)).filter(|&at| seen(along(colours, at)));
-        let first = good.next().unwrap_or(0.0);
-        let last = good.next_back().unwrap_or(1.0);
-        std::array::from_fn(|i| along(colours, first + (last - first) * even(i, COLOURS)))
+            Scheme::Turbo => TURBO,
+            Scheme::Blue => BLUE,
+            Scheme::Purple => PURPLE,
+            Scheme::Cyan => CYAN,
+            Scheme::Teal => TEAL,
+            Scheme::BlueRed => BLUE_RED,
+            Scheme::RedCyan => RED_CYAN,
+            Scheme::PurpleTeal => PURPLE_TEAL,
+        }
+    }
+
+    /// Those of them that are from one `part` of the way along it to another.
+    fn between(self, [a, b]: [f32; 2]) -> Ramp {
+        let at = |i: usize| a + (b - a) * i as f32 / (COLOURS - 1) as f32;
+        std::array::from_fn(|i| along(self.colours(), at(i)))
+    }
+
+    /// All of it.
+    pub fn ramp(self) -> Ramp {
+        self.between(ALL)
     }
 }
 
@@ -176,6 +298,15 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
     };
     let (a, b) = (light(a), light(b));
     a.max(b) / a.min(b)
+}
+
+/// Black or white, whichever is told from `c` the best.
+pub fn on_top_of(c: Color32) -> Color32 {
+    if contrast(c, Color32::BLACK) >= contrast(c, Color32::WHITE) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
 }
 
 /// The colour at a part of the way along some, which are as far from one another.
@@ -192,15 +323,61 @@ pub fn along(colours: &[Color32], part: f32) -> Color32 {
 
 // --- what is set ----------------------------------------------------------------------------
 
+/// All of a map, from its first colour to its last.
+pub const ALL: [f32; 2] = [0.0, 1.0];
+/// The least of a map that can be picked: less is one colour for every value.
+const LEAST: f32 = 0.05;
+
 /// The colour map of a series, as it is set.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColourMap {
     pub scheme: Scheme,
+    /// The part of the map that is used, of 1, as the map is when it is not flipped.
+    pub part: [f32; 2],
+    /// It is the other way round: its last colour is that of the least value.
+    pub flipped: bool,
     /// The values its first and its last colour stand for, as the file has them. None, and they
     /// are the least and the most of the whole series. The first can be the larger one.
     pub range: Option<[f64; 2]>,
     /// The plot is drawn in it. On the map a series has no other colour.
     pub in_plot: bool,
+}
+
+impl Default for ColourMap {
+    fn default() -> ColourMap {
+        ColourMap {
+            scheme: Scheme::default(),
+            part: ALL,
+            flipped: false,
+            range: None,
+            in_plot: false,
+        }
+    }
+}
+
+impl ColourMap {
+    /// Its colours, from that of the least value to that of the most.
+    pub fn ramp(&self) -> Ramp {
+        self.turned(self.scheme.between(self.part))
+    }
+
+    /// All colours of a map, as that would be used with this.
+    fn turned(&self, mut ramp: Ramp) -> Ramp {
+        if self.flipped {
+            ramp.reverse();
+        }
+        ramp
+    }
+
+    /// The part that is used of the map as it is seen, flipped or not, or the part of the map that is
+    /// seen as this one: the same either way.
+    fn seen(&self, [a, b]: [f32; 2]) -> [f32; 2] {
+        if self.flipped {
+            [1.0 - b, 1.0 - a]
+        } else {
+            [a, b]
+        }
+    }
 }
 
 /// Which colour a value has.
@@ -285,36 +462,36 @@ impl App {
         Some([s.min, s.max])
     }
 
-    /// The colours of a series' values, as the file has them, on a light ground or a dark one:
-    /// what it is drawn in on the map. None until it has been read.
-    pub fn scale_in(&self, key: SeriesKey, dark: bool) -> Option<Scale> {
+    /// The colours of a series' values, as the file has them: what it is drawn in on the map. None
+    /// until it has been read.
+    pub fn scale(&self, key: SeriesKey) -> Option<Scale> {
         let map = self.colour_map(key);
         let range = map.range.or_else(|| self.least_and_most(key))?;
-        Some(Scale::new(range, map.scheme.ramp(dark)))
+        Some(Scale::new(range, &map.ramp()))
     }
 
     /// The colours of its values as its plot shows them, if that is drawn in a colour map.
-    pub fn plot_scale_in(&self, key: SeriesKey, dark: bool) -> Option<Scale> {
+    pub fn plot_scale(&self, key: SeriesKey) -> Option<Scale> {
         let map = self.colour_map(key);
         let range = map.range.or_else(|| self.least_and_most(key)).filter(|_| map.in_plot)?;
         let shows = self.shows(key);
-        Some(Scale::new(range.map(|v| shows.value(v)), map.scheme.ramp(dark)))
+        Some(Scale::new(range.map(|v| shows.value(v)), &map.ramp()))
     }
 
     /// The colour a value of a series has in its plot, which shows it as `shown`.
     pub fn colour_at(&self, key: SeriesKey, shown: f64) -> Option<Color32> {
-        let scale = self.plot_scale_in(key, self.dark);
+        let scale = self.plot_scale(key);
         scale.map(|s| s.colour(shown)).or_else(|| self.colour_of(key))
     }
 
     /// What stands for a series on the map: there it has no other colours.
     pub fn map_swatch(&self, key: SeriesKey) -> Option<Swatch> {
-        self.scale_in(key, self.dark).map(|s| s.swatch())
+        self.scale(key).map(|s| s.swatch())
     }
 
     /// What stands for a series beside its name.
     pub fn swatch(&self, key: SeriesKey) -> Option<Swatch> {
-        let mapped = self.plot_scale_in(key, self.dark);
+        let mapped = self.plot_scale(key);
         mapped.map(|s| s.swatch()).or_else(|| self.colour_of(key).map(Swatch::One))
     }
 }
@@ -337,6 +514,15 @@ impl From<Color32> for Swatch {
 impl Swatch {
     /// As a dot of radius `r`, its colours from left to right.
     pub fn dot(&self, p: &Painter, centre: egui::Pos2, r: f32) {
+        self.turned_dot(p, centre, r, false);
+    }
+
+    /// The same beside a name that is written upwards, turned as that is: from the bottom up.
+    pub fn upright_dot(&self, p: &Painter, centre: egui::Pos2, r: f32) {
+        self.turned_dot(p, centre, r, true);
+    }
+
+    fn turned_dot(&self, p: &Painter, centre: egui::Pos2, r: f32, upright: bool) {
         let colours = match self {
             Swatch::One(c) => {
                 p.circle_filled(centre, r, *c);
@@ -354,7 +540,8 @@ impl Swatch {
             let clear = Color32::TRANSPARENT;
             let edge = [(-up, r + soft, clear), (-up, r - soft, ink), (up, r - soft, ink)];
             for (up, reach, ink) in edge.into_iter().chain([(up, r + soft, clear)]) {
-                mesh.colored_vertex(centre + reach * vec2(-left, up), ink);
+                let to = if upright { vec2(up, left) } else { vec2(-left, up) };
+                mesh.colored_vertex(centre + reach * to, ink);
             }
             if i < STEPS {
                 for k in 4 * i..4 * i + 3 {
@@ -398,13 +585,25 @@ pub fn paint_ramp(p: &Painter, rect: Rect, colours: &[Color32], upright: bool) {
 const PIECE: Vec2 = vec2(64.0, 12.0);
 /// How wide the field of a value is there.
 const VALUE_W: f32 = 88.0;
+/// How wide the whole of a map is, of which a part can be picked: as wide as both fields and what is
+/// between them.
+const SLICE_W: f32 = 208.0;
+/// How much there is of the colours that are not in the part of a slider that is picked.
+pub(crate) const FAINT: f32 = 0.3;
 
 /// What sets the colour map of a series, in a menu:
 ///
 /// ```text
 /// (•) One Color
+/// Many Colors
 /// ( ) ▒▒▒▒▓▓▓▓ Viridis
 /// …
+/// One Color, Light to Dark
+/// …
+/// --------------------
+/// Colors
+/// ░░[▒▒▒▒▓▓▓▓]░░░
+/// [ ] Flip
 /// --------------------
 /// Range [km/h]
 /// [ 0.2 ] to [ 121.5 ]
@@ -432,31 +631,91 @@ pub fn menu(
             seen.push(("One Color".to_owned(), one.rect));
         });
     }
-    for s in Scheme::ALL {
-        carbon::in_menu(ui, |ui| {
-            ui.horizontal(|ui| {
-                let button = carbon::radio_value(ui, &mut scheme, Some(s), "");
-                let (rect, piece) = ui.allocate_exact_size(PIECE, egui::Sense::click());
-                paint_ramp(ui.painter(), rect, s.ramp(app.dark), false);
-                let name = egui::Label::new(s.label()).sense(egui::Sense::click());
-                let name = ui.add(name.extend());
-                if piece.clicked() || name.clicked() {
-                    scheme = Some(s);
-                }
-                let all = button.rect.union(name.rect);
-                seen.push((s.label().to_owned(), all));
-                name.hint(s.hint());
-            })
-        });
+    for (heading, schemes) in Scheme::GROUPS {
+        carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, heading)));
+        for &s in schemes {
+            carbon::in_menu(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let button = carbon::radio_value(ui, &mut scheme, Some(s), "");
+                    let (rect, piece) = ui.allocate_exact_size(PIECE, egui::Sense::click());
+                    paint_ramp(ui.painter(), rect, &is.turned(s.ramp()), false);
+                    let name = egui::Label::new(s.label()).sense(egui::Sense::click());
+                    let name = ui.add(name.extend());
+                    if piece.clicked() || name.clicked() {
+                        scheme = Some(s);
+                    }
+                    let all = button.rect.union(name.rect);
+                    seen.push((s.label().to_owned(), all));
+                    name.hint(s.hint());
+                })
+            });
+        }
     }
     if scheme != used.then_some(is.scheme) {
         map.scheme = scheme.unwrap_or(map.scheme);
         map.in_plot = if in_plot { scheme.is_some() } else { map.in_plot };
     }
     carbon::menu_divider(ui);
+    ui.add_enabled_ui(used, |ui| carbon::in_menu(ui, |ui| colours(ui, app, key, &mut map, seen)));
+    carbon::menu_divider(ui);
     range(ui, app, key, &mut map, used, seen);
     if map != is {
         acts.push(Action::SetColourMap(key, map));
+    }
+}
+
+/// The part of a map that is used, on all of it, and whichever way round that is.
+fn colours(
+    ui: &mut Ui,
+    app: &App,
+    key: SeriesKey,
+    map: &mut ColourMap,
+    seen: &mut Vec<(String, Rect)>,
+) {
+    ui.label(carbon::key(ui, "Colors"));
+    let size = vec2(SLICE_W, crate::pane::TRACK_H);
+    let (track, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let slider = Slider::new(Pixels::of(ui), track, false, ALL.map(f64::from));
+    let track = slider.track;
+    let id = egui::Id::unique(("part of the colour map", key));
+    // It is held from frame to frame.
+    let mut hold = ui.data(|d| d.get_temp::<Option<Hold>>(id)).flatten();
+    let controls = app.settings.controls;
+    let (response, moved) =
+        slider.interact(ui, id, map.seen(map.part).map(f64::from), &mut hold, &controls);
+    ui.data_mut(|d| d.insert_temp(id, hold));
+    if let Some((moved, part)) = moved {
+        map.part = map.seen(no_less(moved, part.map(|v| v as f32)));
+    }
+    response.hint(
+        "The colors that are used, of all the map has. Drag the edges, or what is between them; \
+         double click: all of them",
+    );
+    slider.paint_ground(ui);
+    let (t, p) = (carbon::of(ui), ui.painter());
+    let all = map.turned(map.scheme.ramp());
+    paint_ramp(p, track, &all.map(|c| t.field_01.lerp_to_gamma(c, FAINT)), false);
+    let part = map.seen(map.part).map(f64::from);
+    let shows = p.with_clip_rect(slider.window(part).intersect(p.clip_rect()));
+    paint_ramp(&shows, track, &all, false);
+    slider.paint_on_colours(ui, part);
+    seen.push(("Colors".to_owned(), track));
+    ui.add_space(6.0);
+    let flip = carbon::checkbox(ui, &mut map.flipped, "Flip");
+    seen.push(("Flip".to_owned(), flip.rect));
+    flip.hint("The other way round: the least value has the last color, and the most the first");
+}
+
+/// A part of a map that is moved, with some of it left.
+fn no_less(moved: Moved, [a, b]: [f32; 2]) -> [f32; 2] {
+    match moved {
+        _ if b - a >= LEAST => [a, b],
+        Moved::Start => [(b - LEAST).max(0.0), b.max(LEAST)],
+        Moved::End => [a.min(1.0 - LEAST), (a + LEAST).min(1.0)],
+        Moved::Both => {
+            let from = ((a + b - LEAST) / 2.0).clamp(0.0, 1.0 - LEAST);
+            [from, from + LEAST]
+        }
     }
 }
 
@@ -513,34 +772,94 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_colour_is_seen_on_its_ground() {
+    fn a_map_has_all_of_its_colours() {
         for scheme in Scheme::ALL {
-            for dark in [false, true] {
-                let ground = carbon::tokens(dark).background;
-                for (i, c) in scheme.ramp(dark).iter().enumerate() {
-                    let apart = contrast(*c, ground);
-                    assert!(apart >= LEAST - 0.05, "{scheme:?} {i} on dark {dark}: {apart}");
-                }
-            }
+            let (all, ramp) = (scheme.colours(), scheme.ramp());
+            assert_eq!([ramp[0], ramp[COLOURS - 1]], [all[0], all[all.len() - 1]], "{scheme:?}");
+        }
+        let viridis = Scheme::Viridis.ramp();
+        assert_eq!([viridis[0], viridis[COLOURS - 1]], [hex(0x440154), hex(0xfde725)]);
+    }
+
+    /// How far from black each colour of a map is.
+    fn light(scheme: Scheme) -> Vec<f32> {
+        scheme.ramp().iter().map(|c| contrast(*c, Color32::BLACK)).collect()
+    }
+
+    #[test]
+    fn a_map_from_dark_to_bright_is_ever_brighter() {
+        for scheme in [Scheme::Viridis, Scheme::Plasma, Scheme::Inferno] {
+            let light = light(scheme);
+            assert!(light.windows(2).all(|w| w[0] < w[1] + 0.02), "{scheme:?}: {light:?}");
+            assert!(light[COLOURS - 1] > 10.0 * light[0], "{scheme:?}: {light:?}");
         }
     }
 
     #[test]
-    fn a_map_from_dark_to_bright_stays_one() {
-        let light = |c: &Color32| contrast(*c, Color32::BLACK);
-        for scheme in [Scheme::Viridis, Scheme::Plasma, Scheme::Inferno] {
-            for dark in [false, true] {
-                let ramp = scheme.ramp(dark);
-                assert!(ramp.windows(2).all(|w| light(&w[0]) < light(&w[1]) + 0.02), "{scheme:?}");
-                let [first, last] = [ramp[0], ramp[COLOURS - 1]];
-                assert!(light(&last) / light(&first) > 2.0, "{scheme:?} on dark {dark}");
+    fn one_hue_is_the_darker_the_more() {
+        for scheme in [Scheme::Blue, Scheme::Purple, Scheme::Cyan, Scheme::Teal] {
+            let light = light(scheme);
+            assert!(light.windows(2).all(|w| w[0] > w[1]), "{scheme:?}: {light:?}");
+            assert!(light[0] > 10.0 * light[COLOURS - 1], "{scheme:?}: {light:?}");
+        }
+    }
+
+    #[test]
+    fn a_map_around_a_middle_is_the_darkest_at_its_ends() {
+        for scheme in [Scheme::BlueRed, Scheme::RedCyan, Scheme::PurpleTeal] {
+            let light = light(scheme);
+            let (one, other) = light.split_at(COLOURS / 2);
+            assert!(one.windows(2).all(|w| w[0] < w[1]), "{scheme:?}: {light:?}");
+            assert!(other.windows(2).skip(1).all(|w| w[0] > w[1]), "{scheme:?}: {light:?}");
+            assert!(other[0] > 17.0, "{scheme:?}: {light:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_map_is_used_and_either_way_round() {
+        let map = ColourMap { part: [0.25, 0.75], ..ColourMap::default() };
+        let (all, part) = (map.scheme.ramp(), map.ramp());
+        assert_eq!([part[0], part[8], part[16]], [all[4], all[8], all[12]]);
+        // Flipped it has the same colours, and so it is picked at the other side.
+        let map = ColourMap { part: [0.0, 0.25], flipped: true, ..map };
+        let turned = map.ramp();
+        assert_eq!([turned[0], turned[16]], [all[4], all[0]]);
+        assert_eq!(map.seen(map.part), [0.75, 1.0]);
+        assert_eq!(map.seen(map.seen(map.part)), map.part);
+        // It is never so little that all of it is one colour.
+        for moved in [Moved::Start, Moved::End, Moved::Both] {
+            for [a, b] in [[0.5, 0.5], [0.0, 0.0], [1.0, 1.0], [0.2, 0.21]] {
+                let [from, to] = no_less(moved, [a, b]);
+                assert!((to - from - LEAST).abs() < 1e-6, "{moved:?} {a} {b}: {from} {to}");
+                assert!(from >= 0.0 && to <= 1.0, "{moved:?} {a} {b}: {from} {to}");
+            }
+            assert_eq!(no_less(moved, [0.2, 0.6]), [0.2, 0.6]);
+        }
+    }
+
+    #[test]
+    fn each_is_in_the_menu_once() {
+        let listed: Vec<Scheme> =
+            Scheme::GROUPS.iter().flat_map(|(_, schemes)| schemes.iter().copied()).collect();
+        assert_eq!(listed, Scheme::ALL);
+        // What is drawn of one is found by its number.
+        assert!(Scheme::ALL.iter().enumerate().all(|(i, s)| *s as usize == i));
+    }
+
+    #[test]
+    fn what_is_on_a_colour_is_read_on_it() {
+        assert_eq!(on_top_of(Color32::WHITE), Color32::BLACK);
+        assert_eq!(on_top_of(Color32::BLACK), Color32::WHITE);
+        for scheme in Scheme::ALL {
+            for c in scheme.ramp() {
+                assert!(contrast(on_top_of(c), c) >= 4.5, "{scheme:?} {c:?}");
             }
         }
     }
 
     #[test]
     fn a_value_has_the_colour_at_its_place_in_the_range() {
-        let ramp = Scheme::Viridis.ramp(true);
+        let ramp = &Scheme::Viridis.ramp();
         let scale = Scale::new([10.0, 26.0], ramp);
         assert_eq!(scale.colour(10.0), ramp[0]);
         assert_eq!(scale.colour(18.0), ramp[8]);

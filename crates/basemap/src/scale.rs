@@ -81,7 +81,7 @@ fn plate(p: &Painter, room: Rect, look: &Look, corner: Corner, size: Vec2) -> Re
 }
 
 /// Some text in a corner of the map, in lines that are no longer than two thirds of it. Where
-/// that is. With another note in that corner already, it is above that.
+/// that is. With another note in that corner already, it is beside that, farther from the edge.
 pub fn paint_note(
     p: &Painter,
     view: &View,
@@ -92,7 +92,11 @@ pub fn paint_note(
     let most = (view.rect().width() * 2.0 / 3.0 - 2.0 * PAD.x).max(40.0);
     let galley = p.layout(text.to_owned(), look.font.clone(), look.ink, most);
     let room = view.rect().shrink(INSET);
-    let room = other.map_or(room, |other| room.with_max_y(other.top()));
+    let room = match (corner, other) {
+        (_, None) => room,
+        (Corner::NorthWest, Some(other)) => room.with_min_y(other.bottom()),
+        (Corner::SouthWest | Corner::SouthEast, Some(other)) => room.with_max_y(other.top()),
+    };
     let rect = plate(p, room, look, corner, galley.size());
     p.galley(rect.min + PAD, galley, look.ink);
     rect

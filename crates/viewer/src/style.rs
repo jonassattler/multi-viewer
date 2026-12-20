@@ -84,9 +84,10 @@ pub enum Interp {
 impl Interp {
     pub const ALL: [Interp; 2] = [Interp::Straight, Interp::Staircase];
 
-    /// Integers and booleans are states and counts, which hold until they change.
-    pub fn default_for(dtype: DType) -> Interp {
-        if dtype.is_integer() || dtype == DType::Bool {
+    /// Integers and booleans are states and counts, which hold until they change, and so is
+    /// whatever has only a `few` values.
+    pub fn default_for(dtype: DType, few: bool) -> Interp {
+        if few || dtype.is_integer() || dtype == DType::Bool {
             Interp::Staircase
         } else {
             Interp::Straight
@@ -119,9 +120,30 @@ pub struct LineStyle {
 }
 
 impl LineStyle {
-    /// A series' style until its options are changed: by its type.
-    pub fn default_for(dtype: DType) -> LineStyle {
-        LineStyle { marks: Marks::Auto, shape: MarkShape::Circle, line: Interp::default_for(dtype) }
+    /// A series' style until its options are changed: by its type, and whether it has only a `few`
+    /// values.
+    pub fn default_for(dtype: DType, few: bool) -> LineStyle {
+        let line = Interp::default_for(dtype, few);
+        LineStyle { marks: Marks::Auto, shape: MarkShape::Circle, line }
+    }
+}
+
+/// What the Plot Options of a series were set to. Its line goes on as the settings have it, unless
+/// it is that which was set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Styled {
+    style: LineStyle,
+    line: Option<Interp>,
+}
+
+impl Styled {
+    /// `style` where `usual` is what it would be.
+    pub fn new(style: LineStyle, usual: LineStyle) -> Styled {
+        Styled { style, line: Some(style.line).filter(|line| *line != usual.line) }
+    }
+
+    pub fn over(&self, usual: LineStyle) -> LineStyle {
+        LineStyle { line: self.line.unwrap_or(usual.line), ..self.style }
     }
 }
 
@@ -157,6 +179,13 @@ pub fn marked(marks: Marks, shown: usize, width: f32, was: bool) -> bool {
 
 /// The radius of a mark, in points.
 pub const MARK_RADIUS: f32 = 3.0;
+
+/// How large one is on a line that is so wide: it is not to be lost in that.
+pub fn mark_radius(line: f32) -> f32 {
+    /// Up to that wide it is as it is.
+    const THIN: f32 = 1.5;
+    MARK_RADIUS + (line - THIN).max(0.0) / 2.0
+}
 
 /// One mark at `centre`.
 pub fn paint_mark(painter: &Painter, centre: Pos2, shape: MarkShape, r: f32, ink: Color32) {
@@ -207,8 +236,8 @@ pub fn mark(centre: Pos2, shape: MarkShape, r: f32, ink: Color32) -> Vec<Shape> 
 /// ( ) Staircase
 /// ```
 ///
-/// The style changed, if it was.
-pub fn options_menu(ui: &mut Ui, style: LineStyle, dtype: Option<DType>) -> Option<LineStyle> {
+/// `usual` is how it is drawn until that is changed. The style changed, if it was.
+pub fn options_menu(ui: &mut Ui, style: LineStyle, usual: LineStyle) -> Option<LineStyle> {
     use crate::carbon::{self, Hint};
     let mut s = style;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -243,13 +272,9 @@ pub fn options_menu(ui: &mut Ui, style: LineStyle, dtype: Option<DType>) -> Opti
     });
     carbon::menu_divider(ui);
     heading(ui, "Line");
-    let usual = dtype.map(Interp::default_for);
     for l in Interp::ALL {
-        let text = if usual == Some(l) {
-            format!("{} (default)", l.label())
-        } else {
-            l.label().to_owned()
-        };
+        let text =
+            if usual.line == l { format!("{} (default)", l.label()) } else { l.label().to_owned() };
         carbon::in_menu(ui, |ui| carbon::radio_value(ui, &mut s.line, l, text).hint(l.hint()));
     }
     (s != style).then_some(s)
@@ -261,13 +286,26 @@ mod tests {
 
     #[test]
     fn integers_are_staircases_and_decimals_straight() {
-        assert_eq!(Interp::default_for(DType::I16), Interp::Staircase);
-        assert_eq!(Interp::default_for(DType::U64), Interp::Staircase);
-        assert_eq!(Interp::default_for(DType::Bool), Interp::Staircase);
-        assert_eq!(Interp::default_for(DType::F32), Interp::Straight);
-        assert_eq!(Interp::default_for(DType::F64), Interp::Straight);
-        let s = LineStyle::default_for(DType::F64);
+        assert_eq!(Interp::default_for(DType::I16, false), Interp::Staircase);
+        assert_eq!(Interp::default_for(DType::U64, false), Interp::Staircase);
+        assert_eq!(Interp::default_for(DType::Bool, false), Interp::Staircase);
+        assert_eq!(Interp::default_for(DType::F32, false), Interp::Straight);
+        assert_eq!(Interp::default_for(DType::F64, false), Interp::Straight);
+        // ...unless there are only a few of them.
+        assert_eq!(Interp::default_for(DType::F64, true), Interp::Staircase);
+        let s = LineStyle::default_for(DType::F64, false);
         assert_eq!((s.marks, s.shape), (Marks::Auto, MarkShape::Circle));
+    }
+
+    #[test]
+    fn a_line_stays_as_usual_until_it_is_set() {
+        let [straight, stairs] = [false, true].map(|few| LineStyle::default_for(DType::F64, few));
+        // Only its marks were set: it is a staircase once that is usual.
+        let marked = Styled::new(LineStyle { marks: Marks::On, ..straight }, straight);
+        assert_eq!(marked.over(stairs), LineStyle { marks: Marks::On, ..stairs });
+        // It was set itself: it is that whatever is usual.
+        let set = Styled::new(straight, stairs);
+        assert_eq!((set.over(stairs), set.over(straight)), (straight, straight));
     }
 
     #[test]

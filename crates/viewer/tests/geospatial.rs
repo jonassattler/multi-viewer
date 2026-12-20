@@ -16,7 +16,7 @@ use multi_viewer::geo::guess::guess;
 use multi_viewer::geo::maps::Colours;
 use multi_viewer::geo::{Channels, Kind, PathKey, PathState, Tab};
 use multi_viewer::layout::GroupMode;
-use multi_viewer::settings::Settings;
+use multi_viewer::settings::{Settings, Theme};
 use serde_json::Value;
 use tsmodel::{SeriesId, TimeBaseId};
 
@@ -425,9 +425,10 @@ fn sliders_and_timeline_move_one_another() {
     assert!((s.window.bottom() - at(d0)).abs() < 0.5 && (s.window.top() - at(d1)).abs() < 0.5);
     assert!(s.says.is_some());
 
-    // Its upper edge, pulled to where the car stood from 70 to 110 s, is at the time it left.
+    // Its upper edge, pulled to where the car stood from 70 to 110 s, is at the time it left. It
+    // is drawn on the pixel next to where it is.
     let stood = at(track.distance_at(90.0));
-    let edge = Pos2::new(s.window.center().x, s.window.top());
+    let edge = Pos2::new(s.window.center().x, at(d1));
     run.drag(edge, Pos2::new(edge.x, stood - 0.2), PointerButton::Primary);
     let [v0, v1] = run.window();
     assert!(v0 == 20.0 && (109.0..116.0).contains(&v1), "{v0} {v1}");
@@ -435,7 +436,7 @@ fn sliders_and_timeline_move_one_another() {
     run.app.pane.x_view = Some([20.0, 150.0]);
     run.settle();
     let s = slider(&run);
-    let edge = Pos2::new(s.window.center().x, s.window.bottom());
+    let edge = Pos2::new(s.window.center().x, at(d0));
     run.drag(edge, Pos2::new(edge.x, stood + 0.2), PointerButton::Primary);
     let [v0, v1] = run.window();
     assert!(v1 == 150.0 && (64.0..71.0).contains(&v0), "{v0} {v1}");
@@ -533,13 +534,15 @@ fn the_map_of_the_earth_is_moved_and_zoomed_as_the_other_one() {
     };
     let was = under(&run);
     run.wheel(at, 1.0);
-    assert!(near(per(&run) / before, 1.25, 1e-4));
+    // Nearly: a tile of a map is a whole number of pixels wide, however far it is zoomed.
+    let off = 1.25 / 256.0;
+    assert!(near(per(&run) / before, 1.25, off), "{}", per(&run) / before);
     assert!(basemap::distance(was, under(&run)) < 1.0);
     // Two fingers on a touchpad do that too.
     run.hover(at);
     run.events.push(Event::Zoom(1.5));
     run.settle();
-    assert!(near(per(&run) / before, 1.25 * 1.5, 1e-4));
+    assert!(near(per(&run) / before, 1.25 * 1.5, 2.0 * off));
     assert!(basemap::distance(was, under(&run)) < 1.0);
 
     let [west, east, ..] = run.view(Kind::LatLon);
@@ -623,12 +626,12 @@ fn pointing_at_a_path_says_when_it_was_there_and_what_the_plots_were_at() {
     assert_eq!(pointed.len(), 1, "{pointed:?}");
     assert_eq!(pointed[0].path, path);
     assert!(run.app.map.on_screen(pointed[0].place).unwrap().distance(at) < 1.0);
-    // It alone is marked, and where it is and where the pointer is are said.
+    // It alone is marked, and where it is is said: where the pointer is beside it is not.
     let last_map = run.app.map.last.clone();
     assert_eq!(last_map.marks.len(), 1);
     assert!(last_map.marks[0].0 == path && last_map.marks[0].2);
     let told: Vec<_> = last_map.told.iter().map(|(of, _)| of.clone()).collect();
-    assert_eq!(told, [Some(path.clone()), None]);
+    assert_eq!(told, [Some(path.clone())]);
     // How far along it that is, beside its slider and not beside the other.
     for s in &last_map.sliders {
         assert_eq!(s.mark.is_some(), s.path == path);
@@ -871,7 +874,7 @@ fn the_map_is_turned_for_the_paths_to_be_as_large_as_can_be() {
     let both = larger(&run);
     for (key, n) in [(a, 0), (b, 1)] {
         let name = run.app.map.last.legend[n].1;
-        run.click_with(name.center(), PointerButton::Secondary);
+        run.click(name.center());
         let item = |run: &Run, name: &str| {
             let menu = &run.app.map.last.menu;
             menu.iter().find(|(of, _)| *of == name).map(|(_, rect)| rect.center()).unwrap()
@@ -888,7 +891,7 @@ fn the_map_is_turned_for_the_paths_to_be_as_large_as_can_be() {
         assert!((0.85..0.92).contains(&fills), "{fills}");
         // No smaller than with north up, which Fit there is after the wind rose was clicked.
         run.click(run.app.map.last.rose.unwrap().letters[0].1.center());
-        run.click_with(name.center(), PointerButton::Secondary);
+        run.click(name.center());
         let at = item(&run, "Fit");
         run.click(at);
         assert_eq!(run.app.map.last.turn, 0.0);
@@ -1014,7 +1017,7 @@ fn the_names_on_a_vector_map_are_written_beside_the_paths() {
         of.unwrap_or_else(|| panic!("no {name} in {:?}", last.names)).1
     };
     // One of them is in letters that the viewer has none for, and has another name abroad.
-    for name in ["Made-up Town", "Old Side", "East Side", "Main Road", "B 1", "Seventh Street"] {
+    for name in ["Made-up Town", "Old Side", "East Side", "Main Road", "B 1", "Fourth Street"] {
         assert!(pane.intersects(at(name)), "{name} at {}", at(name));
     }
     let [west, east, south, north] = run.view(Kind::LatLon);
@@ -1044,6 +1047,11 @@ fn the_names_on_a_vector_map_are_written_beside_the_paths() {
     assert!((by - Vec2::new(0.0, -60.0)).length() < 1.5, "{by}");
     let (scale, _) = moved.scale.unwrap();
     assert!(!moved.names.iter().any(|(_, at)| at.intersects(scale)));
+    // One at the upper edge had no room there, under whom the map is of, and has it further down.
+    let is = |run: &Run| run.app.map.last.names.iter().any(|(text, _)| text == "Seventh Street");
+    assert!(!is(&run));
+    run.drag(pane.center(), pane.center() + Vec2::new(0.0, 160.0), PointerButton::Primary);
+    assert!(is(&run), "{:?}", run.app.map.last.names);
     // The road somebody drove on says what it is called, from where all of it is half as large as
     // it can be to where it is twice as large.
     run.click(run.app.map.last.fit.unwrap().center());
@@ -1175,28 +1183,32 @@ fn degrees_and_metres_have_a_map_each() {
     assert_eq!(Kind::ALL.map(Kind::label), ["Lat/Lon", "X/Y"]);
     run.click(tabs[1].1.center());
     assert_eq!(run.app.map.last.kind, Some(Kind::Plane));
-    // It has no north, and is not turned: there is nothing for that, and Shift and the wheel
-    // zoom it as the wheel does.
+    // It has no north, and is not turned: there is nothing for that, not in the menu of its path
+    // either, and Shift and the wheel zoom it as the wheel does.
     let last = &run.app.map.last;
     assert!(last.rose.is_none() && last.rotate_fit.is_none());
     let (name, middle) = (last.legend[0].1, last.pane.unwrap().center());
-    run.click_with(name.center(), PointerButton::Secondary);
+    run.click(name.center());
+    let names: Vec<&str> = run.app.map.last.menu.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["Fit", "Position…"]);
+    run.click(name.center());
     assert!(run.app.map.last.menu.is_empty());
     let wide = |run: &Run| run.view(Kind::Plane)[1] - run.view(Kind::Plane)[0];
     let before = wide(&run);
     run.wheel_with(middle, 1.0, Modifiers::SHIFT);
     assert!(wide(&run) < before);
     run.click(run.app.map.last.fit.unwrap().center());
-    // The place under the pointer is said in metres there.
+    // The place under the pointer is said in metres there, where it is at no path.
     let map = run.app.map.last.pane.unwrap();
-    run.hover(map.center());
+    let bare = map.lerp_inside(Vec2::new(0.98, 0.5));
+    run.hover(bare);
     let says = run.app.map.last.says.clone().unwrap();
     let [x0, x1, y0, y1] = run.view(Kind::Plane);
     let said: Vec<f64> = says
         .split(", ")
         .map(|s| s[2..].trim_end_matches(" m").replace('−', "-").parse().unwrap())
         .collect();
-    assert!(near(said[0], (x0 + x1) / 2.0, (x1 - x0) / 50.0), "{says}");
+    assert!(near(said[0], x0 + (x1 - x0) * 0.98, (x1 - x0) / 50.0), "{says}");
     assert!(near(said[1], (y0 + y1) / 2.0, (y1 - y0) / 50.0), "{says}");
     let of = &run.app.map.last.sliders[0].path;
     assert_eq!(*of, run.app.path_of(force).unwrap());
@@ -1339,7 +1351,7 @@ fn the_slider_of_a_series_is_in_its_colours_and_moves_the_plots_too() {
     let path = run.place(speed, Kind::LatLon);
     run.act(Action::AddToMap(vec![speed]));
     let track = run.app.geo.track(&path).unwrap().clone();
-    let scale = run.app.scale_in(speed, run.app.dark).unwrap();
+    let scale = run.app.scale(speed).unwrap();
     let band = run.app.map.last.bands[0].clone();
     // It stood at both ends, and was the fastest somewhere: both ends of the colours are there.
     let [slowest, fastest] = [scale.colours[0], scale.colours[16]];
@@ -1495,12 +1507,11 @@ fn a_colour_means_the_same_whatever_a_plot_makes_of_the_values() {
     let speed = run.series(file, Some("drive_1"), "speed");
     run.app.act(Action::Plot(speed));
     run.act(Action::SetColourMap(speed, ColourMap { in_plot: true, ..ColourMap::default() }));
-    let dark = run.app.dark;
-    let was = run.app.plot_scale_in(speed, dark).unwrap();
+    let was = run.app.plot_scale(speed).unwrap();
     let [lo, hi] = was.range;
     // Moved, larger and upside down.
     run.act(Action::SetTransform(speed, Transform { shift: 0.0, offset: 10.0, scale: -2.0 }));
-    let now = run.app.plot_scale_in(speed, dark).unwrap();
+    let now = run.app.plot_scale(speed).unwrap();
     assert!(now.range != was.range && now.range[0] < now.range[1]);
     for k in 0..=10 {
         let value = lo + (hi - lo) * f64::from(k) / 10.0;
@@ -1509,7 +1520,7 @@ fn a_colour_means_the_same_whatever_a_plot_makes_of_the_values() {
         assert!(far <= Some(1), "{value}: {a:?} and {b:?}");
     }
     // On the map they are the values of the file.
-    assert_eq!(run.app.scale_in(speed, dark).unwrap(), was);
+    assert_eq!(run.app.scale(speed).unwrap(), was);
 }
 
 #[test]
@@ -1530,4 +1541,470 @@ fn an_axis_beside_a_colour_map_is_written_in_no_colour_of_a_line() {
     assert_eq!(plotcore_egui::colour(ink(&run)), text);
     run.act(Action::SetColourMap(speed, ColourMap { in_plot: false, ..map }));
     assert_eq!(ink(&run), was);
+}
+
+/// Plot these and look at the first drive of the file, with the series of the second there too.
+fn two_drives(run: &mut Run) -> (FileId, [SeriesKey; 2], [PathKey; 2]) {
+    let file = run.open("two_drives.h5");
+    let keys = ["drive_1", "drive_2"].map(|g| run.series(file, Some(g), "speed"));
+    run.app.act(Action::Plot(keys[0]));
+    run.map_of(keys[1]);
+    let path = run.place(keys[0], Kind::LatLon);
+    let other = run.app.path_of(keys[1]).unwrap();
+    (file, keys, [path, other])
+}
+
+/// Have the plots show the part of their time from `a` to `b`, of 1.
+fn show_part(run: &mut Run, a: f64, b: f64) {
+    let [x0, x1] = run.app.pane.extent.unwrap();
+    run.app.pane.x_view = Some([a, b].map(|part| x0 + (x1 - x0) * part));
+    run.app.pane.x_follow = false;
+    run.settle();
+}
+
+#[test]
+fn the_map_is_as_far_from_what_is_left_of_it_and_over_it_and_under_it() {
+    let mut run = Run::new();
+    two_drives(&mut run);
+    let last = run.app.map.last.clone();
+    let pane = last.pane.unwrap();
+    // The plots are as far from the edge, which is what they and the map are in.
+    let left = multi_viewer::pane::MARGIN;
+    assert_eq!(pane.left(), run.app.pane.last.stack.left());
+    let under = last.divider.unwrap().center().y - pane.bottom();
+    assert!((left - under).abs() <= 1.0, "{left} {under}");
+    // The line under the head is what is over it.
+    let over = pane.top() - last.room.unwrap().top() - multi_viewer::carbon::HEAD_H;
+    assert!((left - over).abs() <= 1.0, "{left} {over}");
+    // What is beside it begins and ends with it: the sliders are what is less high.
+    for (slider, (_, button)) in last.sliders.iter().zip(&last.settings) {
+        assert!((slider.track.top() - pane.top()).abs() <= 1.0);
+        assert!(slider.track.bottom() < button.top() && button.bottom() <= pane.bottom() + 1.0);
+    }
+
+    // So do the tabs, where there are two maps.
+    let rig = run.open("displacement.rsp");
+    let force = run.series(rig, None, "Force_Z");
+    run.act(Action::Plot(force));
+    run.place(force, Kind::Plane);
+    for kind in Kind::ALL {
+        let tab = run.app.map.last.tabs.iter().find(|(of, _)| *of == kind).unwrap().1;
+        run.click(tab.center());
+        let last = run.app.map.last.clone();
+        assert_eq!(last.kind, Some(kind));
+        assert_eq!(last.tabs[0].1.top(), last.pane.unwrap().top(), "{kind:?}");
+    }
+}
+
+#[test]
+fn whom_a_map_is_of_is_said_in_its_upper_left_corner() {
+    let folder = Folder::new("credit");
+    let mut run = Run::new();
+    run.app.keep_maps_in(&folder.0);
+    let file = run.open("decimal_degrees.mf4");
+    let speed = run.series(file, None, "VehicleSpeed");
+    run.map_of(speed);
+    run.place(speed, Kind::LatLon);
+    run.act(Action::AddMap(fixtures().join("made_up.mbtiles"), false));
+    let last = &run.app.map.last;
+    let (pane, credit) = (last.pane.unwrap(), last.credited.unwrap());
+    let off = credit.min - pane.min;
+    assert!(off.min_elem() >= 0.0 && off.max_elem() <= 12.0, "{off}");
+    // What says how long something is stays where it was.
+    let scale = last.scale.unwrap().0;
+    assert!(scale.center().y > pane.center().y && scale.center().x < pane.center().x);
+}
+
+#[test]
+fn at_a_path_it_is_not_said_where_the_pointer_is() {
+    let mut run = Run::new();
+    let (_, _, [path, _]) = two_drives(&mut run);
+    let track = run.app.geo.track(&path).unwrap().clone();
+    let pane = run.app.map.last.pane.unwrap();
+    let at = run
+        .app
+        .map
+        .on_screen(track.at(track.time_at(track.length() / 2.0, tsmodel::Stay::Reached)).unwrap());
+    run.hover(at.unwrap());
+    let of: Vec<_> = run.app.map.last.told.iter().map(|(of, _)| of.clone()).collect();
+    assert!(!of.is_empty() && of.iter().all(Option::is_some), "{of:?}");
+    assert_eq!(run.app.map.last.says, None);
+    // Away from all of them there is only that.
+    let far = |at: &Pos2| {
+        let near = |p: &[f64; 2]| run.app.map.on_screen(*p).is_some_and(|p| p.distance(*at) < 60.0);
+        let [a, b] = track.times();
+        !(0..=400).filter_map(|i| track.at(a + (b - a) * f64::from(i) / 400.0)).any(|p| near(&p))
+    };
+    let corners = [[0.02, 0.5], [0.98, 0.5], [0.5, 0.02], [0.5, 0.98], [0.02, 0.98], [0.02, 0.02]];
+    let bare = corners.map(|[x, y]| pane.lerp_inside(Vec2::new(x, y))).into_iter().find(far);
+    run.hover(bare.expect("a place at no path"));
+    assert!(run.app.map.last.says.is_some());
+}
+
+#[test]
+fn a_series_is_hidden_on_the_map_and_shown_again_below_its_slider() {
+    let mut run = Run::new();
+    let (_, [speed, _], _) = two_drives(&mut run);
+    run.act(Action::AddToMap(vec![speed]));
+    let band = run.app.map.last.bands[0].clone();
+    let (_, settings) = run.app.map.last.settings[0].clone();
+    // It is level with the button of the path, and under the slider it is of.
+    assert!((band.shows.center().y - settings.center().y).abs() <= 1.0);
+    assert!((band.shows.center().x - band.track.center().x).abs() <= 1.0);
+    let said = |run: &mut Run| {
+        let pane = run.app.pane.last.items[0].rows[0].pane.unwrap();
+        run.hover(pane.lerp_inside(Vec2::new(0.2, 0.5)));
+        run.app.map.last.told.iter().filter(|(_, text)| text.starts_with("speed")).count()
+    };
+    assert_eq!(said(&mut run), 1);
+
+    run.click(band.shows.center());
+    assert!(run.app.geo.is_hidden(speed));
+    // It is still one of those on the map, and its slider where it was, to show it again.
+    assert_eq!(run.app.geo.on_map(), [speed]);
+    let hidden = run.app.map.last.bands[0].clone();
+    assert_eq!((hidden.track, hidden.shows), (band.track, band.shows));
+    assert_eq!(said(&mut run), 0, "nor is it said what it is at");
+    run.click(hidden.shows.center());
+    assert!(!run.app.geo.is_hidden(speed));
+    assert_eq!(said(&mut run), 1);
+    // Taken off and put on again it is seen, whatever it was.
+    run.click(band.shows.center());
+    run.act(Action::TakeOffMap(speed));
+    run.act(Action::AddToMap(vec![speed]));
+    assert!(!run.app.geo.is_hidden(speed));
+}
+
+#[test]
+fn a_part_of_a_colour_map_is_picked_and_it_is_flipped_in_the_menu() {
+    let mut run = Run::new();
+    let (_, [speed, _], _) = two_drives(&mut run);
+    run.act(Action::AddToMap(vec![speed]));
+    run.click(run.app.map.last.settings[0].1.center());
+    let label = run.app.label(speed).text().to_owned();
+    run.click(item(&run, &label).center());
+    let colours = |run: &Run| run.app.scale(speed).unwrap().colours;
+    let whole = colours(&run);
+    assert_eq!(whole, Scheme::Viridis.ramp());
+
+    // Its left edge dragged to the middle: the least value has the colour there.
+    let slice = item(&run, "Colors");
+    run.drag(slice.left_center(), slice.center(), PointerButton::Primary);
+    let part = run.app.colour_map(speed).part;
+    assert!((part[0] - 0.5).abs() < 0.02 && part[1] == 1.0, "{part:?}");
+    let half = colours(&run);
+    assert_eq!(half[16], whole[16]);
+    assert_eq!(run.app.map.last.bands[0].colours[0], half[0], "on the map as in its plot");
+
+    // Flipped it has the same colours the other way round, and they are picked at the left.
+    run.click(item(&run, "Flip").left_center() + Vec2::new(8.0, 0.0));
+    assert!(run.app.colour_map(speed).flipped);
+    let mut turned = half;
+    turned.reverse();
+    assert_eq!(colours(&run), turned);
+    run.drag(
+        slice.center(),
+        slice.left_center() + Vec2::new(0.75 * slice.width(), 0.0),
+        PointerButton::Primary,
+    );
+    let part = run.app.colour_map(speed).part;
+    assert!((part[0] - 0.25).abs() < 0.02 && part[1] == 1.0, "{part:?}");
+
+    // Another map is used in the same way, and a double click has all of it again.
+    run.click(item(&run, "Plasma").left_center() + Vec2::new(8.0, 0.0));
+    let map = run.app.colour_map(speed);
+    assert!(map.scheme == Scheme::Plasma && map.flipped && map.part == part);
+    run.hover(slice.center());
+    for pressed in [true, false, true, false] {
+        run.pointer(slice.center(), PointerButton::Primary, pressed);
+    }
+    run.settle();
+    assert_eq!(run.app.colour_map(speed).part, [0.0, 1.0]);
+}
+
+#[test]
+fn a_colour_map_is_the_same_on_a_light_theme_and_on_a_dark_one() {
+    let mut run = Run::new();
+    let (_, [speed, _], _) = two_drives(&mut run);
+    run.act(Action::AddToMap(vec![speed]));
+    let seen = [Theme::Light, Theme::Dark].map(|theme| {
+        run.app.set_settings(Settings { theme, ..Settings::default() });
+        run.settle();
+        let row = run.app.pane.line_of(speed).unwrap();
+        let scene = run.app.pane.scene(row.0).unwrap();
+        let line = scene.lines.iter().find(|l| l.line == row.1 && !l.casing).unwrap();
+        (run.app.dark, run.app.map.last.bands[0].colours.clone(), line.shades.clone())
+    });
+    assert!(seen[0].0 != seen[1].0 && !seen[0].2.is_empty());
+    assert!(seen[0].1 == seen[1].1 && seen[0].2 == seen[1].2);
+}
+
+#[test]
+fn the_part_that_is_shown_is_marked_where_it_begins_and_ends_and_which_way_it_goes() {
+    let mut run = Run::new();
+    let (_, [speed, _], [path, _]) = two_drives(&mut run);
+    let of = |run: &Run| -> Vec<_> {
+        run.app.map.last.ends.iter().filter(|end| end.path == path).cloned().collect()
+    };
+    show_part(&mut run, 0.0, 1.0);
+    assert!(of(&run).is_empty(), "all of it begins and ends where it does");
+    run.app.act(Action::RemoveAll);
+    run.map_of(speed);
+    show_part(&mut run, 0.3, 0.6);
+    let ends = of(&run);
+    assert_eq!(ends.iter().map(|end| end.start).collect::<Vec<_>>(), [true, false]);
+    let track = run.app.geo.track(&path).unwrap().clone();
+    let [a, b] = run.window();
+    for (end, (t, before, after)) in ends.iter().zip([(a, 0.0, 4.0), (b, 4.0, 0.0)]) {
+        let at = |t: f64| run.app.map.on_screen(track.at(t).unwrap()).unwrap();
+        assert!(end.at.distance(at(t)) < 1.0, "{end:?} {}", at(t));
+        // It points where it went, and is outside of what is shown, so that this is seen.
+        let went = (at(t + after) - at(t - before)).normalized();
+        assert!((end.way.length() - 1.0).abs() < 1e-3 && end.way.dot(went) > 0.9, "{went}");
+        let out = (end.mark - end.at).dot(end.way);
+        assert!(if end.start { out < 0.0 } else { out > 0.0 }, "{out}");
+    }
+}
+
+#[test]
+fn the_wheel_over_the_wind_rose_turns_the_map_around_its_middle() {
+    let mut run = Run::new();
+    two_drives(&mut run);
+    let pane = run.app.map.last.pane.unwrap();
+    let large = larger(&run);
+    // A place in the middle, which is where the wind rose is not.
+    let [lon0, lon1, lat0, lat1] = run.view(Kind::LatLon);
+    let mut middle = [(lon0 + lon1) / 2.0, (lat0 + lat1) / 2.0];
+    for _ in 0..20 {
+        let off = run.app.map.on_screen(middle).unwrap() - pane.center();
+        middle[0] -= f64::from(off.x / pane.width()) * (lon1 - lon0);
+        middle[1] += f64::from(off.y / pane.height()) * (lat1 - lat0);
+    }
+    let rose = run.app.map.last.rose.unwrap().rect.center();
+    assert!(pane.contains(rose));
+    run.wheel(rose, 2.0);
+    assert!(near(run.app.map.last.turn, 10.0, 1e-6), "{}", run.app.map.last.turn);
+    assert!(run.app.map.on_screen(middle).unwrap().distance(pane.center()) < 0.5);
+    assert!(near(larger(&run) / large, 1.0, 1e-3), "it is as large as it was");
+    run.wheel(rose, -2.0);
+    assert!(near(run.app.map.last.turn, 0.0, 1e-6));
+    // Beside it the wheel zooms, as ever.
+    run.wheel(pane.center(), 2.0);
+    assert!(larger(&run) > large * 1.1 && near(run.app.map.last.turn, 0.0, 1e-6));
+}
+
+#[test]
+fn a_path_is_turned_out_of_the_corner_that_is_written_in() {
+    let mut run = Run::new();
+    for (name, group, series) in [
+        ("two_drives.h5", Some("drive_1"), "speed"),
+        ("two_drives.h5", Some("drive_2"), "speed"),
+        ("decimal_degrees.mf4", None, "VehicleSpeed"),
+        ("split_degrees.mf4", None, "Speed"),
+    ] {
+        run.act(Action::RemoveAll);
+        let file = run.open(name);
+        let key = run.series(file, group, series);
+        run.map_of(key);
+        let path = run.place(key, Kind::LatLon);
+        let north = larger(&run);
+        run.click(run.app.map.last.rotate_fit.unwrap().center());
+        let pane = run.app.map.last.pane.unwrap();
+        let track = run.app.geo.track(&path).unwrap().clone();
+        let [a, b] = track.times();
+        let all: Vec<Pos2> = (0..=400)
+            .filter_map(|i| track.at(a + (b - a) * f64::from(i) / 400.0))
+            .filter_map(|p| run.app.map.on_screen(p))
+            .collect();
+        assert!(all.iter().all(|at| pane.contains(*at)), "{name}");
+        // As wide as what is written there, and as high as the place and one value are.
+        let corner = Rect::from_min_max(pane.max - Vec2::new(200.0, 40.0), pane.max);
+        let there = all.iter().filter(|at| corner.contains(**at)).count();
+        assert_eq!(there, 0, "{name}: turned by {}", run.app.map.last.turn);
+        // That is not bought with a path that is hardly seen.
+        assert!(larger(&run) > north * 0.8, "{name}: {} {north}", larger(&run));
+    }
+}
+
+#[test]
+fn the_button_of_a_path_opens_its_menu() {
+    let mut run = Run::new();
+    let (file, _, [path, other]) = two_drives(&mut run);
+    let large = larger(&run);
+    let button = run.app.map.last.legend[0].clone();
+    assert!(button.0 == path && button.1.height() >= 20.0);
+    run.click(button.1.center());
+    assert_eq!(larger(&run), large, "that alone changes nothing on the map");
+    let names: Vec<_> = run.app.map.last.menu.iter().map(|(name, _)| name.clone()).collect();
+    assert_eq!(names, ["Fit", "Rotate & Fit", "Position…"]);
+    run.click(item(&run, "Fit").center());
+    assert!(larger(&run) > large && run.app.map.last.menu.is_empty());
+    // What its position is made of is set from there, in the panel at the right.
+    run.act(Action::CollapseInfo(true));
+    run.click(run.app.map.last.legend[1].1.center());
+    run.click(item(&run, "Position…").center());
+    let Selection::Series(key) = run.app.selection else { panic!("nothing is selected") };
+    assert_eq!(run.app.path_of(key), Some(other));
+    assert!(!run.app.settings.info_collapsed && key.file == file);
+}
+
+#[test]
+fn a_plot_is_put_on_the_map_and_taken_off_it_by_its_button() {
+    let mut run = Run::new();
+    let (_, [a, b], _) = two_drives(&mut run);
+    let item = |run: &Run, i: usize| run.app.pane.last.items[i].clone();
+    let first = item(&run, 0);
+    let button = first.map.expect("a button for the map");
+    assert!(button.right() <= first.export.left() + 0.5 && first.on_map.is_empty());
+    run.click(button.center());
+    assert_eq!(run.app.geo.on_map(), [a]);
+    // Its chip says so, between the handle it is dragged by and the dot: the name moves on.
+    let now = item(&run, 0);
+    let (key, sign) = now.on_map[0];
+    assert!(key == a && now.chips[0].1.contains_rect(sign) && now.on_map.len() == 1);
+    assert!(now.chips[0].1.width() > first.chips[0].1.width());
+    assert!(item(&run, 1).on_map.is_empty());
+    run.click(item(&run, 0).map.unwrap().center());
+    assert!(run.app.geo.on_map().is_empty() && item(&run, 0).on_map.is_empty());
+    assert!(run.app.pane.model.contains(a), "its plot stays");
+
+    // A group's is for all of it, also when some of them are there.
+    run.act(Action::RemoveAll);
+    run.act(Action::PlotGroup(vec![a, b], GroupMode::Same));
+    run.act(Action::AddToMap(vec![b]));
+    run.click(item(&run, 0).map.unwrap().center());
+    assert_eq!(run.app.geo.on_map(), [b, a]);
+    run.click(item(&run, 0).map.unwrap().center());
+    assert!(run.app.geo.on_map().is_empty());
+
+    // Where there is no map to see, there is no button for it, and no sign.
+    run.app.act(Action::AddToMap(vec![a]));
+    run.act(Action::ShowTab(Tab::TimeSeries));
+    assert!(item(&run, 0).map.is_none() && item(&run, 0).on_map.is_empty());
+}
+
+#[test]
+fn a_series_is_put_on_the_map_from_the_menu_in_the_list() {
+    let mut run = Run::new();
+    let (file, _, _) = two_drives(&mut run);
+    let climate = run.series(file, Some("climate"), "temperature");
+    let row = |run: &Run| {
+        let row = run.app.tree.drawn.series.iter().find(|(key, ..)| *key == climate).unwrap().1;
+        row.right_center() + Vec2::new(40.0, 0.0)
+    };
+    let entry = |run: &mut Run, name: &str| -> Option<Rect> {
+        let at = row(run);
+        run.click_with(at, PointerButton::Secondary);
+        run.app.tree.drawn.menu.iter().find(|(text, _)| text == name).map(|(_, rect)| *rect)
+    };
+    let add = entry(&mut run, "Add to Map").expect("what adds it");
+    run.click(add.center());
+    assert_eq!(run.app.geo.on_map(), [climate]);
+    assert!(run.app.tree.drawn.menu.is_empty(), "the menu is closed");
+    let off = entry(&mut run, "Remove from Map").expect("what takes it off again");
+    run.click(off.center());
+    assert!(run.app.geo.on_map().is_empty());
+    // Beside the time series there is no map.
+    run.act(Action::ShowTab(Tab::TimeSeries));
+    assert_eq!(entry(&mut run, "Add to Map"), None);
+    assert!(run.app.tree.drawn.menu.iter().any(|(text, _)| text == "Set Alias…"));
+}
+
+#[test]
+fn what_is_plotted_is_the_first_to_be_added_to_a_path() {
+    let mut run = Run::new();
+    let (file, [speed, _], _) = two_drives(&mut run);
+    let climate = run.series(file, Some("climate"), "temperature");
+    let list = |run: &mut Run| -> Vec<String> {
+        run.click(run.app.map.last.settings[0].1.center());
+        run.click(item(run, "Add Time Series").center());
+        let menu = run.app.map.last.menu.clone();
+        let from = menu.iter().position(|(name, _)| name == "Search time series").unwrap();
+        let those = menu[from + 1..].iter().take_while(|(name, _)| name != "Add Time Series");
+        let mut those: Vec<_> = those.cloned().collect();
+        those.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+        those.into_iter().map(|(name, _)| name).collect()
+    };
+    let name = |run: &Run, key| run.app.label(key).text().to_owned();
+    let first = list(&mut run);
+    assert!(first.iter().any(|of| of.contains("temperature")), "{first:?}");
+    let is = first.iter().position(|of| of.contains("speed")).expect("the plotted one");
+    let other = first.iter().position(|of| of.contains("latitude")).expect("one that is not");
+    assert!(is < other, "{first:?}");
+    // What is on the map already is not in it.
+    run.act(Action::AddToMap(vec![speed, climate]));
+    run.events.push(Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    run.settle();
+    run.app.map.last.menu.clear();
+    let gone = list(&mut run);
+    let (speed, climate) = (name(&run, speed), name(&run, climate));
+    assert!(!gone.contains(&speed) && !gone.contains(&climate), "{gone:?}");
+}
+
+#[test]
+fn a_flat_zoom_region_is_of_a_time_and_a_narrow_one_of_values() {
+    let mut run = Run::new();
+    let file = run.open("two_drives.h5");
+    let speed = run.series(file, Some("drive_1"), "speed");
+    run.act(Action::Plot(speed));
+    let seen = |run: &Run| {
+        let row = run.app.pane.line_of(speed).unwrap().0;
+        run.app.pane.figure(row).unwrap().view()
+    };
+    let zoomed = |run: &mut Run, from: [f32; 2], by: Vec2| -> [bool; 2] {
+        run.act(Action::FitAll);
+        let before = seen(run);
+        let pane = run.app.pane.last.items[0].rows[0].pane.unwrap();
+        let from = pane.lerp_inside(Vec2::from(from));
+        run.drag(from, from + by, PointerButton::Secondary);
+        let after = seen(run);
+        [0, 2].map(|i| after[i + 1] - after[i] < (before[i + 1] - before[i]) * 0.9)
+    };
+    assert_eq!(zoomed(&mut run, [0.3, 0.3], Vec2::new(300.0, 200.0)), [true, true]);
+    assert_eq!(zoomed(&mut run, [0.3, 0.5], Vec2::new(300.0, 4.0)), [true, false]);
+    assert_eq!(zoomed(&mut run, [0.5, 0.3], Vec2::new(4.0, 200.0)), [false, true]);
+    // While it is drawn it says what it is of, and no longer than that.
+    run.act(Action::FitAll);
+    let pane = run.app.pane.last.items[0].rows[0].pane.unwrap();
+    let from = pane.lerp_inside(Vec2::new(0.3, 0.5));
+    run.hover(from);
+    run.pointer(from, PointerButton::Secondary, true);
+    for (to, marks) in [([200.0, 3.0], 2), ([3.0, 200.0], 2), ([200.0, 150.0], 4)] {
+        run.hover(from + Vec2::from(to));
+        assert_eq!(run.app.pane.last.band_marks.len(), marks, "{to:?}");
+    }
+    run.pointer(from + Vec2::new(200.0, 150.0), PointerButton::Secondary, false);
+    run.settle();
+    assert!(run.app.pane.last.band_marks.is_empty());
+    // Without it a region is what it is, unless it is too small to be one.
+    let flat = Vec2::new(300.0, 14.0);
+    assert_eq!(zoomed(&mut run, [0.3, 0.5], flat), [true, false]);
+    let controls = Controls { box_zoom: false, ..Controls::default() };
+    run.app.set_settings(Settings { controls, ..Settings::default() });
+    assert_eq!(zoomed(&mut run, [0.3, 0.5], flat), [true, true]);
+}
+
+#[test]
+fn lines_are_as_wide_as_the_settings_say() {
+    let mut run = Run::new();
+    let (_, [a, b], _) = two_drives(&mut run);
+    run.act(Action::AddToMap(vec![a]));
+    let wide = |run: &Run, key: SeriesKey| {
+        let (row, line) = run.app.pane.line_of(key).unwrap();
+        let scene = run.app.pane.scene(row).unwrap();
+        scene.lines.iter().find(|l| l.line == line && !l.casing).unwrap().width
+    };
+    // That one is in the colours of its values, the other in one.
+    assert_eq!([a, b].map(|key| wide(&run, key) as f32), [2.5, 1.5]);
+    let mut settings = run.app.settings.clone();
+    (settings.lines.one, settings.lines.mapped) = (3.0, 4.0);
+    run.app.set_settings(settings);
+    run.settle();
+    assert_eq!([a, b].map(|key| wide(&run, key) as f32), [4.0, 3.0]);
 }

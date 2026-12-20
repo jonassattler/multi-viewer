@@ -974,7 +974,7 @@ pub fn window(
 }
 
 /// The dialog's width, and its table's columns: the quantity, whether it converts, the units.
-const MODAL_W: f32 = 560.0;
+const MODAL_W: f32 = 640.0;
 const NAME_W: f32 = 136.0;
 const AUTO_W: f32 = 112.0;
 /// The height of the table's rows.

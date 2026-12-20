@@ -42,7 +42,7 @@ mod shortbread;
 
 use std::path::{Path, PathBuf};
 
-pub use camera::{outline, Camera, Turn, View, TILE};
+pub use camera::{outline, Camera, Fit, Keep, Turn, View, TILE};
 pub use globe::{degrees, distance, world, EARTH, MOST_NORTH};
 pub use layer::{Layer, Sight, TileId};
 pub use library::{Library, Map, Progress};

@@ -21,16 +21,17 @@ use crate::colourmap::ColourMap;
 use crate::controls::{self, Controls};
 use crate::export::Export;
 use crate::files::{
-    attributes_job, dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId,
+    self, attributes_job, dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId,
     FileKind, Jobs, Msg, OpenFile, Pick, Prepared, SeriesKey, Status,
 };
 use crate::geo::{map::MapState, maps::Maps, Channels, Geo, PathKey, Tab};
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
 use crate::names::{Aliases, Named};
 use crate::pane::{PaneState, Pin};
+use crate::plot_settings;
 use crate::post::{self, Post};
 use crate::settings::Settings;
-use crate::style::LineStyle;
+use crate::style::{LineStyle, Styled};
 use crate::tree::TreeState;
 use crate::units::{self, UnitConvert};
 use crate::watermark::{self, Watermark};
@@ -148,6 +149,8 @@ pub enum Action {
     /// Put series on the map, each beside the path it was recorded on; or take one off it.
     AddToMap(Vec<SeriesKey>),
     TakeOffMap(SeriesKey),
+    /// Have a series on the map not seen there, or seen again.
+    HideOnMap(SeriesKey, bool),
     /// The colour of a path on the map.
     SetPathColour(PathKey, LineColour),
     /// Make a new series of one with a script, by its key, and plot it.
@@ -255,6 +258,13 @@ pub struct App {
     /// The Controls dialog while it is open, likewise.
     pub controls_draft: Option<Controls>,
     pub controls_showing: controls::Showing,
+    /// And of Options ▸ Plot Settings.
+    pub plot_settings_draft: Option<plot_settings::Draft>,
+    /// The window manager was asked to move or to resize the window, and takes the pointer for it.
+    pub pointer_taken: bool,
+    /// What is dropped onto the window, where winit does not say it.
+    #[cfg(target_os = "linux")]
+    pub drops: Option<crate::wayland::Drops>,
     /// What is written in Options ▸ Advanced while it is open.
     pub advanced_draft: Option<advanced::Draft>,
     /// The search terms that were set there, ready to be searched with.
@@ -285,7 +295,7 @@ pub struct App {
     /// The unit being picked in the Issues for the series that is selected and has none.
     pub assign: Option<(SeriesKey, units::AssignDraft)>,
     /// Plot Options changed from a series' defaults.
-    pub styles: HashMap<SeriesKey, LineStyle>,
+    pub styles: HashMap<SeriesKey, Styled>,
     /// The colours of their values, for the series that were given some.
     pub colour_maps: HashMap<SeriesKey, ColourMap>,
     pub data: HashMap<SeriesKey, SeriesData>,
@@ -335,6 +345,10 @@ impl App {
             units_draft: None,
             controls_draft: None,
             controls_showing: controls::Showing::default(),
+            plot_settings_draft: None,
+            pointer_taken: false,
+            #[cfg(target_os = "linux")]
+            drops: None,
             advanced_draft: None,
             terms: advanced::Terms::default(),
             about: false,
@@ -379,6 +393,8 @@ impl App {
     pub fn set_settings(&mut self, mut settings: Settings) {
         settings.controls = settings.controls.checked();
         settings.export = settings.export.checked();
+        settings.lines = settings.lines.checked();
+        settings.few_values = settings.few_values.min(files::DISTINCT_MOST);
         if settings.palette != self.settings.palette {
             self.palettes = [palette(&settings.palette, false), palette(&settings.palette, true)];
         }
@@ -472,14 +488,19 @@ impl App {
         Some(Conversion { label: c.pick.label(), factor })
     }
 
-    /// How a series is drawn: as its Plot Options set it, else as its type suggests.
+    /// How a series is drawn: as its Plot Options set it, else as its type and its values suggest.
     pub fn style(&self, key: SeriesKey) -> LineStyle {
-        self.styles.get(&key).copied().unwrap_or_else(|| self.default_style(key))
+        let usual = self.default_style(key);
+        self.styles.get(&key).map_or(usual, |styled| styled.over(usual))
     }
 
-    fn default_style(&self, key: SeriesKey) -> LineStyle {
+    /// The same before its Plot Options are changed. Of what has not been read yet, nobody knows
+    /// how many values it has.
+    pub fn default_style(&self, key: SeriesKey) -> LineStyle {
         let dtype = self.info(key).map_or(tsmodel::DType::F64, |s| s.dtype);
-        LineStyle::default_for(dtype)
+        let distinct = self.samples_of(key).and_then(|p| p.distinct);
+        let few = distinct.is_some_and(|n| n <= self.settings.few_values);
+        LineStyle::default_for(dtype, few)
     }
 
     /// The samples of a series, if they are there.
@@ -1183,10 +1204,11 @@ impl App {
                 self.alias_draft = Some(crate::tree::AliasDraft::new(what, alias));
             }
             Action::SetStyle(key, style) => {
-                if style == self.default_style(key) {
+                let usual = self.default_style(key);
+                if style == usual {
                     self.styles.remove(&key);
                 } else {
-                    self.styles.insert(key, style);
+                    self.styles.insert(key, Styled::new(style, usual));
                 }
             }
             Action::SetColour(key, colour) => {
@@ -1219,6 +1241,7 @@ impl App {
                 }
             }
             Action::TakeOffMap(key) => self.geo.take_off(|k| k == key),
+            Action::HideOnMap(key, yes) => self.geo.hide(key, yes),
             Action::SetPathColour(path, colour) => self.geo.set_colour(&path, colour),
             Action::FitAll => self.pane.fit_all(),
             Action::Equalize => self.pane.equalize(),
@@ -1389,6 +1412,17 @@ impl App {
             }
             self.chrome.controls = Some(geom);
         }
+        // Options ▸ Plot Settings: how all of them are drawn.
+        self.chrome.plot_settings = None;
+        if let Some(mut draft) = self.plot_settings_draft.take() {
+            let mut geom = plot_settings::Geom::default();
+            match plot_settings::window(ui.ctx(), &mut draft, self.dark, &mut geom) {
+                None => self.plot_settings_draft = Some(draft),
+                Some(false) => {}
+                Some(true) => self.set_settings(draft.over(&self.settings)),
+            }
+            self.chrome.plot_settings = Some(geom);
+        }
         // Options ▸ Advanced: what a time and a position are called.
         self.chrome.advanced = None;
         if let Some(mut draft) = self.advanced_draft.take() {
@@ -1430,7 +1464,7 @@ impl App {
             }
             self.chrome.watermark = Some(geom);
         }
-        crate::chrome::window_edges(ui);
+        crate::chrome::window_edges(ui, self);
         // Wherever in the window files are dropped, they are opened: all of it says so.
         self.chrome.drop = crate::pane::file_drop(ui, ui.ctx().content_rect());
         let mark = self.watermark_draft.as_ref().unwrap_or(&self.settings.watermark);
@@ -1497,6 +1531,23 @@ pub fn palette_names() -> Vec<String> {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if std::mem::take(&mut self.pointer_taken) {
+            crate::chrome::let_go(ctx, input);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(drops) = &self.drops {
+            // As where winit says it: there is something over the window, whatever it is called.
+            if drops.over() {
+                input.hovered_files.push(egui::HoveredFile::default());
+            }
+            let dropped = drops.take();
+            if !dropped.is_empty() {
+                self.act(Action::Open(dropped));
+            }
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

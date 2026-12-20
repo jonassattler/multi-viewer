@@ -1,5 +1,6 @@
 //! The wind rose on the map of the Earth: where north is on it, and what turns it. The letter of a
-//! direction that is clicked is up from then on.
+//! direction that is clicked is up from then on, and the wheel over it turns the map about its
+//! middle.
 
 use egui::{Align2, Color32, Id, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 
@@ -8,8 +9,8 @@ use basemap::Turn;
 use crate::carbon::{self, Hint};
 
 /// How wide it is, and how far from the corner of the map.
-const SIDE: f32 = 84.0;
-const INSET: f32 = 8.0;
+pub(super) const SIDE: f32 = 84.0;
+pub(super) const INSET: f32 = 8.0;
 /// How far its letters are from its middle, and how large what can be clicked around each is.
 const LETTERS: f32 = 29.0;
 const LETTER: f32 = 22.0;
@@ -29,6 +30,11 @@ pub struct Geom {
     pub letters: [(&'static str, Rect); 4],
 }
 
+/// Whether a map this large has room for it.
+pub(super) fn fits(size: Vec2) -> bool {
+    size.x >= 2.5 * SIDE && size.y >= 1.8 * SIDE
+}
+
 /// Draw it in the upper right corner of the map in `pane`, which is turned so far; and how far it
 /// is to be turned, if a letter was clicked. Nothing on a map with no room for it.
 pub(super) fn show(
@@ -37,7 +43,7 @@ pub(super) fn show(
     pane: Rect,
     turn: Turn,
 ) -> Option<(Geom, Option<Turn>)> {
-    if pane.width() < 2.5 * SIDE || pane.height() < 1.8 * SIDE {
+    if !fits(pane.size()) {
         return None;
     }
     let t = carbon::of(ui);
@@ -68,7 +74,7 @@ pub(super) fn show(
     let letters = DIRECTIONS.map(|(letter, degrees, name)| {
         let at = middle + to(degrees) * LETTERS;
         let rect = Rect::from_center_size(at, Vec2::splat(LETTER));
-        let says = format!("Turn the map so that {name} is up");
+        let says = format!("Turn the map so that {name} is up; the wheel turns it bit by bit");
         let response = ui.interact(rect, Id::unique(("wind rose", letter)), Sense::click());
         if response.clicked() {
             clicked = Some(Turn::degrees(-f64::from(degrees)));

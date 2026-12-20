@@ -17,6 +17,7 @@ use crate::carbon::{self, Button, Dropdown, Hint as _, Severity};
 use crate::files::SeriesKey;
 use crate::layout::ItemId;
 use crate::names::{FilePart, Legend, Name, SeriesPart};
+use crate::settings::LineWidths;
 use crate::text;
 use crate::watermark::Watermark;
 
@@ -33,6 +34,8 @@ pub struct Window {
     pub watermark: bool,
     /// The watermark there is, and how large the plots are on the screen, in pixels.
     mark: Watermark,
+    /// How wide the lines are on the screen.
+    lines: LineWidths,
     screen: [u32; 2],
     /// Of one file each, the one that is shown.
     shown: usize,
@@ -136,7 +139,7 @@ impl Window {
 
     /// The `n`th picture.
     pub fn page(&self, n: usize) -> Page {
-        let Choices { size, dark, transparent, grid, line, pins, .. } = self.choices;
+        let Choices { size, dark, transparent, grid, wider, pins, .. } = self.choices;
         let each = self.each();
         let plots = if each { n..n + 1 } else { 0..self.subject.plots.len() };
         let name = match &self.subject.plots[plots.clone()] {
@@ -160,7 +163,7 @@ impl Window {
             names: self.names.clone(),
             transparent: transparent && self.choices.format.sees_through(),
             grid,
-            line,
+            lines: self.lines.times(wider),
             axes: if self.choices.axes { AxisNames::All } else { AxisNames::None },
             pins,
             watermark: self.watermark.then(|| self.mark.clone()),
@@ -218,6 +221,7 @@ impl App {
             names: self.export.names.clone(),
             watermark: mark.enabled,
             mark,
+            lines: self.settings.lines,
             screen: [drawn.x, drawn.y].map(|side| side.round().max(1.0) as u32),
             shown: 0,
             preview: Preview::default(),
@@ -514,7 +518,7 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
         pins.inner.hint_disabled("None is pinned. A right click on a plot pins one");
         through.inner.hint_disabled("A JPG has no transparent parts");
         ui.horizontal(|ui| {
-            let value = egui::DragValue::new(&mut choices.line).range(super::LINE).speed(0.02);
+            let value = egui::DragValue::new(&mut choices.wider).range(super::WIDER).speed(0.02);
             let value = value.max_decimals(2).suffix(" ×").update_while_editing(false);
             number(ui, 80.0, value);
             ui.label("Line width").hint("As many times as wide as on the screen");

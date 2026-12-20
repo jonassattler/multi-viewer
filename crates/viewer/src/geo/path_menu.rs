@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! ● Path Color        ▸
-//! Add Time Series     ▸
+//! Add Time Series     ▸   In the plots: ● speed …   Others: …
 //! ---------------------
 //! On the map
 //! ◐ speed [km/h]      ▸   its colour map, and what takes it off again
@@ -29,9 +29,16 @@ const ROW_H: f32 = 24.0;
 #[derive(Default)]
 pub struct Find {
     query: String,
-    list: Option<(ListOf, Arc<Vec<SeriesKey>>)>,
+    list: Option<(ListOf, Arc<Vec<Row>>)>,
     /// The frame the list was last open in: it is typed in at once when it is opened.
     open: u64,
+}
+
+/// A line of the list: what those below it are, or one of them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Row {
+    Heading(&'static str),
+    Series(SeriesKey),
 }
 
 /// What the list goes by.
@@ -146,7 +153,8 @@ fn colours(
 }
 
 /// The series that were recorded on the path and are not on the map yet, those that are plotted
-/// first: a click puts one there, and the list stays open for more.
+/// first, each with the colour it has there: a click puts one on it, and the list stays open for
+/// more.
 fn add(
     ui: &mut Ui,
     app: &App,
@@ -171,7 +179,7 @@ fn add(
         on_map: app.geo.on_map().to_vec(),
     };
     if find.list.as_ref().is_none_or(|(was, _)| *was != of) {
-        let list = candidates(app, path, &of.query);
+        let list = rows(app, path, &of.query);
         find.list = Some((of, Arc::new(list)));
     }
     let Some((_, list)) = find.list.clone() else { return };
@@ -187,13 +195,33 @@ fn add(
     egui::ScrollArea::vertical().max_height(LIST_H).id_salt("series to add").show(ui, |ui| {
         ui.set_min_width(LIST_W);
         carbon::long_list(ui, list.len(), |ui, i| {
-            let key = list[i];
+            let key = match list[i] {
+                Row::Heading(says) => {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(LIST_W, ROW_H), egui::Sense::hover());
+                    let (font, ink) = (carbon::sans(carbon::LABEL), carbon::of(ui).text_secondary);
+                    let at = rect.left_center() + egui::vec2(carbon::MENU_INSET, 1.0);
+                    ui.painter().text(at, egui::Align2::LEFT_CENTER, says, font, ink);
+                    seen.push((says.to_owned(), rect));
+                    return;
+                }
+                Row::Series(key) => key,
+            };
             let Some(ds) = app.dataset(key.file) else { return };
             let name = dialog::said(app, ds, key.file, key.series);
             let font = carbon::sans(carbon::BODY);
+            let mut job = name.job(&font, Color32::PLACEHOLDER);
+            // The dot of its plot is where its name would begin.
+            let dot = app.swatch(key).filter(|_| app.pane.model.contains(key));
+            if let (Some(_), Some(first)) = (dot, job.sections.first_mut()) {
+                first.leading_space = 16.0;
+            }
             let mut picked = None;
-            let option =
-                carbon::option(ui, &mut picked, Some(key), name.job(&font, Color32::PLACEHOLDER));
+            let option = carbon::option(ui, &mut picked, Some(key), job);
+            if let Some(dot) = dot {
+                let at = option.rect.left_center() + egui::vec2(carbon::MENU_INSET + 4.0, 0.0);
+                dot.dot(ui.painter(), at, 4.0);
+            }
             seen.push((name.text().to_owned(), option.rect));
             if picked == Some(key) {
                 acts.push(Action::AddToMap(vec![key]));
@@ -202,8 +230,9 @@ fn add(
     });
 }
 
-/// The series that can be put beside a path, of those whose names have `query` in them.
-fn candidates(app: &App, path: &PathKey, query: &str) -> Vec<SeriesKey> {
+/// The series that can be put beside a path, of those whose names have `query` in them: those
+/// that are plotted, and the others.
+fn rows(app: &App, path: &PathKey, query: &str) -> Vec<Row> {
     let pattern = Pattern::new(query, false);
     let on_map = app.geo.on_map();
     let fits = |key: &SeriesKey| {
@@ -213,15 +242,20 @@ fn candidates(app: &App, path: &PathKey, query: &str) -> Vec<SeriesKey> {
             && (pattern.is_empty() || said() == Some(true))
             && app.path_of(*key).as_ref() == Some(path)
     };
-    let mut out: Vec<SeriesKey> = app.pane.model.plotted().filter(fits).collect();
+    let plotted: Vec<SeriesKey> = app.pane.model.plotted().filter(fits).collect();
+    let mut others: Vec<SeriesKey> = Vec::new();
     // What scripts made of its series was recorded where they were.
     let results = app.post.results.iter().map(|d| d.id).filter(|&id| app.root(id) == path.file);
     for file in std::iter::once(path.file).chain(results) {
         let Some(ds) = app.dataset(file) else { continue };
         let all = ds.series.iter().map(|s| SeriesKey { file, series: s.id });
-        out.extend(all.filter(|key| !app.pane.model.contains(*key)).filter(fits));
+        others.extend(all.filter(|key| !app.pane.model.contains(*key)).filter(fits));
     }
-    out
+    let part = |says, keys: Vec<SeriesKey>| {
+        let heading = (!keys.is_empty()).then_some(Row::Heading(says));
+        heading.into_iter().chain(keys.into_iter().map(Row::Series))
+    };
+    part("In the plots", plotted).chain(part("Others", others)).collect()
 }
 
 /// What the button of a path is known by.

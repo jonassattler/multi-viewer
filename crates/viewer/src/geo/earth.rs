@@ -2,27 +2,31 @@
 //! by egui's own lines, over the map that is picked of those the user has. In place of axes it
 //! says how long something on it is, and what place is under the pointer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use basemap::{Camera, Corner, Faces, Layer, Look, Over, Sight, Turn, View};
+use basemap::{Camera, Corner, Faces, Fit, Keep, Layer, Look, Over, Sight, Turn, View};
 
-use super::bands::Ground;
-use super::map::{self, Move, On, Shown, Told};
+use super::bands::{Ground, CASING};
+use super::map::{self, Move, On, Shown, Told, Wheel};
 use super::{rose, PathKey};
 use crate::app::App;
 use crate::carbon;
 
-/// Around the map: over it the line under the head, at its right the sliders, and under it what
-/// the unit of those needs.
-const AROUND: [f32; 4] = [0.0, 8.0, 14.0, 22.0];
+/// What is between the map and the sliders at its right.
+const BESIDE: f32 = 14.0;
 /// Two points of a line nearer to one another than this cannot be told apart.
 const FINE: f64 = 0.25;
-/// On a map of any colour a path is seen by what is under it, so much wider than it is; and what
-/// the plots do not show of it lets the map through, by so much of its colour.
-const CASING: f32 = 2.5;
+/// What the plots do not show of a path lets the map through, by so much of its colour.
 const THROUGH: f32 = 0.6;
+/// How wide the corner is that the places and the values in it are written into, and how much
+/// smaller the paths may be for none of them to be under those; to a lesser extent under the wind
+/// rose, which says less; and hardly for the scale and for whom the map is of, which hide little.
+const READOUT_W: f32 = 240.0;
+const READOUT: f64 = 0.3;
+const ROSE: f64 = 0.1;
+const OTHERS: f64 = 0.04;
 
 /// The lines of the paths, by where on the world they are.
 struct Drawn {
@@ -38,9 +42,9 @@ struct Drawn {
 
 #[derive(Default)]
 pub(super) struct Earth {
-    /// None shows everything, whatever there is, on a map that is turned so far.
+    /// None shows everything, whatever there is, put into the room like this.
     camera: Option<Camera>,
-    turn: Turn,
+    fit: Fit,
     /// The path that is to be shown as large as it can be.
     pub only: Option<PathKey>,
     /// The map is to be turned for something to be as large as it can be: for a path, or for all
@@ -65,6 +69,7 @@ pub(super) struct Earth {
     /// none to be seen of it.
     pub sight: Option<Sight>,
     pub credit: Option<String>,
+    pub credited: Option<Rect>,
     pub note: Option<String>,
     /// What is written on it, and where.
     pub names: Vec<(String, Rect)>,
@@ -72,8 +77,9 @@ pub(super) struct Earth {
 
 impl Earth {
     /// Show all of every path again. The map stays turned as it is.
-    pub fn fit(&mut self) {
+    pub fn show_all(&mut self) {
         self.camera = None;
+        self.fit = self.fit.turn().into();
     }
 
     pub fn view(&self) -> Option<&View> {
@@ -90,25 +96,32 @@ impl Earth {
         rect: Rect,
         on: On<'_>,
     ) -> Rect {
-        let On { shown, spots, bands } = on;
+        let On { shown, spots, bands, snapped } = on;
         let t = carbon::of(ui);
-        let [left, top, right, bottom] = AROUND;
-        let least = rect.min + Vec2::new(left, top);
-        let pane = Rect::from_min_max(least, (rect.max - Vec2::new(right, bottom)).max(least));
+        let pane = rect.with_max_x((rect.right() - BESIDE).max(rect.left()));
         let size = pane.size();
         // Another map altogether is shown from its beginning.
         if !shown.is_empty() {
             if !shown.iter().any(|s| self.had.contains(&s.key)) {
-                (self.camera, self.turn) = (None, Turn::NORTH);
+                (self.camera, self.fit) = (None, Fit::default());
             }
             self.had = shown.iter().map(|s| s.key.clone()).collect();
             self.outlines.retain(|of, _| shown.iter().any(|s| map::track_id(s) == *of));
         }
         if let Some(of) = self.best.take() {
-            let those = shown.iter().filter(|s| of.as_ref().is_none_or(|of| s.key == *of));
-            if let Some(best) = Camera::best(self.around(those), size) {
-                self.turn = best.turn();
-                self.camera = of.map(|_| best);
+            let those = || shown.iter().filter(|s| of.as_ref().is_none_or(|of| s.key == *of));
+            let places: Vec<_> = those().flat_map(places).collect();
+            // Those are where they were in the last frame.
+            let others = [self.scale.map(|(rect, _)| rect), self.credited];
+            let others = others.into_iter().flatten().map(|r| r.translate(-pane.min.to_vec2()));
+            let keep: Vec<_> = keep(shown, size, others).collect();
+            if let Some(best) = Fit::best(places, size, &keep) {
+                self.fit = best;
+                // All of them are shown like that for as long as nothing is moved.
+                self.camera = match of {
+                    Some(_) => Camera::fitted(self.around(those()), size, best),
+                    None => None,
+                };
             }
         }
         let all = self.over(shown.iter(), size);
@@ -121,7 +134,10 @@ impl Earth {
         response.widget_info(label);
         // While there is no path yet, it is loading: there is nothing to show.
         if let Some(all) = all {
-            for moved in map::moves(ui, app, &response, pane, &mut self.band, true) {
+            // Over the wind rose it is that which is turned, and not what is under the pointer.
+            let rose = self.rose.is_some_and(|rose| ui.rect_contains_pointer(rose.rect));
+            let wheel = if rose { Wheel::Turns } else { Wheel::TurnsWithKey };
+            for moved in map::moves(ui, app, &response, pane, &mut self.band, wheel) {
                 let is = self.camera.unwrap_or(all);
                 self.camera = match moved {
                     Move::By(by) => Some(is.panned(by, size)),
@@ -132,15 +148,17 @@ impl Earth {
                     }
                     Move::All => None,
                 };
-                self.turn = self.camera.map_or(self.turn, |camera| camera.turn());
+                self.fit = self.camera.map_or(self.fit.turn(), |camera| camera.turn()).into();
             }
         }
         // All paths are on one world, whichever it is that was moved to.
         let camera = self.camera.zip(middle(shown)).map(|(camera, home)| camera.beside(home));
-        let view = camera.or(all).map(|camera| View::new(camera, pane));
+        let pixels = ui.pixels_per_point();
+        let view = camera.or(all).map(|camera| View::new(camera, pane).in_pixels(pixels));
         self.view = view;
         (self.scale, self.told, self.rose) = (None, Told::default(), None);
         (self.sight, self.credit, self.note) = (None, None, None);
+        self.credited = None;
         self.names.clear();
         let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
         p.rect_filled(pane, CornerRadius::ZERO, t.background);
@@ -155,7 +173,8 @@ impl Earth {
             }
             self.lines(app, view, shown, t.background);
             let on_map = matches!(self.sight, Some(Sight::Map | Sight::Rough));
-            let under = t.background.gamma_multiply(0.8);
+            // What is around them can not be seen through: it is over itself where a path is.
+            let under = t.background;
             let lines = || self.drawn.iter().flat_map(|d| &d.lines);
             for (line, stroke, colour, _) in lines().filter(|(_, s, c, _)| s.color != *c) {
                 let stroke = match on_map {
@@ -170,9 +189,10 @@ impl Earth {
             bands.paint(&p, shown, &ground, |s| map::window(app, s), |at| view.on_screen(at));
             for (line, stroke, _, banded) in lines().filter(|(_, s, c, _)| s.color == *c) {
                 if on_map && !banded {
-                    p.extend(view.line(line, Stroke::new(stroke.width + CASING, under)));
+                    let wide = stroke.width + 2.0 * CASING;
+                    p.extend(view.round_line(line, Stroke::new(wide, under)));
                 }
-                p.extend(view.line(line, *stroke));
+                p.extend(view.round_line(line, *stroke));
             }
             let look = Look {
                 ink: t.text_secondary,
@@ -187,9 +207,10 @@ impl Earth {
             if let Some(map) = map {
                 if on_map && !map.about.credit.is_empty() {
                     let says = &map.about.credit;
-                    let corner = (Corner::SouthEast, None);
+                    let corner = (Corner::NorthWest, None);
                     credit = Some(basemap::paint_note(&p, view, &words, corner, says));
                     notes.extend(credit);
+                    self.credited = credit;
                     self.credit = Some(says.clone());
                 }
                 let name = &map.name;
@@ -209,13 +230,14 @@ impl Earth {
                     (Some(Sight::Map | Sight::Loading), _) => None,
                 };
                 if let Some(note) = &self.note {
-                    let corner = (Corner::NorthWest, None);
+                    let corner = (Corner::NorthWest, credit);
                     notes.push(basemap::paint_note(&p, view, &words, corner, note));
                 }
             }
-            let under = response.hover_pos().filter(|&at| pane.contains(at));
+            // At a path the place is that, and not the one next to it.
+            let under = response.hover_pos().filter(|&at| pane.contains(at) && !snapped);
             let under = under.map(|at| view.under(at));
-            self.told = Told::paint(&p, t, (pane, credit), spots, under, |[lon, lat]| {
+            self.told = Told::paint(&p, t, pane, spots, under, |[lon, lat]| {
                 // A path can go on past 180°, and a place there is said as it is on any map.
                 let lon = lon - 360.0 * ((lon + 180.0) / 360.0).floor();
                 basemap::coordinates([lon, lat], view.metres_per_point(lat))
@@ -225,7 +247,7 @@ impl Earth {
                 self.rose = Some(rose);
                 notes.push(rose.rect);
                 if let Some(turn) = clicked {
-                    self.turn = turn;
+                    self.fit = turn.into();
                     self.camera = self.camera.map(|is| is.turned(turn, Vec2::ZERO, size));
                     ui.ctx().request_repaint();
                 }
@@ -267,8 +289,8 @@ impl Earth {
 
     /// All of some paths in a room, on the map as it is turned.
     fn over<'a>(&mut self, shown: impl Iterator<Item = &'a Shown>, size: Vec2) -> Option<Camera> {
-        if self.turn != Turn::NORTH {
-            return Camera::over_turned(self.around(shown), size, self.turn);
+        if self.fit != Fit::default() {
+            return Camera::fitted(self.around(shown), size, self.fit);
         }
         let corners = shown.flat_map(|s| {
             let [x0, x1, y0, y1] = s.track.bounds();
@@ -296,11 +318,63 @@ impl Earth {
         let mut lines = Vec::new();
         map::each_line(app, shown, ground, |s, times, stroke| {
             let (x, y) = s.track.drawn(times, area, fine(view, s, area));
-            lines.push((on_world(&x, &y, FINE / per), stroke, s.colour, !s.bands.is_empty()));
+            lines.push((on_world(&x, &y, FINE / per), stroke, s.colour, s.is_banded()));
         });
         self.drawn = Some(Drawn { of, area, per, lines });
         self.round += 1;
     }
+}
+
+/// Where a path is, as far as that matters to whether it is under something in a corner of the
+/// map: no two places are much nearer to one another than a letter is large.
+fn places(s: &Shown) -> Vec<[f64; 2]> {
+    const APART: f64 = 1.0 / 80.0;
+    let [x0, x1, y0, y1] = s.track.bounds();
+    let fine = basemap::distance([x0, y0], [x1, y1]) * APART / 2.0;
+    let (x, y) = s.track.drawn(s.track.times(), s.track.bounds(), fine);
+    let side = ((x1 - x0).max(y1 - y0) * APART).max(f64::MIN_POSITIVE);
+    let mut there = HashSet::new();
+    let cell = |v: f64, from: f64| ((v - from) / side) as u32;
+    let all = x.into_iter().zip(y).filter(|(x, y)| !x.is_nan() && !y.is_nan());
+    all.filter(|(x, y)| there.insert((cell(*x, x0), cell(*y, y0)))).map(|(x, y)| [x, y]).collect()
+}
+
+/// The corners of a map that something is written into, or drawn, over whatever is there; what is
+/// in the `others` is there already.
+fn keep(
+    shown: &[Shown],
+    size: Vec2,
+    others: impl Iterator<Item = Rect>,
+) -> impl Iterator<Item = Keep> {
+    // What is between two of the places that are looked at may be so much farther.
+    const AROUND: f32 = 10.0;
+    let room = Rect::from_min_size(Pos2::ZERO, size);
+    let lines: usize = shown.iter().map(|s| 1 + s.seen().count()).sum();
+    // However much there is to be said, the paths are to be somewhere too.
+    let told = (Told::size(READOUT_W, lines.max(1)) + Vec2::splat(AROUND)).min(size / 2.0);
+    let told = Rect::from_min_max(room.max - told, room.max);
+    let rose = rose::fits(size).then(|| {
+        let side = rose::INSET + rose::SIDE + AROUND;
+        let clear = Rect::from_min_size(Pos2::new(size.x - side, 0.0), Vec2::splat(side));
+        Keep { clear, worth: ROSE }
+    });
+    // The others are in a corner too, and there is nothing between them and the edges.
+    let others = others.map(move |r| {
+        let r = r.expand(AROUND);
+        let far = 2.0 * AROUND;
+        Rect::from_min_max(
+            Pos2::new(
+                if r.left() < far { 0.0 } else { r.left() },
+                if r.top() < far { 0.0 } else { r.top() },
+            ),
+            Pos2::new(
+                if r.right() > size.x - far { size.x } else { r.right() },
+                if r.bottom() > size.y - far { size.y } else { r.bottom() },
+            ),
+        )
+    });
+    let others = others.map(|clear| Keep { clear, worth: OTHERS });
+    std::iter::once(Keep { clear: told, worth: READOUT }).chain(rose).chain(others)
 }
 
 /// The distance on a path that cannot be told apart, in a part of the Earth.

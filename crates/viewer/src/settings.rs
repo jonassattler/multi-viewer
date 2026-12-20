@@ -85,6 +85,54 @@ impl LineMode {
     }
 }
 
+/// How wide the lines of plots are, in points.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LineWidths {
+    /// One in a colour of its own.
+    pub one: f32,
+    /// One that has the colour of each of its values: in a thin line they are hard to tell apart.
+    pub mapped: f32,
+}
+
+impl Default for LineWidths {
+    fn default() -> LineWidths {
+        LineWidths { one: 1.5, mapped: 2.5 }
+    }
+}
+
+impl LineWidths {
+    /// The thinnest and the widest there can be.
+    pub const RANGE: std::ops::RangeInclusive<f32> = 0.25..=6.0;
+
+    pub fn of(&self, mapped: bool) -> f32 {
+        if mapped {
+            self.mapped
+        } else {
+            self.one
+        }
+    }
+
+    /// All of them so many times as wide.
+    pub fn times(self, factor: f32) -> LineWidths {
+        LineWidths { one: self.one * factor, mapped: self.mapped * factor }
+    }
+
+    /// As they may be, whatever was read.
+    pub fn checked(self) -> LineWidths {
+        let d = LineWidths::default();
+        let may = |w: f32, d: f32| {
+            let (least, most) = LineWidths::RANGE.into_inner();
+            if w.is_finite() {
+                w.clamp(least, most)
+            } else {
+                d
+            }
+        };
+        LineWidths { one: may(self.one, d.one), mapped: may(self.mapped, d.mapped) }
+    }
+}
+
 /// A file that was opened, and what it was.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Recent {
@@ -103,6 +151,9 @@ pub struct Settings {
     pub version: u32,
     pub theme: Theme,
     pub line_mode: LineMode,
+    pub lines: LineWidths,
+    /// A series of no more different values than this is drawn as a staircase; 0 for none.
+    pub few_values: u32,
     /// Lines feathered by egui (smooth edges) rather than plotcore's triangles.
     pub antialias: bool,
     /// The palette plotted series take their colours from: Carbon's, or one of plotcore's.
@@ -149,6 +200,8 @@ impl Default for Settings {
             version: VERSION,
             theme: Theme::System,
             line_mode: LineMode::default(),
+            lines: LineWidths::default(),
+            few_values: 256,
             antialias: true,
             palette: DEFAULT_PALETTE.to_owned(),
             auto_fit_other: true,
@@ -211,6 +264,7 @@ mod tests {
         let s = Settings {
             antialias: false,
             palette: "tol muted".into(),
+            lines: LineWidths { one: 2.25, mapped: 4.0 },
             post: crate::post::PostSettings { python, folder: "/home/me/my scripts".into() },
             ..Settings::default()
         };
@@ -224,6 +278,10 @@ mod tests {
         assert_eq!(old.units, crate::units::UnitsSettings::default());
         // ...and one from before the Controls dialog the keys there were.
         assert_eq!(old.controls, crate::controls::Controls::default());
+        // ...and one from before lines had a width to be set the one they had.
+        assert_eq!((old.lines.one, old.lines.mapped), (1.5, 2.5));
+        // ...and one from before a staircase was for few values the number that are few.
+        assert_eq!(old.few_values, 256);
         // ...and one from before the scripts the usual Python and folder.
         assert_eq!(old.post, crate::post::PostSettings::default());
         // ...and one from before the watermark none, with one ready to be switched on.
@@ -234,6 +292,15 @@ mod tests {
         // the name before.
         assert_eq!(old.legend, Legend { file: FilePart::None, series: SeriesPart::Alias });
         assert!(old.recent.is_empty());
+    }
+
+    #[test]
+    fn a_line_is_no_wider_and_no_thinner_than_it_may_be() {
+        let odd = LineWidths { one: f32::NAN, mapped: 99.0 };
+        assert_eq!(odd.checked(), LineWidths { one: 1.5, mapped: 6.0 });
+        let thin = LineWidths { one: 0.0, mapped: 1.0 };
+        assert_eq!(thin.checked(), LineWidths { one: 0.25, mapped: 1.0 });
+        assert_eq!(LineWidths::default().times(2.0), LineWidths { one: 3.0, mapped: 5.0 });
     }
 
     #[test]

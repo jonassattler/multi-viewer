@@ -33,9 +33,10 @@ of them was sampled at.
   another, with settings the viewer shows. See
   [how a script is written](crates/viewer/assets/scripts/README.md).
 - **Aliases.** A file or a series can be given another name, which is shown in italics
-  before its own. Legends say the names or the aliases, as *Options ▸ Plot settings* has it.
+  before its own. Legends say the names or the aliases, as *Options ▸ Plot Settings* has it.
 - **Colour maps.** A plot can be drawn in the colours of its values, with a bar beside its axis
-  that says which is which.
+  that says which is which. There are maps of many colours, and from
+  [Carbon](https://carbondesignsystem.com) maps of one and maps from one colour to another.
 - **A map of where it was recorded,** over the plots, from a latitude and a longitude or an x
   and a y that the file has. What the plots show is highlighted on it, and time series can be
   drawn beside the path in the colours of their values.
@@ -56,9 +57,10 @@ chmod +x multi-viewer-<version>-x86_64.AppImage
 ./multi-viewer-<version>-x86_64.AppImage
 ```
 
-Where there is no FUSE, start it with `APPIMAGE_EXTRACT_AND_RUN=1` set. Under Wayland it
-runs through XWayland if it can, because only there can files be dropped onto its window;
-`MULTI_VIEWER_BACKEND=wayland` runs it natively.
+Where there is no FUSE, start it with `APPIMAGE_EXTRACT_AND_RUN=1` set. Under Wayland it runs
+natively, and is sharp on a screen that is scaled; `MULTI_VIEWER_BACKEND=x11` runs it through
+XWayland, should anything be wrong with that. Its icon is in the task bar where the desktop lets a
+window bring its own, as KDE Plasma does.
 
 **Windows:** `multi-viewer-<version>.exe`, which runs as it is. It is not code-signed, so
 SmartScreen warns the first time: *More info*, then *Run anyway*.
@@ -81,16 +83,27 @@ not kept when the file is closed.
 |---|---|
 | Drag | Move the view |
 | Wheel | Zoom in time |
-| Right drag | Zoom to a region |
+| Right drag | Zoom to a region: a flat one is of a time, with all values, a narrow one of values |
 | Double click | Reset the plot |
 | Alt + drag | Move the plot itself: its shift and offset |
 | Alt + wheel | Change the plot's scale |
 
 Ctrl confines a drag or a zoom to the vertical, Shift to the horizontal; with the wheel,
-Shift zooms both. The keys can be changed, and are all listed, under *Options ▸ Controls*.
+Shift zooms both. The keys can be changed, and are all listed, under *Options ▸ Controls*, where
+a flat or a narrow region can be had as it is drawn, too. Brackets on the edges of such a region say
+how far the pointer can go before it becomes a box, and a box has its corners marked.
 
 *Color Map*, in the settings of a plot, draws it in the colours of its values. They go from the
-least to the most of the whole series, or between two values that are typed there.
+least to the most of the whole series, or between two values that are typed there. Below the maps is
+all of the one that is used, where brackets pick a part of it; a double click has all of it again.
+*Flip* turns a map round. Its colours are the same on a light theme and on a dark one. How wide lines
+are, in one colour and in a colour map, is set under *Options ▸ Plot Settings*; pictures of plots
+have them as wide.
+
+A line goes straight from one sample to the next, but for integers and for whatever has no more than
+256 different values, such as a gear or a switch: those are drawn as a staircase, which holds each
+value until the next one. How many values that are is set under *Options ▸ Plot Settings*, and the
+gear of a plot changes it for that one.
 
 The cursor is on the sample nearest to the pointer, or with *Cursor Snaps to Time*, under
 *Options ▸ Controls*, on the one nearest in time.
@@ -108,21 +121,27 @@ Advanced*, as regular expressions.
 The slider beside the map is how far along the path the plots' window is. It and the timeline
 move one another. Pointing at a plot marks the place on the map. Pointing at a path says when it
 was there, on the timeline and in its plots, and how far along it that is; where it stood for a
-while, from when to when. Of paths from several files or channels each has a colour, which outlines
-its plots too; a click on one in the line over the map shows it alone.
+while, from when to when. While the plots show a part of a path, a hollow disc is where that begins
+and a filled one where it ends, each with an arrow the way it went. Of paths from several files or
+channels each has a colour, which outlines its plots too. Each has a button over the map, whose menu
+shows it alone and leads to its position.
 
-A time series dragged onto the map, from the list on the left or from its plot, is drawn beside the
-path it was recorded on, to the right of the way it went, in the colours of its values. Where many
-of its samples are in one place it has the colour of the one that is the farthest from its mean, so
-that nothing out of the ordinary is lost. It has a slider of its own in these colours. The button
-below the slider of a path adds and removes such series, sets their colour maps, and gives the path
-another colour.
+A time series is put on the map by the button with the map at the right of its plot, by a right
+click on it in the list on the left, or by dragging it there from either. It is drawn beside the
+path it was recorded on, to the right of the way it went, in the colours of its values, and its plot
+has a small map before its name. Where many of its samples are in one place it has the colour of the
+one that is the farthest from its mean, so that nothing out of the ordinary is lost. It has a slider
+of its own in these colours, and a box below that which hides it for a while. The button below the
+slider of a path adds and removes such series, those that are plotted first, sets their colour maps,
+and gives the path another colour.
 
 The map is moved and zoomed with the same mouse buttons as a plot, always both ways at once, and
 by spreading two fingers on a touchpad. Latitudes and longitudes are on a map as the web has it
-(Web Mercator), with a scale in its corner and the coordinates under the pointer. Shift and the
-wheel turn it, or the key that *Options ▸ Controls* has for that; a letter of the wind rose is up
-once it is clicked, and *Rotate & Fit* turns the map for the paths to be as large as they can be.
+(Web Mercator), with a scale in its corner and the coordinates under the pointer, or of the path it
+is at. Shift and the wheel turn it, or the key that *Options ▸ Controls* has for that, and so does
+the wheel alone over the wind rose; a letter of that is up once it is clicked. *Rotate & Fit* turns
+the map for the paths to be as large as they can be, and out of the corner at the lower right, where
+the values are written.
 Distances along a path are those on the globe. A position is forgotten when its file is closed, and
 so are colour maps.
 
@@ -172,8 +191,8 @@ Then *Options ▸ Maps ▸ Add a copy…* takes the file. Others are refused wit
 OpenMapTiles or Protomaps, cannot be drawn.
 
 The first two are made of [OpenStreetMap](https://www.openstreetmap.org/copyright)'s data, which is
-free to use if its contributors are named: leave the line in the corner of the map on a picture that
-you pass on. The satellite pictures are of others, and a map that does not say whose it is has no
+free to use if its contributors are named: leave the line at the upper left of the map on a picture
+that you pass on. The satellite pictures are of others, and a map that does not say whose it is has no
 such line.
 
 ## Building

@@ -20,7 +20,6 @@ use crate::app::App;
 use crate::files::{Jobs, Msg, SeriesKey};
 use crate::layout::ItemId;
 use crate::names::Name;
-use crate::pane;
 
 pub mod pdf;
 pub mod picture;
@@ -116,8 +115,8 @@ pub struct Choices {
     pub grid: bool,
     pub axes: bool,
     pub pins: bool,
-    /// How wide the lines are, in points of the window.
-    pub line: f32,
+    /// As how many times as wide as on the screen the lines are.
+    pub wider: f32,
     pub format: Format,
     /// Where the last picture was saved.
     pub folder: String,
@@ -137,7 +136,7 @@ impl Default for Choices {
             grid: true,
             axes: true,
             pins: true,
-            line: pane::LINE_W,
+            wider: 1.0,
             format: Format::default(),
             folder: String::new(),
             each: false,
@@ -146,15 +145,15 @@ impl Default for Choices {
     }
 }
 
-/// The widest and the thinnest a line may be.
-pub const LINE: std::ops::RangeInclusive<f32> = 0.25..=6.0;
+/// The least and the most a line may be wider by.
+pub const WIDER: std::ops::RangeInclusive<f32> = 0.25..=6.0;
 
 impl Choices {
     /// As they may be, whatever was read.
     pub fn checked(mut self) -> Choices {
         self.size = self.size.checked();
-        self.line = if self.line.is_finite() { self.line } else { pane::LINE_W };
-        self.line = self.line.clamp(*LINE.start(), *LINE.end());
+        self.wider = if self.wider.is_finite() { self.wider } else { 1.0 };
+        self.wider = self.wider.clamp(*WIDER.start(), *WIDER.end());
         self
     }
 
@@ -210,7 +209,7 @@ fn as_shown(app: &App, subject: &Subject, pixels: [u32; 2], ppp: f32) -> Page {
         names: HashMap::new(),
         transparent: false,
         grid: true,
-        line: pane::LINE_W,
+        lines: app.settings.lines,
         axes: AxisNames::Units,
         pins: true,
         watermark: mark.enabled.then(|| mark.clone()),
@@ -624,7 +623,7 @@ mod tests {
         assert_eq!(some, Choices { dark: true, format: Format::Svg, ..Choices::default() });
         let text = ron::to_string(&some).unwrap();
         assert_eq!(ron::from_str::<Choices>(&text).unwrap(), some);
-        let odd = Choices { line: f32::INFINITY, ..Choices::default() };
+        let odd = Choices { wider: f32::INFINITY, ..Choices::default() };
         assert_eq!(odd.checked(), Choices::default());
     }
 }

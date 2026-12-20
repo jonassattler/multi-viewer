@@ -24,7 +24,7 @@ use crate::files::SeriesKey;
 use crate::layout::ItemId;
 use crate::names::{self, Name};
 use crate::pane::{self, Built, Dress, Paint, Pin, Recipe, RowId, Told};
-use crate::settings::LineMode;
+use crate::settings::{LineMode, LineWidths};
 use crate::style::{self, LineStyle};
 use crate::text;
 use crate::watermark::{self, Watermark};
@@ -81,8 +81,8 @@ pub struct LineLook {
     pub parts: names::Parts,
     /// On a light ground, and on a dark one.
     pub colours: [Color32; 2],
-    /// The colours of its values as they are drawn, on each, if it is drawn in a colour map.
-    pub scales: [Option<Scale>; 2],
+    /// The colours of its values as they are drawn, if it is drawn in a colour map.
+    pub scale: Option<Scale>,
     pub style: LineStyle,
     /// Its samples are marked in the window.
     pub marked: bool,
@@ -91,14 +91,13 @@ pub struct LineLook {
 impl LineLook {
     /// What stands for it beside its name, on a light ground or a dark one.
     pub fn swatch(&self, dark: bool) -> Swatch {
-        let scale = self.scales[usize::from(dark)].as_ref();
-        scale.map_or(Swatch::One(self.colours[usize::from(dark)]), Scale::swatch)
+        let one = Swatch::One(self.colours[usize::from(dark)]);
+        self.scale.as_ref().map_or(one, Scale::swatch)
     }
 
     /// The colour it has where it is at a value.
     fn colour_at(&self, y: f64, dark: bool) -> Color32 {
-        let scale = self.scales[usize::from(dark)].as_ref();
-        scale.map_or(self.colours[usize::from(dark)], |s| s.colour(y))
+        self.scale.as_ref().map_or(self.colours[usize::from(dark)], |s| s.colour(y))
     }
 }
 
@@ -174,7 +173,7 @@ pub struct Look {
     pub transparent: bool,
     pub grid: bool,
     /// How wide the lines are, in units.
-    pub line: f32,
+    pub lines: LineWidths,
     /// What the axes are named, if they are: the time as well as the unit of the values.
     pub axes: AxisNames,
     pub pins: bool,
@@ -379,14 +378,15 @@ impl Studio {
         let Subject { drawing, clock, .. } = *subject;
         Paint { dark: look.dark, drawing, clock, ground, pane: ground, crosshair: false }.apply(f);
         let _ = f.set_text("grid", if look.grid { "loose" } else { "none" });
-        let _ = f.set_style("lineWidth", f64::from(look.line));
+        let _ = f.set_style("lineWidth", f64::from(look.lines.one));
         // The time is numbered once, under the last of them.
         let _ = f.set_bool("xAxis", last);
         let _ = f.set_text("xLabel", if look.axes == AxisNames::All { "Time" } else { "" });
         for ((_, line), of) in lines.iter().zip(&row.looks) {
             let colour = pane::rgba(of.colours[usize::from(look.dark)], 1.0);
-            let scale = of.scales[usize::from(look.dark)].clone();
-            let dress = Dress { colour: Some(colour), scale, width: look.line, dark: look.dark };
+            let scale = of.scale.clone();
+            let width = look.lines.of(scale.is_some());
+            let dress = Dress { colour: Some(colour), scale, width, dark: look.dark };
             dress.put_on(f, *line);
         }
         // The names of the axes, each in its own way: see `make`.
@@ -562,7 +562,6 @@ impl Placed<'_> {
     fn marks(&self, kept: &mut Kept, look: &Look) -> Vec<Shape> {
         let Kept { figure, lines, .. } = kept;
         let width = self.scene.area.width as f32;
-        let radius = mark_radius(look);
         let mut out = Vec::new();
         for ((of, recipe), (_, line)) in
             self.row.looks.iter().zip(&self.row.recipe.lines).zip(lines)
@@ -572,6 +571,7 @@ impl Placed<'_> {
             let at = pane::marked(figure, *line, samples, style.marks, width, *marked);
             let ink = colours[usize::from(look.dark)];
             let drawn = pane::line_in(&self.scene, *line).filter(|l| !l.shades.is_empty());
+            let radius = style::mark_radius(look.lines.of(drawn.is_some()));
             for v in at.into_iter().flatten() {
                 let ink = drawn.map_or(ink, |l| pane::colour_on(l, v));
                 out.extend(style::mark(self.rect.min + v, style.shape, radius, ink));
@@ -611,16 +611,17 @@ impl Placed<'_> {
             let at = rect.min + at;
             let middle = at.y + LEGEND_ROW / 2.0;
             if let Some(of) = of {
-                let wide = look.line.max(2.0);
+                // Wide enough for its colours to be told from the others'.
                 let ink = match of.swatch(look.dark) {
                     Swatch::One(ink) => {
+                        let wide = look.lines.one.max(2.0);
                         let stroke = egui::Stroke::new(wide, ink);
                         p.hline(at.x..=at.x + LEGEND_SWATCH, middle, stroke);
                         ink
                     }
                     // A piece of each of its colours, from the first to the last.
                     Swatch::Many(colours) => {
-                        let wide = wide + pane::MAPPED_MORE;
+                        let wide = look.lines.mapped.max(3.0);
                         let one = vec2(LEGEND_SWATCH / colours.len() as f32, wide);
                         for (i, &c) in colours.iter().enumerate() {
                             let corner = pos2(at.x + one.x * i as f32, middle - wide / 2.0);
@@ -631,18 +632,15 @@ impl Placed<'_> {
                 };
                 if of.marked {
                     let centre = pos2(at.x + LEGEND_SWATCH / 2.0, middle);
-                    p.extend(style::mark(centre, of.style.shape, mark_radius(look), ink));
+                    let mapped = matches!(of.swatch(look.dark), Swatch::Many(_));
+                    let radius = style::mark_radius(look.lines.of(mapped));
+                    p.extend(style::mark(centre, of.style.shape, radius, ink));
                 }
             }
             let x = at.x + LEGEND_SWATCH + LEGEND_PAD;
             carbon::paint_centred(p, x, middle, name, 0.0, t.text_primary);
         }
     }
-}
-
-/// How large a mark is: on a wider line they are larger, or they would be lost in it.
-fn mark_radius(look: &Look) -> f32 {
-    style::MARK_RADIUS + (look.line - pane::LINE_W).max(0.0)
 }
 
 // --- the legend ---------------------------------------------------------------------------------

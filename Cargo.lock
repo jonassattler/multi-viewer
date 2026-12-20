@@ -2348,6 +2348,8 @@ dependencies = [
  "skrifa",
  "tsio",
  "tsmodel",
+ "wayland-client",
+ "wayland-protocols",
  "windows-sys 0.61.2",
  "winit",
 ]

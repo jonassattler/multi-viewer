@@ -22,6 +22,7 @@ use crate::app::{Action, App, Selection, SeriesData};
 use crate::carbon::{self, Button, Hint, Icon, Size};
 use crate::chrome;
 use crate::files::{FileId, OpenFile, SeriesKey, Status};
+use crate::geo;
 use crate::layout::Dragged;
 use crate::names::{Aliases, Name, Named};
 use crate::post::{self, Derived};
@@ -1295,7 +1296,8 @@ fn series_row(
     }
 }
 
-/// The menu a right click on a file or a series opens: its alias.
+/// The menu a right click on a file or a series opens: its alias, and what puts a series on the
+/// map, or takes it off that, where there is one to see.
 fn alias_menu(app: &mut App, response: &egui::Response, of: Named) {
     let menu = carbon::context_menu(response);
     menu.id(egui::Id::unique(("alias menu", of))).show(|ui| {
@@ -1312,6 +1314,24 @@ fn alias_menu(app: &mut App, response: &egui::Response, of: Named) {
                 app.act(Action::SetAlias(of, String::new()));
                 ui.close();
             }
+        }
+        let Named::Series(key) = of else { return };
+        if app.geo.tab != geo::Tab::Geospatial || !app.plottable(key) {
+            return;
+        }
+        carbon::menu_divider(ui);
+        let (name, hint, act) = match app.geo.on_map().contains(&key) {
+            false => {
+                let hint = "Draw it beside its path, in the colors of its values";
+                ("Add to Map", hint, Action::AddToMap(vec![key]))
+            }
+            true => ("Remove from Map", "Its plot stays, if it has one", Action::TakeOffMap(key)),
+        };
+        let item = carbon::menu_item(ui, name);
+        app.tree.drawn.menu.push((name.to_owned(), item.rect));
+        if item.hint(hint).clicked() {
+            app.act(act);
+            ui.close();
         }
     });
 }

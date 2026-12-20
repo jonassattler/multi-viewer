@@ -8,7 +8,8 @@ use std::thread::JoinHandle;
 
 use egui::epaint::Vertex;
 use egui::{
-    Color32, Context, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions, Theme,
+    Color32, Context, Mesh, Painter, Pos2, Rect, Shape, TextureFilter, TextureHandle,
+    TextureOptions, Theme,
 };
 
 use crate::camera::{View, MOST_ZOOM, TILE};
@@ -27,11 +28,20 @@ const MOST: f64 = 1000.0;
 /// So many tiles, and so many bytes of them, are taken in with a frame, for it not to take long.
 const A_FRAME: usize = 12;
 const BYTES_A_FRAME: usize = 24 << 20;
-/// A vector tile is drawn so much larger than it is seen at the zoom it is for. It is seen from
-/// 0.7 to 1.4 times as large as there, and so never larger than it is.
-const LARGER: f32 = std::f32::consts::SQRT_2;
-/// The widest a vector tile is drawn, whatever the screen.
-const WIDEST: f32 = 2048.0;
+/// A vector tile is drawn as large as it is seen, to the pixel, and so much larger on a map that is
+/// turned: there none of its pixels is where one of the screen is.
+const LARGER: f64 = std::f64::consts::SQRT_2;
+/// The least and the most pixels a vector tile is drawn wide, whatever the screen.
+const WIDTHS: [f64; 2] = [64.0, 2048.0];
+/// Once a map has been as large for so many seconds, its tiles are drawn anew for that. Until then
+/// those there are do: while it is zoomed it is another size in every frame.
+const STILL: f64 = 0.15;
+/// A picture is seen at most so much larger than it is, of which nobody can tell, as an exponent
+/// of 2: if it would be more, the ones for the next zoom are there, and smaller than they are.
+const ENLARGED: f64 = 0.15;
+/// Those are made smaller first by halves, or of most of their pixels nothing would be seen.
+const PICTURE: TextureOptions =
+    TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
 /// A map has only a rough picture of a place if the closest tile it has there is for a zoom so
 /// much less than the one wanted.
 const ROUGH: u8 = 4;
@@ -92,6 +102,8 @@ enum Slot {
 
 struct Kept {
     slot: Slot,
+    /// What it was drawn with.
+    pen: Pen,
     bytes: usize,
     /// The last frame it was needed in.
     seen: u64,
@@ -99,18 +111,15 @@ struct Kept {
 
 type Read = Result<Option<Tile>, String>;
 
-/// A tile, and the how manieth pen it is drawn with: with another it is another.
-type Job = (TileId, u64);
+/// A tile, and what it is drawn with: with another pen it is another.
+type Job = (TileId, Pen);
 
 /// What the threads are asked for, and what they found.
 struct Desk {
-    /// How tiles are to be drawn now, and how many times that was said.
-    pen: Pen,
-    round: u64,
     /// The tiles that are missed, the most wanted one first.
-    wanted: Vec<TileId>,
+    wanted: Vec<Job>,
     doing: Vec<Job>,
-    done: Vec<(TileId, Read)>,
+    done: Vec<(Job, Read)>,
     /// Why the file cannot be read at all.
     failure: Option<String>,
     closed: bool,
@@ -127,16 +136,16 @@ impl Shared {
     }
 
     /// The next tile that is to be read, once there is one. None once there will be no more.
-    fn next(&self) -> Option<(Job, Pen)> {
+    fn next(&self) -> Option<Job> {
         let mut desk = self.desk();
         loop {
             if desk.closed {
                 return None;
             }
             if !desk.wanted.is_empty() {
-                let job = (desk.wanted.remove(0), desk.round);
+                let job = desk.wanted.remove(0);
                 desk.doing.push(job);
-                return Some((job, desk.pen));
+                return Some(job);
             }
             desk = self.news.wait(desk).unwrap_or_else(PoisonError::into_inner);
         }
@@ -167,7 +176,9 @@ pub struct Layer {
     frame: u64,
     waiting: bool,
     failure: Option<String>,
+    /// What tiles are to be drawn with now, and since when that is so.
     pen: Pen,
+    since: f64,
     /// The tiles that were painted last.
     painted: Vec<Painted>,
     names: Names,
@@ -221,17 +232,14 @@ fn work(path: &Path, about: &About, shared: &Shared, ctx: &Context) {
             return;
         }
     };
-    while let Some((job, pen)) = shared.next() {
+    while let Some(job) = shared.next() {
         // A tile that no decoder should have fallen over is one that cannot be read.
-        let tile = std::panic::AssertUnwindSafe(|| reader.tile(job.0, pen));
+        let tile = std::panic::AssertUnwindSafe(|| reader.tile(job.0, job.1));
         let read = std::panic::catch_unwind(tile);
         let read = read.unwrap_or_else(|_| Err("its reader failed on it (a bug)".to_owned()));
         let mut desk = shared.desk();
         desk.doing.retain(|&other| other != job);
-        // It may be wanted in other colours by now.
-        if job.1 == desk.round {
-            desk.done.push((job.0, read));
-        }
+        desk.done.push((job, read));
         drop(desk);
         ctx.request_repaint();
     }
@@ -242,8 +250,6 @@ impl Layer {
     pub fn open(map: &Map, ctx: &Context) -> Layer {
         let pen = Pen { theme: Theme::Light, side: TILE as u32 };
         let desk = Desk {
-            pen,
-            round: 0,
             wanted: Vec::new(),
             doing: Vec::new(),
             done: Vec::new(),
@@ -273,6 +279,7 @@ impl Layer {
             waiting: true,
             failure: None,
             pen,
+            since: f64::NEG_INFINITY,
             painted: Vec::new(),
             names: Names::default(),
         }
@@ -293,41 +300,50 @@ impl Layer {
         self.painted.len()
     }
 
-    /// The zoom whose tiles are drawn: the one at which a pixel of theirs is the nearest to one
-    /// of the screen, of those the map has. A vector tile has as many as it takes.
+    /// The zoom whose tiles are drawn: the one at which a vector tile is the nearest to as wide as
+    /// it is made for. It has as many pixels as it takes. Pictures have those they have: of them it
+    /// is the first one at which these are no larger than those of the screen, or next to that.
     fn zoom(&self, view: &View, pixels_per_point: f32) -> u8 {
         let per = if self.vector { 1.0 } else { f64::from(pixels_per_point) };
-        let tiles = view.world_width() * per / self.side;
+        let tiles = (view.world_width() * per / self.side).log2();
+        let zoom = if self.vector { tiles.round() } else { (tiles - ENLARGED).ceil() };
         let [least, most] = self.zooms.map(f64::from);
-        tiles.log2().round().max(least).min(most) as u8
+        zoom.max(least).min(most) as u8
     }
 
     /// Draw vector tiles like this from now on.
-    fn with(&mut self, pen: Pen) {
+    fn with(&mut self, pen: Pen, now: f64) {
         if !self.vector || pen == self.pen {
             return;
         }
-        self.pen = pen;
-        self.tiles.clear();
-        let mut desk = self.shared.desk();
-        desk.pen = pen;
-        desk.round += 1;
-        desk.wanted.clear();
-        desk.done.clear();
+        let other = pen.theme != self.pen.theme;
+        (self.pen, self.since) = (pen, now);
+        if other {
+            // None of what is there is any good.
+            self.tiles.clear();
+            self.shared.desk().done.clear();
+        }
     }
 
     /// Paint what is in view, and have read what is missing of it. Until a tile is there, what is
     /// known of it from others is in its place. A map of pictures is as it is, and one of vector
     /// tiles in the colours of `theme`.
     pub fn paint(&mut self, p: &Painter, view: &View, theme: Theme) -> Sight {
-        let side = self.side as f32 * LARGER * p.pixels_per_point();
-        self.with(Pen { theme, side: side.ceil().clamp(64.0, WIDEST) as u32 });
+        let pixel = p.pixels_per_point();
+        let zoom = self.zoom(view, pixel);
+        // Tiles beside one another end at the same pixel: no line is seen between them. Those of a
+        // map that is turned end nowhere at pixels, and at the very same places as each other.
+        let square = view.camera().turn().is_square();
+        let wide = view.world_width() * f64::from(pixel) / f64::from(zoom).exp2();
+        let wide = if square { wide.round() } else { (wide * LARGER).ceil() };
+        let now = p.ctx().input(|i| i.time);
+        self.with(Pen { theme, side: wide.clamp(WIDTHS[0], WIDTHS[1]) as u32 }, now);
+        let still = self.since + STILL - now;
         self.take_in(p.ctx());
         self.frame += 1;
         self.painted.clear();
         self.names.clear();
         self.waiting = false;
-        let zoom = self.zoom(view, p.pixels_per_point());
         let many = (1u64 << zoom) as f64;
         let [[x0, y0], [x1, y1]] = view.world().map(|at| at.map(|v| v * many));
         let (x0, x1) = (x0.floor(), x1.ceil());
@@ -336,10 +352,6 @@ impl Layer {
             self.want(Vec::new());
             return Sight::TooFar;
         }
-        let pixel = p.pixels_per_point();
-        // Tiles beside one another end at the same pixel: no line is seen between them. Those of a
-        // map that is turned end nowhere at pixels, and at the very same places as each other.
-        let square = view.camera().turn().is_square();
         let at = |place: [f64; 2]| {
             let at = view.on_screen(place);
             match square {
@@ -368,8 +380,21 @@ impl Layer {
             off(a).total_cmp(&off(b))
         });
         let mut wanted = Vec::new();
-        for (id, _, world) in cells {
+        for &(id, _, world) in &cells {
             self.cell(id, world, &mut wanted);
+        }
+        // Then those that are there, but as they were drawn for a map of another size.
+        let pen = self.pen;
+        let other = |id: &TileId| {
+            let kept = self.tiles.get(id);
+            kept.is_some_and(|kept| matches!(kept.slot, Slot::Ready(_)) && kept.pen != pen)
+        };
+        let old: Vec<TileId> = cells.iter().map(|(id, ..)| *id).filter(other).collect();
+        let any = !wanted.is_empty() || !old.is_empty();
+        if still <= 0.0 {
+            wanted.extend(old);
+        } else if !old.is_empty() {
+            p.ctx().request_repaint_after(std::time::Duration::from_secs_f64(still));
         }
         for painted in &mut self.painted {
             painted.corners = corners(painted.world).map(at);
@@ -377,7 +402,7 @@ impl Layer {
                 p.add(Shape::mesh(painted.mesh(&tile.texture)));
             }
         }
-        self.waiting = !wanted.is_empty() && self.failure_of_all().is_none();
+        self.waiting = any && self.failure_of_all().is_none();
         self.want(wanted);
         self.forget();
         let rough = |painted: &Painted| painted.id.zoom + ROUGH <= zoom;
@@ -458,16 +483,17 @@ impl Layer {
     /// Have these read, the first one first, and none that was wanted before.
     fn want(&mut self, wanted: Vec<TileId>) {
         let mut once = HashSet::new();
+        let pen = self.pen;
         let mut desk = self.shared.desk();
         if desk.closed {
             return;
         }
         let news = {
-            let there = |id: &TileId| {
-                desk.doing.contains(&(*id, desk.round))
-                    || desk.done.iter().any(|(done, _)| done == id)
+            let there = |job: &Job| {
+                desk.doing.contains(job) || desk.done.iter().any(|(done, _)| done == job)
             };
-            wanted.into_iter().filter(|id| !there(id) && once.insert(*id)).collect::<Vec<_>>()
+            let jobs = wanted.into_iter().map(|id| (id, pen));
+            jobs.filter(|job| !there(job) && once.insert(job.0)).collect::<Vec<_>>()
         };
         desk.wanted = news;
         let any = !desk.wanted.is_empty();
@@ -500,12 +526,18 @@ impl Layer {
         if more {
             ctx.request_repaint();
         }
-        for (id, read) in done {
+        for ((id, pen), read) in done {
+            // It may be wanted in other colours by now, or be there as large as it is wanted.
+            let there = self.tiles.get(&id).is_some_and(|kept| kept.pen == self.pen);
+            if pen.theme != self.pen.theme || (there && pen != self.pen) {
+                continue;
+            }
             let (slot, bytes) = match read {
                 Ok(Some(tile)) => {
                     let bytes = bytes_of(&tile);
                     let name = format!("map tile {}/{}/{}", id.zoom, id.x, id.y);
-                    let texture = ctx.load_texture(name, tile.picture, TextureOptions::LINEAR);
+                    let options = if self.vector { TextureOptions::LINEAR } else { PICTURE };
+                    let texture = ctx.load_texture(name, tile.picture, options);
                     (Slot::Ready(Ready { texture, names: tile.names }), bytes)
                 }
                 Ok(None) => (Slot::None, 0),
@@ -515,7 +547,7 @@ impl Layer {
                     (Slot::None, 0)
                 }
             };
-            self.tiles.insert(id, Kept { slot, bytes, seen: self.frame });
+            self.tiles.insert(id, Kept { slot, pen, bytes, seen: self.frame });
         }
     }
 
@@ -606,7 +638,7 @@ mod tests {
         }
     }
 
-    /// A view that has some places in it, their tiles at some zoom a pixel for a point.
+    /// A view that has some place in it, its tiles at some zoom a pixel for a point.
     fn view(middle: [f64; 2], zoom: f64) -> View {
         let room = Rect::from_min_size(Pos2::ZERO, ROOM);
         let near = Camera::over([middle], ROOM).unwrap();
@@ -617,9 +649,9 @@ mod tests {
     #[test]
     fn every_tile_is_where_the_places_on_it_are() {
         let mut run = Run::new(Sample::new().tiles(0..=5, ImageFormat::Png, 256));
-        let v = view([11.5755, 48.1374], 4.2);
+        let v = view([11.5755, 48.1374], 4.1);
         assert_eq!(run.settle(&v), Sight::Map);
-        // Those that are drawn are of the zoom that is the nearest, and cover all of the room.
+        // Those that are drawn are hardly larger than they are, and cover all of the room.
         let covered: f32 =
             run.layer.painted.iter().map(|p| p.rect().intersect(v.rect()).area().max(0.0)).sum();
         assert!((covered - v.rect().area()).abs() < 1.0, "{covered}");
@@ -633,6 +665,15 @@ mod tests {
             let x = (lon + 180.0) / 360.0 * n;
             let y = (1.0 - (phi.tan() + 1.0 / phi.cos()).ln() / std::f64::consts::PI) / 2.0 * n;
             assert_eq!((id.x, id.y), (x as u32, y as u32), "{lon} {lat}");
+        }
+    }
+
+    #[test]
+    fn a_picture_is_seen_no_larger_than_it_is() {
+        let mut run = Run::new(Sample::new().tiles(0..=5, ImageFormat::Png, 256));
+        for (zoom, of) in [(3.0, 3), (3.1, 3), (3.2, 4), (3.9, 4), (4.0, 4), (4.5, 5), (6.0, 5)] {
+            run.settle(&view([11.5755, 48.1374], zoom));
+            assert!(run.layer.painted.iter().all(|p| p.id.zoom == of), "{zoom}");
         }
     }
 
@@ -761,20 +802,58 @@ mod tests {
             // A zoom there is of tiles half as wide.
             p.id.zoom == 11 && p.part.width() == 1.0 && (p.rect().width() - 512.0).abs() < 1.5
         }));
-        let sides = |run: &Run| {
-            let of = |id: &TileId| match &run.layer.tiles[id].slot {
-                Slot::Ready(tile) => tile.texture.size(),
-                Slot::None => [0, 0],
-            };
-            run.layer.painted.iter().map(|p| of(&p.id)).collect::<HashSet<_>>()
-        };
-        assert_eq!(sides(&run), HashSet::from([[725, 725]]));
+        // To the pixel, and somewhat larger where it is turned.
+        assert_eq!(sides(&run), HashSet::from([512]));
+        let turned = v.camera().turned(Turn::degrees(20.0), Vec2::ZERO, ROOM);
+        run.settle(&View::new(turned, v.rect()));
+        assert_eq!(sides(&run), HashSet::from([725]));
+        run.settle(&v);
         // In other colours it is drawn anew, and nothing of the former ones is left.
         assert_eq!(run.in_theme(&v, Theme::Dark), Sight::Loading);
         assert_eq!(run.in_theme(&v, Theme::Light), Sight::Loading);
         assert_eq!(run.settle(&v), Sight::Map);
         assert_eq!(run.layer.failure(), None);
         assert!(run.layer.shared.desk().doing.is_empty());
+    }
+
+    /// How many pixels the tiles are wide that were painted last.
+    fn sides(run: &Run) -> HashSet<usize> {
+        let of = |p: &Painted| match &run.layer.tiles[&p.id].slot {
+            Slot::Ready(tile) => tile.texture.size()[0],
+            Slot::None => 0,
+        };
+        run.layer.painted.iter().map(of).collect()
+    }
+
+    #[test]
+    fn a_vector_tile_is_drawn_anew_once_the_map_is_no_longer_zoomed() {
+        let sea = made::packed(&made::tile(vec![made::Layer::new("ocean")]));
+        let s = Sample::new();
+        for (zoom, x, y) in [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 0, 1), (1, 1, 1)] {
+            s.tile(TileId { zoom, x, y }, &sea);
+        }
+        let mut run = Run::new(s);
+        let at = |zoom: f64| view([11.5755, 48.1374], zoom).in_pixels(1.0);
+        run.settle(&at(12.0));
+        assert_eq!(sides(&run), HashSet::from([512]));
+        // While it is another size in every frame, those that are there are seen, and no other is
+        // asked for.
+        for step in 1..30 {
+            assert_eq!(run.frame(&at(12.0 + 0.01 * f64::from(step))), Sight::Map);
+            assert_eq!(sides(&run), HashSet::from([512]));
+            assert!(run.layer.loading());
+            let desk = run.layer.shared.desk();
+            assert!(desk.wanted.is_empty() && desk.doing.is_empty() && desk.done.is_empty());
+        }
+        // Then there is one for each, as wide as it is seen.
+        let last = at(12.3);
+        while run.layer.loading() {
+            assert_eq!(run.frame(&last), Sight::Map);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let wide = (last.world_width() / 11f64.exp2()).round();
+        assert_eq!(sides(&run), HashSet::from([wide as usize]));
+        assert!(run.layer.painted.iter().all(|p| p.rect().width() == wide as f32));
     }
 
     #[test]
@@ -837,7 +916,8 @@ mod tests {
         run.settle(&v);
         let there = |run: &Run| run.layer.tiles.len();
         for x in 0..10 {
-            let kept = Kept { slot: Slot::None, bytes: KEPT / 8, seen: u64::from(x) };
+            let (slot, pen) = (Slot::None, run.layer.pen);
+            let kept = Kept { slot, pen, bytes: KEPT / 8, seen: u64::from(x) };
             run.layer.tiles.insert(TileId { zoom: 9, x, y: 0 }, kept);
         }
         run.layer.frame = 100;

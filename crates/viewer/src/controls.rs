@@ -126,6 +126,38 @@ impl Axes {
     }
 }
 
+/// How high a band that is so wide has to be not to be flat, and how wide one that is so high not to
+/// be narrow: a part of the other side, and at the most what anybody sees as the side of a box.
+fn not_flat(wide: f32) -> f32 {
+    (wide * 0.6).clamp(8.0, 20.0)
+}
+
+fn not_narrow(high: f32) -> f32 {
+    (high * 0.6).min(20.0)
+}
+
+/// What a band drawn between two places selects, as plotly has it: one that is hardly high is
+/// meant to be of a time, and takes all of y, and one that is hardly wide all of x.
+fn boxed(from: Pos2, to: Pos2) -> Axes {
+    let (wide, high) = ((to.x - from.x).abs(), (to.y - from.y).abs());
+    if high < not_flat(wide) {
+        Axes::X
+    } else if wide < not_narrow(high) {
+        Axes::Y
+    } else {
+        Axes::Both
+    }
+}
+
+/// Where the buttons went down for the drags that are under way, from frame to frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pressed {
+    /// The left one, for a drag of a view.
+    pub view: Option<Pos2>,
+    /// The right one, for a band, and where that has come to.
+    pub band: Option<[Pos2; 2]>,
+}
+
 /// Which sample of a plot the cursor is on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Snap {
@@ -159,6 +191,8 @@ pub struct Controls {
     /// The wheel alone zooms both axes, and with the horizontal modifier only time; off, it
     /// is the other way round.
     pub scroll_both: bool,
+    /// A zoom region that is hardly high is of all of y, and one that is hardly wide of all of x.
+    pub box_zoom: bool,
     /// Which sample the cursor of the plot under the pointer is on.
     pub snap: Snap,
     /// Held, the wheel turns the map of the Earth: one of [`ROTATE_KEYS`].
@@ -176,6 +210,7 @@ impl Default for Controls {
             transform: Key::Alt,
             reverse_scroll: false,
             scroll_both: false,
+            box_zoom: true,
             snap: Snap::default(),
             rotate: Key::Shift,
         }
@@ -258,6 +293,56 @@ impl Controls {
         }
     }
 
+    /// The axes a band between two places zooms with these keys held: those the keys say, or
+    /// without any what it looks like.
+    fn band_axes(&self, m: Modifiers, [from, to]: [Pos2; 2]) -> Axes {
+        match self.axes(m) {
+            Axes::Both if self.box_zoom && !self.vertical_held(m) => boxed(from, to),
+            axes => axes,
+        }
+    }
+
+    /// What says on a band, which is drawn as `region`, how it was understood, and how far the
+    /// pointer has to go for it to be another, as plotly does it: a line each. One that is of a time
+    /// is between brackets at its ends, and is for as long as the pointer is no higher or lower than
+    /// they are; one that is of values is between such that lie. A box has its corners marked.
+    /// Nothing where it is the keys that say what it is, or where it is too small to be one.
+    pub fn band_marks(&self, m: Modifiers, band: [Pos2; 2], region: Rect) -> Vec<Vec<Pos2>> {
+        /// The arms of the brackets, and what plotcore takes for no band.
+        const ARM: f32 = 5.0;
+        const SLIP: f32 = 12.0;
+        if !self.box_zoom || self.axes(m) != Axes::Both || self.vertical_held(m) {
+            return Vec::new();
+        }
+        let [from, to] = band;
+        let (wide, high) = ((to.x - from.x).abs(), (to.y - from.y).abs());
+        let of = |points: &[[f32; 2]]| points.iter().map(|&[x, y]| Pos2::new(x, y)).collect();
+        let (l, r, t, b) = (region.left(), region.right(), region.top(), region.bottom());
+        match boxed(from, to) {
+            Axes::X if wide >= SLIP => {
+                let (up, down) = (from.y - not_flat(wide), from.y + not_flat(wide));
+                let ends = [(l, ARM), (r, -ARM)];
+                ends.map(|(x, arm)| of(&[[x + arm, up], [x, up], [x, down], [x + arm, down]]))
+                    .to_vec()
+            }
+            Axes::Y if high >= SLIP => {
+                let (left, right) = (from.x - not_narrow(high), from.x + not_narrow(high));
+                let ends = [(t, ARM), (b, -ARM)];
+                ends.map(|(y, arm)| of(&[[left, y + arm], [left, y], [right, y], [right, y + arm]]))
+                    .to_vec()
+            }
+            Axes::Both if wide.min(high) >= SLIP => {
+                // As long as they can be and still be apart.
+                let long = (wide.min(high) / 2.0 - 2.0).min(10.0);
+                let corners = [(l, long, t, long), (r, -long, t, long)];
+                let corners =
+                    corners.into_iter().chain([(l, long, b, -long), (r, -long, b, -long)]);
+                corners.map(|(x, dx, y, dy)| of(&[[x + dx, y], [x, y], [x, y + dy]])).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The axes the wheel zooms with these keys held. Time alone is what it zooms most, so
     /// that is the wheel alone, unless `scroll_both`.
     pub fn wheel_axes(&self, m: Modifiers) -> Axes {
@@ -291,21 +376,25 @@ impl Controls {
 
     /// A frame's events as a figure is to have them, and the keys held with them: what zooms
     /// an axis here, as plotcore has it, and what is the plot's and not the view's left out.
-    /// `now` is what is held at the end of the frame, `x` whether the X was. `drag` is where the left button went
-    /// down for a drag of a view, remembered from frame to frame: a drag along one axis is one
-    /// that stays, on the other, where it began.
+    /// `now` is what is held at the end of the frame, `x` whether the X was. `at` is where the
+    /// buttons went down, remembered from frame to frame: a drag along one axis is one that stays,
+    /// on the other, where it began, and what a band is of goes by how it looks.
     pub fn translate(
         &self,
         events: &[Event],
         now: Modifiers,
         x: bool,
-        drag: &mut Option<Pos2>,
+        at: &mut Pressed,
     ) -> (Vec<Event>, Modifiers) {
+        let drag = &mut at.view;
         let mut out = Vec::with_capacity(events.len());
         for event in events {
             let mut event = event.clone();
             match &mut event {
                 Event::PointerMoved(p) => {
+                    if let Some([_, to]) = &mut at.band {
+                        *to = *p;
+                    }
                     if let Some(from) = *drag {
                         *p = self.axes(now).confine(from, *p);
                     }
@@ -326,6 +415,22 @@ impl Controls {
                     }
                     *modifiers = Modifiers::NONE;
                 }
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers,
+                } => {
+                    let band = if *pressed { Some([*pos; 2]) } else { at.band.take() };
+                    let axes = match band.filter(|_| !*pressed) {
+                        Some([from, _]) => self.band_axes(*modifiers, [from, *pos]),
+                        None => self.axes(*modifiers),
+                    };
+                    if *pressed {
+                        at.band = band;
+                    }
+                    *modifiers = axes.keys();
+                }
                 Event::PointerButton { modifiers, .. } => *modifiers = self.axes(*modifiers).keys(),
                 Event::MouseWheel { delta, modifiers, .. } => {
                     if self.transforms(*modifiers, x) {
@@ -340,7 +445,9 @@ impl Controls {
             }
             out.push(event);
         }
-        (out, self.axes(now).keys())
+        // plotcore draws a band by the keys held now, whatever else they are for.
+        let axes = at.band.map_or(self.axes(now), |band| self.band_axes(now, band));
+        (out, axes.keys())
     }
 
     /// Every gesture and what it does, as the dialog lists them: those of the view, then
@@ -454,6 +561,8 @@ impl Controls {
         let wheel = "Scrollwheel";
         out.insert(3, (wheel.to_owned(), "Zoom Map"));
         out.insert(4, (with(self.rotate, wheel), "Rotate Map around the Cursor, not on X/Y"));
+        let rose = format!("{wheel} on the Wind Rose");
+        out.insert(5, (rose, "Rotate Map around its Center, not on X/Y"));
         out.push(("Double Click Left Mouse".to_owned(), "Show all Paths"));
         out
     }
@@ -507,6 +616,7 @@ pub struct Geom {
     pub keys: Vec<ComboGeom>,
     pub reverse: Rect,
     pub both: Rect,
+    pub box_zoom: Rect,
     /// The dropdown of what the cursor snaps to.
     pub snap: ComboGeom,
     /// The dropdown of the key that turns the map, in the other tab.
@@ -527,6 +637,7 @@ impl Default for Geom {
             keys,
             reverse: none,
             both: none,
+            box_zoom: none,
             snap: menu(),
             rotate: menu(),
             table,
@@ -542,7 +653,7 @@ const KEY_W: f32 = 80.0;
 /// Between the gestures of the view and those of a plot.
 const PART_GAP: f32 = 12.0;
 /// What of the dialog is not its table: in a window too short for both, the table scrolls.
-const AROUND: f32 = 388.0;
+const AROUND: f32 = 412.0;
 /// The dropdown of what the cursor snaps to.
 const SNAP_W: f32 = 232.0;
 
@@ -648,6 +759,13 @@ fn of_plots(ui: &mut Ui, draft: &mut Controls, geom: &mut Geom) {
                  Off, it is the other way round.",
         draft.horizontal.label()
     ));
+    let region = "Flat or Narrow Zoom Region selects all of the other Direction";
+    let region = carbon::checkbox(ui, &mut draft.box_zoom, region);
+    geom.box_zoom = region.rect;
+    region.hint(
+        "A zoom region that is drawn with hardly any height zooms the time alone, and one with \
+         hardly any width the values alone. Off, it zooms to just what is in it.",
+    );
     ui.add_space(8.0);
     let choices = Snap::ALL.map(|snap| (snap, snap.label().to_owned()));
     pick_menu(ui, "snap", &mut draft.snap, &choices, SNAP_W, Some(&mut geom.snap));
@@ -764,6 +882,58 @@ mod tests {
         // As only a file edited by hand has it: the keys go back, the rest stays.
         let twice = Controls { horizontal: Key::Alt, reverse_scroll: true, ..c };
         assert_eq!(twice.checked(), Controls { reverse_scroll: true, ..Controls::default() });
+    }
+
+    #[test]
+    fn a_band_says_how_far_it_is_from_being_another() {
+        use egui::Vec2;
+        const N: Modifiers = Modifiers::NONE;
+        let c = Controls::default();
+        let pane = Rect::from_min_max(Pos2::ZERO, Pos2::new(1000.0, 600.0));
+        let from = Pos2::new(300.0, 200.0);
+        // What is drawn for a band that goes so far from there.
+        let marks = |c: &Controls, m: Modifiers, by: Vec2| {
+            let to = from + by;
+            let region = Rect::from_two_pos(from, to);
+            let region = match c.band_axes(m, [from, to]) {
+                Axes::X => region.with_min_y(pane.top()).with_max_y(pane.bottom()),
+                Axes::Y => region.with_min_x(pane.left()).with_max_x(pane.right()),
+                Axes::Both => region,
+            };
+            (c.band_marks(m, [from, to], region), region)
+        };
+        let ends = |mark: &Vec<Pos2>| (mark[1], mark[2]);
+        // One of a time is between two brackets, as high as the pointer can go up and down.
+        for (wide, most) in [(15.0, 9.0), (25.0, 15.0), (200.0, 20.0), (-200.0, 20.0)] {
+            let (of, region) = marks(&c, N, Vec2::new(wide, 3.0));
+            let at: Vec<_> = of.iter().map(ends).collect();
+            let is = |x: f32| (Pos2::new(x, from.y - most), Pos2::new(x, from.y + most));
+            assert_eq!(at, [is(region.left()), is(region.right())], "{wide}");
+            for side in [-1.0, 1.0] {
+                let axes = |high: f32| c.band_axes(N, [from, from + Vec2::new(wide, side * high)]);
+                assert_eq!(axes(most - 0.5), Axes::X, "{wide}");
+                assert_ne!(axes(most + 0.5), Axes::X, "{wide}");
+            }
+        }
+        // One of values is between two that lie.
+        for (high, most) in [(25.0, 15.0), (-150.0, 20.0)] {
+            let (of, region) = marks(&c, N, Vec2::new(2.0, high));
+            let at: Vec<_> = of.iter().map(ends).collect();
+            let is = |y: f32| (Pos2::new(from.x - most, y), Pos2::new(from.x + most, y));
+            assert_eq!(at, [is(region.top()), is(region.bottom())], "{high}");
+            assert_eq!(c.band_axes(N, [from, from + Vec2::new(most + 0.5, high)]), Axes::Both);
+        }
+        // A box has its corners marked, inside of it.
+        let (of, region) = marks(&c, N, Vec2::new(150.0, 80.0));
+        assert_eq!(of.len(), 4);
+        assert!(of.iter().flatten().all(|p| region.contains(*p)));
+        // Nothing for what is too small to be a region, or for what the keys say, or without it.
+        assert!(marks(&c, N, Vec2::new(9.0, 2.0)).0.is_empty());
+        for m in [H, V] {
+            assert!(marks(&c, m, Vec2::new(150.0, 3.0)).0.is_empty());
+        }
+        let off = Controls { box_zoom: false, ..c };
+        assert!(marks(&off, N, Vec2::new(150.0, 3.0)).0.is_empty());
     }
 
     #[test]
@@ -913,7 +1083,7 @@ Shift + Alt + Left Mouse | Drag Plot, changing only Shift";
         let right = |m| press(at, PointerButton::Secondary, true, m);
         let events =
             [wheel(1.0, Modifiers::NONE), wheel(1.0, V), wheel(1.0, H), right(V), right(H)];
-        let (out, now) = c.translate(&events, V, false, &mut None);
+        let (out, now) = c.translate(&events, V, false, &mut Pressed::default());
         // Control is x to plotcore and Shift is y; reversed, the wheel turns the other way.
         assert_eq!(
             out,
@@ -933,9 +1103,9 @@ Shift + Alt + Left Mouse | Drag Plot, changing only Shift";
         let c = Controls::default();
         let (from, to) = (Pos2::new(50.0, 60.0), Pos2::new(90.0, 75.0));
         let left = |pos, pressed, m| press(pos, PointerButton::Primary, pressed, m);
-        let mut drag = None;
+        let mut drag = Pressed::default();
         c.translate(&[left(from, true, V)], V, false, &mut drag);
-        assert_eq!(drag, Some(from));
+        assert_eq!(drag.view, Some(from));
         let (out, _) = c.translate(&[Event::PointerMoved(to)], V, false, &mut drag);
         assert_eq!(out, [Event::PointerMoved(Pos2::new(50.0, 75.0))]);
         // The key let go of, or the other one taken, is as if it had been so all along.
@@ -943,9 +1113,47 @@ Shift + Alt + Left Mouse | Drag Plot, changing only Shift";
         assert_eq!(out, [Event::PointerMoved(Pos2::new(90.0, 60.0))]);
         let (out, _) = c.translate(&[left(to, false, Modifiers::NONE)], H, false, &mut drag);
         assert_eq!(out, [left(to, false, Modifiers::NONE)]);
-        assert_eq!(drag, None);
+        assert_eq!(drag.view, None);
         let (out, _) = c.translate(&[Event::PointerMoved(to)], V, false, &mut drag);
         assert_eq!(out, [Event::PointerMoved(to)], "no drag, nothing confined");
+    }
+
+    #[test]
+    fn a_band_that_is_hardly_high_is_of_a_time_and_one_hardly_wide_of_values() {
+        let from = Pos2::new(100.0, 200.0);
+        let of = |x: f32, y: f32| boxed(from, from + egui::vec2(x, y));
+        // However wide it is, so little up and down is none.
+        assert_eq!([of(300.0, 5.0), of(-300.0, -19.0), of(6.0, 7.0)], [Axes::X; 3]);
+        assert_eq!([of(5.0, 300.0), of(-19.0, -300.0), of(8.0, 15.0)], [Axes::Y; 3]);
+        // A box of some height is one, be it small or long.
+        assert_eq!([of(300.0, 21.0), of(21.0, 300.0), of(15.0, 12.0)], [Axes::Both; 3]);
+
+        // plotcore is told while it is drawn, and again when it is let go of.
+        let c = Controls::default();
+        let right = |pos, pressed, m| press(pos, PointerButton::Secondary, pressed, m);
+        let drawn = |c: &Controls, by: egui::Vec2, m: Modifiers| {
+            let mut at = Pressed::default();
+            let to = from + by;
+            c.translate(&[right(from, true, m)], m, false, &mut at);
+            let (out, held) = c.translate(&[Event::PointerMoved(to)], m, false, &mut at);
+            assert_eq!(out, [Event::PointerMoved(to)]);
+            let (out, after) = c.translate(&[right(to, false, m)], m, false, &mut at);
+            assert_eq!((out, after), (vec![right(to, false, held)], c.axes(m).keys()));
+            assert_eq!(at, Pressed::default());
+            held
+        };
+        let (flat, narrow) = (egui::vec2(200.0, 4.0), egui::vec2(4.0, 200.0));
+        let (x, y) = (Axes::X.keys(), Axes::Y.keys());
+        assert_eq!(drawn(&c, flat, Modifiers::NONE), x);
+        assert_eq!(drawn(&c, narrow, Modifiers::NONE), y);
+        assert_eq!(drawn(&c, egui::vec2(200.0, 90.0), Modifiers::NONE), Modifiers::NONE);
+        // A key says it whatever it looks like, and both of them that it is just what it is.
+        assert_eq!((drawn(&c, flat, V), drawn(&c, narrow, H)), (y, x));
+        assert_eq!(drawn(&c, flat, V | H), Modifiers::NONE);
+        // It can be switched off, and is on in settings from before it was there.
+        let off = Controls { box_zoom: false, ..c };
+        assert_eq!(drawn(&off, flat, Modifiers::NONE), Modifiers::NONE);
+        assert!(ron::from_str::<Controls>("(reverse_scroll: true)").unwrap().box_zoom);
     }
 
     #[test]
@@ -953,9 +1161,9 @@ Shift + Alt + Left Mouse | Drag Plot, changing only Shift";
         let c = Controls::default();
         let at = Pos2::new(50.0, 60.0);
         let events = [press(at, PointerButton::Primary, true, T), wheel(2.0, T), wheel(1.0, T | V)];
-        let mut drag = None;
+        let mut drag = Pressed::default();
         let (out, _) = c.translate(&events, T, false, &mut drag);
-        assert_eq!((out, drag), (vec![], None));
+        assert_eq!((out, drag.view), (vec![], None));
         assert!((c.scaling(&events, false) - 1.1f64.powi(3)).abs() < 1e-12);
         let c = Controls { reverse_scroll: true, ..c };
         assert!((c.scaling(&events, false) - 1.1f64.powi(-3)).abs() < 1e-12);
@@ -965,8 +1173,8 @@ Shift + Alt + Left Mouse | Drag Plot, changing only Shift";
         let left = |m| press(at, PointerButton::Primary, true, m);
         let events = [left(Modifiers::NONE), wheel(1.0, Modifiers::NONE)];
         assert_eq!(c.translate(&events, V, true, &mut drag).0, []);
-        assert_eq!((drag, c.scaling(&events, true)), (None, 1.1));
+        assert_eq!((drag.view, c.scaling(&events, true)), (None, 1.1));
         assert_eq!(c.translate(&events, V, false, &mut drag).0.len(), 2);
-        assert_eq!((drag, c.scaling(&events, false)), (Some(at), 1.0));
+        assert_eq!((drag.view, c.scaling(&events, false)), (Some(at), 1.0));
     }
 }

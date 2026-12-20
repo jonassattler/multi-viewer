@@ -90,10 +90,15 @@ fn extent(places: &[[f64; 2]], turn: Turn) -> [f64; 4] {
         .fold(none, |[x0, x1, y0, y1], [x, y]| [x0.min(x), x1.max(x), y0.min(y), y1.max(y)])
 }
 
+/// How wide and how high what is left of a room is, with some of it empty around that.
+fn room(size: Vec2) -> [f64; 2] {
+    [size.x, size.y].map(|points| f64::from(points.max(1.0)) * (1.0 - AROUND))
+}
+
 /// How large all of some places can be in a room.
 fn fits([x0, x1, y0, y1]: [f64; 4], size: Vec2) -> f64 {
-    let room = |points: f32| f64::from(points.max(1.0)) * (1.0 - AROUND);
-    (room(size.x) / (x1 - x0)).min(room(size.y) / (y1 - y0))
+    let [w, h] = room(size);
+    (w / (x1 - x0)).min(h / (y1 - y0))
 }
 
 /// The places that are around all others, in the order they are passed in on the way around.
@@ -123,6 +128,184 @@ fn hull(mut places: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     all
 }
 
+/// How all of some places are put into a room: how far the map is turned for that, how large they
+/// are of what there is room for, and in what that leaves, how far from its middle to its edges
+/// they are: from -1, at the left or at the top, to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit {
+    turn: Turn,
+    share: f64,
+    lean: [f64; 2],
+}
+
+impl Default for Fit {
+    fn default() -> Fit {
+        Turn::NORTH.into()
+    }
+}
+
+/// As large as can be on a map that is turned so far, in the middle.
+impl From<Turn> for Fit {
+    fn from(turn: Turn) -> Fit {
+        Fit { turn, share: 1.0, lean: [0.0; 2] }
+    }
+}
+
+/// A part of a room that is better left to what else is there: where that is, from the upper left
+/// corner of the room, and how much smaller all may be for none of it to be there, at the most.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Keep {
+    pub clear: Rect,
+    pub worth: f64,
+}
+
+impl Keep {
+    /// How much smaller all may be for this place not to be there. One that is only just there is
+    /// in the way as well, if not by as much as one in the midst of it.
+    fn costs(&self, [x, y]: [f64; 2], size: Vec2) -> f64 {
+        const JUST: f64 = 0.4;
+        let r = self.clear;
+        let [left, right, top, bottom] = [r.left(), r.right(), r.top(), r.bottom()].map(f64::from);
+        if x <= left || x >= right || y <= top || y >= bottom {
+            return 0.0;
+        }
+        // The way out of it, which is never over an edge of the room.
+        let (wide, high) = (f64::from(size.x), f64::from(size.y));
+        let outs = [
+            (left > 0.0, (x - left) / (right - left)),
+            (right < wide, (right - x) / (right - left)),
+            (top > 0.0, (y - top) / (bottom - top)),
+            (bottom < high, (bottom - y) / (bottom - top)),
+        ];
+        let out = outs.into_iter().filter(|(is, _)| *is).map(|(_, far)| far).fold(1.0, f64::min);
+        self.worth * (JUST + (1.0 - JUST) * out)
+    }
+}
+
+impl Fit {
+    pub fn turn(&self) -> Turn {
+        self.turn
+    }
+
+    /// How many points what is `all` around some places is moved by, where a world is `per` wide.
+    fn moved(&self, [x0, x1, y0, y1]: [f64; 4], per: f64, size: Vec2) -> [f64; 2] {
+        let [w, h] = room(size);
+        let left = [w - (x1 - x0) * per, h - (y1 - y0) * per];
+        [0, 1].map(|i| self.lean[i] * left[i].max(0.0) / 2.0)
+    }
+
+    /// Turned as it has to be for all of some places to be as large as they can be in `size`: as
+    /// little as that takes. Where there is something to keep clear of, that can be any way round,
+    /// and they can be a little smaller, and beside the middle.
+    pub fn best(
+        places: impl IntoIterator<Item = [f64; 2]>,
+        size: Vec2,
+        keep: &[Keep],
+    ) -> Option<Fit> {
+        let places: Vec<_> = there(places).collect();
+        let around = hull(places.clone());
+        let (turn, per) = largest(&around, size)?;
+        if keep.is_empty() || !per.is_finite() {
+            return Some(Turn::degrees(turn).into());
+        }
+        /// What is better by less than this is not worth to turn the map for.
+        const WORTH: f64 = 1.0005;
+        /// What it costs to be at an edge of the room, and not in the middle.
+        const BESIDE: f64 = 0.01;
+        const SHARES: [f64; 7] = [1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7];
+        const LEANS: [f64; 5] = [0.0, -0.5, 0.5, -1.0, 1.0];
+        let mut best = (Fit::from(Turn::degrees(turn)), f64::NEG_INFINITY);
+        let mut turned = Vec::new();
+        let mut search = |degrees: f64, worth: f64| {
+            let turn = Turn::degrees(degrees);
+            let all @ [x0, x1, y0, y1] = extent(&around, turn);
+            let fits = fits(all, size);
+            turned.clear();
+            let middle = [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
+            turned.extend(places.iter().map(|&at| {
+                let [x, y] = turn.out(at);
+                [x - middle[0], y - middle[1]]
+            }));
+            for share in SHARES {
+                let large = fits / per * share;
+                // Nor can it be the best if nothing were in the way.
+                if large <= best.1 * worth {
+                    break;
+                }
+                for lean in LEANS.iter().flat_map(|&x| LEANS.map(|y| [x, y])) {
+                    let fit = Fit { turn, share, lean };
+                    let beside = BESIDE * (lean[0].abs() + lean[1].abs());
+                    let most = large * (1.0 - beside);
+                    if most <= best.1 * worth {
+                        continue;
+                    }
+                    let per = fits * share;
+                    let by = fit.moved(all, per, size);
+                    let half = [f64::from(size.x) / 2.0, f64::from(size.y) / 2.0];
+                    let cost = keep.iter().map(|keep| {
+                        let of = |at: &[f64; 2]| {
+                            keep.costs([0, 1].map(|i| half[i] + by[i] + at[i] * per), size)
+                        };
+                        turned.iter().map(of).fold(0.0, f64::max)
+                    });
+                    let good = most * (1.0 - cost.sum::<f64>());
+                    if good > best.1 * worth {
+                        best = (fit, good);
+                    }
+                }
+            }
+            best.0.turn.in_degrees()
+        };
+        let mut about = turn;
+        for step in 0..=36 {
+            for side in [5.0, -5.0] {
+                about = search(turn + f64::from(step) * side, WORTH);
+            }
+        }
+        for by in [1.0, 0.1] {
+            let from = about;
+            for step in -5..=5 {
+                about = search(from + f64::from(step) * by, 1.0);
+            }
+        }
+        Some(best.0)
+    }
+}
+
+/// How far the map has to be turned for all of some places, which are those around them, to be as
+/// large as they can be, and how large that is. As little as that takes, and no further than to
+/// either side: the other way round they are as large.
+fn largest(around: &[[f64; 2]], size: Vec2) -> Option<(f64, f64)> {
+    /// What is larger by less than this is not worth to turn the map for.
+    const WORTH: f64 = 1.0005;
+    if around.is_empty() {
+        return None;
+    }
+    let per = |degrees: f64| fits(extent(around, Turn::degrees(degrees)), size);
+    let mut best = (0.0, per(0.0));
+    let mut search = |degrees: f64, worth: f64| {
+        let per = per(degrees);
+        if per > best.1 * worth {
+            best = (degrees, per);
+        }
+        best.0
+    };
+    let mut about = 0.0;
+    for step in 1..=180 {
+        for side in [0.5, -0.5] {
+            about = search(f64::from(step) * side, WORTH);
+        }
+    }
+    // It is the best where two sides of it are as near to the edges, between these steps.
+    for by in [0.05, 0.005] {
+        let from = about;
+        for step in -10..=10 {
+            about = search(from + f64::from(step) * by, 1.0);
+        }
+    }
+    Some(best)
+}
+
 impl Camera {
     /// All of some places, as large as they fit into `size`, with north up. None if there is none.
     pub fn over(places: impl IntoIterator<Item = [f64; 2]>, size: Vec2) -> Option<Camera> {
@@ -135,46 +318,24 @@ impl Camera {
         size: Vec2,
         turn: Turn,
     ) -> Option<Camera> {
+        Camera::fitted(places, size, turn.into())
+    }
+
+    /// All of some places, put into `size` like this.
+    pub fn fitted(
+        places: impl IntoIterator<Item = [f64; 2]>,
+        size: Vec2,
+        fit: Fit,
+    ) -> Option<Camera> {
         let places: Vec<_> = there(places).collect();
-        (!places.is_empty()).then(|| Camera::around(&places, size, turn))
-    }
-
-    /// Turned as it has to be for all of some places to be as large as they can be in `size`:
-    /// as little as that takes, and no further than to either side.
-    pub fn best(places: impl IntoIterator<Item = [f64; 2]>, size: Vec2) -> Option<Camera> {
-        /// What is larger by less than this is not worth to turn the map for.
-        const WORTH: f64 = 1.0005;
-        let places = hull(there(places).collect());
-        let per = |degrees: f64| fits(extent(&places, Turn::degrees(degrees)), size);
-        let mut best = (0.0, per(0.0));
-        let mut search = |degrees: f64, worth: f64| {
-            let per = per(degrees);
-            if per > best.1 * worth {
-                best = (degrees, per);
-            }
-            best.0
-        };
-        let mut about = 0.0;
-        for step in 1..=180 {
-            for side in [0.5, -0.5] {
-                about = search(f64::from(step) * side, WORTH);
-            }
-        }
-        // It is the best where two sides of it are as near to the edges, between these steps.
-        for by in [0.05, 0.005] {
-            let from = about;
-            for step in -10..=10 {
-                about = search(from + f64::from(step) * by, 1.0);
-            }
-        }
-        (!places.is_empty()).then(|| Camera::around(&places, size, Turn::degrees(about)))
-    }
-
-    fn around(places: &[[f64; 2]], size: Vec2, turn: Turn) -> Camera {
-        let all @ [x0, x1, y0, y1] = extent(places, turn);
-        let middle = turn.back([(x0 + x1) / 2.0, (y0 + y1) / 2.0]);
-        // One place alone is as near as anything can be.
-        Camera { middle, per: fits(all, size), turn }.within(size)
+        (!places.is_empty()).then(|| {
+            let all @ [x0, x1, y0, y1] = extent(&places, fit.turn);
+            // One place alone is as near as anything can be.
+            let per = fits(all, size) * fit.share;
+            let [x, y] = fit.moved(all, per, size).map(|by| if per.is_finite() { by } else { 0.0 });
+            let middle = fit.turn.back([(x0 + x1) / 2.0 - x / per, (y0 + y1) / 2.0 - y / per]);
+            Camera { middle, per, turn: fit.turn }.within(size)
+        })
     }
 
     /// How far it is turned.
@@ -255,6 +416,22 @@ impl View {
         View { camera: camera.within(rect.size()), rect }
     }
 
+    /// The nearest there is to it on which a tile is a whole number of pixels wide: one that is
+    /// drawn as wide is seen as it is. Nothing is half a pixel from where it was for each tile
+    /// that it is away from the middle.
+    pub fn in_pixels(self, pixels_per_point: f32) -> View {
+        let tiles = self.camera.zoom().round().max(0.0).exp2();
+        let pixel = tiles / f64::from(pixels_per_point.max(0.1));
+        let per = (self.camera.per / pixel).round() * pixel;
+        let is = View::new(Camera { per, ..self.camera }, self.rect);
+        // The world has to fill the room all the same.
+        if is.camera.per == per {
+            return is;
+        }
+        let per = if per < is.camera.per { per + pixel } else { per - pixel };
+        View::new(Camera { per, ..self.camera }, self.rect)
+    }
+
     pub fn camera(&self) -> Camera {
         self.camera
     }
@@ -324,6 +501,26 @@ impl View {
             .filter(|run| run.len() > 1)
             .map(|run| Shape::line(run.iter().map(|&p| self.on_screen(p)).collect(), stroke))
             .collect()
+    }
+
+    /// The same, round at its ends and where it turns sharply. Its colour is to be one that
+    /// nothing is seen through: there it is over itself.
+    pub fn round_line(&self, on_world: &[[f64; 2]], stroke: Stroke) -> Vec<Shape> {
+        /// The cosine of how far it turns where that is not seen.
+        const SHARP: f32 = 0.6;
+        let mut out = self.line(on_world, stroke);
+        let dot = |at: Pos2| Shape::circle_filled(at, stroke.width / 2.0, stroke.color);
+        let mut dots = Vec::new();
+        for shape in &out {
+            let Shape::Path(path) = shape else { continue };
+            dots.extend([path.points.first(), path.points.last()].into_iter().flatten().copied());
+            dots.extend(path.points.windows(3).filter_map(|w| {
+                let (a, b) = ((w[1] - w[0]).normalized(), (w[2] - w[1]).normalized());
+                (a.dot(b) < SHARP).then_some(w[1])
+            }));
+        }
+        out.extend(dots.into_iter().map(dot));
+        out
     }
 }
 
@@ -446,7 +643,11 @@ mod tests {
                 .fold(Rect::NOTHING, |r, at| r | Rect::from_min_max(at, at))
         };
         // The longest there is in a room is from corner to corner.
-        let camera = Camera::best(diagonal.iter().copied(), size).unwrap();
+        let best = |places: &[[f64; 2]]| {
+            let fit = Fit::best(places.iter().copied(), size, &[])?;
+            Camera::fitted(places.iter().copied(), size, fit)
+        };
+        let camera = best(&diagonal).unwrap();
         let turn = 45.0 - (450.0f64 / 720.0).atan().to_degrees();
         assert!((camera.turn().in_degrees() - turn).abs() < 0.01, "{:?}", camera.turn());
         let is = all(&diagonal, camera);
@@ -457,14 +658,14 @@ mod tests {
         // Never by more than a quarter: the other way round it is as large.
         let [x, y] = world(MUNICH);
         let upright = [degrees([x, y]), degrees([x, y + 0.01])];
-        let turn = Camera::best(upright, size).unwrap().turn().in_degrees();
+        let turn = best(&upright).unwrap().turn().in_degrees();
         assert!(turn.abs() < 90.0, "{turn}");
         // What is best as it is, is not turned; and one place alone is none to turn for.
         let corners = [[0.0, 0.0], [0.016, 0.0], [0.016, 0.01], [0.0, 0.01]];
         let corners = corners.map(|[a, b]| degrees([x + a, y + b]));
-        assert_eq!(Camera::best(corners, size).unwrap().turn(), Turn::NORTH);
-        assert_eq!(Camera::best([MUNICH], size).unwrap().turn(), Turn::NORTH);
-        assert_eq!(Camera::best([], size), None);
+        assert_eq!(best(&corners).unwrap().turn(), Turn::NORTH);
+        assert_eq!(best(&[MUNICH]).unwrap().turn(), Turn::NORTH);
+        assert_eq!(best(&[]), None);
         // No other turn has it larger.
         let many: Vec<_> = (0..400)
             .map(|i| {
@@ -472,12 +673,97 @@ mod tests {
                 [11.0 + 0.3 * a.cos() + 0.1 * (3.1 * a).sin(), 48.0 + 0.1 * a.sin()]
             })
             .collect();
-        let best = Camera::best(many.iter().copied(), size).unwrap();
+        let best = best(&many).unwrap();
         for degrees in -900..900 {
             let turn = Turn::degrees(f64::from(degrees) / 10.0);
             let other = Camera::over_turned(many.iter().copied(), size, turn).unwrap();
             assert!(other.per <= best.per * 1.001, "{degrees}");
         }
+    }
+
+    #[test]
+    fn what_is_to_be_kept_clear_is_if_that_costs_little() {
+        let size = room().size();
+        let corner = |w: f32, h: f32, top: bool| {
+            let y = if top { 0.0 } else { size.y - h };
+            Rect::from_min_size(Pos2::new(size.x - w, y), Vec2::new(w, h))
+        };
+        let keep = |worth| [Keep { clear: corner(240.0, 120.0, false), worth }];
+        let from = world(MUNICH);
+        let way = |at: fn(f64) -> [f64; 2]| -> Vec<[f64; 2]> {
+            let on = |i: i32| at(f64::from(i) / 200.0).map(|v| v * 0.001);
+            (0..=200).map(on).map(|[x, y]| degrees([from[0] + x, from[1] + y])).collect()
+        };
+        let there = |places: &[[f64; 2]], fit: Fit, keep: &Keep| {
+            let camera = Camera::fitted(places.iter().copied(), size, fit).unwrap();
+            let v = View::new(camera, Rect::from_min_size(Pos2::ZERO, size));
+            assert!(places.iter().all(|&p| v.rect().shrink(20.0).contains(v.place(p))));
+            let on = places.iter().filter(|&&p| keep.clear.contains(v.place(p))).count();
+            (on, v.world_width())
+        };
+        // From corner to corner it is the longest, from the upper left one as from the lower left.
+        let line = way(|x| [x, x * 0.625]);
+        let free = Fit::best(line.iter().copied(), size, &[]).unwrap();
+        assert!(there(&line, free, &keep(0.3)[0]).0 > 0);
+        let fit = Fit::best(line.iter().copied(), size, &keep(0.3)).unwrap();
+        let (on, per) = there(&line, fit, &keep(0.3)[0]);
+        assert_eq!(on, 0, "{fit:?}");
+        assert!((per / there(&line, free, &keep(0.3)[0]).1 - 1.0).abs() < 0.01, "{fit:?}");
+        // An L has its corner where nothing has to be, though that takes to turn it all around.
+        let bent = way(|x| if x < 0.5 { [2.0 * x, 0.7] } else { [1.0, 1.4 * (1.0 - x)] });
+        let fit = Fit::best(bent.iter().copied(), size, &keep(0.3)).unwrap();
+        assert_eq!(there(&bent, fit, &keep(0.3)[0]).0, 0, "{fit:?}");
+        // One that is everywhere is a little smaller, and no smaller than it is worth.
+        let round = way(|x| {
+            let (sin, cos) = (x * std::f64::consts::TAU).sin_cos();
+            [
+                0.8 + 0.8 * cos.signum() * cos.abs().powf(0.3),
+                0.5 * sin.signum() * sin.abs().powf(0.3),
+            ]
+        });
+        let free = Fit::best(round.iter().copied(), size, &[]).unwrap();
+        let whole = there(&round, free, &keep(0.3)[0]).1;
+        for worth in [0.0, 0.05, 0.3] {
+            let fit = Fit::best(round.iter().copied(), size, &keep(worth)).unwrap();
+            let per = there(&round, fit, &keep(worth)[0]).1;
+            assert!(per >= whole * (1.0 - worth) * 0.999, "{worth}: {fit:?}");
+            if worth == 0.0 {
+                assert_eq!(fit.share, 1.0);
+            }
+        }
+        // What matters more is kept clear rather than what matters less.
+        let both = [
+            Keep { clear: corner(240.0, 120.0, false), worth: 0.3 },
+            Keep { clear: corner(100.0, 100.0, true), worth: 0.05 },
+        ];
+        let fit = Fit::best(bent.iter().copied(), size, &both).unwrap();
+        assert_eq!(there(&bent, fit, &both[0]).0, 0, "{fit:?}");
+        // And there is no less of one place, or of none.
+        assert!(Fit::best([MUNICH], size, &both).is_some());
+        assert_eq!(Fit::best([], size, &both), None);
+    }
+
+    #[test]
+    fn a_tile_is_a_whole_number_of_pixels_wide() {
+        for pixels_per_point in [1.0f32, 1.1, 1.25, 2.0] {
+            for factor in [1.0, 1.09, 1.3, 1.71, 0.4] {
+                let v = view(&[MUNICH, VIENNA]);
+                let v = View::new(v.camera().zoomed(factor, Vec2::ZERO, room().size()), room());
+                let is = v.in_pixels(pixels_per_point);
+                let tiles = v.camera().zoom().round().exp2();
+                let wide = is.world_width() / tiles * f64::from(pixels_per_point);
+                assert!((wide - wide.round()).abs() < 1e-6, "{wide}");
+                assert!((is.world_width() / v.world_width() - 1.0).abs() < 0.0015);
+                assert_eq!(is.camera().turn(), v.camera().turn());
+                assert!(is.place(MUNICH).distance(v.place(MUNICH)) < 0.75);
+                assert_eq!(is.in_pixels(pixels_per_point).world_width(), is.world_width());
+            }
+        }
+        // As far off as it goes the world still fills the room.
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(801.3, 500.0));
+        let far = Camera::over([[-170.0, -60.0], [170.0, 70.0]], wide.size()).unwrap();
+        let far = View::new(far.zoomed(1e-9, Vec2::ZERO, wide.size()), wide).in_pixels(1.1);
+        assert!(far.world_width() >= 801.3 && far.world_width() < 803.0);
     }
 
     #[test]
@@ -535,5 +821,16 @@ mod tests {
             .collect();
         assert_eq!(lengths, [2, 3]);
         assert!(v.line(&[], stroke).is_empty());
+        // Round at the ends of both, and where the second one turns back.
+        let round = v.round_line(&[a, b, none, a, none, none, b, a, b], stroke);
+        let dots: Vec<Pos2> = round
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Circle(c) => Some(c.center),
+                _ => None,
+            })
+            .collect();
+        let [a, b] = [MUNICH, VIENNA].map(|p| v.place(p));
+        assert_eq!(dots, [a, b, b, b, a]);
     }
 }

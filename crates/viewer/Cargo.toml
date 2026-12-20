@@ -49,9 +49,12 @@ flate2.workspace = true
 # The search terms of Options > Advanced.
 regex.workspace = true
 
-# To start under XWayland, where winit 0.30 hands files dropped onto the window on.
+# To choose between Wayland and X11, and under Wayland to have files dropped onto the window and an
+# icon for it, neither of which winit 0.30 does.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland"] }
 
 [target.'cfg(windows)'.dependencies]

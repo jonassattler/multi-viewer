@@ -64,6 +64,7 @@ use crate::files::{FileId, Prepared, SeriesKey};
 use crate::geo::{self, Tab};
 use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
 use crate::names::{FilePart, Name};
+use crate::pixels::{self, Pixels};
 use crate::post;
 use crate::settings::LineMode;
 use crate::slider::{Hold, Marked, Slider, STEP_INSET};
@@ -150,6 +151,8 @@ pub struct Geometry {
     pub pinned: Vec<Said>,
     /// The items of a plot's context menu while it is open, its submenus' among them.
     pub menu: Vec<(String, Rect)>,
+    /// What says on a band that is drawn over a plot what it is of, a line each.
+    pub band_marks: Vec<Vec<Pos2>>,
 }
 
 impl Default for Geometry {
@@ -167,6 +170,7 @@ impl Default for Geometry {
             cursors: Vec::new(),
             pinned: Vec::new(),
             menu: Vec::new(),
+            band_marks: Vec::new(),
         }
     }
 }
@@ -185,15 +189,17 @@ pub struct ItemRects {
     /// All of it: its header, its figures and its handle.
     pub rect: Rect,
     pub header: Rect,
-    /// The button of its Export menu, the ⚙ that opens its Plot Options, and the buttons that
-    /// minimise and remove it.
+    /// The button that puts its series on the map, where there is one; that of its Export menu, the
+    /// ⚙ that opens its Plot Options, and the buttons that minimise and remove it.
+    pub map: Option<Rect>,
     pub export: Rect,
     pub options: Rect,
     pub collapse: Rect,
     pub close: Rect,
     pub handle: Rect,
-    /// The chip of each series named in the header.
+    /// The chip of each series named in the header, and the sign on it of one that is on the map.
     pub chips: Vec<(SeriesKey, Rect)>,
+    pub on_map: Vec<(SeriesKey, Rect)>,
     /// The icon on a group's chip that takes its plot out of the group.
     pub detach: Vec<(SeriesKey, Rect)>,
     pub rows: Vec<RowRects>,
@@ -344,8 +350,8 @@ pub struct PaneState {
     pub reveal: Option<ItemId>,
     /// The drag on the overview.
     hold: Option<Hold>,
-    /// Where the left button went down for a drag that plotcore is to have.
-    pressed: Option<Pos2>,
+    /// Where a button went down for a drag that plotcore is to have.
+    pressed: controls::Pressed,
     /// The x window as that drag began.
     dragged_from: Option<[f64; 2]>,
     /// The plot being moved by hand.
@@ -601,7 +607,7 @@ impl PaneState {
             let looks = recipe.lines.iter().map(|l| LineLook {
                 parts: app.parts(l.key, &l.unit),
                 colours: [false, true].map(|dark| app.colour_in(l.key, dark)),
-                scales: [false, true].map(|dark| app.plot_scale_in(l.key, dark)),
+                scale: app.plot_scale(l.key),
                 style: app.style(l.key),
                 marked: fig.is_some_and(|f| f.marked.contains_key(&l.key)),
             });
@@ -730,16 +736,11 @@ pub(crate) fn base_figure() -> Figure {
     let _ = figure.set_style("labelMargin", f64::from(NUMBERS_W));
     // Carbon's corners are square.
     let _ = figure.set_style("radius", 0.0);
-    let _ = figure.set_style("lineWidth", f64::from(LINE_W));
     figure
 }
 
-/// How wide the line of a plot is, and by how much one is wider that has a colour for each of its
-/// values: in a thin line they are hard to tell apart.
-pub(crate) const LINE_W: f32 = 1.5;
-pub(crate) const MAPPED_MORE: f32 = 1.0;
-/// The edge around such a line, which is seen where the line itself is hardly: how wide it is,
-/// and how much there is of it.
+/// The edge around a line that has a colour for each of its values, which is seen where the line
+/// itself hardly is: how wide it is, and how much there is of it.
 const EDGE_W: f64 = 0.75;
 const EDGE: f64 = 0.4;
 
@@ -749,7 +750,6 @@ pub(crate) struct Dress {
     pub colour: Option<plotcore::Rgba>,
     /// The colours of its values as they are drawn, if it has one for each.
     pub scale: Option<Scale>,
-    /// How wide it is, if it has not.
     pub width: f32,
     pub dark: bool,
 }
@@ -765,8 +765,7 @@ impl Dress {
         let stops = self.scale.as_ref().map(Scale::stops).unwrap_or_default();
         let _ = f.set_line_value_colours(line, &stops);
         let _ = f.set_line_bool(line, "valueBar", mapped);
-        let more = if mapped { MAPPED_MORE } else { 0.0 };
-        let _ = f.set_line_number(line, "width", f64::from(self.width + more));
+        let _ = f.set_line_number(line, "width", f64::from(self.width));
         let edge = || (rgba(ink, EDGE), EDGE_W);
         let _ = f.set_line_casing(line, mapped.then(edge));
     }
@@ -1202,6 +1201,21 @@ pub(crate) fn rgba(c: Color32, alpha: f64) -> plotcore::Rgba {
 /// How much of the interactive blue is over what a drag would select or drop into.
 pub(crate) const SELECTS: f32 = 0.12;
 
+/// What says what a band over a plot is of, in `pane`: in the blue of its edge, and off what is
+/// drawn there by a line of the ground.
+fn paint_band_marks(ui: &Ui, pane: Rect, marks: &[Vec<Pos2>]) {
+    /// How wide they are, and how much of that is outside of the band, whose own edge is the rest.
+    const WIDE: f32 = 3.0;
+    const OUT: f32 = 1.0;
+    let (t, px) = (carbon::of(ui), Pixels::of(ui));
+    // They are beyond the edge of the pane, if the band goes to that.
+    let p = ui.painter().with_clip_rect(pane.expand(WIDE).intersect(ui.clip_rect()));
+    let pieces = px.along_sides(marks, WIDE, OUT);
+    let off = px.wide(1.0);
+    pixels::fill(&p, pieces.iter().map(|piece| piece.expand(off)), t.background);
+    pixels::fill(&p, pieces, t.interactive);
+}
+
 /// `rect` as where a drag would drop what it holds.
 fn paint_target(p: &egui::Painter, t: &carbon::Tokens, rect: Rect) {
     let fill = t.interactive.gamma_multiply(SELECTS);
@@ -1629,11 +1643,10 @@ impl PaneState {
                 as_built.push(row);
             }
             // Colours as they are now: the palette or the theme may have changed.
-            let dress = |&(k, _): &(SeriesKey, i32)| Dress {
-                colour: app.colour_rgba(k),
-                scale: app.plot_scale_in(k, app.dark),
-                width: LINE_W,
-                dark: app.dark,
+            let dress = |&(k, _): &(SeriesKey, i32)| {
+                let scale = app.plot_scale(k);
+                let width = app.settings.lines.of(scale.is_some());
+                Dress { colour: app.colour_rgba(k), scale, width, dark: app.dark }
             };
             let colours: Vec<Dress> = fig.lines.iter().map(dress).collect();
             if colours != fig.colours {
@@ -1751,12 +1764,14 @@ impl PaneState {
                     Pos2::new(column.right(), y),
                 ),
                 header,
+                map: None,
                 export: Rect::NOTHING,
                 options: Rect::NOTHING,
                 collapse: Rect::NOTHING,
                 close: Rect::NOTHING,
                 handle,
                 chips: Vec::new(),
+                on_map: Vec::new(),
                 detach: Vec::new(),
                 rows: rects,
                 outlines: Vec::new(),
@@ -1802,12 +1817,12 @@ impl PaneState {
         // The figures' events: what is held means to plotcore what Controls says it does.
         let controls = app.settings.controls;
         let x_key = controls::x_held(ui.ctx());
-        let was_pressed = self.pressed.is_some();
+        let was_pressed = self.pressed.view.is_some();
         let (mut events, mut keys) =
             ui.input(|i| controls.translate(&i.events, i.modifiers, x_key, &mut self.pressed));
         // A drag up and down leaves x as it was, though the plot itself can move sideways under
         // the pointer, its numbers on the left becoming longer or shorter.
-        let dragging = was_pressed || self.pressed.is_some();
+        let dragging = was_pressed || self.pressed.view.is_some();
         self.dragged_from = self.dragged_from.filter(|_| was_pressed).or(self.x_view);
         let upright = dragging && ui.input(|i| controls.axes(i.modifiers)) == Axes::Y;
         let keep_x = self.dragged_from.filter(|_| upright);
@@ -1830,6 +1845,7 @@ impl PaneState {
         let mut moved: Option<[f64; 2]> = None;
         let mut regauged = false;
         self.last.menu.clear();
+        self.last.band_marks.clear();
         for it in &mut items {
             let Some(item) = self.model.item(it.id).cloned() else { continue };
             if item.is_group() {
@@ -1967,6 +1983,21 @@ impl PaneState {
                     None => fig.marked.clear(),
                 }
                 overlay(ui, app, &members, row);
+                let region = fig.view.last_scene().and_then(|scene| scene.band);
+                if let Some((region, band)) = region.zip(self.pressed.band) {
+                    let ends = [
+                        Vec2::new(region.x as f32, region.y as f32),
+                        Vec2::new(
+                            (region.x + region.width) as f32,
+                            (region.y + region.height) as f32,
+                        ),
+                    ];
+                    let [min, max] = ends.map(|end| row.figure.min + end);
+                    let keys = ui.input(|i| i.modifiers);
+                    let marks = controls.band_marks(keys, band, Rect::from_min_max(min, max));
+                    paint_band_marks(ui, row.pane.unwrap_or(row.figure), &marks);
+                    self.last.band_marks = marks;
+                }
             }
             it.outlines = outlines(app, &item, it);
             for &(rect, colour) in &it.outlines {
@@ -2445,7 +2476,9 @@ impl PaneState {
         let export = button(options.left() - BUTTON_GAP);
         export_button(ui, item, export, acts, &mut self.last.menu);
         (it.export, it.options, it.collapse, it.close) = (export, options, collapse, close);
-        let right = export.left() - 8.0;
+        let map = button(export.left() - BUTTON_GAP);
+        it.map = map_button(ui, app, item, map, acts).then_some(map);
+        let right = it.map.unwrap_or(export).left() - 8.0;
         if group {
             // The way the group is drawn, at the right of its chips: Carbon's inline
             // dropdown, as wide as the longest of them.
@@ -2523,10 +2556,14 @@ impl PaneState {
         // Room for "+N" when not all fit.
         let more_w = if n > 1 { 30.0 } else { 0.0 };
         let max_w = ((right - x - more_w) / n as f32).clamp(90.0, 320.0);
-        // The grip, the colour, and the end: the button, or the tag's padding.
-        let fixed = 6.0 + 12.0 + 4.0 + 8.0 + 6.0 + if group { 4.0 + DETACH_W } else { 10.0 };
         for (index, &key) in item.members.iter().enumerate() {
             let Some(info) = app.info(key) else { continue };
+            // What it is on the map by, while there is one to be seen.
+            let on_map = app.mapped_path(key);
+            let sign_w = if on_map.is_some() { 12.0 + 4.0 } else { 0.0 };
+            // The grip, that, the colour, and the end: the button, or the tag's padding.
+            let end_w = if group { 4.0 + DETACH_W } else { 10.0 };
+            let fixed = 6.0 + 12.0 + 4.0 + sign_w + 8.0 + 6.0 + end_w;
             let (name, whole) = (app.legend(key), app.label(key));
             let unclear = app
                 .dataset(key.file)
@@ -2583,10 +2620,18 @@ impl PaneState {
             let grip =
                 Rect::from_center_size(Pos2::new(chip.left() + 6.0 + 6.0, cy), Vec2::splat(12.0));
             carbon::paint_icon(ui.painter(), grip, Icon::Draggable, ink.gamma_multiply(0.75));
-            if let Some(swatch) = app.swatch(key) {
-                swatch.dot(ui.painter(), Pos2::new(grip.right() + 4.0 + 4.0, cy), 4.0);
+            if let Some(path) = on_map {
+                let at = Pos2::new(grip.right() + 4.0 + 6.0, cy);
+                let at = Rect::from_center_size(at, Vec2::splat(12.0));
+                let colour = app.geo.colour(&path, app.dark);
+                carbon::paint_icon(ui.painter(), at, Icon::Map, seen_on(colour, fill, ink));
+                it.on_map.push((key, at));
             }
-            let text_x = grip.right() + 4.0 + 8.0 + 6.0;
+            let dot = grip.right() + 4.0 + sign_w;
+            if let Some(swatch) = app.swatch(key) {
+                swatch.dot(ui.painter(), Pos2::new(dot + 4.0, cy), 4.0);
+            }
+            let text_x = dot + 8.0 + 6.0;
             let name_w = galley.size().x;
             carbon::paint_centred(ui.painter(), text_x, cy, galley, carbon::LABEL, ink);
             let mut hint = whole.clone().with(
@@ -2749,12 +2794,13 @@ impl PaneState {
             Pos2::new(left, rect.top() + 2.0),
             Pos2::new(right, rect.top() + 2.0 + TRACK_H),
         );
+        let [e0, e1] = self.extent.unwrap_or([0.0, 1.0]);
+        let slider = Slider::new(Pixels::of(ui), track, false, [e0, e1]);
+        let track = slider.track;
         self.last.track = track;
         self.last.steps.clear();
         self.last.shown = None;
         self.last.marks.clear();
-        let [e0, e1] = self.extent.unwrap_or([0.0, 1.0]);
-        let slider = Slider { track, upright: false, whole: [e0, e1] };
         slider.paint_ground(ui);
         let weak = t.text_secondary;
         if self.extent.is_none() {
@@ -3133,6 +3179,64 @@ fn export_button(
     });
 }
 
+/// The button left of that for the export, in the colour of the path its series were recorded on:
+/// it puts them on the map, those that are not there yet, or else takes them off it again. Nothing
+/// where there is no map to see. Whether there is one.
+fn map_button(ui: &mut Ui, app: &App, item: &Item, rect: Rect, acts: &mut Vec<Action>) -> bool {
+    if app.geo.tab != geo::Tab::Geospatial {
+        return false;
+    }
+    let t = carbon::of(ui);
+    let paths = app.paths_of(&item.members);
+    let off: Vec<SeriesKey> =
+        item.members.iter().copied().filter(|&key| !app.geo.on_map().contains(&key)).collect();
+    let is = off.is_empty();
+    let id = Id::unique(("plot on map", item.id));
+    let response = ui.interact(rect, id, Sense::click());
+    let p = ui.painter();
+    let fill = match (is, response.hovered()) {
+        (true, true) => t.layer_selected_hover_01,
+        (true, false) => t.layer_selected_01,
+        (false, true) => t.background_hover,
+        (false, false) => Color32::TRANSPARENT,
+    };
+    p.rect_filled(rect, CornerRadius::ZERO, fill);
+    // A group can have some of each: it is that of the first then, as its outline begins with.
+    let colour = paths.first().map(|path| app.geo.colour(path, app.dark));
+    let icon = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+    carbon::paint_icon(p, icon, Icon::Map, colour.unwrap_or(t.icon_secondary));
+    if response.has_focus() {
+        let line = Stroke::new(2.0, t.focus);
+        p.rect_stroke(rect, CornerRadius::ZERO, line, StrokeKind::Inside);
+    }
+    if response.clicked() {
+        match is {
+            true => acts.extend(item.members.iter().map(|&key| Action::TakeOffMap(key))),
+            false => acts.push(Action::AddToMap(off)),
+        }
+    }
+    let hint = match (is, item.is_group(), paths.is_empty()) {
+        (true, false, _) => "It is on the map beside its path. Take it off the map",
+        (true, true, _) => "They are on the map beside their paths. Take them off the map",
+        (false, _, true) => "Add it to the map, which asks for its position",
+        (false, false, _) => "Add it to the map, beside its path",
+        (false, true, _) => "Add all of them to the map, beside their paths",
+    };
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, is, "On the map"));
+    response.hint(hint);
+    true
+}
+
+/// A colour if it can be told from what is under it, and the other one if not.
+fn seen_on(colour: Color32, ground: Color32, or: Color32) -> Color32 {
+    const LEAST: f32 = 2.0;
+    if colourmap::contrast(colour, ground) >= LEAST {
+        colour
+    } else {
+        or
+    }
+}
+
 /// The keys that copy, as the system writes them.
 fn copy_keys(ui: &Ui) -> String {
     let copy = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::C);
@@ -3218,8 +3322,7 @@ pub fn plot_options(
     });
     seen.push(("Color Map".to_owned(), mapped.rect));
     carbon::menu_divider(ui);
-    let dtype = app.info(key).map(|s| s.dtype);
-    if let Some(s) = style::options_menu(ui, app.style(key), dtype) {
+    if let Some(s) = style::options_menu(ui, app.style(key), app.default_style(key)) {
         acts.push(Action::SetStyle(key, s));
     }
 }
@@ -3507,7 +3610,7 @@ fn paint_marks(
         // Each in the colour the line has there, if that has one for each value.
         let drawn = fig.view.last_scene().and_then(|s| line_in(s, line));
         let drawn = drawn.filter(|l| !l.shades.is_empty());
-        let radius = style::MARK_RADIUS + if drawn.is_some() { MAPPED_MORE / 2.0 } else { 0.0 };
+        let radius = style::mark_radius(app.settings.lines.of(drawn.is_some()));
         for &v in &at {
             let ink = drawn.map_or(ink, |l| colour_on(l, v));
             style::paint_mark(&painter, origin + v, style.shape, radius, ink);

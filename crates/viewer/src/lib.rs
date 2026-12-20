@@ -13,6 +13,7 @@
 //! - [`post`]: series made from others by the user's Python scripts;
 //! - [`watermark`]: what is over all of it, if it is to be, its text drawn by [`lettering`];
 //! - [`units`]: quantities, the units to convert between, and their menus;
+//! - `pixels`: what is drawn on the pixels of the screen, however that is scaled;
 //! - [`carbon`]: IBM's Carbon Design System -- its colours, IBM Plex, its icons and controls;
 //! - [`about`]: the version, and the licences of what is in the executable;
 //! - [`console`]: where what is printed goes on Windows;
@@ -35,6 +36,8 @@ pub mod layout;
 pub mod lettering;
 pub mod names;
 pub mod pane;
+mod pixels;
+pub mod plot_settings;
 pub mod post;
 pub mod search;
 pub mod self_test;
@@ -45,3 +48,5 @@ pub mod text;
 pub mod tree;
 pub mod units;
 pub mod watermark;
+#[cfg(target_os = "linux")]
+pub mod wayland;

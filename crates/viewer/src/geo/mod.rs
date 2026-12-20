@@ -150,6 +150,8 @@ pub struct Geo {
     custom: HashMap<PathKey, Color32>,
     /// The series on the map, beside their paths, in the order they came there.
     on_map: Vec<SeriesKey>,
+    /// Those of them that are not to be seen beside their paths for now.
+    hidden: HashSet<SeriesKey>,
     next_stamp: u64,
     /// What is being picked for a time, in the Issues and on the map.
     pub edits: HashMap<(FileId, TimeBaseId), dialog::Edit>,
@@ -191,6 +193,20 @@ impl Geo {
 
     pub(crate) fn take_off(&mut self, gone: impl Fn(SeriesKey) -> bool) {
         self.on_map.retain(|&key| !gone(key));
+        self.hidden.retain(|&key| !gone(key));
+    }
+
+    /// Whether a series on the map is not to be seen there for now: only its slider is.
+    pub fn is_hidden(&self, key: SeriesKey) -> bool {
+        self.hidden.contains(&key)
+    }
+
+    pub(crate) fn hide(&mut self, key: SeriesKey, yes: bool) {
+        if !yes {
+            self.hidden.remove(&key);
+        } else if self.on_map.contains(&key) {
+            self.hidden.insert(key);
+        }
     }
 
     pub fn colour(&self, path: &PathKey, dark: bool) -> Color32 {
@@ -296,6 +312,16 @@ impl App {
     pub fn path_of(&self, key: SeriesKey) -> Option<PathKey> {
         let (file, time) = self.time_of(key)?;
         Some(PathKey { file, channels: self.position(file, time)?.clone() })
+    }
+
+    /// The path a series is beside on the map, while there is a map to see.
+    pub fn mapped_path(&self, key: SeriesKey) -> Option<PathKey> {
+        let there = self.geo.tab == Tab::Geospatial && self.geo.on_map.contains(&key);
+        if there {
+            self.path_of(key)
+        } else {
+            None
+        }
     }
 
     /// The paths some series were recorded on, each once, in their order.
@@ -467,6 +493,15 @@ impl App {
         let own =
             own.unwrap_or_else(|| self.channel_names(path.file, &path.channels.y).to_string());
         file.with(" › ").with(&own)
+    }
+
+    /// The channels a path is made of, as they are said beside its name.
+    pub fn position_name(&self, path: &PathKey) -> Name {
+        let of = |ids| self.channel_names(path.file, ids);
+        let (x, y) = (of(&path.channels.x), of(&path.channels.y));
+        // As a place is written.
+        let [first, second] = if path.channels.kind == Kind::LatLon { [y, x] } else { [x, y] };
+        first.with(", ").and(&second)
     }
 
     /// The names of some channels that are added up.

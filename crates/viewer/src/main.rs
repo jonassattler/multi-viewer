@@ -26,9 +26,8 @@ usage: multi-viewer [FILE…]
 
 Opens MDF 3/4, RPC III, Parquet and HDF5 files and plots their time series.
 
-On Linux under Wayland it runs through XWayland when there is one, because only there
-can files be dropped onto its window. MULTI_VIEWER_BACKEND=wayland runs it natively
-(without drag and drop), MULTI_VIEWER_BACKEND=x11 always through X11.
+On Linux it runs on Wayland where there is one. MULTI_VIEWER_BACKEND=x11 has it run on
+X11, or through XWayland, where it is less sharp on a screen that is scaled by a fraction.
 ";
 
 fn main() -> eframe::Result {
@@ -67,52 +66,90 @@ fn main() -> eframe::Result {
             .with_drag_and_drop(true)
             // The header is the title bar, with the window's buttons in it (chrome.rs).
             .with_decorations(false),
-        event_loop_builder: backend(),
         ..Default::default()
     };
-    eframe::run_native(
+    run(options, move |cc| {
+        // Before the first frame, so that it is set in IBM Plex already.
+        carbon::install(&cc.egui_ctx);
+        let mut app = app::App::new();
+        if let Some(s) = cc.storage.and_then(|s| eframe::get_value(s, settings::KEY)) {
+            app.set_settings(settings::Settings::updated(s));
+        }
+        app.jobs.set_repaint(cc.egui_ctx.clone());
+        app.keep_maps_in(multi_viewer::geo::maps::default_folder());
+        for p in paths {
+            app.open(p);
+        }
+        app
+    })
+}
+
+/// Show the window until it is closed, and in it what `make` makes.
+#[cfg(not(target_os = "linux"))]
+fn run(
+    options: eframe::NativeOptions,
+    make: impl FnOnce(&eframe::CreationContext<'_>) -> app::App,
+) -> eframe::Result {
+    eframe::run_native("multi-viewer", options, Box::new(|cc| Ok(Box::new(make(cc)))))
+}
+
+/// Show the window until it is closed, and in it what `make` makes: on Wayland where there is one,
+/// or on what `MULTI_VIEWER_BACKEND` says. What files are dropped on under Wayland is to be there
+/// before the window is, and to go before the connection to the compositor does.
+#[cfg(target_os = "linux")]
+fn run(
+    options: eframe::NativeOptions,
+    make: impl FnOnce(&eframe::CreationContext<'_>) -> app::App,
+) -> eframe::Result {
+    use multi_viewer::wayland::{self, DropTarget};
+    use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
+    use winit::platform::wayland::{EventLoopBuilderExtWayland, WindowExtWayland};
+    use winit::platform::x11::EventLoopBuilderExtX11;
+    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+
+    let mut builder = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event();
+    match std::env::var("MULTI_VIEWER_BACKEND").unwrap_or_default().to_lowercase().as_str() {
+        "wayland" => builder.with_wayland(),
+        "x11" => builder.with_x11(),
+        _ => &mut builder,
+    };
+    let mut event_loop = builder.build()?;
+    let display = match event_loop.owned_display_handle().display_handle().map(|h| h.as_raw()) {
+        Ok(RawDisplayHandle::Wayland(h)) => Some(h.display.as_ptr()),
+        _ => None,
+    };
+    // SAFETY: the event loop, whose connection it is, is dropped after the target.
+    let target = display.and_then(|display| unsafe { DropTarget::new(display) });
+    let icon = options.viewport.icon.clone();
+    let drops = target.as_ref().map(|target| target.drops.clone());
+    let mut shown = false;
+    let mut window = eframe::create_native(
         "multi-viewer",
         options,
-        Box::new(move |cc| {
-            // Before the first frame, so that it is set in IBM Plex already.
-            carbon::install(&cc.egui_ctx);
-            let mut app = app::App::new();
-            if let Some(s) = cc.storage.and_then(|s| eframe::get_value(s, settings::KEY)) {
-                app.set_settings(settings::Settings::updated(s));
+        Box::new(|cc| {
+            shown = true;
+            let toplevel = cc.winit_window().and_then(|window| window.xdg_toplevel());
+            if let ((Some(display), Some(toplevel)), Some(icon)) = ((display, toplevel), icon) {
+                // SAFETY: there is the window, and the event loop whose connection it is on.
+                // Where no icon can be set, there is the one of the installed application or none.
+                let _ = unsafe { wayland::set_icon(display, toplevel.as_ptr(), &icon) };
             }
-            app.jobs.set_repaint(cc.egui_ctx.clone());
-            app.keep_maps_in(multi_viewer::geo::maps::default_folder());
-            for p in paths {
-                app.open(p);
+            let mut app = make(cc);
+            if let Some(drops) = drops {
+                drops.seen_by(&cc.egui_ctx);
+                app.drops = Some(drops);
             }
             Ok(Box::new(app))
         }),
-    )
-}
-
-/// The windowing system to run on. winit 0.30 hands a dropped file on under X11 only, so
-/// under Wayland the window is an XWayland one when there is an X server to be had.
-#[cfg(target_os = "linux")]
-fn backend() -> Option<eframe::EventLoopBuilderHook> {
-    use winit::platform::wayland::EventLoopBuilderExtWayland;
-    use winit::platform::x11::EventLoopBuilderExtX11;
-    let wanted = std::env::var("MULTI_VIEWER_BACKEND").unwrap_or_default().to_lowercase();
-    let has = |var: &str| std::env::var_os(var).is_some_and(|v| !v.is_empty());
-    match wanted.as_str() {
-        "wayland" => Some(Box::new(|b| {
-            b.with_wayland();
-        })),
-        "x11" => Some(Box::new(|b| {
-            b.with_x11();
-        })),
-        _ if has("WAYLAND_DISPLAY") && has("DISPLAY") => Some(Box::new(|b| {
-            b.with_x11();
-        })),
-        _ => None,
+        &event_loop,
+    );
+    event_loop.run_app_on_demand(&mut window)?;
+    drop(window);
+    drop(target);
+    if !shown {
+        // eframe says why only to a log, which there is none of.
+        eprintln!("multi-viewer: no window with OpenGL can be made here");
+        std::process::exit(1);
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn backend() -> Option<eframe::EventLoopBuilderHook> {
-    None
+    Ok(())
 }

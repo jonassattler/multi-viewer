@@ -9,18 +9,19 @@ use egui::{CornerRadius, Rect, RichText, Sense, Ui, Vec2, ViewportCommand};
 use crate::app::{Action, App, SeriesData};
 use crate::carbon::{self, Checkbox, Hint, Icon, Severity, Tag, Tokens};
 use crate::controls;
-use crate::export::ui::legend_fields;
 use crate::files::{name_of, FileKind, Status};
 use crate::geo::Tab;
 use crate::names::Name;
-use crate::settings::{LineMode, Recent, Theme};
+use crate::plot_settings;
+use crate::settings::{Recent, Theme};
 use crate::text;
 use crate::units;
 use crate::watermark::{self, Watermark};
 
 /// The header: the product's name, Open…, Recent and Options at the left, the tabs in the middle,
-/// the window's own buttons at the right. The window has no title bar but this: dragged by what is free of it, it moves
-/// the window, and a double click there maximises it, as a window manager has it.
+/// the window's own buttons at the right. The window has no title bar but this: dragged by what is
+/// free of it, it moves the window, and a double click there maximises it, as a window manager has
+/// it.
 pub fn top_bar(ui: &mut Ui, app: &mut App) {
     ui.spacing_mut().item_spacing = Vec2::ZERO;
     let bar = ui.max_rect();
@@ -29,6 +30,7 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
     let maximised = ui.input(|i| i.viewport().maximized.unwrap_or(false));
     if free.drag_started_by(egui::PointerButton::Primary) {
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        app.pointer_taken = true;
     }
     if free.double_clicked() {
         ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximised));
@@ -134,7 +136,7 @@ fn resize_at(window: Rect, p: egui::Pos2) -> Option<egui::ResizeDirection> {
 
 /// The window's edges, which a window manager would draw and resize it by: a line around it,
 /// and a strip that takes the press. Drawn last, so that the strip is over the panels.
-pub fn window_edges(ui: &mut Ui) {
+pub fn window_edges(ui: &mut Ui, app: &mut App) {
     let fixed = ui.input(|i| {
         let v = i.viewport();
         v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false)
@@ -170,8 +172,27 @@ pub fn window_edges(ui: &mut Ui) {
         });
         if edge.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
             ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(way));
+            app.pointer_taken = true;
         }
     }
+}
+
+/// The window manager has moved or resized the window since the last frame, and for that it took the
+/// pointer: who lets go of the button is told to it, and not to the window. To egui the button
+/// would be held, and the header dragged, until the next click, which would do nothing but end
+/// that. So it is let go of here, as soon as the pointer is taken; if it is said once more, as on
+/// Windows, nothing comes of it.
+pub fn let_go(ctx: &egui::Context, input: &mut egui::RawInput) {
+    let (at, gone) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.latest_pos().is_none()));
+    let release = egui::Event::PointerButton {
+        pos: at.unwrap_or_default(),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    // Where it was is not where it is, if it has left the window already.
+    let gone = gone.then_some(egui::Event::PointerGone);
+    input.events.splice(0..0, std::iter::once(release).chain(gone));
 }
 
 /// A heading inside a menu: `label-01`, secondary.
@@ -267,7 +288,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     let mut open_watermark = false;
     let mut open_advanced = false;
     let mut open_about = false;
-    let dark = app.dark;
+    let mut open_plots = false;
     let align = &mut app.pane.align_starts;
     let response = carbon::header_item(ui, "Options", true);
     // Where this menu's own widgets were drawn: the self-test clicks by these.
@@ -363,67 +384,13 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
             last.watermark_on = Some(on.rect);
         });
         carbon::menu_divider(ui);
-        let settings = carbon::submenu(ui, "Plot settings", None, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            carbon::in_menu(ui, |ui| {
-                carbon::checkbox(ui, &mut s.auto_fit_other, "Auto Fit Other").hint(
-                    "When a plot is zoomed or moved, the other plots fit their y axis to the \
-                         time they now show. Off, they keep their y axis. Their time follows \
-                         either way, and the plot under the pointer never refits.",
-                )
-            });
-            carbon::in_menu(ui, |ui| {
-                let units = carbon::checkbox(ui, &mut s.units_in_readout, "Show Units in Readout");
-                last.units_in_readout = Some(units.rect);
-                units.hint("Off, the cursors say values without their units");
-            });
-            carbon::menu_divider(ui);
-            carbon::in_menu(ui, |ui| {
-                const WIDTH: f32 = 152.0;
-                carbon::on_layer(ui);
-                last.legend = legend_fields(ui, &mut s.legend, WIDTH, true, &mut last.legend_list);
-                ui.add_space(4.0);
-            });
-            carbon::menu_divider(ui);
-            menu_heading(ui, "Lines");
-            carbon::in_menu(ui, |ui| {
-                for m in LineMode::ALL {
-                    carbon::radio_value(ui, &mut s.line_mode, m, m.label()).hint(m.hint());
-                }
-            });
-            carbon::menu_divider(ui);
-            carbon::in_menu(ui, |ui| {
-                carbon::checkbox(ui, &mut s.antialias, "Antialiasing").hint(
-                    "Smooth edges, which egui feathers; off, plotcore's own triangles, \
-                         sharper and a little cheaper with very many lines",
-                )
-            });
-            carbon::menu_divider(ui);
-            menu_heading(ui, "Colours");
-            for name in crate::app::palette_names() {
-                let colours = crate::app::palette(&name, dark);
-                carbon::in_menu(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        carbon::radio_value(ui, &mut s.palette, name.clone(), palette_label(&name));
-                        let n = colours.len().min(10);
-                        let (rect, _) = ui
-                            .allocate_exact_size(egui::vec2(12.0 * n as f32, 12.0), Sense::hover());
-                        for (i, c) in colours.iter().take(n).enumerate() {
-                            let r = Rect::from_min_size(
-                                rect.min + egui::vec2(12.0 * i as f32, 0.0),
-                                egui::vec2(12.0, 12.0),
-                            );
-                            ui.painter().rect_filled(
-                                r,
-                                CornerRadius::ZERO,
-                                plotcore_egui::colour(*c),
-                            );
-                        }
-                    })
-                });
-            }
-        });
-        last.plot_settings = Some(settings.rect);
+        let plots_item = carbon::menu_item(ui, "Plot Settings")
+            .hint("How plots are drawn, what their legends say, and the colors they have");
+        last.plot_settings_item = Some(plots_item.rect);
+        open_plots = plots_item.clicked();
+        if open_plots {
+            ui.close();
+        }
         carbon::menu_divider(ui);
         let about_item = carbon::menu_item(ui, "About")
             .hint("The version, and the licenses of multi-viewer and of what it is made of");
@@ -443,6 +410,9 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     if open_controls {
         app.controls_draft = Some(app.settings.controls);
         app.controls_showing = crate::controls::Showing::default();
+    }
+    if open_plots {
+        app.plot_settings_draft = Some(plot_settings::Draft::new(&app.settings));
     }
     if open_post {
         app.act(Action::PostDialog);
@@ -479,13 +449,9 @@ pub struct Last {
     pub drop: Option<Rect>,
     /// Options ▸ Time ▸ Only Seconds.
     pub only_seconds: Option<egui::Rect>,
-    /// The "Plot settings" item, and in its menu the box "Show Units in Readout".
-    pub plot_settings: Option<egui::Rect>,
-    pub units_in_readout: Option<egui::Rect>,
-    /// In that menu what legends say, of the file and of the series, and the entries of the list
-    /// that is open.
-    pub legend: [Rect; 2],
-    pub legend_list: Vec<(String, Rect)>,
+    /// The "Plot Settings" item, and the dialog it opens.
+    pub plot_settings_item: Option<egui::Rect>,
+    pub plot_settings: Option<plot_settings::Geom>,
     /// The Recent menu.
     pub recent: RecentGeom,
     /// The "Units Menu" item of the open menu, and the table it opens.
@@ -520,10 +486,8 @@ impl Default for Last {
             window_buttons: [Rect::NOTHING; 3],
             drop: None,
             only_seconds: None,
+            plot_settings_item: None,
             plot_settings: None,
-            units_in_readout: None,
-            legend: [Rect::NOTHING; 2],
-            legend_list: Vec::new(),
             recent: RecentGeom::default(),
             units_item: None,
             units: None,
@@ -539,20 +503,6 @@ impl Default for Last {
             about_item: None,
             about: None,
             export: None,
-        }
-    }
-}
-
-/// A palette's name as a person writes it: `tol muted` is Tol muted, `safe` is
-/// Safe (colour-blind).
-fn palette_label(name: &str) -> String {
-    match name {
-        "safe" => "Safe (colour-blind, both themes)".to_owned(),
-        "carbon" => "Carbon (default)".to_owned(),
-        "okabe-ito" => "Okabe-Ito".to_owned(),
-        _ => {
-            let mut c = name.chars();
-            c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
         }
     }
 }

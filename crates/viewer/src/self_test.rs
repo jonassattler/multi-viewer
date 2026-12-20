@@ -869,7 +869,7 @@ pub fn run(dir: &Path) -> usize {
     );
     walk.app.pane.x_follow = true;
     walk.act(Action::FitAll);
-    walk.act(Action::SetStyle(a, LineStyle::default_for(p.dtype())));
+    walk.act(Action::SetStyle(a, walk.app.default_style(a)));
     // A pick of another quantity converts nothing.
     walk.act(Action::SetConvert(
         a,
@@ -1704,6 +1704,13 @@ fn units_menu(walk: &mut Walk) {
         xs.len() == 4 && xs.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5) && centred,
         &format!("rows line up: dropdowns from x {xs:?}, ticks on their line: {centred}"),
     );
+    // What does not fit into one line makes a row higher than the others.
+    let ys: Vec<f32> = geom.rows.iter().map(|r| r.check.center().y).collect();
+    let high: Vec<f32> = ys.windows(2).map(|w| w[1] - w[0]).collect();
+    walk.check(
+        high.iter().all(|h| (h - high[0]).abs() < 1.0),
+        &format!("every row is one line, the acceleration's too: {high:?} high"),
+    );
 
     // Two dropdowns sharing one id is the egui error: it draws "First use of widget ID",
     // and the menu ends up answering to the wrong row.
@@ -1932,7 +1939,7 @@ fn plot_options(walk: &mut Walk, a: SeriesKey, p: &crate::files::Prepared) {
         n as usize <= style::MAX_MARKS || marks.is_none(),
         &format!("…but not all {n} at once, too many to tell apart: {marks:?}"),
     );
-    walk.act(Action::SetStyle(a, LineStyle::default_for(p.dtype())));
+    walk.act(Action::SetStyle(a, walk.app.default_style(a)));
     walk.check(walk.app.styles.is_empty(), "options set back to the defaults are forgotten");
 
     // Integers are a staircase unless told otherwise.
@@ -2279,6 +2286,29 @@ fn controls_menu(walk: &mut Walk) {
     walk.settle();
     walk.check(walk.app.controls_draft.is_none(), "…and Escape closes it");
     set_controls(walk, Controls::default());
+}
+
+/// Where the widgets of Options ▸ Plot Settings are, while it is open.
+fn plot_settings_at(walk: &Walk) -> crate::plot_settings::Geom {
+    walk.app.chrome.plot_settings.clone().unwrap_or_default()
+}
+
+/// Open Options ▸ Plot Settings, do something in it, and apply that.
+fn plot_settings(walk: &mut Walk, does: impl FnOnce(&mut Walk)) {
+    if let Some(options) = walk.app.chrome.options {
+        walk.click(options.center(), PointerButton::Primary);
+    }
+    if let Some(item) = walk.app.chrome.plot_settings_item {
+        walk.click(item.center(), PointerButton::Primary);
+    }
+    walk.check(
+        walk.app.plot_settings_draft.is_some() && !egui::Popup::is_any_open(&walk.ctx),
+        "Options › Plot Settings opens its dialog and closes the menu",
+    );
+    does(walk);
+    walk.click(plot_settings_at(walk).apply.center(), PointerButton::Primary);
+    walk.settle();
+    walk.check(walk.app.plot_settings_draft.is_none(), "…and Apply closes it");
 }
 
 /// Options ▸ Advanced: the search terms are written, one that is none cannot be applied, and they
@@ -2828,7 +2858,7 @@ fn colour_maps(walk: &mut Walk, key: SeriesKey) {
     let narrower =
         walk.drawn(key).zip(pane).is_some_and(|((now, _), was)| now.width() < was.width());
     walk.check(narrower, "…which a bar beside the numbers of its axis says the values of");
-    let whole = walk.app.plot_scale_in(key, walk.app.dark).map(|s| s.range);
+    let whole = walk.app.plot_scale(key).map(|s| s.range);
     click(walk, "Range to");
     walk.frame(vec![Event::Text("1".into())]);
     walk.frame(vec![self::key(egui::Key::Enter)]);
@@ -2841,7 +2871,7 @@ fn colour_maps(walk: &mut Walk, key: SeriesKey) {
     click(walk, "Whole Series");
     walk.check(
         walk.app.colour_map(key).range.is_none()
-            && walk.app.plot_scale_in(key, walk.app.dark).map(|s| s.range) == whole,
+            && walk.app.plot_scale(key).map(|s| s.range) == whole,
         "…and those of the whole series again",
     );
     click(walk, "One Color");
@@ -3010,18 +3040,14 @@ fn central_bar(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
 
     // Without units.
     let with = over(walk, a).iter().flat_map(lines).collect::<Vec<_>>();
-    if let Some(options) = walk.app.chrome.options {
-        walk.click(options.center(), left);
-    }
-    if let Some(item) = walk.app.chrome.plot_settings {
-        walk.click(item.center(), left);
-    }
-    if let Some(tick) = walk.app.chrome.units_in_readout {
+    plot_settings(walk, |walk| {
+        let tick = plot_settings_at(walk).units_in_readout;
         walk.click(tick.center(), left);
-    }
-    walk.frame(vec![key(egui::Key::Escape)]);
-    walk.frame(vec![key(egui::Key::Escape)]);
-    walk.settle();
+        walk.check(
+            walk.app.settings.units_in_readout,
+            "Plot Settings changes nothing before it is applied",
+        );
+    });
     let without = over(walk, a).iter().flat_map(lines).collect::<Vec<_>>();
     let bare: Vec<&str> = with.iter().filter_map(|t| t.split(' ').next()).collect();
     walk.check(
@@ -3029,6 +3055,31 @@ fn central_bar(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
         &format!("Options can leave the units out of the readouts: {with:?}, then {without:?}"),
     );
     walk.app.settings.units_in_readout = true;
+
+    // How wide lines are, which is dragged there, and is only so once it is applied.
+    let was = walk.app.settings.lines;
+    let wider = |walk: &mut Walk| {
+        for at in plot_settings_at(walk).widths {
+            walk.drag(at.center(), at.center() + Vec2::new(30.0, 0.0));
+        }
+    };
+    plot_settings(walk, |walk| {
+        wider(walk);
+        let discard = plot_settings_at(walk).discard;
+        walk.click(discard.center(), left);
+        let gone = walk.app.plot_settings_draft.is_none() && walk.app.settings.lines == was;
+        walk.check(gone, "Discard closes Plot Settings, and lines are as wide as they were");
+        walk.app.plot_settings_draft = Some(crate::plot_settings::Draft::new(&walk.app.settings));
+        walk.settle();
+        wider(walk);
+    });
+    let is = walk.app.settings.lines;
+    walk.check(
+        is.one > was.one && is.mapped > was.mapped,
+        &format!("…and with Apply they are wider: {was:?}, then {is:?}"),
+    );
+    walk.app.settings.lines = was;
+    walk.settle();
     walk.click(multi.center(), left);
     let cursors = over(walk, a);
     walk.check(
@@ -3828,37 +3879,31 @@ fn legends(walk: &mut Walk, [a, b]: [SeriesKey; 2]) {
         &format!("a legend says the alias, and no file: {}", walk.app.legend(a)),
     );
 
-    if let Some(options) = walk.app.chrome.options {
-        walk.click(options.center(), left);
-    }
-    if let Some(item) = walk.app.chrome.plot_settings {
-        walk.click(item.center(), left);
-    }
     let choose = |walk: &mut Walk, n: usize, what: &str| {
-        let field = walk.app.chrome.legend[n].center();
+        let field = plot_settings_at(walk).legend[n].center();
         walk.click(field, left);
-        let list = walk.app.chrome.legend_list.clone();
+        let list = plot_settings_at(walk).legend_list;
         if let Some((_, at)) = list.iter().find(|(text, _)| text == what) {
             walk.click(at.center(), left);
         }
         list.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
     };
-    let files = choose(walk, 0, "File Name");
-    let open = walk.app.chrome.legend[0].is_positive();
-    let series = choose(walk, 1, "Series Name");
+    let (mut files, mut series) = (Vec::new(), Vec::new());
+    plot_settings(walk, |walk| {
+        files = choose(walk, 0, "File Name");
+        series = choose(walk, 1, "Series Name");
+    });
     let names = walk.app.legend(a).to_string();
     walk.check(
         files == ["None", "File Name", "File Alias"]
             && series == ["Series Name", "Series Alias"]
-            && open
             && names == format!("{file} › {name}{unit}"),
-        &format!("Plot settings has legends say the names, its menu staying open: {names}"),
+        &format!("Plot Settings has legends say the names: {names}"),
     );
-    choose(walk, 0, "File Alias");
-    choose(walk, 1, "Series Alias");
-    walk.frame(vec![key(egui::Key::Escape)]);
-    walk.frame(vec![key(egui::Key::Escape)]);
-    walk.settle();
+    plot_settings(walk, |walk| {
+        choose(walk, 0, "File Alias");
+        choose(walk, 1, "Series Alias");
+    });
     let both = [a, b].map(|k| walk.app.legend(k).to_string());
     walk.check(
         both[0] == format!("Monday › Front left{unit}") && both[1].starts_with(&other),
@@ -4237,6 +4282,7 @@ fn controls(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], many: FileId) {
         horizontal: Key::Ctrl,
         transform: Key::Shift,
         scroll_both: true,
+        box_zoom: false,
         reverse_scroll: true,
         snap: Snap::Time,
         rotate: Key::Ctrl,

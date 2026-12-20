@@ -16,12 +16,13 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
 
+use egui::epaint::Vertex;
 use egui::style::{ScrollStyle, WidgetVisuals};
 use egui::{
     vec2, Color32, ColorImage, Context, CornerRadius, FontData, FontDefinitions, FontFamily,
-    FontId, Id, Margin, Painter, Pos2, Rect, Response, RichText, Role, Sense, Shadow, Stroke,
-    StrokeKind, Style, TextStyle, TextWrapMode, TextureHandle, TextureId, TextureOptions, Theme,
-    Ui, Vec2, Visuals, Widget, WidgetInfo, WidgetText,
+    FontId, Id, Margin, Mesh, Painter, Pos2, Rect, Response, RichText, Role, Sense, Shadow, Shape,
+    Stroke, StrokeKind, Style, TextStyle, TextWrapMode, TextureHandle, TextureId, TextureOptions,
+    Theme, Ui, Vec2, Visuals, Widget, WidgetInfo, WidgetText,
 };
 
 use crate::colourmap::Swatch;
@@ -758,21 +759,41 @@ fn texture(ctx: &Context, icon: Icon, inner: bool, px: u32) -> Option<TextureId>
     Some(id)
 }
 
-fn paint_layer(painter: &Painter, rect: Rect, icon: Icon, inner: bool, tint: Color32) {
+/// The texture of an icon for `rect`, and where that goes.
+fn layer(painter: &Painter, rect: Rect, icon: Icon, inner: bool) -> Option<(TextureId, Rect)> {
     let ppp = painter.pixels_per_point();
     let px = (rect.width().min(rect.height()) * ppp).round().max(1.0) as u32;
-    let Some(texture) = texture(painter.ctx(), icon, inner, px) else { return };
+    let texture = texture(painter.ctx(), icon, inner, px)?;
     // On whole pixels, as it was rasterised: nothing is blurred by resampling.
     let size = px as f32 / ppp;
     let min = rect.center() - Vec2::splat(size / 2.0);
     let min = Pos2::new((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
+    Some((texture, Rect::from_min_size(min, Vec2::splat(size))))
+}
+
+fn paint_layer(painter: &Painter, rect: Rect, icon: Icon, inner: bool, tint: Color32) {
+    let Some((texture, rect)) = layer(painter, rect, icon, inner) else { return };
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    painter.image(texture, Rect::from_min_size(min, Vec2::splat(size)), uv, tint);
+    painter.image(texture, rect, uv, tint);
 }
 
 /// An icon in `rect` (square, its size the icon's), in one colour.
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, tint: Color32) {
     paint_layer(painter, rect, icon, false, tint);
+}
+
+/// The same beside a name that is written upwards, turned as that is. By a quarter, so that its
+/// pixels are still those of the screen.
+pub fn paint_upright_icon(painter: &Painter, rect: Rect, icon: Icon, tint: Color32) {
+    let Some((texture, r)) = layer(painter, rect, icon, false) else { return };
+    let mut mesh = Mesh::with_texture(texture);
+    let corners = [r.left_bottom(), r.left_top(), r.right_top(), r.right_bottom()];
+    for (pos, (u, v)) in corners.into_iter().zip([(0., 0.), (1., 0.), (1., 1.), (0., 1.)]) {
+        mesh.vertices.push(Vertex { pos, uv: Pos2::new(u, v), color: tint });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
 }
 
 /// A filled icon in two colours: the shape, and what it leaves open (the `!` of a warning).

@@ -6,6 +6,8 @@
 //! so "nothing busy and nothing queued" means everything asked for has arrived -- what the
 //! self-test waits for.
 
+use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -175,6 +177,46 @@ pub struct Prepared {
     sorted: bool,
     /// Its least, its most and its mean, where they are known.
     pub stats: Option<tsmodel::Stats>,
+    /// How many different values it has; None where there is none, or more than
+    /// [`DISTINCT_MOST`].
+    pub distinct: Option<u32>,
+}
+
+/// More different values than this are not counted: a series of more is looked at no further.
+pub const DISTINCT_MOST: u32 = 1 << 16;
+
+/// How many different values there are among some, if there are any, and no more than `most`.
+fn distinct(values: impl Iterator<Item = f64>, most: u32) -> Option<u32> {
+    let mut seen: HashSet<u64, BuildHasherDefault<Bits>> = HashSet::default();
+    let mut last = None;
+    // -0 is 0.
+    for bits in values.filter(|v| !v.is_nan()).map(|v| (v + 0.0).to_bits()) {
+        // What holds a value for long has it many times in a row.
+        if last.replace(bits) != Some(bits) && seen.insert(bits) && seen.len() > most as usize {
+            return None;
+        }
+    }
+    (!seen.is_empty()).then_some(seen.len() as u32)
+}
+
+/// Hashes the bits of a number, and that fast: every sample of a series is looked up.
+#[derive(Default)]
+struct Bits(u64);
+
+impl Hasher for Bits {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(self.0 ^ u64::from(b)));
+    }
+
+    fn write_u64(&mut self, bits: u64) {
+        // The last bits of most numbers are 0: all of them are to count in those of the hash.
+        let mixed = (bits ^ bits >> 32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ mixed >> 32;
+    }
 }
 
 /// How many samples without a value [`Prepared::nearest`] goes past: it is asked in every
@@ -316,7 +358,9 @@ impl Prepared {
             TimeData::Uniform { step, .. } => *step > 0.0,
             TimeData::Explicit(v) => v.windows(2).all(|w| w[0] <= w[1]),
         };
-        Prepared { values, time, x_range, sorted, stats: None }
+        let mut out = Prepared { values, time, x_range, sorted, stats: None, distinct: None };
+        out.distinct = distinct((0..out.len()).map(|i| out.y_at(i)), DISTINCT_MOST);
+        out
     }
 }
 
@@ -759,6 +803,25 @@ mod tests {
         let p = prepared(TimeData::Uniform { start: 5.0, step: -1.0, len: 5 }, 5);
         assert_eq!(p.nearest(3.9), Some(1));
         assert_eq!(p.nearest(-3.0), Some(4));
+    }
+
+    #[test]
+    fn different_values_are_counted_up_to_so_many() {
+        let of = |v: Vec<f64>, most| distinct(v.into_iter(), most);
+        assert_eq!(of(vec![1.5, 1.5, 2.5, f64::NAN, 1.5, 0.0, -0.0], 9), Some(3));
+        // As many as may be are counted, and one more is too many.
+        let many = |n: u32| (0..3 * n).map(|i| f64::from(i % n) * 0.1).collect::<Vec<_>>();
+        assert_eq!((of(many(256), 256), of(many(257), 256)), (Some(256), None));
+        assert_eq!(of(many(DISTINCT_MOST), DISTINCT_MOST), Some(DISTINCT_MOST));
+        // Nothing has no values, not few.
+        assert_eq!((of(vec![f64::NAN; 3], 9), of(Vec::new(), 9)), (None, None));
+        // Numbers that differ in their first bits alone are told apart, and fast.
+        let powers = (0..2000).map(|i| 2f64.powi(i - 1000)).collect();
+        assert_eq!(of(powers, 5000), Some(2000));
+        assert_eq!(
+            prepared(TimeData::Uniform { start: 0.0, step: 1.0, len: 10 }, 10).distinct,
+            Some(10)
+        );
     }
 
     #[test]
