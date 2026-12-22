@@ -70,6 +70,11 @@ impl Unit {
     pub fn is_none(&self) -> bool {
         self.status == UcumStatus::None
     }
+
+    /// Whether it is a unit that is understood, rather than some word.
+    pub fn is_known(&self) -> bool {
+        matches!(self.status, UcumStatus::Exact | UcumStatus::Mapped)
+    }
 }
 
 impl fmt::Display for Unit {
@@ -78,11 +83,17 @@ impl fmt::Display for Unit {
     }
 }
 
+/// A text longer than this is no unit, whatever is in it.
+const LONGEST: usize = 256;
+
 /// Map raw unit text to a UCUM code. Never fails: unknown units are annotated.
 pub fn to_ucum(raw: &str) -> (Option<String>, UcumStatus) {
     let t = raw.trim();
     if t.is_empty() {
         return (None, UcumStatus::None);
+    }
+    if t.len() > LONGEST {
+        return (None, UcumStatus::Unknown);
     }
     // A unit in brackets, "[km/h]" or "(rpm)", unless the brackets are UCUM's own ("[psi]").
     let inner = strip_wrapping(t);
@@ -1018,6 +1029,12 @@ mod tests {
 
     fn map(raw: &str) -> (Option<String>, UcumStatus) {
         to_ucum(raw)
+    }
+
+    #[test]
+    fn what_is_as_long_as_a_book_is_no_unit() {
+        assert_eq!(map(&"(".repeat(1_000_000)), (None, UcumStatus::Unknown));
+        assert_eq!(Unit::from_raw(&"m.".repeat(500)).status, UcumStatus::Unknown);
     }
 
     #[test]

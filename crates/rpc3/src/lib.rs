@@ -237,6 +237,13 @@ impl Rpc3File {
             return Err(Error::Format(format!("DELTA_T={delta_t} is not a valid sample interval")));
         }
         let channels = non_negative(&header, "CHANNELS")?;
+        // A header without frames asks for no data, so the file's length would not object to a
+        // count that is nonsense. Every channel has a parameter of its own at least.
+        if channels > header::MAX_HEADER_BLOCKS * (header::BLOCK / header::RECORD) {
+            return Err(Error::Format(format!(
+                "CHANNELS={channels} is more than a header can describe"
+            )));
+        }
         let data_type = match header.get("DATA_TYPE").unwrap_or("SHORT_INTEGER") {
             "SHORT_INTEGER" => DataType::ShortInteger,
             "FLOATING_POINT" => DataType::FloatingPoint,
@@ -254,7 +261,8 @@ impl Rpc3File {
                 non_negative(&header, "PTS_PER_GROUP")?,
             )
         };
-        if pts_per_frame == 0 || !pts_per_group.is_multiple_of(pts_per_frame) {
+        if pts_per_frame == 0 || pts_per_group == 0 || !pts_per_group.is_multiple_of(pts_per_frame)
+        {
             return Err(Error::Format(format!(
                 "PTS_PER_GROUP={pts_per_group} must be a positive multiple of PTS_PER_FRAME={pts_per_frame}"
             )));
@@ -554,8 +562,13 @@ pub fn parse_date(text: &str) -> Option<i64> {
         }
         secs = h * 3600.0 + mi * 60.0 + s;
     }
-    let days = days_from_civil(y, m, d);
-    Some(days * 86_400_000_000_000 + (secs * 1e9).round() as i64)
+    // Nanoseconds reach from 1677 to 2262; a year outside that is a slip of the writer's.
+    if !(1600..=2300).contains(&y) {
+        return None;
+    }
+    days_from_civil(y, m, d)
+        .checked_mul(86_400_000_000_000)?
+        .checked_add((secs * 1e9).round() as i64)
 }
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -587,6 +600,9 @@ mod tests {
         );
         assert_eq!(parse_date("yesterday"), None);
         assert_eq!(parse_date("32-01-2000"), None);
+        assert_eq!(parse_date("01-01-2299"), None, "later than nanoseconds reach");
+        assert_eq!(parse_date("9999-12-31"), None);
+        assert_eq!(parse_date("01-01-99999999999999"), None);
     }
 
     #[test]

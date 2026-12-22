@@ -157,6 +157,24 @@ fn handle(spec: &FileSpec) -> Arc<DatasetHandle> {
     DatasetHandle::new(ds, src)
 }
 
+/// A count that is nonsense is an error of the series, not a wish for all the memory there is.
+#[test]
+fn a_group_that_claims_more_records_than_could_be_has_no_samples() {
+    let group = GroupSpec {
+        data_bytes: 2,
+        channels: vec![ChannelSpec::new("a", 0, 0, 8), ChannelSpec::new("b", 0, 8, 8)],
+        records: vec![vec![1, 2]; 3],
+        cycles: Some(1 << 60),
+        ..Default::default()
+    };
+    let h =
+        handle(&FileSpec { data_groups: vec![DataGroupSpec::sorted(group)], ..Default::default() });
+    let one = h.series(SeriesId(0)).unwrap_err().to_string();
+    assert!(one.contains("the file holds 3"), "{one}");
+    let both = h.load_many(&[SeriesId(0), SeriesId(1)]);
+    assert_eq!(both.len(), 2, "{both:?}");
+}
+
 fn txt(s: &str) -> CcRef {
     CcRef::Text(s.into())
 }

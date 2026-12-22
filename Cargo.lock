@@ -2983,7 +2983,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plotcore"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=9a6244c#9a6244cc3a28615ecf65697c8a098ab87a584df1"
+source = "git+https://github.com/jonassattler/plotcore?rev=2bb7cdf#2bb7cdf9fd965e33c2fc5aa17df37812b2340a98"
 dependencies = [
  "plotcore-sys",
 ]
@@ -2991,7 +2991,7 @@ dependencies = [
 [[package]]
 name = "plotcore-egui"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=9a6244c#9a6244cc3a28615ecf65697c8a098ab87a584df1"
+source = "git+https://github.com/jonassattler/plotcore?rev=2bb7cdf#2bb7cdf9fd965e33c2fc5aa17df37812b2340a98"
 dependencies = [
  "egui",
  "plotcore",
@@ -3000,7 +3000,7 @@ dependencies = [
 [[package]]
 name = "plotcore-sys"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=9a6244c#9a6244cc3a28615ecf65697c8a098ab87a584df1"
+source = "git+https://github.com/jonassattler/plotcore?rev=2bb7cdf#2bb7cdf9fd965e33c2fc5aa17df37812b2340a98"
 dependencies = [
  "cc",
 ]
@@ -4058,11 +4058,13 @@ name = "tsio"
 version = "0.3.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
  "arrow-schema",
  "arrow-select",
  "bytes",
  "dbc",
+ "encoding_rs",
  "hdf5-pure",
  "mdf",
  "memmap2",

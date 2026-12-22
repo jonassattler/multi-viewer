@@ -4,7 +4,7 @@
 //! a time the file left unclear, and the editor that sets it; why a script made nothing; where
 //! it was recorded, once there is a map to show that on; the unit the file does not give, to be
 //! assigned). For a file, its header, its warnings, DBC
-//! decoding and the Parquet layout.
+//! decoding and the layout of tables.
 //!
 //! The button at the end of the first line, in the corner of the window, collapses the panel to
 //! a bar with the one that opens it, at the same place.
@@ -25,7 +25,7 @@ use tsmodel::{
 };
 
 use crate::app::{groups_to, Action, App, Selection, Transform};
-use crate::files::{DbcSource, FileId, OpenFile, SeriesKey, Status};
+use crate::files::{DbcSource, FileId, FileKind, OpenFile, SeriesKey, Status};
 use crate::geo::{dialog, distance};
 use crate::layout::GroupMode;
 use crate::names::{Name, Named};
@@ -42,7 +42,7 @@ pub struct TimeEdit {
     pub series: Option<tsmodel::SeriesId>,
 }
 
-/// What the Parquet layout editor holds between frames.
+/// What the editor of a table's layout holds between frames.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LayoutEdit {
     pub long: bool,
@@ -250,14 +250,6 @@ fn section_header(ui: &mut Ui, title: &str) -> egui::Response {
     header
 }
 
-/// A part of the panel under a header of its own, a line above it.
-fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) -> egui::Response {
-    let header = section_header(ui, title);
-    add(ui);
-    ui.add_space(4.0);
-    header
-}
-
 /// Set for a frame by the link to the Issues, which can be out of sight below.
 fn jump_to_issues() -> egui::Id {
     egui::Id::unique("inspector: jump to the issues")
@@ -344,16 +336,8 @@ fn table(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 
 /// A number to set, as Carbon's number input, small: a field with a line under it.
 fn number(ui: &mut Ui, value: egui::DragValue<'_>) -> egui::Response {
-    // As wide as that whatever it says: a drag value is as wide as its text, and one with a long
-    // unit pushed what is beside it out of the panel.
     let size = egui::vec2(ui.available_width().clamp(48.0, 180.0), 24.0);
-    let field = egui::Rect::from_min_size(ui.available_rect_before_wrap().min, size);
-    let mut within = ui.new_child(egui::UiBuilder::new().max_rect(field));
-    within.shrink_clip_rect(field);
-    let response = within.add_sized(size, value);
-    carbon::underline(ui, field);
-    ui.advance_cursor_after_rect(field);
-    response
+    carbon::number_field(ui, size, value)
 }
 
 /// A number to set, and beside it the button that sets it back, which is there for one that
@@ -375,11 +359,6 @@ fn resettable(
             .hint(hint)
     })
     .inner
-}
-
-/// Text that helps with what is above it: Carbon's `helper-text-01`.
-fn helper(ui: &mut Ui, text: impl Into<String>) {
-    ui.label(RichText::new(text).size(carbon::LABEL).color(carbon::of(ui).text_helper));
 }
 
 /// A Carbon dropdown for a value out of `values`, `width` wide.
@@ -457,27 +436,28 @@ fn issues(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesIn
     if failure.is_none() && unclear.is_none() && !no_unit && !no_place {
         return;
     }
-    let header = section(ui, "Issues", |ui| {
-        if let Some(failure) = &failure {
-            script_issue(ui, app, key.file, failure);
-            ui.add_space(8.0);
-        }
-        if let Some(tb) = unclear {
-            time_issue(ui, app, ds, key, tb);
-            ui.add_space(8.0);
-        }
-        if no_place {
-            position_issue(ui, app, key);
-            ui.add_space(8.0);
-        }
-        if no_unit {
-            unit_issue(ui, app, key);
-        }
-    });
+    // The line over it is that of the last row above.
+    ui.add_space(4.0);
+    let header = section_title(ui, "Issues");
+    if let Some(failure) = &failure {
+        script_issue(ui, app, key.file, failure);
+        ui.add_space(8.0);
+    }
+    if let Some(tb) = unclear {
+        time_issue(ui, app, ds, key, tb);
+        ui.add_space(8.0);
+    }
+    if no_place {
+        position_issue(ui, app, key);
+        ui.add_space(8.0);
+    }
+    if no_unit {
+        unit_issue(ui, app, key);
+    }
+    ui.add_space(8.0);
     if ui.ctx().data_mut(|d| d.remove_temp::<bool>(jump_to_issues())).unwrap_or(false) {
         header.scroll_to_me(Some(egui::Align::Min));
     }
-    ui.separator();
 }
 
 /// Whether a series is of numbers and nobody says what of: neither its file, in a unit that can
@@ -545,10 +525,10 @@ fn script_issue(ui: &mut Ui, app: &mut App, id: FileId, failure: &Failure) {
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        if ui.add(Button::primary("Run again").size(Size::Xs)).clicked() {
+        if ui.add(Button::primary("Run Again").size(Size::Xs)).clicked() {
             app.act(Action::RunResult(id));
         }
-        let reload = ui.add(Button::ghost("Reload scripts").size(Size::Xs));
+        let reload = ui.add(Button::ghost("Reload Scripts").size(Size::Xs));
         if reload.hint("Read the scripts again, once one was changed").clicked() {
             app.act(Action::ReloadScripts);
         }
@@ -566,7 +546,7 @@ fn time_issue(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Tim
             ui.label("The time of the series it was made from could not be clearly identified.");
         });
         ui.add_space(4.0);
-        let go = ui.add(Button::primary("Go to that series").size(Size::Xs));
+        let go = ui.add(Button::primary("Go to That Series").size(Size::Xs));
         if go.hint("Its time is checked and set there").clicked() {
             app.act(Action::Select(Selection::Series(root)));
         }
@@ -719,13 +699,13 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     (app.inspector.resets, app.inspector.convert) = (resets, convert);
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        let reset = Button::ghost("Reset all").size(Size::Xs);
+        let reset = Button::ghost("Reset All").size(Size::Xs);
         let converted = conv.enabled && converts;
         if ui.add_enabled(!t.is_identity() || converted, reset).clicked() {
             t = Transform::default();
             conv.enabled = false;
         }
-        helper(ui, "Applied in order: shift, offset, scale, unit.");
+        carbon::helper(ui, "Applied in order: shift, offset, scale, unit.");
     });
     if !t.shift.is_finite() || !t.offset.is_finite() || !t.scale.is_finite() {
         t = before;
@@ -772,7 +752,7 @@ fn unit_rows(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
         };
         row(ui, "UCUM", format!("{} ({})", unit.ucum.as_deref().unwrap_or("—"), note));
     }
-    if assigned && ui.add(Button::ghost("Remove unit").size(Size::Xs)).clicked() {
+    if assigned && ui.add(Button::ghost("Remove Unit").size(Size::Xs)).clicked() {
         app.act(Action::SetUnit(key, None));
     }
 }
@@ -785,7 +765,7 @@ fn made_by(ui: &mut Ui, app: &mut App, id: FileId) {
     if app.result(id).is_none() {
         return;
     }
-    let accordion = carbon::accordion("Post processing").shared("made by");
+    let accordion = carbon::accordion("Post Processing").shared("made by");
     let (row, body) = accordion.show(ui, |ui| table(ui, |ui| made_by_rows(ui, app, id)));
     app.inspector.folds[0] = Some((row.rect, body.is_some()));
 }
@@ -888,7 +868,7 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
         position(ui, app, key);
     }
     if let Some(values) = &s.value_table {
-        carbon::accordion(format!("Value table ({})", values.entries.len()))
+        carbon::accordion(format!("Value Table ({})", values.entries.len()))
             .id_salt(("values", key))
             .show(ui, |ui| {
                 table(ui, |ui| {
@@ -931,7 +911,7 @@ fn metadata_of(ui: &mut Ui, app: &mut App, file: FileId, of: Item, known: &Metad
         if reading {
             ui.horizontal(|ui| {
                 ui.add(carbon::spinner(ui, 16.0));
-                helper(ui, "reading…");
+                carbon::helper(ui, "reading…");
             });
         }
         if let Some(e) = failure {
@@ -947,7 +927,7 @@ fn preview(ui: &mut Ui, handle: &tsmodel::DatasetHandle, key: SeriesKey, s: &Ser
     if n == 0 {
         return;
     }
-    carbon::accordion("First samples").id_salt(("preview", key)).show(ui, |ui| {
+    carbon::accordion("First Samples").id_salt(("preview", key)).show(ui, |ui| {
         // Read once, not every frame: a range of a compressed column is a page decoded.
         let id = egui::Id::unique(("preview samples", key));
         let read = ui.data(|d| d.get_temp::<Arc<tsmodel::Result<Values>>>(id));
@@ -1080,7 +1060,7 @@ fn time_base(
         // Set by hand, it can be given back; the file's own is put back as it was.
         if tb.original.is_some()
             && ui
-                .add(Button::ghost("Back to the file's time").size(Size::Xs))
+                .add(Button::ghost("Back to the File's Time").size(Size::Xs))
                 .hint("Undo the time set here")
                 .clicked()
         {
@@ -1105,7 +1085,10 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
             series: candidates.first().copied(),
         }
     });
-    helper(ui, format!("Applies to all {} series that share this time.", app.counted.sharing));
+    carbon::helper(
+        ui,
+        format!("Applies to all {} series that share this time.", app.counted.sharing),
+    );
     carbon::radio_value(ui, &mut edit.uniform, true, "Evenly spaced");
     ui.add_enabled_ui(edit.uniform, |ui| {
         table(ui, |ui| {
@@ -1247,7 +1230,7 @@ fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
         row(ui, "State", state);
     });
     ui.add_space(4.0);
-    if ui.add(Button::secondary("Close file").size(Size::Xs)).clicked() {
+    if ui.add(Button::secondary("Close File").size(Size::Xs)).clicked() {
         app.act(Action::CloseFile(id));
     }
     ui.add_space(4.0);
@@ -1257,8 +1240,8 @@ fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
         can_section(ui, app, id);
     }
     let Some(f) = app.file(id) else { return };
-    if f.format() == Some(crate::files::FileKind::Parquet) {
-        parquet_section(ui, app, id);
+    if matches!(f.format(), Some(FileKind::Parquet | FileKind::Csv)) {
+        layout_section(ui, app, id);
     }
     let Some(f) = app.file(id) else { return };
     if !f.load_errors.is_empty() {
@@ -1297,7 +1280,7 @@ fn can_section(ui: &mut Ui, app: &mut App, id: FileId) {
     let busy = f.dbc_busy;
     let embedded: Vec<(String, std::sync::Arc<Vec<u8>>)> = f.embedded_dbcs.clone();
     let applied: Vec<String> = f.dbcs.iter().map(|d| d.name.clone()).collect();
-    carbon::accordion("CAN bus").default_open(true).show(ui, |ui| {
+    carbon::accordion("CAN Bus").default_open(true).show(ui, |ui| {
         ui.label("The file holds raw CAN frames. A DBC file turns them into signals.");
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -1306,12 +1289,12 @@ fn can_section(ui: &mut Ui, app: &mut App, id: FileId) {
             }
             if busy {
                 ui.add(carbon::spinner(ui, 16.0));
-                helper(ui, "decoding…");
+                carbon::helper(ui, "decoding…");
             }
         });
         if !embedded.is_empty() {
             ui.add_space(4.0);
-            ui.label(carbon::key(ui, "DBC files attached to the file"));
+            ui.label(carbon::key(ui, "Attached DBC Files"));
             for (name, bytes) in &embedded {
                 ui.horizontal(|ui| {
                     ui.label(name);
@@ -1370,7 +1353,7 @@ fn can_section(ui: &mut Ui, app: &mut App, id: FileId) {
     });
 }
 
-fn parquet_section(ui: &mut Ui, app: &mut App, id: FileId) {
+fn layout_section(ui: &mut Ui, app: &mut App, id: FileId) {
     let Some(f) = app.file(id) else { return };
     let Some(ds) = f.dataset.clone() else { return };
     let columns: Vec<String> = match ds.metadata.get("columns") {
@@ -1380,13 +1363,13 @@ fn parquet_section(ui: &mut Ui, app: &mut App, id: FileId) {
         _ => Vec::new(),
     };
     let detected = ds.metadata.get("layout").map(|v| v.to_string()).unwrap_or_default();
-    let key = ui.scope_id().with(("parquet layout", id));
+    let key = ui.scope_id().with(("table layout", id));
     let mut edit = ui
         .data_mut(|d| d.get_temp::<LayoutEdit>(key))
         .unwrap_or_else(|| initial_layout(f, &columns));
-    carbon::accordion("Parquet layout").default_open(false).show(ui, |ui| {
+    carbon::accordion("Table Layout").default_open(false).show(ui, |ui| {
         ui.label(format!("Read as: {detected}"));
-        helper(
+        carbon::helper(
             ui,
             "Wide: one column per series, one time column for all. \
              Long: one row per sample, with a column naming the series.",
@@ -1417,7 +1400,7 @@ fn parquet_section(ui: &mut Ui, app: &mut App, id: FileId) {
         });
         let layout = if edit.long {
             (!edit.name.is_empty() && !edit.time.is_empty() && !edit.value.is_empty()).then(|| {
-                tsio::ParquetLayout::Long {
+                tsio::Layout::Long {
                     name: edit.name.clone(),
                     time: edit.time.clone(),
                     value: edit.value.clone(),
@@ -1425,14 +1408,12 @@ fn parquet_section(ui: &mut Ui, app: &mut App, id: FileId) {
                 }
             })
         } else {
-            Some(tsio::ParquetLayout::Wide {
-                time: (!edit.time.is_empty()).then(|| edit.time.clone()),
-            })
+            Some(tsio::Layout::Wide { time: (!edit.time.is_empty()).then(|| edit.time.clone()) })
         };
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(layout.is_some(), Button::primary("Read again").size(Size::Xs))
+                .add_enabled(layout.is_some(), Button::primary("Read Again").size(Size::Xs))
                 .hint("Open the file again with this layout; its plots are removed")
                 .clicked()
             {
@@ -1445,7 +1426,7 @@ fn parquet_section(ui: &mut Ui, app: &mut App, id: FileId) {
                 .hint("Open the file again and let the layout be detected")
                 .clicked()
             {
-                app.act(Action::Reopen(id, tsio::ParquetLayout::Auto));
+                app.act(Action::Reopen(id, tsio::Layout::Auto));
             }
         });
     });
@@ -1454,16 +1435,16 @@ fn parquet_section(ui: &mut Ui, app: &mut App, id: FileId) {
 
 fn initial_layout(f: &OpenFile, columns: &[String]) -> LayoutEdit {
     let mut edit = LayoutEdit::default();
-    match &f.options.parquet_layout {
-        tsio::ParquetLayout::Long { name, time, value, unit } => {
+    match &f.options.layout {
+        tsio::Layout::Long { name, time, value, unit } => {
             edit.long = true;
             edit.name = name.clone();
             edit.time = time.clone();
             edit.value = value.clone();
             edit.unit = unit.clone().unwrap_or_default();
         }
-        tsio::ParquetLayout::Wide { time } => edit.time = time.clone().unwrap_or_default(),
-        tsio::ParquetLayout::Auto => {
+        tsio::Layout::Wide { time } => edit.time = time.clone().unwrap_or_default(),
+        tsio::Layout::Auto => {
             let detected =
                 f.dataset.as_ref().and_then(|d| d.metadata.get("layout")).map(|v| v.to_string());
             edit.long = detected.as_deref().is_some_and(|d| d.starts_with("long"));
@@ -1512,7 +1493,7 @@ fn group_details(ui: &mut Ui, app: &mut App, ds: &Dataset, file: FileId, gid: Gr
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
-                    Button::primary(format!("Plot all {} as a group", members.len()))
+                    Button::primary(format!("Plot All {} as a Group", members.len()))
                         .size(Size::Xs),
                 )
                 .hint("One plot of all its plottable series, each against a y axis of its own")
@@ -1520,7 +1501,7 @@ fn group_details(ui: &mut Ui, app: &mut App, ds: &Dataset, file: FileId, gid: Gr
             {
                 app.act(Action::PlotGroup(members.to_vec(), GroupMode::Shared));
             }
-            let each = ui.add(Button::secondary("Plot each").size(Size::Xs));
+            let each = ui.add(Button::secondary("Plot Each").size(Size::Xs));
             if each.hint("A plot for every plottable series").clicked() {
                 for k in members.iter() {
                     app.act(Action::Plot(*k));

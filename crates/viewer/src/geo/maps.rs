@@ -392,7 +392,7 @@ const MODAL_W: f32 = 640.0;
 const RENAME_W: f32 = 72.0;
 const REMOVE_W: f32 = 24.0;
 /// How much of the window's height the dialog needs beside its list, and what that has of it.
-const REST_H: f32 = 456.0;
+const REST_H: f32 = 464.0;
 const LIST_H: std::ops::RangeInclusive<f32> = 80.0..=320.0;
 
 /// Options ▸ Maps, if it is open: a dialog over everything else. What is done in it is done.
@@ -410,9 +410,10 @@ pub fn dialog(ctx: &Context, app: &mut App) {
         open = !close.clicked();
     });
     geom.rect = Some(modal.response.rect);
-    if modal.is_top_modal && !naming && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if carbon::left(&modal) && !(naming && escape) {
         // It asks, and that is a no; or it is closed.
-        open = dialog.sure.take().is_some();
+        open = escape && dialog.sure.take().is_some();
     }
     app.maps.last = Some(geom);
     if open {
@@ -429,7 +430,7 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
     let about =
         "What paths in degrees are drawn over: MBTiles files that you bring, of pictures or \
                  of vector tiles in the Shortbread schema. Nothing is loaded from the network.";
-    ui.label(small(about).color(t.text_helper));
+    carbon::helper(ui, about);
     ui.add_space(4.0);
 
     let idle = app.maps.doing.is_none();
@@ -459,7 +460,7 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
     let mut colours = is;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
-        ui.label(carbon::key(ui, "Colours of vector maps"));
+        ui.label(carbon::key(ui, "Colors of Vector Maps"));
         for of in Colours::ALL {
             let pick = carbon::radio_value(ui, &mut colours, of, of.label());
             geom.colours.push((of, pick.rect));
@@ -473,8 +474,8 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
     ui.add_enabled_ui(idle, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            let add = ui.add(Button::primary("Add a copy…").width(160.0));
-            let link = ui.add(Button::secondary("Use in place…").width(160.0));
+            let add = ui.add(Button::primary("Add a Copy…").width(160.0));
+            let link = ui.add(Button::secondary("Use in Place…").width(160.0));
             (geom.add, geom.link) = (Some(add.rect), Some(link.rect));
             if add.clicked() {
                 app.act(Action::PickMap(true));
@@ -548,14 +549,14 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
         let at = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
         ui.painter().galley(at, galley, t.text_helper);
         response.hint(says);
-        let show = ui.add(Button::ghost("Open folder").size(Size::Xs).width(BUTTONS));
+        let show = ui.add(Button::ghost("Open Folder").size(Size::Xs).width(BUTTONS));
         if show.clicked() {
             if let Err(e) = crate::post::open_folder(&folder) {
                 dialog.failure = Some(e);
             }
         }
         let any = idle && (!app.maps.list.is_empty() || app.maps.size > 0);
-        let clear = Button::ghost("Clear all…").size(Size::Xs).width(BUTTONS);
+        let clear = Button::ghost("Clear All…").size(Size::Xs).width(BUTTONS);
         let clear = ui.add_enabled(any, clear);
         geom.clear = Some(clear.rect);
         if clear.clicked() {

@@ -5,10 +5,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use egui::epaint::Vertex;
 use egui::{
-    Color32, Context, Mesh, Painter, Pos2, Rect, Shape, TextureFilter, TextureHandle,
+    Color32, ColorImage, Context, Mesh, Painter, Pos2, Rect, Shape, TextureFilter, TextureHandle,
     TextureOptions, Theme,
 };
 
@@ -18,6 +19,7 @@ use crate::library::Map;
 use crate::mbtiles::{About, Format, Reader, Tile};
 use crate::names::{Faces, Names, Over, Part};
 use crate::shortbread::Name;
+use crate::still::{self, Piece};
 
 /// How many bytes of tiles are kept, beside those in view.
 const KEPT: usize = 128 << 20;
@@ -88,9 +90,15 @@ pub enum Sight {
     TooFar,
 }
 
+/// What a tile is seen by: a texture of the screen, or its pixels where it is for a picture.
+enum Seen {
+    OnScreen(TextureHandle),
+    InPicture(Arc<ColorImage>),
+}
+
 /// A tile that can be painted, and which names are on it, or on the one that it is a part of.
 struct Ready {
-    texture: TextureHandle,
+    seen: Seen,
     names: Option<(TileId, Arc<Vec<Name>>)>,
 }
 
@@ -167,6 +175,8 @@ impl Shared {
 /// the file before it returns: on Windows one that is open cannot be deleted.
 pub struct Layer {
     vector: bool,
+    /// It is for pictures, and not for the screen: see [`Layer::for_pictures`].
+    still: bool,
     side: f64,
     /// The zooms there are tiles for. A vector tile is there for any that is closer, too.
     zooms: [u8; 2],
@@ -248,6 +258,16 @@ fn work(path: &Path, about: &About, shared: &Shared, ctx: &Context) {
 impl Layer {
     /// Open a map. Whether that went well is known once it was painted: [`Layer::failure`].
     pub fn open(map: &Map, ctx: &Context) -> Layer {
+        Layer::new(map, ctx, false)
+    }
+
+    /// Open a map for pictures of it, which are not painted but [made](Layer::still). What is
+    /// written on it is so that each of its letters can be told where it is.
+    pub fn for_pictures(map: &Map, ctx: &Context) -> Layer {
+        Layer::new(map, ctx, true)
+    }
+
+    fn new(map: &Map, ctx: &Context, still: bool) -> Layer {
         let pen = Pen { theme: Theme::Light, side: TILE as u32 };
         let desk = Desk {
             wanted: Vec::new(),
@@ -270,6 +290,7 @@ impl Layer {
         let [least, most] = map.about.zooms;
         Layer {
             vector,
+            still,
             side: f64::from(map.about.side.max(1)),
             zooms: [least, if vector { most.max(MOST_ZOOM as u8) } else { most }],
             shared,
@@ -281,7 +302,7 @@ impl Layer {
             pen,
             since: f64::NEG_INFINITY,
             painted: Vec::new(),
-            names: Names::default(),
+            names: Names::new(still),
         }
     }
 
@@ -329,17 +350,66 @@ impl Layer {
     /// known of it from others is in its place. A map of pictures is as it is, and one of vector
     /// tiles in the colours of `theme`.
     pub fn paint(&mut self, p: &Painter, view: &View, theme: Theme) -> Sight {
-        let pixel = p.pixels_per_point();
+        let sight = self.look_at(p.ctx(), view, p.pixels_per_point(), theme);
+        for painted in &self.painted {
+            let tile = self.tiles.get(&painted.id);
+            if let Some(Kept { slot: Slot::Ready(Ready { seen: Seen::OnScreen(t), .. }), .. }) =
+                tile
+            {
+                p.add(Shape::mesh(painted.mesh(t)));
+            }
+        }
+        sight
+    }
+
+    /// What is in view as one picture, `pixels_per_point` of its pixels a point, and nothing where
+    /// there is no map. It waits for the tiles that are missing, but no longer than for `patience`:
+    /// a disk can be a slow one. None if there is nothing to be seen.
+    ///
+    /// The tiles are put together here, pixel by pixel: as pictures of their own beside one
+    /// another, each would be drawn with soft edges of its own by whatever shows them, and there
+    /// were lines between them.
+    pub fn still(
+        &mut self,
+        ctx: &Context,
+        view: &View,
+        pixels_per_point: f32,
+        theme: Theme,
+        patience: Duration,
+    ) -> (Sight, Option<ColorImage>) {
+        let begun = Instant::now();
+        let sight = loop {
+            let sight = self.look_at(ctx, view, pixels_per_point, theme);
+            if !self.waiting || begun.elapsed() > patience {
+                break sight;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let pieces = self.painted.iter().filter_map(|painted| {
+            let Kept { slot: Slot::Ready(tile), .. } = self.tiles.get(&painted.id)? else {
+                return None;
+            };
+            let Seen::InPicture(image) = &tile.seen else { return None };
+            Some(Piece { image, part: painted.part, corners: painted.corners })
+        });
+        let pieces: Vec<Piece> = pieces.collect();
+        let made = (!pieces.is_empty()).then(|| still::of(view.rect(), pixels_per_point, &pieces));
+        (sight, made)
+    }
+
+    /// Find what is in view, and have read what is missing of it.
+    fn look_at(&mut self, ctx: &Context, view: &View, pixel: f32, theme: Theme) -> Sight {
         let zoom = self.zoom(view, pixel);
         // Tiles beside one another end at the same pixel: no line is seen between them. Those of a
         // map that is turned end nowhere at pixels, and at the very same places as each other.
         let square = view.camera().turn().is_square();
         let wide = view.world_width() * f64::from(pixel) / f64::from(zoom).exp2();
         let wide = if square { wide.round() } else { (wide * LARGER).ceil() };
-        let now = p.ctx().input(|i| i.time);
+        let now = ctx.input(|i| i.time);
         self.with(Pen { theme, side: wide.clamp(WIDTHS[0], WIDTHS[1]) as u32 }, now);
-        let still = self.since + STILL - now;
-        self.take_in(p.ctx());
+        // Of a picture there is no other frame.
+        let still = if self.still { 0.0 } else { self.since + STILL - now };
+        self.take_in(ctx);
         self.frame += 1;
         self.painted.clear();
         self.names.clear();
@@ -394,15 +464,18 @@ impl Layer {
         if still <= 0.0 {
             wanted.extend(old);
         } else if !old.is_empty() {
-            p.ctx().request_repaint_after(std::time::Duration::from_secs_f64(still));
+            ctx.request_repaint_after(Duration::from_secs_f64(still));
         }
         for painted in &mut self.painted {
             painted.corners = corners(painted.world).map(at);
-            if let Some(Kept { slot: Slot::Ready(tile), .. }) = self.tiles.get(&painted.id) {
-                p.add(Shape::mesh(painted.mesh(&tile.texture)));
-            }
         }
-        self.waiting = any && self.failure_of_all().is_none();
+        // It can have failed since what was read was taken in: that there is nothing more to come is
+        // never said without why.
+        let broken = self.failure_of_all();
+        self.waiting = any && broken.is_none();
+        if broken.is_some() {
+            self.failure = broken;
+        }
         self.want(wanted);
         self.forget();
         let rough = |painted: &Painted| painted.id.zoom + ROUGH <= zoom;
@@ -535,10 +608,14 @@ impl Layer {
             let (slot, bytes) = match read {
                 Ok(Some(tile)) => {
                     let bytes = bytes_of(&tile);
-                    let name = format!("map tile {}/{}/{}", id.zoom, id.x, id.y);
-                    let options = if self.vector { TextureOptions::LINEAR } else { PICTURE };
-                    let texture = ctx.load_texture(name, tile.picture, options);
-                    (Slot::Ready(Ready { texture, names: tile.names }), bytes)
+                    let seen = if self.still {
+                        Seen::InPicture(Arc::new(tile.picture))
+                    } else {
+                        let name = format!("map tile {}/{}/{}", id.zoom, id.x, id.y);
+                        let options = if self.vector { TextureOptions::LINEAR } else { PICTURE };
+                        Seen::OnScreen(ctx.load_texture(name, tile.picture, options))
+                    };
+                    (Slot::Ready(Ready { seen, names: tile.names }), bytes)
                 }
                 Ok(None) => (Slot::None, 0),
                 Err(e) => {
@@ -590,7 +667,6 @@ mod tests {
     use crate::shortbread::made;
     use egui::{RawInput, Vec2};
     use image::ImageFormat;
-    use std::time::{Duration, Instant};
 
     const ROOM: Vec2 = Vec2::new(900.0, 600.0);
 
@@ -666,6 +742,40 @@ mod tests {
             let y = (1.0 - (phi.tan() + 1.0 / phi.cos()).ln() / std::f64::consts::PI) / 2.0 * n;
             assert_eq!((id.x, id.y), (x as u32, y as u32), "{lon} {lat}");
         }
+    }
+
+    #[test]
+    fn a_picture_of_a_map_has_every_tile_where_its_places_are() {
+        let run = Run::new(Sample::new().tiles(0..=5, ImageFormat::Png, 256));
+        let map = Library::new(&run._folder.0).maps().unwrap().remove(0);
+        let mut layer = Layer::for_pictures(&map, &run.ctx);
+        let north = view([11.5755, 48.1374], 4.2);
+        for (degrees, per) in [(0.0, 1.0), (0.0, 1.5), (30.0, 1.0), (-137.0, 2.0)] {
+            let turned = north.camera().turned(Turn::degrees(degrees), Vec2::ZERO, ROOM);
+            let v = View::new(turned, north.rect());
+            let patience = Duration::from_secs(20);
+            let (sight, made) = layer.still(&run.ctx, &v, per, Theme::Light, patience);
+            let made = made.expect("a picture");
+            assert_eq!(sight, Sight::Map);
+            assert_eq!(made.size, [ROOM.x, ROOM.y].map(|side| (side * per) as usize));
+            // Every place is of the colour of the tile it is on, but right at the edge of that.
+            let zoom = layer.painted[0].id.zoom;
+            let many = f64::from(1u32 << zoom);
+            let mut seen = HashSet::new();
+            for (x, y) in (0..45).flat_map(|x| (0..30).map(move |y| (x * 20 + 7, y * 20 + 7))) {
+                let [lon, lat] = v.under(Pos2::new(x as f32, y as f32));
+                let at = crate::globe::world([lon, lat]).map(|v| v * many);
+                if at.iter().any(|v| !(0.02..0.98).contains(&v.fract())) {
+                    continue;
+                }
+                let id = TileId { zoom, x: at[0] as u32, y: at[1] as u32 };
+                let [px, py] = [x, y].map(|v| (v as f32 * per) as usize);
+                assert_eq!(made[(px, py)], sample::colour(id), "{degrees}° {per} {x} {y}");
+                seen.insert(id);
+            }
+            assert!(seen.len() >= 4, "{seen:?}");
+        }
+        assert_eq!(layer.failure(), None);
     }
 
     #[test]
@@ -813,13 +923,19 @@ mod tests {
         assert_eq!(run.in_theme(&v, Theme::Light), Sight::Loading);
         assert_eq!(run.settle(&v), Sight::Map);
         assert_eq!(run.layer.failure(), None);
-        assert!(run.layer.shared.desk().doing.is_empty());
+        // What was begun in a colour that nobody waits for any more is still being drawn.
+        let start = Instant::now();
+        while !run.layer.shared.desk().doing.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(30), "it is never let go of");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// How many pixels the tiles are wide that were painted last.
     fn sides(run: &Run) -> HashSet<usize> {
         let of = |p: &Painted| match &run.layer.tiles[&p.id].slot {
-            Slot::Ready(tile) => tile.texture.size()[0],
+            Slot::Ready(Ready { seen: Seen::OnScreen(tile), .. }) => tile.size()[0],
+            Slot::Ready(Ready { seen: Seen::InPicture(tile), .. }) => tile.size[0],
             Slot::None => 0,
         };
         run.layer.painted.iter().map(of).collect()
@@ -892,6 +1008,24 @@ mod tests {
         let mut run = Run { ctx, layer, _sample: s, _folder: folder };
         assert_eq!(run.settle(&view([11.5755, 48.1374], 0.0)), Sight::Nothing);
         assert!(run.layer.failure().is_some());
+    }
+
+    #[test]
+    fn a_picture_without_the_map_is_never_made_without_saying_why() {
+        let s = Sample::new().tiles(0..=0, ImageFormat::Png, 256);
+        let folder = Folder::new();
+        let map = Library::new(&folder.0).link(&s.path).unwrap();
+        std::fs::rename(&s.path, s.path.with_extension("away")).unwrap();
+        let ctx = Context::default();
+        let view = view([11.5755, 48.1374], 0.0);
+        // That it cannot be read is found by other threads, at any time while this one looks.
+        for _ in 0..300 {
+            let mut layer = Layer::for_pictures(&map, &ctx);
+            let patience = Duration::from_secs(20);
+            let (sight, image) = layer.still(&ctx, &view, 1.0, Theme::Dark, patience);
+            assert!(sight == Sight::Nothing && image.is_none());
+            assert!(layer.failure().is_some() && !layer.loading());
+        }
     }
 
     #[test]

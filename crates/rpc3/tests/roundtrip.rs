@@ -227,6 +227,12 @@ fn malformed_headers_are_errors_with_reasons() {
     assert!(open_err(header_with(|h| h.set("DATA_TYPE", "DOUBLE"))).contains("DOUBLE"));
     assert!(open_err(header_with(|h| h.set("PTS_PER_GROUP", "100"))).contains("multiple"));
     assert!(open_err(header_with(|h| h.set("PTS_PER_FRAME", "0"))).contains("multiple"));
+    assert!(open_err(header_with(|h| h.set("PTS_PER_GROUP", "0"))).contains("multiple"));
+    assert!(open_err(header_with(|h| {
+        h.set("CHANNELS", "1E+15");
+        h.set("FRAMES", "0");
+    }))
+    .contains("more than a header can describe"));
     assert!(open_err(header_with(|h| h.set("FRAMES", "-2"))).contains("negative"));
     assert!(open_err(header_with(|h| h.set("FRAMES", "3"))).contains("truncated"));
     assert!(open_err(header_with(|h| h.set("SAMPLES", "1000"))).contains("SAMPLES"));

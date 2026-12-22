@@ -10,7 +10,8 @@
 //!   taken and flagged, and failing that the sample index.
 //! - **Links**: an object with several names is listed under each. A soft link is not listed,
 //!   as the reader does not tell of them; what it points to is, at its own place.
-//! - **Units** come from the attribute `Unit` or `Units`, in any capitalisation.
+//! - **Units** come from the attribute `Unit` or `Units`, in any capitalisation, and an alias
+//!   from one that is called `Alias`, or about that.
 //! - **Virtual** datasets are read from the datasets they are made of, in this file or in
 //!   others beside it ([`stored`]).
 //!
@@ -142,12 +143,13 @@ fn describe(
             g
         });
         for found in std::mem::take(&mut node.found) {
-            let Found { name, dtype, len, unit, comment, table, probe } = found;
+            let Found { name, dtype, len, unit, comment, alias, table, probe } = found;
             // Its time is looked for below, when every group's are known.
             let mut s = SeriesInfo::new(SeriesId(0), &name, dtype, len, TimeBaseId(0));
             s.group = group;
             s.unit = Unit::from_option(unit.as_deref());
             s.comment = comment;
+            s.alias = alias;
             s.value_table = table;
             let id = ds.add_series(s);
             place.push(i);

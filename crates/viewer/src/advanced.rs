@@ -153,7 +153,7 @@ const MODAL_W: f32 = 640.0;
 const NAME_W: f32 = 96.0;
 const FIELD_H: f32 = 32.0;
 /// What of the dialog is not its fields: in a window too short for both, those scroll.
-const AROUND: f32 = 250.0;
+const AROUND: f32 = 258.0;
 
 /// Options ▸ Advanced: a dialog over everything else. The terms once they are to be applied,
 /// and None in their place when they are to be thrown away.
@@ -179,6 +179,7 @@ pub fn window(
         ];
         let [discard, apply] = carbon::button_row(ui, MODAL_W, buttons);
         (geom.discard, geom.apply) = (Some(discard.rect), Some(apply.rect));
+        let apply = apply.hint_disabled("A search term is no regular expression");
         if discard.clicked() {
             answer = Some(None);
         }
@@ -187,28 +188,27 @@ pub fn window(
         }
     });
     geom.rect = Some(modal.response.rect);
-    if modal.is_top_modal && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if answer.is_none() && carbon::left(&modal) {
         answer = Some(None);
     }
     answer
 }
 
 fn fields(ui: &mut Ui, terms: &mut SearchTerms, geom: &mut Geom) {
-    let t = carbon::of(ui);
     let about = "What channels are called in your files that are a time or a position, beside the \
                  names the viewer knows. Each is a regular expression that is found anywhere in a \
                  name, in capitals or not: GPS_B|Breite finds either, ^t$ only t itself.";
-    ui.label(RichText::new(about).size(carbon::LABEL).color(t.text_helper));
+    carbon::helper(ui, about);
     ui.add_space(4.0);
     let heading = |ui: &mut Ui, text: &str, says: &str| {
         ui.add_space(4.0);
         ui.label(RichText::new(text).font(carbon::semibold(carbon::BODY)));
-        ui.label(RichText::new(says).size(carbon::LABEL).color(t.text_helper));
+        carbon::helper(ui, says);
     };
     heading(
         ui,
         "Time",
-        "For Parquet and HDF5 files, when they are opened. Others say it themselves.",
+        "For Parquet, HDF5 and CSV files, when they are opened. Others say it themselves.",
     );
     let name = "Time";
     geom.time = Some(row(ui, (name, 0), &mut terms.time, true, geom, |_| {}));

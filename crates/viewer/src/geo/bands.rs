@@ -4,8 +4,13 @@
 //!
 //! Where many samples are in one place -- it stood there, or all of it is seen from far off --
 //! that place has the colour of the sample that is the farthest from the mean of the series: what
-//! is out of the ordinary is seen however small it is. Where the path comes by a place again the
-//! farther one of the two is on top, for the same reason.
+//! is out of the ordinary is seen however small it is.
+//!
+//! A path and its bands are one ribbon, painted in the order it was driven. Where it comes by a
+//! place again it goes over itself with all of its lines at once, and with something around them
+//! that sets them off from what is under them, as one road goes over another on a printed map:
+//! none of the way there is on top of any of the way back. Where it goes along itself, or along
+//! another, both have a place beside one another: see [`aside`](super::aside).
 //!
 //! A bend that is tighter than a band is far from the path has no room for it at its inner side: the
 //! band would go back there and around in a loop, which nothing ever drove. It goes from where it
@@ -17,14 +22,19 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use egui::emath::Rot2;
-use egui::{Color32, Mesh, Painter, Pos2, Shape, Vec2};
+use egui::epaint::{PathShape, PathStroke};
+use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use tsmodel::Track;
 
+use super::aside::Aside;
+use super::line::OnMap;
 use super::map::{track_id, Shown};
 use super::PathKey;
 use crate::app::App;
+use crate::carbon;
 use crate::colourmap::Scale;
 use crate::files::{Prepared, SeriesKey};
+use crate::same::Same;
 use crate::style::Interp;
 
 /// How wide a band is, and the line of the path it is beside; and what is between one of them and
@@ -32,18 +42,25 @@ use crate::style::Interp;
 pub const BAND_W: f32 = 4.0;
 pub const LINE_W: f32 = 2.0;
 const APART: f32 = 1.0;
-/// How far around them, and around the line of a path, it goes on a map of any colour, for them
-/// to be seen on it.
+/// How far around them, and around the line of a path, nothing else is seen: neither a map of any
+/// colour, nor what they go over.
 pub const CASING: f32 = 1.25;
 /// A band has another colour every so many points.
 const STEP: f64 = 3.0;
-/// More pieces than this are not made of the paths: those that are are longer then.
-const MOST: usize = 60_000;
+/// More pieces than about this are not made of the paths: those that are are longer then. With a
+/// band or two so many cover a whole map more than once.
+const MOST: usize = 30_000;
+/// How far around what is seen of a map they are painted, for it to be moved as far without.
+const AROUND: f32 = 48.0;
 /// A loop of a band is left out if it is no longer along the path than so many times as far as the
 /// band is from that: a longer one is a way there and back, with a band on either side.
 const REACH: f32 = 6.0;
 /// What is left of the colours where the plots do not show it.
 const FAINT: f32 = 0.35;
+/// What is around a ribbon is painted before its lines, so many times as far ahead of them as it is
+/// wide: at a bend it would be over those of the steps before it. What is farther along than that is
+/// the ribbon come by once more.
+const AHEAD: f32 = 3.0;
 
 // --- values ---------------------------------------------------------------------------------
 
@@ -175,6 +192,7 @@ impl Lookup {
 // --- the series on the map --------------------------------------------------------------------
 
 /// A series on the map, beside its path.
+#[derive(Clone)]
 pub struct Band {
     pub key: SeriesKey,
     /// The colours of its values, as the file has them, and those: once it has been read.
@@ -184,8 +202,6 @@ pub struct Band {
     shift: f64,
     /// Each of its values holds until the next.
     holds: bool,
-    /// It is not to be seen on the map; its slider is there all the same.
-    pub hidden: bool,
 }
 
 impl Band {
@@ -223,12 +239,11 @@ impl Band {
 
     /// What its pieces depend on.
     fn of(&self) -> BandOf {
-        let lookup = self.lookup.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize);
-        (self.key, lookup, self.shift.to_bits(), self.holds)
+        (self.key, self.lookup.as_ref().map(Same::of), self.shift.to_bits(), self.holds)
     }
 }
 
-type BandOf = (SeriesKey, usize, u64, bool);
+type BandOf = (SeriesKey, Option<Same<Lookup>>, u64, bool);
 
 /// A path in steps, for its bands: where each begins and ends on the map it was made for, and
 /// when; NaN where the path is broken.
@@ -236,13 +251,14 @@ struct Way {
     path: PathKey,
     at: Vec<[f64; 2]>,
     time: Vec<f64>,
-    /// Of each band: what it is at in each step, and the steps, that nearest to the mean first.
+    /// Of each band: what it is at in each step.
     values: Vec<Vec<f64>>,
-    order: Vec<Vec<u32>>,
 }
 
 struct Made {
-    of: Vec<(usize, Vec<BandOf>)>,
+    /// Tells it from those there were before.
+    round: u64,
+    of: Vec<(Same<Track>, Vec<BandOf>)>,
     /// What of the paths it was made for, and how many points what they are given in was long.
     area: [f64; 4],
     per: f64,
@@ -254,13 +270,117 @@ struct Made {
 pub struct Bands {
     lookups: HashMap<SeriesKey, Arc<Lookup>>,
     made: Option<Made>,
+    round: u64,
+    painted: Option<Painted>,
+    aside: Option<Placed>,
 }
 
-/// The map the bands are painted on.
+/// By how much each path was moved on the screen for it to have room beside others, or itself: the
+/// same for as long as the map is only moved, whatever the plots show of it.
+struct Placed {
+    round: u64,
+    wider: f32,
+    /// Where three places of the map were.
+    places: [Pos2; 3],
+    moved: Vec<(PathKey, Moved)>,
+}
+
+impl Placed {
+    fn is(&self, round: u64, wider: f32, places: [Pos2; 3]) -> bool {
+        self.round == round && self.wider == wider && by_as_much(self.places, places).is_some()
+    }
+}
+
+/// By how much three places were moved, if all of them were by the same.
+fn by_as_much(from: [Pos2; 3], to: [Pos2; 3]) -> Option<Vec2> {
+    /// Nobody sees that something is so much off.
+    const HAIR: f32 = 0.01;
+    let by = to[0] - from[0];
+    (1..3).all(|i| (to[i] - from[i] - by).length() < HAIR).then_some(by)
+}
+
+/// By how much a path was moved on the screen at some times, ascending ones, and at each place of
+/// its way, with those where that is broken.
+struct Moved {
+    time: Vec<f64>,
+    by: Vec<Vec2>,
+    each: Vec<Vec2>,
+}
+
+impl Moved {
+    fn at(&self, time: f64) -> Vec2 {
+        let after = self.time.partition_point(|&t| t <= time);
+        let Some(i) = after.checked_sub(1) else { return Vec2::ZERO };
+        let Some(&next) = self.time.get(after) else { return self.by[i] };
+        let part = (time - self.time[i]) / (next - self.time[i]);
+        self.by[i] + (self.by[after] - self.by[i]) * part as f32
+    }
+}
+
+/// What all of them are painted with on the screen, for as long as nothing about it is other than
+/// it was, but for where the map is.
+struct Painted {
+    look: Painting,
+    /// Where three places of the map were, and how far it was moved since they were painted.
+    places: [Pos2; 3],
+    moved: Vec2,
+    mesh: Arc<Mesh>,
+}
+
+/// What the ribbons are painted like: of each path its colour, what the plots show of it, and the
+/// colours of its bands.
+#[derive(PartialEq)]
+struct Painting {
+    round: u64,
+    clip: Rect,
+    ground: Ground,
+    soft: f32,
+    paths: Vec<(Color32, [f64; 2], Vec<Option<Scale>>)>,
+}
+
+impl Painted {
+    /// The same where three places of the map are now. None if that has done more than move, or has
+    /// moved farther than there is something around what was seen of it.
+    fn at(&mut self, places: [Pos2; 3]) -> Option<Arc<Mesh>> {
+        let by = by_as_much(self.places, places)?;
+        if (self.moved + by).abs().max_elem() > AROUND {
+            return None;
+        }
+        if by != Vec2::ZERO {
+            Arc::make_mut(&mut self.mesh).translate(by);
+            self.moved += by;
+            self.places = places;
+        }
+        Some(self.mesh.clone())
+    }
+}
+
+/// The map the bands are painted on, and how.
+#[derive(Clone, Copy, PartialEq)]
 pub struct Ground {
     pub colour: Color32,
-    /// What goes around them where there is a map under them that has colours of its own.
-    pub casing: Option<Color32>,
+    /// What is around the bands and between them: neither the darkest of their colours is like it
+    /// nor the lightest, as either is like the ground of a theme.
+    pub edge: Color32,
+    /// There is a map under them that has colours of its own: what is faint lets it through.
+    pub on_map: bool,
+    /// As how many times as wide as on the screen everything is.
+    pub wider: f32,
+    /// They are for a picture: as outlines, each of one colour, and not as what a graphics card
+    /// makes soft edges of.
+    pub outlines: bool,
+}
+
+impl Ground {
+    pub fn on_screen(t: &carbon::Tokens, on_map: bool) -> Ground {
+        Ground {
+            colour: t.background,
+            edge: t.border_subtle_01,
+            on_map,
+            wider: 1.0,
+            outlines: false,
+        }
+    }
 }
 
 impl Bands {
@@ -269,41 +389,51 @@ impl Bands {
         let on_map = app.geo.on_map();
         self.lookups.retain(|key, _| on_map.contains(key));
         for &key in on_map {
+            let path = app.path_of(key);
+            let Some(samples) = app.samples_of(key) else { continue };
+            let there = self.lookups.get(&key);
+            let new = there.is_none_or(|is| !Arc::ptr_eq(&is.samples, samples));
+            if new && shown.iter().any(|s| Some(&s.key) == path.as_ref()) {
+                self.lookups.insert(key, Arc::new(Lookup::new(samples.clone())));
+            }
+        }
+        self.beside(app, shown);
+    }
+
+    /// The same with what is known of the series since they were drawn last.
+    pub(super) fn beside(&self, app: &App, shown: &mut [Shown]) {
+        for &key in app.geo.on_map() {
             let Some(path) = app.path_of(key) else { continue };
             let Some(shown) = shown.iter_mut().find(|s| s.key == path) else { continue };
-            if let Some(samples) = app.samples_of(key) {
-                let there = self.lookups.get(&key);
-                if there.is_none_or(|is| !Arc::ptr_eq(&is.samples, samples)) {
-                    self.lookups.insert(key, Arc::new(Lookup::new(samples.clone())));
-                }
-            }
             shown.bands.push(Band {
                 key,
                 scale: app.scale(key),
                 lookup: self.lookups.get(&key).cloned(),
                 shift: app.transform(key).shift,
                 holds: app.style(key).line == Interp::Staircase,
-                hidden: app.geo.is_hidden(key),
             });
         }
     }
 
     /// Have the steps made for what `sees` of the map, where what the paths are given in is `per`
     /// points long as `to_map` has it, unless those there are will do. `fine` is the distance on
-    /// a path that cannot be told apart there.
+    /// a path that cannot be told apart there, and `large` how many points an x and a y of it are
+    /// at the most.
     pub(super) fn make(
         &mut self,
         shown: &[Shown],
         sees: [f64; 4],
         per: f64,
         fine: impl Fn(&Shown, [f64; 4]) -> f64,
+        large: impl Fn(&Shown, [f64; 4]) -> [f64; 2],
         to_map: impl Fn([f64; 2]) -> [f64; 2],
     ) {
         let with = || shown.iter().filter(|s| !s.bands.is_empty());
         let of: Vec<_> =
             with().map(|s| (track_id(s), s.bands.iter().map(Band::of).collect())).collect();
         if of.is_empty() {
-            self.made = None;
+            (self.made, self.painted) = (None, None);
+            self.aside = None;
             return;
         }
         let good = self.made.as_ref().is_some_and(|made| {
@@ -322,20 +452,23 @@ impl Bands {
             [x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1)]
         };
         let drawn: Vec<_> = with()
-            .map(|s| (s, s.track.timed(s.track.times(), area, fine(s, area))))
-            .map(|(s, d)| {
-                let at: Vec<_> = d.x.iter().zip(&d.y).map(|(x, y)| to_map([*x, *y])).collect();
-                (s, d.time, at)
-            })
+            .map(|s| (s, s.track.timed(s.track.times(), area, fine(s, area)), large(s, area)))
             .collect();
         let mut step = STEP / per;
         let ways = loop {
-            let ways: Vec<_> =
-                drawn.iter().map(|(s, time, at)| steps(&s.track, time, at, on_map, step)).collect();
-            if ways.iter().map(|(at, _)| at.len()).sum::<usize>() <= MOST {
+            let ways: Vec<_> = drawn
+                .iter()
+                .map(|(s, drawn, large)| {
+                    let map = OnMap { scale: large.map(|by| by / per), place: &to_map };
+                    steps(&s.track, drawn, &map, on_map, step)
+                })
+                .collect();
+            let many = ways.iter().map(|(at, _)| at.len()).sum::<usize>();
+            if many <= MOST {
                 break ways;
             }
-            step *= 2.0;
+            // As much longer as that takes, and a little: each turn goes along all of the way.
+            step *= (many as f64 / MOST as f64 * 1.05).max(1.1);
         };
         let ways = ways.into_iter().zip(with()).map(|((at, time), s)| {
             let piece = |k: usize| [time[k], time[k + 1]];
@@ -344,97 +477,131 @@ impl Bands {
                 let of = |k| if there(k) { band.farthest(piece(k)) } else { f64::NAN };
                 (0..time.len().saturating_sub(1)).map(of).collect()
             };
-            let values: Vec<Vec<f64>> = s.bands.iter().map(values).collect();
-            let order = s.bands.iter().zip(&values).map(|(band, values)| {
-                let mean = band.lookup.as_ref().map_or(0.0, |of| of.mean);
-                let off = |k: &u32| (values[*k as usize] - mean).abs();
-                let mut order: Vec<u32> = (0..values.len() as u32).collect();
-                order.retain(|&k| !values[k as usize].is_nan());
-                order.sort_by(|a, b| off(a).total_cmp(&off(b)));
-                order
-            });
-            let order = order.collect();
-            Way { path: s.key.clone(), at, time, values, order }
+            let values = s.bands.iter().map(values).collect();
+            Way { path: s.key.clone(), at, time, values }
         });
-        self.made = Some(Made { of, area, per, ways: ways.collect() });
+        self.round += 1;
+        self.made = Some(Made { round: self.round, of, area, per, ways: ways.collect() });
     }
 
-    /// Paint them: faint where the plots do not show it, and over those what is in the window of
-    /// times `window` has for a path. `place` is where on the screen something on the map is.
+    /// Paint them, and the lines of their paths: faint where the plots do not show it, and over
+    /// those what they do. `place` is where on the screen something on the map is, and `to_map`
+    /// where on that a place is.
     pub(super) fn paint(
-        &self,
+        &mut self,
         p: &Painter,
         shown: &[Shown],
         ground: &Ground,
-        window: impl Fn(&Shown) -> [f64; 2],
         place: impl Fn([f64; 2]) -> Pos2,
+        to_map: impl Fn([f64; 2]) -> [f64; 2],
     ) {
         let Some(made) = &self.made else { return };
-        let (soft, clear) = (0.5 / p.pixels_per_point(), Color32::TRANSPARENT);
-        let seen = p.clip_rect().expand(64.0);
-        let faint = |c: Color32| match ground.casing {
-            Some(_) => c.gamma_multiply(FAINT),
-            None => ground.colour.lerp_to_gamma(c, FAINT),
+        let soft = if ground.outlines { 0.0 } else { 0.5 / p.pixels_per_point() };
+        let look = Painting {
+            round: made.round,
+            clip: p.clip_rect(),
+            ground: *ground,
+            soft,
+            paths: (shown.iter().filter(|s| s.is_banded()))
+                .map(|s| (s.colour, s.window, s.bands.iter().map(|b| b.scale.clone()).collect()))
+                .collect(),
         };
-        let mut meshes = [Mesh::default(), Mesh::default(), Mesh::default()];
-        for way in &made.ways {
-            let Some(s) = shown.iter().find(|s| s.key == way.path) else { continue };
-            let [a, b] = window(s);
-            let at: Vec<Pos2> = way.at.iter().map(|&at| place(at)).collect();
-            let sides = sides(&at);
-            let bright = |k: usize| way.time[k] <= b && way.time[k + 1] >= a;
-            let visible = |k: usize| seen.contains(at[k]) || seen.contains(at[k + 1]);
-            let [under, dim, over] = &mut meshes;
-            let bands = s.bands.iter().zip(way.values.iter().zip(&way.order));
-            // What is not to be seen leaves no gap between the others.
-            let bands: Vec<_> = bands.filter(|(band, _)| !band.hidden).collect();
-            if bands.is_empty() {
-                continue;
-            }
-            let walk = Walk::new(&at, &sides, visible);
-            let mut strip = Strip::default();
-            let outer = |i: usize| LINE_W / 2.0 + (APART + BAND_W) * (i + 1) as f32;
-            if let Some(casing) = ground.casing {
-                // Around the line and around each of them, which is around all of them.
-                let around = bands.iter().enumerate().map(|(i, _)| [outer(i) - BAND_W, outer(i)]);
-                let there = |k: usize| k < sides.len() && bright(k) && walk.has(k);
-                for [from, to] in std::iter::once([-LINE_W / 2.0, LINE_W / 2.0]).chain(around) {
-                    let (from, to) = (from - CASING, to + CASING);
-                    let far = [from - soft, from + soft, to - soft, to + soft];
-                    let inks = [clear, casing, casing, clear];
-                    let rails = [0, 1, 2, 3].map(|i| (far[i], inks[i]));
-                    walk.beside(far, &mut strip);
-                    for k in (0..sides.len()).filter(|&k| there(k)) {
-                        let Some(of) = sides[k] else { continue };
-                        strip.paint(under, walk.of[k].clone(), inks);
-                        if !k.checked_sub(1).is_some_and(there) {
-                            end(under, at[k], (of[0], -1.0), soft, &rails);
-                        }
-                        if !there(k + 1) {
-                            end(under, at[k + 1], (of[1], 1.0), soft, &rails);
-                        }
-                    }
-                }
-            }
-            for (i, (band, (values, order))) in bands.into_iter().enumerate() {
-                let (from, to) = (outer(i) - BAND_W, outer(i));
-                walk.beside([from - soft, from + soft, to - soft, to + soft], &mut strip);
-                for k in order.iter().map(|&k| k as usize) {
-                    let Some((of, ink)) = strip.place(k).zip(band.colour(values[k])) else {
-                        continue;
-                    };
-                    let (mesh, ink) =
-                        if bright(k) { (&mut *over, ink) } else { (&mut *dim, faint(ink)) };
-                    strip.paint(mesh, walk.of[of].clone(), [clear, ink, ink, clear]);
-                }
+        let places = {
+            let [x0, x1, y0, y1] = made.area;
+            [[x0, y0], [x1, y0], [x0, y1]].map(|at| place(to_map(at)))
+        };
+        if let Some(there) = self.painted.as_mut().filter(|there| there.look == look) {
+            if let Some(mesh) = there.at(places) {
+                p.add(Shape::Mesh(mesh));
+                return;
             }
         }
-        let [under, dim, over] = meshes;
-        p.extend([dim, under, over].into_iter().filter(|m| !m.is_empty()).map(Shape::mesh));
+        // The bands of a path that is itself out of sight can still be seen.
+        let most = shown.iter().map(|s| s.bands.len()).max().unwrap_or(0);
+        let wide = (right_of_line(most) + CASING) * ground.wider;
+        let seen = p.clip_rect().expand(AROUND + wide);
+        let ways = || {
+            let of = |way: &Way| shown.iter().find(|s| s.key == way.path);
+            made.ways.iter().filter_map(move |way| Some((of(way)?, way)))
+        };
+        if !self.aside.as_ref().is_some_and(|a| a.is(made.round, ground.wider, places)) {
+            let mut aside = Aside::new(
+                wide - CASING * ground.wider,
+                LINE_W / 2.0 * ground.wider,
+                2.0 * CASING * ground.wider,
+            );
+            let moved = ways().map(|(s, way)| {
+                let mut at: Vec<Pos2> = way.at.iter().map(|at| place(*at)).collect();
+                let each = aside.put(&mut at, right_of_line(s.bands.len()) * ground.wider);
+                let there = way.time.iter().zip(&each).filter(|(time, _)| !time.is_nan());
+                let (time, by) = there.unzip();
+                (s.key.clone(), Moved { time, by, each })
+            });
+            let moved = moved.collect();
+            self.aside = Some(Placed { round: made.round, wider: ground.wider, places, moved });
+        }
+        let moved = self.aside.iter().flat_map(|aside| &aside.moved);
+        let mut ribbons: Vec<Ribbon> = ways()
+            .zip(moved)
+            .map(|((s, way), (_, moved))| {
+                let cut = way.cut(s.window, |t| s.track.at(t).map(&to_map));
+                let at = cut.at.iter().zip(&cut.time).zip(&cut.node).map(|((at, time), node)| {
+                    place(*at) + node.map_or_else(|| moved.at(*time), |k| moved.each[k])
+                });
+                let at = at.collect();
+                Ribbon::new(s, way, cut, at, seen, [soft, ground.wider])
+            })
+            .collect();
+        if ground.on_map {
+            // What lets the map through would let through what it goes over as well.
+            let mut cover = Cover::new(seen);
+            for (n, ribbon) in ribbons.iter_mut().enumerate().rev() {
+                ribbon.uncross(n as u32, &mut cover);
+            }
+        }
+        let faint = |c: Color32| match ground.on_map {
+            true => c.gamma_multiply(FAINT),
+            false => ground.colour.lerp_to_gamma(c, FAINT),
+        };
+        let around = (!ground.on_map).then_some(faint(ground.edge));
+        let hidden = |r: &Ribbon| [0..r.shows.start, r.shows.end..r.sides.len()];
+        if ground.outlines {
+            let mut shapes = Vec::new();
+            for (ribbon, those) in ribbons.iter().flat_map(|r| hidden(r).map(|those| (r, those))) {
+                ribbon.outline(&mut shapes, those, around, faint);
+            }
+            for ribbon in &ribbons {
+                ribbon.outline(&mut shapes, ribbon.shows.clone(), Some(ground.edge), |c| c);
+            }
+            p.extend(shapes);
+            return;
+        }
+        let mut mesh = Mesh::default();
+        let [corners, triangles] =
+            ribbons.iter().map(Ribbon::size).fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
+        mesh.reserve_vertices(corners);
+        mesh.reserve_triangles(triangles);
+        for (ribbon, those) in ribbons.iter().flat_map(|r| hidden(r).map(|those| (r, those))) {
+            ribbon.paint(&mut mesh, those, around, soft, faint);
+        }
+        for ribbon in &ribbons {
+            ribbon.paint(&mut mesh, ribbon.shows.clone(), Some(ground.edge), soft, |c| c);
+        }
+        let mesh = Arc::new(mesh);
+        p.add(Shape::Mesh(mesh.clone()));
+        self.painted = Some(Painted { look, places, moved: Vec2::ZERO, mesh });
     }
 
-    /// Every step of a band: where it is on the map, and what the series is at there, the one on
-    /// top last. For the tests.
+    /// By how much a path is moved on the screen at a time of it, as it was painted last: what is
+    /// at that place of it is to be moved as well.
+    pub(super) fn moved(&self, path: &PathKey, time: f64) -> Vec2 {
+        let mut all = self.aside.iter().flat_map(|aside| &aside.moved);
+        let of = all.find(|(of, _)| of == path);
+        of.map_or(Vec2::ZERO, |(_, moved)| moved.at(time))
+    }
+
+    /// Every step of a band: where it is on the map, and what the series is at there. For the
+    /// tests.
     pub fn steps(&self, key: SeriesKey) -> Vec<([f64; 2], f64)> {
         let Some(made) = &self.made else { return Vec::new() };
         let of = made.of.iter().zip(&made.ways).find_map(|((_, bands), way)| {
@@ -445,18 +612,384 @@ impl Bands {
             let ([x0, y0], [x1, y1]) = (way.at[k], way.at[k + 1]);
             [(x0 + x1) / 2.0, (y0 + y1) / 2.0]
         };
-        let order = way.order[i].iter().map(|&k| k as usize);
-        order.map(|k| (middle(k), way.values[i][k])).collect()
+        let values = way.values[i].iter().enumerate().filter(|(_, v)| !v.is_nan());
+        values.map(|(k, v)| (middle(k), *v)).collect()
     }
 }
 
-/// The line through these places at those times in steps of `step`, the same of both: none of it
-/// is shorter unless all of it is, and what is longer is in as many as that takes as far as it is
-/// in `area`. A step lasts until the next begins, however long it stood before that went on.
+/// How much there is to the right of the way of a path with so many bands.
+pub(super) fn right_of_line(bands: usize) -> f32 {
+    LINE_W / 2.0 + (APART + BAND_W) * bands as f32
+}
+
+/// A way with one more place at each end of the plots' window: it begins and ends right there, and
+/// not with a step.
+struct Cut {
+    at: Vec<[f64; 2]>,
+    time: Vec<f64>,
+    /// Which place of the way each is, if it is not one of the two.
+    node: Vec<Option<usize>>,
+    /// The step of the way that each of its own is, or is a part of.
+    of: Vec<usize>,
+    /// Those that the plots show.
+    shows: Range<usize>,
+}
+
+impl Way {
+    fn cut(&self, window: [f64; 2], place: impl Fn(f64) -> Option<[f64; 2]>) -> Cut {
+        let n = self.at.len();
+        let (mut at, mut of) = (Vec::with_capacity(n + 2), Vec::with_capacity(n + 2));
+        let mut times = Vec::with_capacity(n + 2);
+        let mut node = Vec::with_capacity(n + 2);
+        for k in 0..n {
+            at.push(self.at[k]);
+            of.push(k);
+            times.push(self.time[k]);
+            node.push(Some(k));
+            let Some(next) = self.time.get(k + 1) else { break };
+            for edge in window.into_iter().filter(|edge| self.time[k] < *edge && edge < next) {
+                if let Some(place) = place(edge) {
+                    at.push(place);
+                    of.push(k);
+                    times.push(edge);
+                    node.push(None);
+                }
+            }
+        }
+        // Nothing ends at the last place.
+        of.pop();
+        let shown = |t: &[f64]| (window[0]..=window[1]).contains(&((t[0] + t[1]) / 2.0));
+        let first = times.windows(2).position(shown).unwrap_or(0);
+        let end = times.windows(2).rposition(shown).map_or(first, |last| last + 1);
+        Cut { at, time: times, node, of, shows: first..end }
+    }
+}
+
+/// A path and its bands on the screen: lines beside one another that go the same way.
+struct Ribbon {
+    /// The places its steps begin and end at, what is right of each step, and how far along each
+    /// begins; one after a gap is far from the one before that.
+    at: Vec<Pos2>,
+    sides: Vec<Option<[Vec2; 2]>>,
+    along: Vec<f32>,
+    walk: Walk,
+    /// The line of the path, and the bands from there on.
+    lanes: Vec<Lane>,
+    /// What is around all of them.
+    around: Strip,
+    /// The steps that the plots show.
+    shows: Range<usize>,
+    /// How far around its lines nothing else is seen.
+    casing: f32,
+}
+
+/// One of the lines of a ribbon.
+struct Lane {
+    /// From how far to how far right of the way it is.
+    from: f32,
+    to: f32,
+    strip: Strip,
+    /// The colour of each step; none where it has none, or no place.
+    inks: Vec<Option<Color32>>,
+}
+
+impl Ribbon {
+    fn new(
+        s: &Shown,
+        way: &Way,
+        Cut { of, shows, .. }: Cut,
+        at: Vec<Pos2>,
+        seen: Rect,
+        [soft, wider]: [f32; 2],
+    ) -> Ribbon {
+        let casing = CASING * wider;
+        let sides = sides(&at);
+        let walk = Walk::new(&at, &sides, |k| seen.contains(at[k]) || seen.contains(at[k + 1]));
+        let mut far = 0.0;
+        let along = (0..sides.len()).map(|k| {
+            let from = far;
+            let long = at[k].distance(at[k + 1]);
+            far += if long.is_nan() { f32::from(u16::MAX) } else { long };
+            from
+        });
+        let along = along.collect();
+        let lane = |from: f32, to: f32| {
+            let mut strip = Strip::default();
+            walk.beside([from - soft, from + soft, to - soft, to + soft], &mut strip);
+            Lane { from, to, strip, inks: vec![None; sides.len()] }
+        };
+        let line = LINE_W * wider;
+        let mut lanes = vec![lane(-line / 2.0, line / 2.0)];
+        lanes[0].inks.fill(Some(s.colour));
+        for (i, (band, values)) in s.bands.iter().zip(&way.values).enumerate() {
+            let to = line / 2.0 + (APART + BAND_W) * wider * (i + 1) as f32;
+            let mut lane = lane(to - BAND_W * wider, to);
+            lane.strip.find_places(&walk.of);
+            // Of all that are in one place the farthest is seen there, but nothing of what the
+            // plots show where they do not, or the other way round.
+            let mean = band.lookup.as_ref().map_or(0.0, |of| of.mean);
+            let mut there = vec![(-1.0, f64::NAN); sides.len()];
+            for (k, &step) in of.iter().enumerate() {
+                let value = values[step];
+                let Some(place) = lane.strip.place(k).filter(|_| !value.is_nan()) else { continue };
+                let off = (value - mean).abs();
+                if off > there[place].0 && shows.contains(&k) == shows.contains(&place) {
+                    there[place] = (off, value);
+                }
+            }
+            for (ink, (_, value)) in lane.inks.iter_mut().zip(there) {
+                *ink = band.colour(value);
+            }
+            lanes.push(lane);
+        }
+        let mut around = Strip::default();
+        walk.beside(rails(across(&lanes, casing), soft), &mut around);
+        Ribbon { at, sides, along, walk, lanes, around, shows, casing }
+    }
+
+    /// How far along from a step what is around it is painted before it is.
+    fn ahead(&self) -> f32 {
+        AHEAD * self.lanes.last().map_or(0.0, |lane| lane.to)
+    }
+
+    /// Paint some of its steps, with what is around them in a colour.
+    fn paint(
+        &self,
+        mesh: &mut Mesh,
+        those: Range<usize>,
+        around: Option<Color32>,
+        soft: f32,
+        ink: impl Fn(Color32) -> Color32,
+    ) {
+        let there = |k: usize| those.contains(&k) && self.walk.has(k);
+        let mut next = if around.is_some() { those.start } else { those.end };
+        let mut beside = Joint::default();
+        let mut joints = vec![Joint::default(); self.lanes.len()];
+        for k in those.clone().filter(|&k| there(k)) {
+            let ahead = self.along[k] + self.ahead();
+            while next < those.end && self.along[next] <= ahead {
+                if there(next) {
+                    let ends = [!(next > 0 && there(next - 1)), !there(next + 1)];
+                    let ink = around.unwrap_or_default();
+                    self.surround(mesh, &mut beside, next, ends, soft, ink);
+                }
+                next += 1;
+            }
+            for (lane, joint) in self.lanes.iter().zip(&mut joints) {
+                let Some(ink) = lane.inks[k].map(&ink) else { continue };
+                lane.strip.paint(mesh, joint, self.walk.of[k].clone(), softly(ink));
+            }
+        }
+    }
+
+    /// Paint what is around a step, and past its `ends`, where nothing goes on there.
+    fn surround(
+        &self,
+        mesh: &mut Mesh,
+        joint: &mut Joint,
+        k: usize,
+        ends: [bool; 2],
+        soft: f32,
+        ink: Color32,
+    ) {
+        let inks = softly(ink);
+        let Some(of) = self.sides[k] else { return };
+        self.around.paint(mesh, joint, self.walk.of[k].clone(), inks);
+        let coloured = |far: [f32; 4]| [0, 1, 2, 3].map(|i| (far[i], inks[i]));
+        for (i, far) in self.alone(self.walk.of[k].clone()) {
+            let ([from, to], [a, b]) = self.walk.piece(i);
+            piece(mesh, [from, to], [a, b], &coloured(rails(far, soft)));
+        }
+        let all = coloured(rails(across(&self.lanes, self.casing), soft));
+        let far = [self.casing - soft, self.casing + soft];
+        if ends[0] {
+            end(mesh, self.at[k], (of[0], -1.0), far, &all);
+        }
+        if ends[1] {
+            end(mesh, self.at[k + 1], (of[1], 1.0), far, &all);
+        }
+    }
+
+    /// Those of some pieces where what is around all lines is broken, at the inner side of a bend that
+    /// has no room for the farthest: the lines that go on there, each with how far to the right what
+    /// is around it is from and to.
+    fn alone(&self, pieces: Range<usize>) -> impl Iterator<Item = (usize, [f32; 2])> + '_ {
+        let broken = pieces.filter(|&i| self.walk.goes[i] && !self.around.goes[i]);
+        broken.flat_map(move |i| {
+            let on = self.lanes.iter().filter(move |lane| lane.strip.goes[i]);
+            on.map(move |lane| (i, [lane.from - self.casing, lane.to + self.casing]))
+        })
+    }
+
+    /// How many corners and triangles it is painted with, at the most and but for its ends.
+    fn size(&self) -> [usize; 2] {
+        let pieces = self.walk.at.len();
+        [pieces * 8 * (1 + self.lanes.len()), pieces * 6 * (1 + self.lanes.len())]
+    }
+
+    /// The same as outlines, each of as many steps as go on in one colour. Where two of them meet
+    /// the first goes on for a little under the next: whatever draws them makes the edges of each
+    /// soft on its own, and there would be a line between them.
+    fn outline(
+        &self,
+        out: &mut Vec<Shape>,
+        those: Range<usize>,
+        around: Option<Color32>,
+        ink: impl Fn(Color32) -> Color32,
+    ) {
+        /// How far that is.
+        const UNDER: f32 = 0.5;
+        let there = |k: usize| those.contains(&k) && self.walk.has(k);
+        let until = |first: usize, far: f32| {
+            (first..those.end).find(|&k| self.along[k] > far).unwrap_or(those.end)
+        };
+        // Those that go on one after the other, for as long as `same` says that they are alike.
+        let runs = |steps: Range<usize>, same: &dyn Fn(usize, usize) -> bool| {
+            let mut runs: Vec<Range<usize>> = Vec::new();
+            for k in steps.filter(|&k| there(k)) {
+                match runs.last_mut() {
+                    Some(run) if run.end == k && same(k - 1, k) => run.end = k + 1,
+                    _ => runs.push(k..k + 1),
+                }
+            }
+            runs
+        };
+        let pieces =
+            |run: &Range<usize>| self.walk.of[run.start].start..self.walk.of[run.end - 1].end;
+        let (mut next, mut k) = (those.start, those.start);
+        while k < those.end {
+            // As much of it at once as is painted ahead of it: see `AHEAD`.
+            let end = until(k + 1, self.along[k] + self.ahead());
+            if let Some(ground) = around {
+                let far = until(next, self.along[end - 1] + self.ahead());
+                for run in runs(next..far, &|_, _| true) {
+                    let starts = !(run.start > 0 && there(run.start - 1));
+                    let ends = !there(run.end);
+                    let more = [
+                        if starts { self.casing } else { 0.0 },
+                        if ends { self.casing } else { UNDER },
+                    ];
+                    self.around.outline(out, &self.walk, pieces(&run), more, ground);
+                    for (i, [a, b]) in self.alone(pieces(&run)) {
+                        let ([from, to], [right, after]) = self.walk.piece(i);
+                        let corners =
+                            [from + right * a, to + after * a, to + after * b, from + right * b];
+                        out.push(Shape::convex_polygon(corners.to_vec(), ground, Stroke::NONE));
+                    }
+                }
+                next = far;
+            }
+            for lane in &self.lanes {
+                for run in runs(k..end, &|a, b| lane.inks[a] == lane.inks[b]) {
+                    let Some(ink) = lane.inks[run.start].map(&ink) else { continue };
+                    // What can be seen through would be seen twice there.
+                    let goes_on = there(run.end) && ink.is_opaque();
+                    let more = [0.0, if goes_on { UNDER } else { 0.0 }];
+                    lane.strip.outline(out, &self.walk, pieces(&run), more, ink);
+                }
+            }
+            k = end;
+        }
+    }
+
+    /// Leave out what the plots do not show of it where it, or another over it, comes by later:
+    /// those are in `cover`, and it is told of this one, the `n`th of them.
+    fn uncross(&mut self, n: u32, cover: &mut Cover) {
+        let ahead = self.ahead();
+        for k in (0..self.sides.len()).rev().filter(|k| !self.shows.contains(k)) {
+            let Some([a, b]) = self.sides[k].filter(|_| self.walk.has(k)) else { continue };
+            let (middle, right) = (self.at[k].lerp(self.at[k + 1], 0.5), (a + b) / 2.0);
+            let over = |far: f32| {
+                let by = cover.at(middle + right * far);
+                by.is_some_and(|(of, j)| of != n || self.along[j as usize] > self.along[k] + ahead)
+            };
+            for lane in &mut self.lanes {
+                if over((lane.from + lane.to) / 2.0) {
+                    lane.inks[k] = None;
+                }
+            }
+            let to = self.lanes.last().map_or(0.0, |lane| lane.to) + self.casing;
+            let from = self.lanes.first().map_or(0.0, |lane| lane.from) - self.casing;
+            cover.put([self.at[k], self.at[k + 1]], [a, b], [from, to], (n, k as u32));
+        }
+    }
+}
+
+/// From how far to how far to the right what is around some lines is.
+fn across(lanes: &[Lane], casing: f32) -> [f32; 2] {
+    let from = lanes.first().map_or(0.0, |lane| lane.from);
+    [from - casing, lanes.last().map_or(from, |lane| lane.to) + casing]
+}
+
+/// Where a line from so far to so far begins to go out at both sides, and has gone out.
+fn rails([from, to]: [f32; 2], soft: f32) -> [f32; 4] {
+    [from - soft, from + soft, to - soft, to + soft]
+}
+
+/// The colours of a line at these.
+fn softly(ink: Color32) -> [Color32; 4] {
+    [Color32::TRANSPARENT, ink, ink, Color32::TRANSPARENT]
+}
+
+/// What is the last to come by each spot of the screen.
+struct Cover {
+    rect: Rect,
+    /// So many spots beside one another, and the ribbon and the step of each.
+    wide: usize,
+    by: Vec<Option<(u32, u32)>>,
+}
+
+impl Cover {
+    /// How large a spot is.
+    const SPOT: f32 = 1.5;
+
+    fn new(rect: Rect) -> Cover {
+        let [wide, high] = [rect.width(), rect.height()].map(|side| {
+            let spots = (side.max(0.0) / Cover::SPOT).ceil();
+            if spots.is_finite() {
+                spots as usize
+            } else {
+                0
+            }
+        });
+        Cover { rect, wide, by: vec![None; wide * high] }
+    }
+
+    fn spot(&self, at: Pos2) -> Option<usize> {
+        let from = (at - self.rect.min) / Cover::SPOT;
+        let there = self.rect.contains(at) && (from.x as usize) < self.wide;
+        there.then(|| from.y as usize * self.wide + from.x as usize).filter(|i| *i < self.by.len())
+    }
+
+    fn at(&self, at: Pos2) -> Option<(u32, u32)> {
+        self.by[self.spot(at)?]
+    }
+
+    /// Something is from `from` to `to` right of a step, where nothing that is later is.
+    fn put(&mut self, at: [Pos2; 2], right: [Vec2; 2], [from, to]: [f32; 2], what: (u32, u32)) {
+        let parts = |far: f32| (far / (Cover::SPOT / 2.0)).ceil().max(1.0) as usize;
+        let (long, across) = (parts(at[0].distance(at[1])), parts(to - from));
+        for i in 0..=long {
+            let part = i as f32 / long as f32;
+            let (at, right) = (at[0].lerp(at[1], part), right[0] * (1.0 - part) + right[1] * part);
+            for j in 0..=across {
+                let far = from + (to - from) * j as f32 / across as f32;
+                if let Some(spot) = self.spot(at + right * far) {
+                    self.by[spot].get_or_insert(what);
+                }
+            }
+        }
+    }
+}
+
+/// The line through what is drawn of a path in steps of `step`, the same of both, on a map: none of
+/// it is shorter unless all of it is, and what is longer is in as many as that takes as far as it
+/// is in `area` of that map. A step lasts until the next begins, however long it stood before that
+/// went on.
 fn steps(
     track: &Track,
-    time: &[f64],
-    at: &[[f64; 2]],
+    drawn: &tsmodel::Drawn,
+    map: &OnMap<impl Fn([f64; 2]) -> [f64; 2]>,
     area: [f64; 4],
     step: f64,
 ) -> (Vec<[f64; 2]>, Vec<f64>) {
@@ -466,40 +999,52 @@ fn steps(
         out.push(at);
         times.push(t);
     };
-    // The end of the last step, how many there are since the line began, and a later place that
-    // is not far enough from it to be another.
-    let mut last: Option<([f64; 2], f64)> = None;
-    let mut near: Option<([f64; 2], f64)> = None;
-    let broken = ([NONE], [f64::NAN]);
-    let ends = std::iter::once((&broken.0[0], &broken.1[0]));
-    for (&to, &t) in at.iter().zip(time).chain(ends) {
+    let given = |i: usize| [drawn.x[i], drawn.y[i]];
+    // The end of the last step, which that is and where on the map; and a later place that is not
+    // far enough from it to be another.
+    let mut last: Option<(usize, [f64; 2])> = None;
+    let mut near: Option<usize> = None;
+    let n = drawn.time.len();
+    for i in 0..=n {
+        let t = drawn.time.get(i).copied().unwrap_or(f64::NAN);
         if t.is_nan() {
-            if let Some((at, t)) = near.take() {
-                put(at, t);
+            if let Some(i) = near.take() {
+                put((map.place)(given(i)), drawn.time[i]);
             }
             if last.take().is_some() {
                 put(NONE, t);
             }
             continue;
         }
-        let Some((from, since)) = last else {
+        let Some((since, from)) = last else {
+            let to = (map.place)(given(i));
             put(to, t);
-            last = Some((to, t));
+            last = Some((i, to));
             continue;
         };
+        // Most of them are nearer than that even where the map is the largest: where exactly on it
+        // they are need not be known, which would take the longest of all.
+        let ([x0, y0], [x1, y1]) = (given(since), given(i));
+        let most = ((x1 - x0) * map.scale[0]).hypot((y1 - y0) * map.scale[1]);
+        if most < step {
+            near = Some(i);
+            continue;
+        }
+        let to = (map.place)([x1, y1]);
         let way = [to[0] - from[0], to[1] - from[1]];
         let far = way[0].hypot(way[1]);
         if far < step {
-            near = Some((to, t));
+            near = Some(i);
             continue;
         }
         near = None;
-        last = Some((to, t));
+        last = Some((i, to));
         if far < 2.0 * step {
             put(to, t);
             continue;
         }
         // It may have stood for long before it went on.
+        let since = drawn.time[since];
         let left = track.sample_before(t).map_or(since, |at| at.max(since));
         let on = |part: f64| {
             ([from[0] + way[0] * part, from[1] + way[1] * part], left + (t - left) * part)
@@ -548,8 +1093,8 @@ fn inside(from: [f64; 2], way: [f64; 2], area: [f64; 4]) -> Option<[f64; 2]> {
 const SHORT: f32 = 0.5;
 
 /// What is a point to the right of each step of a line, at its beginning and at its end: straight
-/// to the side of it, and at a corner where those of the two steps there meet. None where there
-/// is no step.
+/// to the side of it, and where it hardly turns where those of the two steps there meet. At any
+/// other corner they do not: what is beside the line goes around that. None where there is no step.
 fn sides(at: &[Pos2]) -> Vec<Option<[Vec2; 2]>> {
     let n = at.len().saturating_sub(1);
     // Where a step goes, of one too short to say that where the one before did.
@@ -563,10 +1108,11 @@ fn sides(at: &[Pos2]) -> Vec<Option<[Vec2; 2]>> {
         });
     }
     let corner = |own: Vec2, other: Option<Vec2>| {
+        /// Up to about 14° between two steps no corner is seen.
+        const ROUND: f32 = 3.94;
         let Some(both) = other.map(|other| own + other) else { return own };
-        // Where it turns back, what is right of it is on the other side of it from there on.
         let long = both.length_sq();
-        if long > 1.6 {
+        if long > ROUND {
             both * (2.0 / long)
         } else {
             own
@@ -659,6 +1205,11 @@ impl Walk {
         self.goes.push(false);
     }
 
+    /// Where a piece is from and to, and what is right of it there.
+    fn piece(&self, i: usize) -> ([Pos2; 2], [Vec2; 2]) {
+        ([self.at[i], self.at[i + 1]], [self.right[i], self.right[i + 1]])
+    }
+
     /// Whether a step is there to be seen.
     fn has(&self, step: usize) -> bool {
         !self.of[step].is_empty()
@@ -676,7 +1227,6 @@ impl Walk {
             let folds = &mut folds[usize::from(far[i] > 0.0)];
             self.line(far[i], folds, &mut out.rails[i], &mut out.goes);
         }
-        out.places(&self.of);
     }
 
     /// A line so `far` to the right of it, at each of its places, without its loops. Where one can
@@ -702,7 +1252,10 @@ impl Walk {
             let middle = (self.along[from] + self.along[end]) / 2.0;
             // Two ways have nothing to do with one another, wherever along them it is.
             let same = |f: &&Fold| f.pieces.start <= from && end <= f.pieces.end;
-            let most = match folds.iter().find(same).filter(|_| !first) {
+            // They are one after the other: that is the last that begins before it, if it is one.
+            let before = folds.partition_point(|f| f.pieces.start <= from);
+            let fold = before.checked_sub(1).map(|i| &folds[i]).filter(same);
+            let most = match fold.filter(|_| !first) {
                 Some(fold) if fold.out => fold.along[1] - fold.along[0] + 2.0 * far.abs(),
                 Some(_) => 0.0,
                 None => REACH * far.abs(),
@@ -812,7 +1365,7 @@ impl Strip {
     }
 
     /// Find that for each, given the pieces they have.
-    fn places(&mut self, of: &[Range<usize>]) {
+    fn find_places(&mut self, of: &[Range<usize>]) {
         let wide = |i: usize| {
             self.goes[i] && self.rails[1..3].iter().any(|r| r[i].distance_sq(r[i + 1]) > 0.04)
         };
@@ -844,30 +1397,96 @@ impl Strip {
         }
     }
 
-    /// Paint some pieces of it, in a colour at each of its lines.
-    fn paint(&self, mesh: &mut Mesh, pieces: Range<usize>, inks: [Color32; 4]) {
-        for i in pieces.filter(|&i| self.goes[i]) {
-            if self.rails.iter().all(|rail| rail[i] == rail[i + 1]) {
-                continue;
-            }
+    /// Paint some pieces of it, in a colour at each of its lines. `joint` is where the last ones
+    /// ended: what goes on from there in the same colours has its corners in common with them.
+    fn paint(&self, mesh: &mut Mesh, joint: &mut Joint, pieces: Range<usize>, inks: [Color32; 4]) {
+        let corners = |mesh: &mut Mesh, i: usize| {
             let first = mesh.vertices.len() as u32;
             for (rail, ink) in self.rails.iter().zip(inks) {
                 mesh.colored_vertex(rail[i], ink);
-                mesh.colored_vertex(rail[i + 1], ink);
             }
-            for k in [first + 2, first + 4, first + 6] {
-                mesh.add_triangle(k - 2, k - 1, k);
-                mesh.add_triangle(k - 1, k, k + 1);
+            first
+        };
+        for i in pieces.filter(|&i| self.goes[i]) {
+            let from = match *joint {
+                Joint(Some((at, first)), was) if at == i && was == inks => first,
+                _ => corners(mesh, i),
+            };
+            let is_none = self.rails.iter().all(|rail| rail[i] == rail[i + 1]);
+            let to = if is_none { from } else { corners(mesh, i + 1) };
+            *joint = Joint(Some((i + 1, to)), inks);
+            if is_none {
+                continue;
             }
+            for k in 0..3 {
+                mesh.add_triangle(from + k, to + k, from + k + 1);
+                mesh.add_triangle(to + k, from + k + 1, to + k + 1);
+            }
+        }
+    }
+
+    /// What is around some pieces of it, in one colour: along its left side and back along its
+    /// right one, and before the first and past the last of them so much `more`. Where it is broken
+    /// there are several of these.
+    fn outline(
+        &self,
+        out: &mut Vec<Shape>,
+        walk: &Walk,
+        pieces: Range<usize>,
+        more: [f32; 2],
+        ink: Color32,
+    ) {
+        let mut i = pieces.start;
+        while i < pieces.end {
+            if !self.goes[i] {
+                i += 1;
+                continue;
+            }
+            let end = (i..pieces.end).find(|&i| !self.goes[i]).unwrap_or(pieces.end);
+            let side = |rail: &[Pos2]| {
+                let mut line = rail[i..=end].to_vec();
+                let on = |k: usize| Vec2::new(walk.right[k].y, -walk.right[k].x);
+                if i == pieces.start && more[0] > 0.0 {
+                    line.insert(0, line[0] - on(i) * more[0]);
+                }
+                if end == pieces.end && more[1] > 0.0 {
+                    line.push(line[line.len() - 1] + on(end) * more[1]);
+                }
+                line.dedup();
+                line
+            };
+            let mut around = side(&self.rails[1]);
+            around.extend(side(&self.rails[2]).into_iter().rev());
+            let [first, last] = [around[0], around[around.len() - 1]];
+            if around.iter().any(|at| *at != first && *at != last) {
+                out.push(Shape::Path(PathShape {
+                    points: around,
+                    closed: true,
+                    fill: ink,
+                    stroke: PathStroke::NONE,
+                }));
+            }
+            i = end;
         }
     }
 }
 
-/// Go on past an end of a line, or with `way` -1 past where it begins, by as much as the casing is
-/// wide, and go out there. `right` is what is right of the line.
-fn end(mesh: &mut Mesh, at: Pos2, (right, way): (Vec2, f32), soft: f32, rails: &[(f32, Color32)]) {
+/// Where a line that is painted piece by piece has got to: the place, which the first of its corners
+/// there is, and the colours these have.
+#[derive(Clone, Copy, Default)]
+struct Joint(Option<(usize, u32)>, [Color32; 4]);
+
+/// Go on past an end of a line, or with `way` -1 past where it begins, as `far` as the first of
+/// these, and go out from there to the second. `right` is what is right of the line.
+fn end(
+    mesh: &mut Mesh,
+    at: Pos2,
+    (right, way): (Vec2, f32),
+    far: [f32; 2],
+    rails: &[(f32, Color32)],
+) {
     let way = Vec2::new(right.y, -right.x) * way;
-    let [first, last] = [at + way * (CASING - soft), at + way * (CASING + soft)];
+    let [first, last] = far.map(|far| at + way * far);
     piece(mesh, [at, first], [right; 2], rails);
     let start = mesh.vertices.len();
     piece(mesh, [first, last], [right; 2], rails);
@@ -880,6 +1499,7 @@ fn end(mesh: &mut Mesh, at: Pos2, (right, way): (Vec2, f32), soft: f32, rails: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::FileId;
     use tsmodel::{Data, TimeData, Values};
 
     const ALL: [f64; 4] = [f64::MIN, f64::MAX, f64::MIN, f64::MAX];
@@ -941,8 +1561,8 @@ mod tests {
 
     fn in_steps(t: &Track, area: [f64; 4], step: f64) -> Vec<(f64, f64)> {
         let drawn = t.timed(t.times(), ALL, 0.0);
-        let at: Vec<[f64; 2]> = drawn.x.iter().zip(&drawn.y).map(|(x, y)| [*x, *y]).collect();
-        let (at, time) = steps(t, &drawn.time, &at, area, step);
+        let map = OnMap { scale: [1.0; 2], place: |at| at };
+        let (at, time) = steps(t, &drawn, &map, area, step);
         assert_eq!(at.len(), time.len());
         time.iter().zip(at).map(|(t, at)| (*t, at[0])).collect()
     }
@@ -988,9 +1608,12 @@ mod tests {
         let of = sides(&[p(0., 0.), p(10., 0.), p(10., 10.), p(10., 0.), p(f32::NAN, 0.)]);
         let of: Vec<[Vec2; 2]> = of.into_iter().flatten().collect();
         assert_eq!(of.len(), 3);
-        // Below what goes to the right, and where it turns down the two meet in the corner.
-        assert_eq!(of[0], [Vec2::new(0.0, 1.0), Vec2::new(-1.0, 1.0)]);
-        assert_eq!(of[1][0], Vec2::new(-1.0, 1.0));
+        // Below what goes to the right, and to the left of what goes down: around the corner it is
+        // neither, and only where it hardly turns the two meet.
+        assert_eq!((of[0], of[1][0]), ([Vec2::new(0.0, 1.0); 2], Vec2::new(-1.0, 0.0)));
+        let bend = sides(&[p(0., 0.), p(10., 0.), p(20., 1.)]);
+        let [before, after] = [bend[0].unwrap()[1], bend[1].unwrap()[0]];
+        assert!(before == after && before.x < 0.0, "{before} {after}");
         // Down it is to the left on the screen, and back up to the right.
         assert_eq!((of[1][1], of[2][0]), (Vec2::new(-1.0, 0.0), Vec2::new(1.0, 0.0)));
     }
@@ -1001,6 +1624,7 @@ mod tests {
         let walk = Walk::new(&at, &sides(&at), |_| true);
         let mut strip = Strip::default();
         walk.beside([1.5, 2.5, 5.5, 6.5], &mut strip);
+        strip.find_places(&walk.of);
         (walk, strip)
     }
 
@@ -1158,7 +1782,8 @@ mod tests {
         for (way, sign) in [(1.0, 1.0f32), (-1.0, -1.0)] {
             let mut mesh = Mesh::default();
             // It goes to the right, so what is right of it is below.
-            end(&mut mesh, Pos2::ZERO, (Vec2::new(0.0, 1.0), way), 0.5, &rails);
+            let far = [CASING - 0.5, CASING + 0.5];
+            end(&mut mesh, Pos2::ZERO, (Vec2::new(0.0, 1.0), way), far, &rails);
             let far = |v: &egui::epaint::Vertex| v.pos.x * sign;
             assert!(mesh.vertices.iter().all(|v| far(v) >= 0.0 && far(v) <= CASING + 0.5));
             assert!(mesh.vertices.iter().all(|v| v.pos.y == -3.0 || v.pos.y == 5.0));
@@ -1168,6 +1793,283 @@ mod tests {
         }
     }
 
+    /// A ribbon of a path and `n` bands over the places of `way`, 3 points apart or less, of which
+    /// the plots show `shows`. Its line is white, and each step of a band says in red which band it
+    /// is of, and in green and blue which step.
+    fn ribbon(way: &[(f32, f32)], n: usize, shows: Range<usize>) -> Ribbon {
+        let at: Vec<Pos2> = way.iter().map(|&(x, y)| Pos2::new(x, y)).collect();
+        let sides = sides(&at);
+        let walk = Walk::new(&at, &sides, |_| true);
+        let mut along = vec![0.0];
+        for k in 1..sides.len() {
+            let long = at[k - 1].distance(at[k]);
+            along.push(along[k - 1] + if long.is_nan() { f32::from(u16::MAX) } else { long });
+        }
+        let lane = |i: usize| {
+            let to = LINE_W / 2.0 + (APART + BAND_W) * i as f32;
+            let from = if i == 0 { -to } else { to - BAND_W };
+            let mut strip = Strip::default();
+            walk.beside(rails([from, to], 0.01), &mut strip);
+            let ink = |k: usize| match i {
+                0 => Color32::WHITE,
+                i => Color32::from_rgb(i as u8, (k / 256) as u8, (k % 256) as u8),
+            };
+            let inks = (0..sides.len()).map(|k| Some(ink(k))).collect();
+            Lane { from, to, strip, inks }
+        };
+        let lanes: Vec<Lane> = (0..=n).map(lane).collect();
+        let mut around = Strip::default();
+        walk.beside(rails(across(&lanes, CASING), 0.01), &mut around);
+        Ribbon { at, sides, along, walk, lanes, around, shows, casing: CASING }
+    }
+
+    /// The colour that is the last to be painted over a place.
+    fn on_top(mesh: &Mesh, at: Pos2) -> Option<Color32> {
+        let triangles = mesh.indices.chunks_exact(3).rev();
+        let mut those = triangles.map(|t| [0, 1, 2].map(|i| mesh.vertices[t[i] as usize]));
+        let over = |t: &[egui::epaint::Vertex; 3]| {
+            let side = |a: usize, b: usize| {
+                let (way, to) = (t[b].pos - t[a].pos, at - t[a].pos);
+                way.x * to.y - way.y * to.x
+            };
+            let of = [side(0, 1), side(1, 2), side(2, 0)];
+            let clear = t.iter().any(|v| v.color == Color32::TRANSPARENT);
+            !clear && (of.iter().all(|s| *s > 0.0) || of.iter().all(|s| *s < 0.0))
+        };
+        those.find(over).map(|t| t[0].color)
+    }
+
+    #[test]
+    fn where_a_path_crosses_itself_all_of_it_goes_over_all_of_it() {
+        const AROUND: Color32 = Color32::BLACK;
+        // To the right, around to the left, and down across where it was: steps 0 to 39 are the
+        // first of the two, and 100 and later the other.
+        let mut way: Vec<(f32, f32)> = (0..=60).map(|i| (3.0 * i as f32, 0.0)).collect();
+        let mut head = 0.0;
+        on(&mut way, &mut head, 180.0, -180.0);
+        while way[way.len() - 1].0 > 60.0 {
+            on(&mut way, &mut head, 3.0, 0.0);
+        }
+        on(&mut way, &mut head, 60.0, -90.0);
+        on(&mut way, &mut head, 240.0, 0.0);
+        let (_, last) = way[way.len() - 1];
+        assert!(last > 60.0, "it does cross: {last}");
+        let ribbon = ribbon(&way, 3, 0..way.len() - 1);
+        let mut mesh = Mesh::default();
+        ribbon.paint(&mut mesh, 0..way.len() - 1, Some(AROUND), 0.01, |c| c);
+        // What is over what, at every place of where the two cross.
+        let across = (0..ribbon.sides.len()).rev().find(|&k| ribbon.at[k].y < 0.0).unwrap();
+        let x = ribbon.at[across].x;
+        let [from, to] = [ribbon.lanes[3].to, LINE_W / 2.0].map(|far| far + CASING);
+        let (mut line, mut bands, mut around) = (0, [0; 3], 0);
+        for i in 1..200 {
+            for j in -40..80 {
+                // It goes down: what is right of it is to the left on the screen.
+                let part = i as f32 / 200.0;
+                let at = Pos2::new(x - from + (from + to) * part + 1e-3, j as f32 * 0.25 + 0.07);
+                match on_top(&mesh, at).unwrap_or_else(|| panic!("nothing at {at:?}")) {
+                    Color32::WHITE => line += 1,
+                    AROUND => around += 1,
+                    c => {
+                        let step = usize::from(c.g()) * 256 + usize::from(c.b());
+                        assert!(step > 100, "the one from before is over it at {at:?}: {step}");
+                        bands[usize::from(c.r()) - 1] += 1;
+                    }
+                }
+            }
+        }
+        assert!(line > 0 && around > 0 && bands.iter().all(|n| *n > 0), "{line} {bands:?}");
+        // The lines of what is under it end at it, and not before that.
+        let near = Pos2::new(x + to + 1.0, 0.5);
+        assert_eq!(on_top(&mesh, near), Some(Color32::WHITE));
+        let near = Pos2::new(x - from - 1.0, 8.0);
+        assert_eq!(on_top(&mesh, near).map(|c| c.r()), Some(2));
+    }
+
+    /// What is seen at places all over `room`, so far `apart`, once these were painted, one after
+    /// the other: what is inside of their corners, as a picture has it, whichever way around.
+    fn laid(room: Rect, apart: f32, those: &[(Vec<Pos2>, Color32)]) -> Vec<Option<Color32>> {
+        let [wide, high] = [room.width(), room.height()].map(|side| (side / apart) as usize);
+        let mut out = vec![None; wide * high];
+        let from = room.min + Vec2::new(0.011, 0.017) * apart;
+        for (corners, ink) in those {
+            let around = Rect::from_points(corners);
+            let within = |[a, b]: [f32; 2], from: f32, most: usize| {
+                let cell = |v: f32| ((v - from) / apart).clamp(0.0, most as f32) as usize;
+                cell(a)..(cell(b) + 1).min(most)
+            };
+            let columns = within([around.left(), around.right()], from.x, wide);
+            for j in within([around.top(), around.bottom()], from.y, high) {
+                for i in columns.clone() {
+                    let at = from + Vec2::new(i as f32, j as f32) * apart;
+                    let next = corners.iter().cycle().skip(1);
+                    let turns = corners.iter().zip(next).map(|(a, b)| {
+                        let left = (b.x - a.x) * (at.y - a.y) - (b.y - a.y) * (at.x - a.x);
+                        match (a.y <= at.y, b.y <= at.y) {
+                            (true, false) if left > 0.0 => 1,
+                            (false, true) if left < 0.0 => -1,
+                            _ => 0,
+                        }
+                    });
+                    if turns.sum::<i32>() != 0 {
+                        out[j * wide + i] = Some(*ink);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_outlines_of_a_ribbon_show_what_the_screen_does() {
+        let there_and_back = {
+            let mut way: Vec<(f32, f32)> = (0..=60).map(|i| (3.0 * i as f32, 0.0)).collect();
+            let mut head = 0.0;
+            on(&mut way, &mut head, 180.0, -180.0);
+            on(&mut way, &mut head, 120.0, 0.0);
+            on(&mut way, &mut head, 60.0, -90.0);
+            on(&mut way, &mut head, 240.0, 0.0);
+            way
+        };
+        let bend = |turn: f32| {
+            let (mut way, mut head) = (vec![(0.0, 0.0)], 0.0);
+            on(&mut way, &mut head, 90.0, 0.0);
+            on(&mut way, &mut head, 30.0, turn);
+            on(&mut way, &mut head, 90.0, 0.0);
+            way
+        };
+        // Two parts, with nowhere between them.
+        let mut broken = bend(20.0);
+        broken[25] = (f32::NAN, f32::NAN);
+        for (n, way) in [there_and_back, bend(70.0), bend(-110.0), broken].iter().enumerate() {
+            let ribbon = ribbon(way, 3, 0..way.len() - 1);
+            let mut mesh = Mesh::default();
+            ribbon.paint(&mut mesh, 0..way.len() - 1, Some(Color32::BLACK), 0.0, |c| c);
+            let mut shapes = Vec::new();
+            ribbon.outline(&mut shapes, 0..way.len() - 1, Some(Color32::BLACK), |c| c);
+            let there = way.iter().filter(|(x, _)| !x.is_nan());
+            let room = there.fold(Rect::NOTHING, |r, &(x, y)| r | Rect::from_pos(Pos2::new(x, y)));
+            let room = room.expand(24.0);
+            // What goes out at the edges is nothing here: they are as sharp as those of the outlines.
+            let triangles = mesh.indices.chunks_exact(3).filter_map(|t| {
+                let of = [0, 1, 2].map(|i| mesh.vertices[t[i] as usize]);
+                let clear = of.iter().any(|v| v.color == Color32::TRANSPARENT);
+                (!clear).then(|| (of.map(|v| v.pos).to_vec(), of[0].color))
+            });
+            let outlines = shapes.iter().map(|shape| match shape {
+                Shape::Path(path) => (path.points.clone(), path.fill),
+                other => panic!("{other:?}"),
+            });
+            let was = laid(room, 0.7, &triangles.collect::<Vec<_>>());
+            let is = laid(room, 0.7, &outlines.collect::<Vec<_>>());
+            let seen = was.iter().flatten().count();
+            let odd = is.iter().zip(&was).filter(|(is, was)| is != was).count();
+            // At the very edge of two colours it can be the one or the other.
+            assert!(seen > 2000 && odd * 100 < seen, "{n}: {odd} of {seen}");
+            // Alike ones are one outline: of the line there are far fewer than steps.
+            let lines =
+                shapes.iter().filter(|s| matches!(s, Shape::Path(p) if p.fill == Color32::WHITE));
+            assert!(lines.count() * 3 < way.len());
+        }
+    }
+
+    #[test]
+    fn nothing_of_a_ribbon_is_over_itself_at_a_bend() {
+        // However sharply it turns: what is around the steps after it would be over its lines.
+        for turn in [30.0f32, 90.0, 120.0, -90.0, -120.0] {
+            let (mut way, mut head) = (vec![(0.0, 0.0)], 0.0);
+            on(&mut way, &mut head, 90.0, 0.0);
+            on(&mut way, &mut head, 3.0, turn);
+            on(&mut way, &mut head, 90.0, 0.0);
+            let ribbon = ribbon(&way, 3, 0..way.len() - 1);
+            let mut mesh = Mesh::default();
+            ribbon.paint(&mut mesh, 0..way.len() - 1, Some(Color32::BLACK), 0.01, |c| c);
+            // In the middle of a band there is that band, all the way.
+            for lane in &ribbon.lanes[1..] {
+                let [_, inner, outer, _] = &lane.strip.rails;
+                for i in 0..inner.len() - 1 {
+                    let four = [inner[i], inner[i + 1], outer[i], outer[i + 1]];
+                    // Not right on the line between two triangles.
+                    let middle = four.iter().fold(Vec2::ZERO, |sum, p| sum + p.to_vec2()) / 4.0;
+                    let middle = middle + (inner[i + 1] - inner[i]) * 0.01;
+                    let flat = (inner[i] - outer[i]).length() < 1.0
+                        || (inner[i] - inner[i + 1]).length() < 0.1
+                        || (outer[i] - outer[i + 1]).length() < 0.1;
+                    if flat || !lane.strip.goes[i] {
+                        continue;
+                    }
+                    let top = on_top(&mesh, middle.to_pos2()).unwrap();
+                    assert_ne!(top, Color32::BLACK, "turned by {turn} at {middle:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_lets_the_map_through_lets_nothing_through_that_it_goes_over() {
+        // There, and 10 points lower back again; and none of it is in the plots.
+        let mut way: Vec<(f32, f32)> = (0..=60).map(|i| (3.0 * i as f32, 20.0)).collect();
+        way.extend((0..=60).rev().map(|i| (3.0 * i as f32, 30.0)));
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(200.0, 60.0));
+        let mut two = [ribbon(&way, 1, 0..0), ribbon(&way[..20], 1, 0..0)];
+        let mut cover = Cover::new(rect);
+        // The second one is over the first where that goes there.
+        two[1].uncross(1, &mut cover);
+        two[0].uncross(0, &mut cover);
+        let left = |r: &Ribbon, lane: usize| -> Vec<usize> {
+            let inks = r.lanes[lane].inks.iter().enumerate();
+            inks.filter(|(_, ink)| ink.is_some()).map(|(k, _)| k).collect()
+        };
+        assert_eq!(left(&two[1], 0).len(), 19, "all of what is on top is there");
+        // On the way there it is under the other one at first, and then its band is under the
+        // band of the way back; its line is beside that.
+        let (line, band) = (left(&two[0], 0), left(&two[0], 1));
+        assert!((20..55).all(|k| line.contains(&k) && !band.contains(&k)), "{line:?} {band:?}");
+        assert!((2..17).all(|k| !line.contains(&k) && !band.contains(&k)));
+        assert!((65..100).all(|k| line.contains(&k) && band.contains(&k)));
+        // The turn itself is not farther along than it is wide: it is not over itself.
+        assert!((58..63).all(|k| line.contains(&k)), "{line:?}");
+        // Off the screen there is nothing to be told.
+        assert!(
+            cover.at(Pos2::new(-1.0, 5.0)).is_none() && cover.at(Pos2::new(5.0, 61.0)).is_none()
+        );
+        assert!(Cover::new(Rect::NOTHING).at(Pos2::ZERO).is_none());
+    }
+
+    #[test]
+    fn a_ribbon_begins_and_ends_with_the_window_and_not_with_a_step() {
+        let nan = f64::NAN;
+        let time = vec![0.0, 10.0, 20.0, nan, 30.0, 40.0];
+        let at = time.iter().map(|t| [*t, 0.0]).collect();
+        let path = PathKey {
+            file: 1,
+            channels: Arc::new(super::super::Channels {
+                kind: super::super::Kind::Plane,
+                x: vec![],
+                y: vec![],
+            }),
+        };
+        let way = Way { path, at, time, values: Vec::new() };
+        let of = |a: f64, b: f64| {
+            let cut = way.cut([a, b], |t| Some([t, 0.0]));
+            let x: Vec<f64> = cut.at.iter().map(|at| at[0]).filter(|x| !x.is_nan()).collect();
+            assert_eq!(cut.of.len() + 1, cut.at.len());
+            (x, cut.of.clone(), cut.shows)
+        };
+        assert_eq!(
+            of(4.0, 13.0),
+            (vec![0., 4., 10., 13., 20., 30., 40.], vec![0, 0, 1, 1, 2, 3, 4], 1..3)
+        );
+        // Both in one step, and right at the ends of one.
+        assert_eq!(of(4.0, 6.0).2, 1..2);
+        assert_eq!(of(10.0, 20.0), (vec![0., 10., 20., 30., 40.], vec![0, 1, 2, 3, 4], 1..2));
+        // Over the gap, and past the ends.
+        assert_eq!(of(15.0, 35.0).2, 2..6);
+        assert_eq!(of(-5.0, 99.0).2, 0..5);
+        assert_eq!(of(50.0, 60.0).2, 0..0);
+        assert_eq!(of(22.0, 28.0).2, 0..0);
+    }
+
     #[test]
     fn what_is_in_an_area_is_found_on_a_line() {
         let area = [0.0, 10.0, 0.0, 10.0];
@@ -1175,5 +2077,75 @@ mod tests {
         assert_eq!(inside([1.0, 1.0], [2.0, 2.0], area), Some([0.0, 1.0]));
         assert_eq!(inside([-1.0, 5.0], [0.0, 3.0], area), None);
         assert_eq!(inside([-5.0, 8.0], [10.0, 10.0], area), None);
+    }
+
+    #[test]
+    fn a_map_that_is_moved_has_the_bands_it_would_have_been_painted_with() {
+        // Rounds of 90 points, which cross one another.
+        let at = |i: usize| {
+            let a = i as f64 * 0.05;
+            (i as f64, 100.0 + 90.0 * a.sin() + 0.2 * i as f64, 100.0 + 90.0 * a.cos())
+        };
+        let n = 600;
+        let track = Track::new((0..n).map(at), |_| [1.0, 1.0]).unwrap();
+        let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let samples = samples(x, (0..n).map(|i| (i as f64 * 0.1).sin()).collect());
+        let file: FileId = 1;
+        let band = Band {
+            key: SeriesKey { file, series: tsmodel::SeriesId(0) },
+            scale: Some(Scale::new([-1.0, 1.0], &crate::colourmap::ColourMap::default().ramp())),
+            lookup: Some(Arc::new(Lookup::new(samples))),
+            shift: 0.0,
+            holds: false,
+        };
+        let shown = [Shown {
+            key: PathKey {
+                file,
+                channels: Arc::new(crate::geo::Channels {
+                    kind: crate::geo::Kind::Plane,
+                    x: vec![],
+                    y: vec![],
+                }),
+            },
+            track: Arc::new(track),
+            colour: Color32::WHITE,
+            offset: 0.0,
+            window: [100.0, 400.0],
+            bands: vec![band],
+        }];
+        let clip = Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter().with_clip_rect(clip);
+            let ground = Ground::on_screen(carbon::tokens(true), true);
+            let mesh = |bands: &mut Bands, by: Vec2, zoom: f32| {
+                let all = [0.0, 200.0, 0.0, 200.0];
+                bands.make(&shown, all, 1.0, |_, _| 0.1, |_, _| [1.0; 2], |at| at);
+                let place =
+                    |[x, y]: [f64; 2]| (Pos2::new(x as f32, y as f32) + by).to_vec2() * zoom;
+                bands.paint(&p, &shown, &ground, |at| place(at).to_pos2(), |at| at);
+                bands.painted.as_ref().map(|there| there.mesh.clone()).unwrap()
+            };
+            let mut bands = Bands::default();
+            let first = mesh(&mut bands, Vec2::ZERO, 1.0);
+            assert!(Arc::ptr_eq(&first, &mesh(&mut bands, Vec2::ZERO, 1.0)), "nothing changed");
+            drop(first);
+            for by in [Vec2::new(17.0, -9.5), Vec2::new(-20.0, 30.0), Vec2::new(90.0, 4.0)] {
+                let (moved, anew) =
+                    (mesh(&mut bands, by, 1.0), mesh(&mut Bands::default(), by, 1.0));
+                // What is left out of what lies under something else is so in spots of the screen:
+                // at their edges it can be one more or less.
+                let at = |i: i32| Pos2::new((i % 40) as f32, (i / 40) as f32) * 5.0;
+                let same = |i: &i32| on_top(&moved, at(*i)) == on_top(&anew, at(*i));
+                let other = (0..40 * 40).filter(|i| !same(i)).count();
+                assert!(other <= 12, "{other} of 1600 by {by}");
+                let some = (0..40 * 40).filter(|i| on_top(&anew, at(*i)).is_some()).count();
+                assert!(some > 200, "{some}");
+            }
+            // Not of one that is larger.
+            let large = mesh(&mut bands, Vec2::ZERO, 1.2);
+            assert_ne!(large.calc_bounds(), mesh(&mut bands, Vec2::ZERO, 1.0).calc_bounds());
+        });
+        out.textures_delta.clear();
     }
 }

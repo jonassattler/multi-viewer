@@ -31,18 +31,22 @@ use tsmodel::{Pass, Stay, Track};
 
 use super::bands::{self, Band, Bands, Ground};
 use super::earth::Earth;
+use super::line::{Line, OnMap};
 use super::{dialog, length_unit, path_menu, Kind, PathKey, PathState};
 use crate::app::{Action, App, Selection};
 use crate::carbon::{self, Hint, Icon};
 use crate::colourmap;
 use crate::controls;
 use crate::cursor;
+use crate::export::{self, ui::Has};
 use crate::files::SeriesKey;
 use crate::layout::Dragged;
 use crate::names::Name;
 use crate::pane::{self, Paint};
 use crate::pixels::Pixels;
+use crate::same::Same;
 use crate::slider::{Hold, Marked, Moved, Slider};
+use crate::text;
 
 /// How much of the height the map has, until it is dragged.
 pub const SHARE: f32 = 0.55;
@@ -81,11 +85,13 @@ const PATH_H: f32 = 24.0;
 const SWATCH: f32 = 16.0;
 const PATH_PAD: f32 = 8.0;
 const CHANNELS_W: f32 = 200.0;
+/// What makes a picture of the map.
+const EXPORT: &str = "Export";
 /// How large the mark is where what the plots show of a path begins or ends.
 const END: f32 = 8.5;
 /// The line of a path where the plots do not show it, and where they do.
-const FAINT_W: f64 = 2.0;
-const BRIGHT_W: f64 = 3.5;
+pub(super) const FAINT_W: f32 = 2.0;
+pub(super) const BRIGHT_W: f32 = 3.5;
 /// How much of its colour a path keeps where the plots do not show it.
 const FAINT: f32 = 0.45;
 /// The mark at the time that is pointed at, and the ring around that of the plot it is in.
@@ -138,6 +144,11 @@ impl MapState {
     pub fn fit(&mut self) {
         self.earth.show_all();
         self.plane.place = None;
+    }
+
+    /// How the Earth is looked at, if it is.
+    pub(super) fn camera(&self) -> Option<basemap::Camera> {
+        Some(self.earth.view()?.camera())
     }
 
     /// The range of x and of y a map shows, `[x0, x1, y0, y1]`.
@@ -201,6 +212,8 @@ pub struct Geometry {
     /// What turns the map of the Earth for that, how far it is turned, clockwise in degrees, and
     /// the wind rose on it.
     pub rotate_fit: Option<Rect>,
+    /// What opens the menu for pictures of it.
+    pub export: Option<Rect>,
     pub turn: f64,
     pub rose: Option<super::rose::Geom>,
     /// The menu of a path that is open, or that of its settings or of a series.
@@ -264,8 +277,8 @@ pub struct BandRects {
     pub window: Rect,
     pub chip: Option<Rect>,
     pub colours: Vec<Color32>,
-    /// What shows it on the map, or does not.
-    pub shows: Rect,
+    /// What takes it off the map.
+    pub off: Rect,
 }
 
 /// One end of the part of a path that the plots show.
@@ -282,14 +295,29 @@ pub struct End {
 
 /// What the map of x and y shows: what is in the middle of it, and how many points a metre is.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Place {
+pub(super) struct Place {
     middle: [f64; 2],
     per: f64,
 }
 
 impl Place {
+    /// What shows this range of x and of y in a pane this large.
+    pub fn seen([x0, x1, y0, y1]: [f64; 4], pane: Vec2) -> Place {
+        let per = f64::from(pane.x.max(1.0)) / (x1 - x0);
+        Place { middle: [(x0 + x1) / 2.0, (y0 + y1) / 2.0], per }
+    }
+
+    pub fn per(&self) -> f64 {
+        self.per
+    }
+
+    /// With the same in the middle of it, everything on it so many times as large.
+    pub fn nearer(&self, factor: f64) -> Place {
+        Place { per: self.per * factor, ..*self }
+    }
+
     /// All of `bounds`, and a little around it, in a pane this large.
-    fn of([x0, x1, y0, y1]: [f64; 4], pane: Vec2) -> Place {
+    pub fn of([x0, x1, y0, y1]: [f64; 4], pane: Vec2) -> Place {
         let room = |points: f32, length: f64| f64::from(points.max(1.0)) * 0.9 / length;
         let per = room(pane.x, x1 - x0).min(room(pane.y, y1 - y0));
         // Where it only ever stood, some metres around that.
@@ -298,7 +326,7 @@ impl Place {
     }
 
     /// The range of x and of y it is in a pane this large.
-    fn view(&self, pane: Vec2) -> [f64; 4] {
+    pub fn view(&self, pane: Vec2) -> [f64; 4] {
         let [x, y] = self.middle;
         let half = |points: f32| f64::from(points.max(1.0)) / 2.0 / self.per;
         let (w, h) = (half(pane.x), half(pane.y));
@@ -335,25 +363,23 @@ pub(super) enum Move {
 }
 
 /// A path as it goes on a map.
+#[derive(Clone)]
 pub(super) struct Shown {
     pub key: PathKey,
     pub track: Arc<Track>,
     pub colour: Color32,
     /// What a time of its file is moved by on the plots' axis.
     pub offset: f64,
+    /// The time the plots show, as the path has it.
+    pub window: [f64; 2],
     /// The series that are drawn beside it.
     pub bands: Vec<Band>,
 }
 
 impl Shown {
-    /// The series that are seen beside it.
-    pub fn seen(&self) -> impl Iterator<Item = &Band> {
-        self.bands.iter().filter(|band| !band.hidden)
-    }
-
-    /// Whether there are any.
+    /// Whether there are series beside it: what of it is on the map is painted with those then.
     pub fn is_banded(&self) -> bool {
-        self.seen().next().is_some()
+        !self.bands.is_empty()
     }
 }
 
@@ -545,27 +571,18 @@ fn paint_pie(p: &egui::Painter, at: Pos2, r: f32, inks: &[Color32]) {
     }
 }
 
-/// What the lines of a map were made of: they are made again once that differs, or they are too
-/// coarse for what is shown, or not there where that is.
-#[derive(PartialEq)]
-pub(super) struct Lines {
-    /// The path, by where it is in memory, its colour, the window of its times, and whether there
-    /// are series beside it.
-    of: Vec<(usize, Color32, [f64; 2], bool)>,
-    ground: Color32,
+/// The lines of the paths, and what they were made of: they are made again once that differs, or
+/// they are too coarse for what is shown, or not there where that is.
+struct Lines {
+    lines: Vec<Line>,
+    of: Vec<Same<Track>>,
+    area: [f64; 4],
+    per: f64,
 }
 
-impl Lines {
-    pub fn of(app: &App, shown: &[Shown], ground: Color32) -> Lines {
-        Lines {
-            of: shown
-                .iter()
-                .map(|s| (track_id(s), s.colour, window(app, s), s.is_banded()))
-                .collect(),
-            ground,
-        }
-    }
-}
+/// What the figure has of them: of each its colour, the window of its times, and whether there are
+/// series beside it; and what is under them.
+type Drawn = (Vec<(Color32, [f64; 2], bool)>, Color32);
 
 /// The map of x and y.
 #[derive(Default)]
@@ -578,15 +595,11 @@ struct Map {
     only: Option<PathKey>,
     /// What the figure has around its pane, as it drew it last: left, top, right and bottom.
     around: Option<[f32; 4]>,
-    lines: Option<(Lines, [f64; 4], f64)>,
-    /// Those of the paths with series beside them, which are painted over the figure as these are:
-    /// where they go and how, and whether the plots show that.
-    own: Vec<(Vec<[f64; 2]>, Stroke, bool)>,
+    lines: Option<Lines>,
+    drawn: Option<Drawn>,
     labels: Option<[String; 2]>,
     /// The places in its corner.
     told: Told,
-    /// The numbers of the x axis, where those plotcore would write run into one another.
-    numbers: Vec<(f64, String)>,
     /// Where a drag with the right button began.
     band: Option<Pos2>,
     /// The paths that were on it.
@@ -757,7 +770,7 @@ impl MapState {
         };
         for spot in &mut spots {
             let of = shown.iter().find(|s| s.key == spot.key);
-            let bands = of.into_iter().flat_map(Shown::seen);
+            let bands = of.into_iter().flat_map(|s| &s.bands);
             spot.values = bands.filter_map(|band| Value::of(app, band, spot.time)).collect();
         }
         let saw = self.view(kind);
@@ -809,7 +822,7 @@ impl MapState {
             carbon::spinner(ui, 24.0)
                 .paint_at(ui, Rect::from_center_size(pane.center(), Vec2::splat(24.0)));
         }
-        self.ends(ui, app, pane, kind, &shown);
+        self.ends(ui, pane, kind, &shown);
         self.marks(ui, pane, kind, &spots);
         let mut tags = Vec::new();
         let mut x = figure.right();
@@ -888,10 +901,11 @@ impl MapState {
         }
         fit.hint("Show all of every path, as a double click on the map does");
         let mut left = rect.right();
+        // Where there is little room the icons say it.
+        let named = bar.width() >= 560.0;
         if kind == Some(Kind::LatLon) {
             const BEST: &str = "Rotate & Fit";
-            // Where there is little room its icon says it.
-            let named = (bar.width() >= 480.0).then_some(BEST);
+            let named = named.then_some(BEST);
             let wide = named.map_or(40.0, |name| carbon::tool_width(ui, name));
             let size = Vec2::new(wide, bar.height());
             let rect = Rect::from_min_size(Pos2::new(left, bar.top()), size);
@@ -906,6 +920,11 @@ impl MapState {
                 "Show all of every path, on the map turned for them to be as large as can be",
             );
         }
+        let named = named.then_some(EXPORT);
+        let wide = named.map_or(40.0, |name| carbon::tool_width(ui, name));
+        let rect = Rect::from_min_size(Pos2::new(left, bar.top()), Vec2::new(wide, bar.height()));
+        self.export(ui, app, rect, kind, named);
+        left = rect.right();
         let mut end = bar.right() - pane::MARGIN;
         if kind == Some(Kind::LatLon) {
             let lists = super::maps::switcher(ui, app, bar);
@@ -957,6 +976,67 @@ impl MapState {
         }
     }
 
+    /// The button that makes a picture of the map, and the menu it opens: what is to be on it, and
+    /// what is to become of it.
+    fn export(
+        &mut self,
+        ui: &mut Ui,
+        app: &mut App,
+        rect: Rect,
+        kind: Option<Kind>,
+        named: Option<&str>,
+    ) {
+        let any = kind.is_some();
+        let id = Id::unique("export map");
+        let button = carbon::tool_button(ui, rect, id, Icon::Export, named, any);
+        self.last.export = Some(rect);
+        if any {
+            carbon::menu(&button).show(|ui| {
+                let has = Has {
+                    plots: app.pane.model.items.iter().any(|item| !item.collapsed),
+                    tiles: kind == Some(Kind::LatLon) && app.shown_map().is_some_and(|m| m.there),
+                    earth: kind == Some(Kind::LatLon),
+                };
+                ui.set_min_width(220.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                carbon::menu_heading(ui, "On the Picture");
+                let choices = &mut app.settings.export;
+                let (boxes, legend) = carbon::in_menu(ui, |ui| {
+                    let boxes = export::ui::boxes_of(ui, &mut choices.map, has);
+                    let legend = carbon::checkbox(ui, &mut choices.legend, "Legend");
+                    let says = "Which path is which, and what the colors of the series stand for";
+                    (boxes, legend.hint(says).rect)
+                });
+                let boxes = [
+                    ("Plots", boxes.plots),
+                    ("Background Map", boxes.tiles),
+                    ("Scale and Wind Rose", boxes.scale),
+                    ("Legend", legend),
+                ];
+                self.last.menu.extend(boxes.map(|(name, rect)| (name.to_owned(), rect)));
+                carbon::menu_divider(ui);
+                let items = [
+                    ("Copy Map", "Copy it as it is shown", Action::CopyMap),
+                    ("Save Map", "Save it as it is shown: PNG, JPG, SVG or PDF", Action::SaveMap),
+                    (
+                        "Export Map",
+                        "Set its size, title, legend and theme first",
+                        Action::ExportMap,
+                    ),
+                ];
+                for (name, hint, action) in items {
+                    let item = carbon::menu_item(ui, name);
+                    self.last.menu.push((name.to_owned(), item.rect));
+                    if item.hint(hint).clicked() {
+                        app.act(action);
+                        ui.close();
+                    }
+                }
+            });
+        }
+        button.hint("Copy the map or save it as a picture, alone or with the plots below it");
+    }
+
     /// The button of a path over the map: its colour, what it is called, which channels of its file
     /// it is made of, if there is room for that, and the menu it opens.
     fn path(
@@ -983,7 +1063,7 @@ impl MapState {
         let mut x = rect.left() + PATH_PAD;
         let colour = app.geo.colour(path, app.dark);
         let line = [Pos2::new(x, y), Pos2::new(x + SWATCH, y)];
-        p.line_segment(line, Stroke::new(BRIGHT_W as f32, colour));
+        p.line_segment(line, Stroke::new(BRIGHT_W, colour));
         x += SWATCH + PATH_PAD;
         let font = carbon::sans(carbon::LABEL);
         let room = (rect.right() - PATH_PAD - SWATCH - PATH_PAD - x).max(0.0);
@@ -1053,6 +1133,11 @@ impl MapState {
         if let Some(track) = app.geo.track(path) {
             let long = super::distance(track.length(), app.geo.in_metres(path));
             hint.push_str(&format!("\n{long} long, {} positions", track.len()));
+            // What is between them was not measured, and it may not have gone that way.
+            if track.usual() > 0.0 {
+                let apart = text::reading(track.usual());
+                hint.push_str(&format!(", {apart} s apart with a straight line between them"));
+            }
         }
         response.hint(hint);
         self.last.legend.push((path.clone(), rect));
@@ -1137,51 +1222,13 @@ impl MapState {
         shown.iter().filter_map(spot).collect()
     }
 
-    /// Mark the places that are pointed at.
-    /// Mark where the part of each path begins that the plots show, and where it ends, if that is
-    /// not all of it, and which way it went there: the one empty and the other one filled, beside
-    /// that part, for nothing of it to be under them.
-    fn ends(&mut self, ui: &Ui, app: &App, pane: Rect, kind: Kind, shown: &[Shown]) {
-        /// Which way it went is seen by where it was so many points on, or nearly so many.
-        const ON: f32 = 8.0;
+    /// Mark where the part of each path begins that the plots show, and where it ends.
+    fn ends(&mut self, ui: &Ui, pane: Rect, kind: Kind, shown: &[Shown]) {
         let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
         let ground = carbon::of(ui).background;
-        let mut ends = Vec::new();
-        for s in shown {
-            let (far, [a, b]) = (s.track.length(), window(app, s));
-            let [first, last] = [a, b].map(|t| s.track.distance_at(t));
-            let no_way = far * 1e-6;
-            if last - first <= no_way || (first <= no_way && last >= far - no_way) {
-                continue;
-            }
-            let place = |d: f64, stay: Stay| {
-                let at = s.track.at(s.track.time_at(d, stay))?;
-                self.at(kind, pane, at)
-            };
-            for (start, d) in [(true, first), (false, last)] {
-                // It stood there after the one, and before the other.
-                let Some(at) = place(d, if start { Stay::Left } else { Stay::Reached }) else {
-                    continue;
-                };
-                let way = |part: f64| {
-                    let on = (last - first) * part;
-                    let by = if start { d + on } else { d - on };
-                    let there = place(by, Stay::Reached)?;
-                    Some(if start { there - at } else { at - there })
-                };
-                let parts = (0..=14).rev().map(|k| 0.5f64.powi(k));
-                let ways: Vec<Vec2> = parts.filter_map(way).collect();
-                let way = ways.iter().find(|way| way.length() >= ON).or(ways.last());
-                let Some(way) = way.map(|way| way.normalized()).filter(|way| *way != Vec2::ZERO)
-                else {
-                    continue;
-                };
-                let mark = at + way * if start { -END } else { END };
-                paint_end(&p, mark, way, start, s.colour, ground);
-                ends.push(End { path: s.key.clone(), start, at, mark, way });
-            }
-        }
-        self.last.ends = ends;
+        self.last.ends = paint_ends(&p, shown, ground, |path, place, time| {
+            Some(self.at(kind, pane, place)? + self.bands.moved(path, time))
+        });
     }
 
     /// Mark the places that are pointed at.
@@ -1190,6 +1237,7 @@ impl MapState {
         let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
         for s in spots {
             let Some(at) = self.at(kind, pane, s.place) else { continue };
+            let at = at + self.bands.moved(&s.key, s.time);
             paint_mark(&p, t, at, s, 1.0);
             self.last.marks.push((s.key.clone(), at, s.ring));
         }
@@ -1382,7 +1430,7 @@ impl MapState {
 impl MapState {
     /// The slider of a series beside its path: that of the path again, in the colours of what the
     /// series was at along it, beside it the name its plot has, if there is room for it, and
-    /// below it what shows the series on the map, or does not.
+    /// below it what takes the series off the map.
     fn band(
         &mut self,
         ui: &mut Ui,
@@ -1411,16 +1459,17 @@ impl MapState {
         let p = ui.painter();
         let faint = |c: Color32| t.field_01.lerp_to_gamma(c, colourmap::FAINT);
         p.add(egui::Shape::mesh(rows(track, &colours, faint)));
-        if !band.hidden {
-            let p = p.with_clip_rect(shows.intersect(p.clip_rect()));
-            p.add(egui::Shape::mesh(rows(track, &colours, |c| c)));
-        }
+        p.with_clip_rect(shows.intersect(p.clip_rect())).add(egui::Shape::mesh(rows(
+            track,
+            &colours,
+            |c| c,
+        )));
         slider.paint_on_colours(ui, window);
         if let Some((of, lasts)) = at.filter(|_| path.track.length() > 0.0) {
             slider.paint_mark(ui, slider.marked(of, lasts), t.text_primary);
         }
         let chip = chip.map(|room| self.chip(ui, app, key, room));
-        self.shows(ui, app, band, below);
+        self.take_off(ui, app, key, below);
         self.last.bands.push(BandRects {
             path: path.key.clone(),
             key,
@@ -1428,34 +1477,19 @@ impl MapState {
             window: shows,
             chip,
             colours: colours.into_iter().flatten().collect(),
-            shows: below,
+            off: below,
         });
     }
 
-    /// What shows a series beside its path on the map, or does not, in `rect`.
-    fn shows(&self, ui: &Ui, app: &mut App, band: &Band, rect: Rect) {
-        let (t, p) = (carbon::of(ui), ui.painter());
-        let response = ui.interact(rect, Id::unique(("show on map", band.key)), Sense::click());
-        if response.hovered() {
-            p.rect_filled(rect, CornerRadius::ZERO, t.background_hover);
+    /// What takes a series off the map again, in `rect`.
+    fn take_off(&self, ui: &mut Ui, app: &mut App, key: SeriesKey, rect: Rect) {
+        let id = Id::unique(("take off map", key));
+        let button = carbon::danger_icon_button_at(ui, rect, id, Icon::Close);
+        if button.clicked() {
+            app.act(Action::TakeOffMap(key));
         }
-        let is = !band.hidden;
-        let tick = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
-        carbon::paint_checkbox(p, t, tick, is, true);
-        if response.has_focus() {
-            let line = Stroke::new(2.0, t.focus);
-            p.rect_stroke(rect, CornerRadius::ZERO, line, StrokeKind::Inside);
-        }
-        if response.clicked() {
-            app.act(Action::HideOnMap(band.key, is));
-        }
-        let name = app.label(band.key);
-        let says = format!("Show {} beside its path", name.text());
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, is, &says));
-        response.hint(match is {
-            true => format!("{} is seen beside its path: click to hide it", name.text()),
-            false => format!("{} is hidden: click to see it beside its path", name.text()),
-        });
+        let stays = if app.pane.model.contains(key) { ": its plot stays" } else { "" };
+        button.hint(format!("Remove {} from the map{stays}", app.label(key).text()));
     }
 
     /// The name of a series beside its slider, as its plot has it and turned to stand, at the
@@ -1531,6 +1565,54 @@ impl MapState {
         ));
         self.last.settings.push((path.key.clone(), rect));
     }
+}
+
+/// Mark where the part of each path begins that the plots show, and where it ends, if that is not
+/// all of it, and which way it went there: the one empty and the other one filled, beside that
+/// part, for nothing of it to be under them. `at` is where a place of a path is at a time.
+pub(super) fn paint_ends(
+    p: &egui::Painter,
+    shown: &[Shown],
+    ground: Color32,
+    at: impl Fn(&PathKey, [f64; 2], f64) -> Option<Pos2>,
+) -> Vec<End> {
+    /// Which way it went is seen by where it was so many points on, or nearly so many.
+    const ON: f32 = 8.0;
+    let mut ends = Vec::new();
+    for s in shown {
+        let far = s.track.length();
+        let [first, last] = s.window.map(|t| s.track.distance_at(t));
+        let no_way = far * 1e-6;
+        if last - first <= no_way || (first <= no_way && last >= far - no_way) {
+            continue;
+        }
+        let place = |d: f64, stay: Stay| {
+            let time = s.track.time_at(d, stay);
+            at(&s.key, s.track.at(time)?, time)
+        };
+        for (start, d) in [(true, first), (false, last)] {
+            // It stood there after the one, and before the other.
+            let Some(at) = place(d, if start { Stay::Left } else { Stay::Reached }) else {
+                continue;
+            };
+            let way = |part: f64| {
+                let on = (last - first) * part;
+                let by = if start { d + on } else { d - on };
+                let there = place(by, Stay::Reached)?;
+                Some(if start { there - at } else { at - there })
+            };
+            let parts = (0..=14).rev().map(|k| 0.5f64.powi(k));
+            let ways: Vec<Vec2> = parts.filter_map(way).collect();
+            let way = ways.iter().find(|way| way.length() >= ON).or(ways.last());
+            let Some(way) = way.map(|way| way.normalized()).filter(|way| *way != Vec2::ZERO) else {
+                continue;
+            };
+            let mark = at + way * if start { -END } else { END };
+            paint_end(p, mark, way, start, s.colour, ground);
+            ends.push(End { path: s.key.clone(), start, at, mark, way });
+        }
+    }
+    ends
 }
 
 /// What marks an end of the part of a path that the plots show: a disc, empty where that begins
@@ -1632,15 +1714,19 @@ impl Columns {
 }
 
 /// The paths of a kind that there are, without what is beside them yet.
-fn shown(app: &App, kind: Kind) -> Vec<Shown> {
+pub(super) fn shown(app: &App, kind: Kind) -> Vec<Shown> {
     let offsets = app.file_offsets(app.pane.align_starts);
+    let all = [f64::NEG_INFINITY, f64::INFINITY];
+    let window = app.pane.x_view.or(app.pane.extent).unwrap_or(all);
     let of_kind = app.geo.shown().iter().filter(|p| p.channels.kind == kind);
     let shown = of_kind.filter_map(|p| {
+        let offset = offsets.get(&p.file).copied().unwrap_or(0.0);
         Some(Shown {
             key: p.clone(),
             track: app.geo.track(p)?.clone(),
             colour: app.geo.colour(p, app.dark),
-            offset: offsets.get(&p.file).copied().unwrap_or(0.0),
+            offset,
+            window: window.map(|t| t - offset),
             bands: Vec::new(),
         })
     });
@@ -1667,7 +1753,7 @@ fn spots(app: &App, shown: &[Shown]) -> Vec<Spot> {
 }
 
 /// A number to as many places as tell it from one `apart` from it.
-fn about(x: f64, apart: f64) -> String {
+pub(super) fn about(x: f64, apart: f64) -> String {
     let places = if apart > 0.0 { (-apart.log10()).ceil().clamp(0.0, 9.0) } else { 0.0 };
     format!("{x:.*}", places as usize)
 }
@@ -1737,8 +1823,7 @@ impl Map {
             paint.apply(&mut view.figure);
             self.paint = Some(paint);
         }
-        let unit = if metres { " [m]" } else { "" };
-        let labels = Kind::Plane.axes().map(|axis| format!("{axis}{unit}"));
+        let labels = axis_names(metres);
         if self.labels.as_ref() != Some(&labels) {
             let _ = view.figure.set_text("xLabel", &labels[0]);
             let _ = view.figure.set_text("yLabel", &labels[1]);
@@ -1789,30 +1874,29 @@ impl Map {
         let place = self.place.unwrap_or(all);
         let sees = place.view(pane.size());
 
-        let lines = Lines::of(app, shown, t.background);
-        let there = |[x0, x1, y0, y1]: &[f64; 4]| {
-            sees[0] >= *x0 && sees[1] <= *x1 && sees[2] >= *y0 && sees[3] <= *y1
-        };
-        let good = self.lines.as_ref().is_some_and(|(was, area, per)| {
-            *was == lines && there(area) && (0.3..=2.0).contains(&(place.per / per))
+        let good = self.lines.as_ref().is_some_and(|lines| {
+            let [x0, x1, y0, y1] = lines.area;
+            let there = sees[0] >= x0 && sees[1] <= x1 && sees[2] >= y0 && sees[3] <= y1;
+            let as_large = (0.3..=2.0).contains(&(place.per / lines.per));
+            there && as_large && lines.of.iter().cloned().eq(shown.iter().map(track_id))
         });
-        let Some(view) = &mut self.view else { return pane };
         if !good {
             // Some way around what is shown, so that it can be moved a little without.
             let (w, h) = ((sees[1] - sees[0]) / 2.0, (sees[3] - sees[2]) / 2.0);
             let area = [sees[0] - w, sees[1] + w, sees[2] - h, sees[3] + h];
-            let fine = 0.25 / place.per;
-            self.own = draw_lines(&mut view.figure, app, shown, t.background, area, fine);
-            self.lines = Some((lines, area, place.per));
+            let lines = plane_lines(shown, area, place.per);
+            let of = shown.iter().map(track_id).collect();
+            self.lines = Some(Lines { lines, of, area, per: place.per });
+            self.drawn = None;
+        }
+        let (Some(view), Some(lines)) = (&mut self.view, &self.lines) else { return pane };
+        let of = shown.iter().map(|s| (s.colour, s.window, s.is_banded())).collect();
+        let drawn = (of, t.background);
+        if self.drawn.as_ref() != Some(&drawn) {
+            draw_lines(&mut view.figure, shown, &lines.lines, t.background, 1.0);
+            self.drawn = Some(drawn);
         }
         let _ = view.figure.set_view(sees[0], sees[1], sees[2], sees[3]);
-        let numbers = numbers(ui, &view.figure, [sees[0], sees[1]], pane.width());
-        if self.numbers != numbers {
-            let (at, texts): (Vec<f64>, Vec<&str>) =
-                numbers.iter().map(|(v, text)| (*v, text.as_str())).unzip();
-            let _ = view.figure.set_ticks(Axis::X, &at, &texts);
-            self.numbers = numbers;
-        }
         let response = view.show(&mut child);
         if let Some(scene) = view.last_scene() {
             let a = &scene.area;
@@ -1844,19 +1928,9 @@ impl Map {
             let up = (y - sees[2]) / (sees[3] - sees[2]) * f64::from(pane.height());
             pane.left_bottom() + Vec2::new(across as f32, -up as f32)
         };
-        let own = |shows: bool| {
-            let those = self.own.iter().filter(move |(.., is)| *is == shows);
-            let runs = those.flat_map(|(line, stroke, _)| {
-                let runs = line.split(|at| at[0].is_nan()).filter(|run| run.len() > 1);
-                runs.map(|run| (run.iter().map(|&at| on_screen(at)).collect(), *stroke))
-            });
-            runs.map(|(run, stroke): (Vec<Pos2>, Stroke)| egui::Shape::line(run, stroke))
-        };
-        p.extend(own(false));
-        bands.make(shown, sees, place.per, |_, _| 0.25 / place.per, |at| at);
-        let ground = Ground { colour: t.background, casing: None };
-        bands.paint(&p, shown, &ground, |s| window(app, s), on_screen);
-        p.extend(own(true));
+        bands.make(shown, sees, place.per, |_, _| 0.25 / place.per, |_, _| [place.per; 2], |at| at);
+        let ground = Ground::on_screen(t, false);
+        bands.paint(&p, shown, &ground, on_screen, |at| at);
         self.told = Told::paint(&p, t, pane, spots, under, |[x, y]| {
             let [x, y] = [x, y].map(|v| about(v, 1.0 / place.per));
             let unit = if metres { " m" } else { "" };
@@ -1958,42 +2032,10 @@ pub(super) fn moves(
     out
 }
 
-/// The numbers of an x axis from `x0` to `x1`, if those plotcore writes would not fit: it reckons
-/// with those of a time, and an x that is counted from far off has more digits. None if they do.
-fn numbers(ui: &Ui, figure: &Figure, [x0, x1]: [f64; 2], width: f32) -> Vec<(f64, String)> {
-    let ticks = figure.ticks_between(Axis::X, x0, x1, f64::from(width)).unwrap_or_default();
-    let font = pane::font_of(plotcore::TextRole::Tick);
-    let wide = |text: &str| {
-        let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
-        galley.size().x
-    };
-    thinned(&ticks, wide, f64::from(width) / (x1 - x0)).unwrap_or_default()
-}
-
-/// Every second, fifth or tenth of the numbers of an axis, on which 1 is `per` points long, for
-/// them to keep clear of one another: those of them that are round. None if all of them do.
-fn thinned(
-    ticks: &[(f64, String)],
-    wide: impl Fn(&str) -> f32,
-    per: f64,
-) -> Option<Vec<(f64, String)>> {
-    let fit = |ticks: &[(f64, String)]| {
-        ticks.windows(2).all(|w| {
-            let needs = (wide(&w[0].1) + wide(&w[1].1)) / 2.0 + 8.0;
-            (w[1].0 - w[0].0) * per >= f64::from(needs)
-        })
-    };
-    if fit(ticks) {
-        return None;
-    }
-    let step = ticks[1].0 - ticks[0].0;
-    let every = |n: f64| {
-        let round = ticks.iter().filter(|(v, _)| (v / step).round() % n == 0.0);
-        round.cloned().collect::<Vec<_>>()
-    };
-    let kept = [2.0, 5.0, 10.0, 20.0, 50.0].map(every);
-    let kept = kept.into_iter().find(|kept| !kept.is_empty() && fit(kept));
-    Some(kept.unwrap_or_else(|| ticks[..1].to_vec()))
+/// What the axes of the map of x and y are named.
+pub(super) fn axis_names(metres: bool) -> [String; 2] {
+    let unit = if metres { " [m]" } else { "" };
+    Kind::Plane.axes().map(|axis| format!("{axis}{unit}"))
 }
 
 /// What a drag from one point to another is over, in `pane`: all of it along an axis that it
@@ -2011,14 +2053,8 @@ fn band(app: &App, ui: &Ui, pane: Rect, from: Pos2, to: Pos2) -> Rect {
 }
 
 /// Tells a path from what it was before it was made anew.
-pub(super) fn track_id(s: &Shown) -> usize {
-    Arc::as_ptr(&s.track) as usize
-}
-
-/// The plots' window, as times of the file a path is of.
-pub(super) fn window(app: &App, s: &Shown) -> [f64; 2] {
-    let all = [f64::NEG_INFINITY, f64::INFINITY];
-    app.pane.x_view.or(app.pane.extent).unwrap_or(all).map(|t| t - s.offset)
+pub(super) fn track_id(s: &Shown) -> Same<Track> {
+    Same::of(&s.track)
 }
 
 /// The range of x and of y all paths are in, `[x0, x1, y0, y1]`.
@@ -2038,55 +2074,47 @@ pub(super) fn paint_band(app: &App, ui: &Ui, pane: Rect, from: Pos2, to: Pos2) {
     p.rect(band(app, ui, pane, from, to), CornerRadius::ZERO, fill, edge, StrokeKind::Inside);
 }
 
-/// Every line of the paths, by its path, the times it is from and to, and how it is drawn: all
-/// of each, faint, and over those of every path what the plots show. One with series beside it is
-/// as wide either way: these are told from it by that.
-pub(super) fn each_line(
-    app: &App,
-    shown: &[Shown],
-    ground: Color32,
-    mut line: impl FnMut(&Shown, [f64; 2], Stroke),
-) {
-    for s in shown {
-        let faint = ground.lerp_to_gamma(s.colour, FAINT);
-        let width = if s.is_banded() { bands::LINE_W } else { FAINT_W as f32 };
-        line(s, s.track.times(), Stroke::new(width, faint));
-    }
-    for s in shown {
-        let [a, b] = window(app, s);
-        let [t0, t1] = s.track.times();
-        if a <= t1 && b >= t0 {
-            let width = if s.is_banded() { bands::LINE_W } else { BRIGHT_W as f32 };
-            line(s, [a.max(t0), b.min(t1)], Stroke::new(width, s.colour));
-        }
-    }
+/// The line of a path where the plots do not show it, on a ground, and so many times as wide as on
+/// the screen.
+pub(super) fn faint(s: &Shown, ground: Color32, wider: f32) -> Stroke {
+    Stroke::new(FAINT_W * wider, ground.lerp_to_gamma(s.colour, FAINT))
 }
 
-/// Those lines on a figure, and the others, which have series beside them, as they are to be
-/// painted over it.
-fn draw_lines(
+/// The lines of the paths as far as they are in `area`, on a plane where a metre is `per` points.
+pub(super) fn plane_lines(shown: &[Shown], area: [f64; 4], per: f64) -> Vec<Line> {
+    let map = OnMap { scale: [per; 2], place: |at| at };
+    shown.iter().map(|s| Line::new(&s.track, area, 0.25 / per, &map)).collect()
+}
+
+/// Those lines on a figure, so many times as wide as on the screen: all of each, faint, and over
+/// those of every path what the plots show. Not those of paths with series beside them, which are
+/// painted with these.
+pub(super) fn draw_lines(
     figure: &mut Figure,
-    app: &App,
     shown: &[Shown],
+    lines: &[Line],
     ground: Color32,
-    area: [f64; 4],
-    fine: f64,
-) -> Vec<(Vec<[f64; 2]>, Stroke, bool)> {
+    wider: f32,
+) {
     let _ = figure.clear();
-    let mut own = Vec::new();
-    each_line(app, shown, ground, |s, times, stroke| {
-        let (x, y) = s.track.drawn(times, area, fine);
-        if s.is_banded() {
-            let line = x.into_iter().zip(y).map(|(x, y)| [x, y]).collect();
-            own.push((line, stroke, stroke.color == s.colour));
+    let mut add = |line: &[[f64; 2]], stroke: Stroke| {
+        let (x, y): (Vec<f64>, Vec<f64>) = line.iter().map(|[x, y]| (*x, *y)).unzip();
+        if x.is_empty() {
             return;
         }
         if let Ok(line) = figure.add_path(&x, &y, "") {
             let _ = figure.set_line_colour(line, Some(pane::rgba(stroke.color, 1.0)));
             let _ = figure.set_line_number(line, "width", f64::from(stroke.width));
         }
-    });
-    own
+    };
+    let alone = || shown.iter().zip(lines).filter(|(s, _)| !s.is_banded());
+    for (s, line) in alone() {
+        add(&line.at, faint(s, ground, wider));
+    }
+    for (s, line) in alone() {
+        let line = line.between(s.window, |t| s.track.at(t));
+        add(&line, Stroke::new(BRIGHT_W * wider, s.colour));
+    }
 }
 
 #[cfg(test)]
@@ -2219,25 +2247,5 @@ mod tests {
         assert_eq!(about(1133.472, 2.2), "1133");
         assert_eq!(about(16.5529, 0.03), "16.55");
         assert_eq!(about(0.0, 0.0), "0");
-    }
-
-    #[test]
-    fn numbers_that_would_run_into_one_another_are_left_out() {
-        let step = |n: u32| f64::from(n) / 1000.0;
-        let ticks: Vec<(f64, String)> =
-            (151_212..=151_219).map(step).map(|v| (v, format!("{v:.5}"))).collect();
-        // As wide as they are written, 7 points a character.
-        let wide = |text: &str| 7.0 * text.len() as f32;
-        let of = |width: f32| {
-            let kept = thinned(&ticks, wide, f64::from(width) / 0.008);
-            kept.map(|k| k.into_iter().map(|(v, _)| (v * 1000.0).round()).collect::<Vec<_>>())
-        };
-        assert_eq!(of(800.0), None, "there is room for all");
-        assert_eq!(of(400.0).unwrap(), [151_212.0, 151_214.0, 151_216.0, 151_218.0]);
-        // Round ones, and not every fifth from the first on.
-        assert_eq!(of(200.0).unwrap(), [151_215.0]);
-        // Where none is as round as that, one is left all the same.
-        assert_eq!(thinned(&ticks[..3], wide, 1.0).unwrap().len(), 1);
-        assert_eq!(thinned(&[], wide, 1.0), None);
     }
 }

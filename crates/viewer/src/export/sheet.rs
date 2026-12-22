@@ -15,7 +15,10 @@ use std::sync::Arc;
 
 use egui::epaint::{ClippedShape, ColorMode, PathShape, PathStroke, RectShape, TextShape};
 use egui::text::LayoutSection;
-use egui::{pos2, Color32, ColorImage, FontFamily, Pos2, Rangef, Rect, Shape, StrokeKind, Vec2};
+use egui::{
+    pos2, vec2, Color32, ColorImage, CornerRadius, FontFamily, Pos2, Rangef, Rect, Shape,
+    StrokeKind, Vec2,
+};
 use resvg::tiny_skia::{self, Path, PathBuilder, PathSegment, Pixmap, Transform};
 use resvg::usvg;
 
@@ -178,8 +181,10 @@ impl Sheet {
 
     /// Take what was painted.
     pub fn take(&mut self, shapes: Vec<ClippedShape>, fonts: &mut Fonts) {
-        for ClippedShape { clip_rect, shape, .. } in shapes {
-            self.shape(&shape, clip_rect, fonts);
+        for (i, ClippedShape { clip_rect, shape, .. }) in shapes.iter().enumerate() {
+            let next = shapes.get(i + 1).filter(|next| next.clip_rect == *clip_rect);
+            let longer = next.and_then(|next| self.under_next(shape, &next.shape));
+            self.shape(longer.as_ref().unwrap_or(shape), *clip_rect, fonts);
         }
     }
 
@@ -210,12 +215,17 @@ impl Sheet {
     fn shape(&mut self, shape: &Shape, clip: Rect, fonts: &mut Fonts) {
         match shape {
             // The bars of a line are one thing, and nothing is seen between two of them.
-            Shape::Vec(all) => match bars(all) {
-                Some((path, stroke)) => {
+            Shape::Vec(all) => match (bars(all), halo(all)) {
+                (Some((path, stroke)), _) => {
                     let paint = self.paint_of(&stroke, clip);
                     self.fill(path, paint, clip);
                 }
-                None => all.iter().for_each(|s| self.shape(s, clip, fonts)),
+                (_, Some((text, wide))) => {
+                    for (path, ink) in letters_of(&text, fonts) {
+                        self.line(path, wide, ink, clip);
+                    }
+                }
+                _ => all.iter().for_each(|s| self.shape(s, clip, fonts)),
             },
             Shape::Circle(c) => {
                 let round = PathBuilder::from_circle(c.center.x, c.center.y, c.radius);
@@ -271,7 +281,29 @@ impl Sheet {
 
     /// A rectangle on whole pixels, its edge inside it: no corner of Carbon's is round. One that is
     /// a line, as those of a grid are, is as many of them wide wherever it is.
-    fn rectangle(&mut self, r: &RectShape, clip: Rect) {
+    /// A box that ends where the next one begins, as those do that a bar of many colours is made of,
+    /// going on under that: where that is inside a pixel, what is under both would be seen between
+    /// them. None if they are not such boxes.
+    fn under_next(&self, shape: &Shape, next: &Shape) -> Option<Shape> {
+        let (Shape::Rect(one), Shape::Rect(next)) = (shape, next) else { return None };
+        let plain = |r: &RectShape| {
+            let filled = r.fill.is_opaque() && r.brush.is_none() && r.blur_width == 0.0;
+            let square = r.corner_radius == CornerRadius::ZERO && r.angle == 0.0;
+            filled && square && r.stroke.is_empty()
+        };
+        let (a, b) = (one.rect, next.rect);
+        let touch =
+            |a: Rangef, b: Rangef| (a.max - b.min).abs() < 1e-3 || (b.max - a.min).abs() < 1e-3;
+        let in_line = a.x_range() == b.x_range() && touch(a.y_range(), b.y_range())
+            || a.y_range() == b.y_range() && touch(a.x_range(), b.x_range());
+        (plain(one) && plain(next) && in_line).then(|| {
+            let rect = self.on_pixels(a).union(self.on_pixels(b));
+            Shape::Rect(RectShape { rect, ..one.clone() })
+        })
+    }
+
+    /// A box with its edges on the pixels, as the painter has it.
+    fn on_pixels(&self, rect: Rect) -> Rect {
         let whole = |range: Rangef| {
             let min = self.between(range.min);
             let pixels = (range.span() * self.scale).round();
@@ -281,7 +313,11 @@ impl Sheet {
                 if thin { min + pixels.max(1.0) / self.scale } else { self.between(range.max) },
             )
         };
-        let rect = Rect::from_x_y_ranges(whole(r.rect.x_range()), whole(r.rect.y_range()));
+        Rect::from_x_y_ranges(whole(rect.x_range()), whole(rect.y_range()))
+    }
+
+    fn rectangle(&mut self, r: &RectShape, clip: Rect) {
+        let rect = self.on_pixels(r.rect);
         self.fill(of_rect(rect), r.fill, clip);
         if r.stroke.width > 0.0 {
             let width = (r.stroke.width * self.scale).round().max(1.0) / self.scale;
@@ -294,40 +330,9 @@ impl Sheet {
         }
     }
 
-    /// A text as the outlines of its letters, part by part: each is in one font and one colour.
     fn text(&mut self, t: &TextShape, clip: Rect, fonts: &mut Fonts) {
-        let job = &t.galley.job;
-        // Where in the text the letters are that were laid out: egui leaves out some it has no
-        // glyph for, and the ends of lines.
-        let mut rest = job.text.char_indices();
-        let mut section = 0;
-        for row in &t.galley.rows {
-            let mut parts: Vec<(usize, Pos2, String)> = Vec::new();
-            for glyph in &row.glyphs {
-                let mut ahead = rest.clone();
-                if let Some((at, _)) = ahead.find(|(_, c)| *c == glyph.chr) {
-                    rest = ahead;
-                    let has = |s: &LayoutSection| {
-                        (s.byte_range.start.0..s.byte_range.end.0).contains(&at)
-                    };
-                    section = job.sections.iter().position(has).unwrap_or(section);
-                }
-                match parts.last_mut() {
-                    Some((last, _, text)) if *last == section => text.push(glyph.chr),
-                    _ => parts.push((section, glyph.pos, glyph.chr.into())),
-                }
-            }
-            for (section, first, text) in parts {
-                let Some(format) = job.sections.get(section).map(|s| &s.format) else { continue };
-                let own = match format.color {
-                    Color32::PLACEHOLDER => t.fallback_color,
-                    own => own,
-                };
-                let ink = t.override_text_color.unwrap_or(own).gamma_multiply(t.opacity_factor);
-                let Some(letters) = fonts.letters(&text, &format.font_id.family) else { continue };
-                let at = t.pos + row.pos.to_vec2() + first.to_vec2();
-                self.fill(letters.outlines(format.font_id.size, at, t.angle, t.pos), ink, clip);
-            }
+        for (path, ink) in letters_of(t, fonts) {
+            self.fill(path, ink, clip);
         }
     }
 
@@ -335,6 +340,11 @@ impl Sheet {
 
     /// It as an SVG.
     pub fn svg(&self) -> String {
+        self.svg_from(0)
+    }
+
+    /// The same without the first `n` things on it, and without what is under those.
+    fn svg_from(&self, n: usize) -> String {
         let size = self.rect().size();
         let [w, h] = self.pixels;
         let mut s = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\"");
@@ -349,7 +359,7 @@ impl Sheet {
         if !self.title.is_empty() {
             let _ = writeln!(s, "<title>{}</title>", escaped(&self.title));
         }
-        if let Some(ground) = self.ground {
+        if let Some(ground) = self.ground.filter(|_| n == 0) {
             let _ = write!(s, "<path d=\"M0 0H{}V{}H0Z\"", Num(size.x), Num(size.y));
             painted(&mut s, "fill", ground.into());
             s.push_str("/>\n");
@@ -359,7 +369,7 @@ impl Sheet {
         let mut open: Option<Rect> = None;
         let mut clips: Vec<Rect> = Vec::new();
         let mut ramps: Vec<&Heights> = Vec::new();
-        for Drawn { what, clip } in &self.drawn {
+        for Drawn { what, clip } in &self.drawn[n..] {
             if *clip != open {
                 if open.is_some() {
                     s.push_str("</g>\n");
@@ -465,19 +475,153 @@ impl Sheet {
             return Err(too_large());
         }
         let mut map = Pixmap::new(w, h).ok_or_else(too_large)?;
+        let there = self.images_under(&mut map);
         let options = usvg::Options::default();
         let resolvers = usvg::Resolvers::default();
-        let tree = usvg::Tree::from_data(self.svg().as_bytes(), &options, &resolvers)
+        let tree = usvg::Tree::from_data(self.svg_from(there).as_bytes(), &options, &resolvers)
             .map_err(|e| e.to_string())?;
         let of = tree.size();
         let scale = Transform::from_scale(w as f32 / of.width(), h as f32 / of.height());
         resvg::render(&tree, scale, &mut map.as_mut());
         Ok(map)
     }
+
+    /// Put the images that are under everything else, as a map is, into the pixels as they are:
+    /// to have them written into a text and read out of it again takes the longest of all. How
+    /// many of what is on the sheet that is.
+    fn images_under(&self, map: &mut Pixmap) -> usize {
+        let images: Vec<(&Rect, &ColorImage, f32)> = self
+            .drawn
+            .iter()
+            .map_while(|d| match &d.what {
+                What::Image(rect, image, alpha) if d.clip.is_none() => {
+                    Some((rect, &**image, *alpha))
+                }
+                _ => None,
+            })
+            .collect();
+        if images.is_empty() {
+            return 0;
+        }
+        if let Some(c) = self.ground {
+            let [r, g, b, a] = c.to_srgba_unmultiplied();
+            map.fill(tiny_skia::Color::from_rgba8(r, g, b, a));
+        }
+        let size = self.rect().size();
+        let scale = vec2(map.width() as f32 / size.x, map.height() as f32 / size.y);
+        for (rect, image, opacity) in &images {
+            let to =
+                Rect::from_min_size((rect.min.to_vec2() * scale).to_pos2(), rect.size() * scale);
+            let [across, down] =
+                [to.width() / image.width() as f32, to.height() / image.height() as f32];
+            // Of one that is many times as large every pixel counts, not each so manieth.
+            let n = (1.0 / across.min(down)).floor().max(1.0) as usize;
+            let small = (n > 1).then(|| smaller(image, n));
+            let image = small.as_ref().unwrap_or(image);
+            let [across, down] =
+                [to.width() / image.width() as f32, to.height() / image.height() as f32];
+            let [w, h] = image.size.map(|side| side as u32);
+            let Some(pixels) = tiny_skia::PixmapRef::from_bytes(image.as_raw(), w, h) else {
+                continue;
+            };
+            let as_it_is = [across, down].iter().all(|by| (by - 1.0).abs() < 1e-3);
+            let quality = match as_it_is {
+                true => tiny_skia::FilterQuality::Nearest,
+                false => tiny_skia::FilterQuality::Bilinear,
+            };
+            let paint = tiny_skia::PixmapPaint { opacity: *opacity, quality, ..Default::default() };
+            let place = match as_it_is {
+                true => Transform::from_translate(to.left().round(), to.top().round()),
+                false => Transform::from_row(across, 0.0, 0.0, down, to.left(), to.top()),
+            };
+            map.draw_pixmap(0, 0, pixels, &paint, place, None);
+        }
+        images.len()
+    }
+}
+
+/// An image with one pixel for each `n` by `n` of its own, of their mean colour.
+fn smaller(image: &ColorImage, n: usize) -> ColorImage {
+    let [w, h] = image.size.map(|side| side.div_ceil(n));
+    let one = |x: usize, y: usize| {
+        let (rows, of) = (y * n..((y + 1) * n).min(image.height()), x * n..);
+        let mut sum = [0u32; 4];
+        let mut many = 0;
+        for row in rows {
+            let from = row * image.width();
+            for p in &image.pixels[from + of.start..from + (of.start + n).min(image.width())] {
+                sum.iter_mut().zip(p.to_array()).for_each(|(sum, one)| *sum += u32::from(one));
+                many += 1;
+            }
+        }
+        let [r, g, b, a] = sum.map(|sum| ((sum + many / 2) / many.max(1)) as u8);
+        Color32::from_rgba_premultiplied(r, g, b, a)
+    };
+    let pixels = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| one(x, y));
+    ColorImage::new([w, h], pixels.collect())
 }
 
 /// The most pixels a picture may have: half a gigabyte of them.
 pub const MOST_PIXELS: u64 = 125_000_000;
+
+/// A text as the outlines of its letters, part by part: each is in one font and one colour.
+fn letters_of(t: &TextShape, fonts: &mut Fonts) -> Vec<(Option<Path>, Color32)> {
+    let job = &t.galley.job;
+    let mut out = Vec::new();
+    // Where in the text the letters are that were laid out: egui leaves out some it has no glyph
+    // for, and the ends of lines.
+    let mut rest = job.text.char_indices();
+    let mut section = 0;
+    for row in &t.galley.rows {
+        let mut parts: Vec<(usize, Pos2, String)> = Vec::new();
+        for glyph in &row.glyphs {
+            let mut ahead = rest.clone();
+            if let Some((at, _)) = ahead.find(|(_, c)| *c == glyph.chr) {
+                rest = ahead;
+                let has =
+                    |s: &LayoutSection| (s.byte_range.start.0..s.byte_range.end.0).contains(&at);
+                section = job.sections.iter().position(has).unwrap_or(section);
+            }
+            match parts.last_mut() {
+                Some((last, _, text)) if *last == section => text.push(glyph.chr),
+                _ => parts.push((section, glyph.pos, glyph.chr.into())),
+            }
+        }
+        for (section, first, text) in parts {
+            let Some(format) = job.sections.get(section).map(|s| &s.format) else { continue };
+            let own = match format.color {
+                Color32::PLACEHOLDER => t.fallback_color,
+                own => own,
+            };
+            let ink = t.override_text_color.unwrap_or(own).gamma_multiply(t.opacity_factor);
+            let Some(letters) = fonts.letters(&text, &format.font_id.family) else { continue };
+            let at = t.pos + row.pos.to_vec2() + first.to_vec2();
+            out.push((letters.outlines(format.font_id.size, at, t.angle, t.pos), ink));
+        }
+    }
+    out
+}
+
+/// What is around the letters of a name on a map: the name itself in one colour, so many times all
+/// around where it is. On a sheet that is one line along the letters: the text where it is, and how
+/// wide that line is.
+fn halo(shapes: &[Shape]) -> Option<(TextShape, f32)> {
+    let texts = shapes.iter().map(|s| match s {
+        Shape::Text(t) => Some(t),
+        _ => None,
+    });
+    let texts: Vec<&TextShape> = texts.collect::<Option<_>>()?;
+    let [first, rest @ ..] = &texts[..] else { return None };
+    let same = |t: &&TextShape| {
+        Arc::ptr_eq(&t.galley, &first.galley) && t.override_text_color == first.override_text_color
+    };
+    if rest.len() < 3 || first.override_text_color.is_none() || !rest.iter().all(same) {
+        return None;
+    }
+    let sum = texts.iter().fold(Vec2::ZERO, |sum, t| sum + t.pos.to_vec2());
+    let middle = (sum / texts.len() as f32).to_pos2();
+    Some((TextShape { pos: middle, ..(*first).clone() }, 2.0 * middle.distance(first.pos)))
+}
 
 /// The bars a dense line is drawn as, as one path, and what that is drawn in: the rectangles that
 /// are not put on whole pixels, all in one colour, or in that of a stroke after them
@@ -710,7 +854,6 @@ pub fn jpeg(map: &Pixmap, extent: Extent) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::vec2;
 
     const BLACK: Color32 = Color32::BLACK;
 
@@ -750,6 +893,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The pixels of a sheet as another program makes them of its text.
+    fn read(sheet: &Sheet, size: [u32; 2]) -> Pixmap {
+        let (options, resolvers) = (usvg::Options::default(), usvg::Resolvers::default());
+        let tree = usvg::Tree::from_data(sheet.svg().as_bytes(), &options, &resolvers).unwrap();
+        let mut map = Pixmap::new(size[0], size[1]).unwrap();
+        let by = Transform::from_scale(
+            size[0] as f32 / tree.size().width(),
+            size[1] as f32 / tree.size().height(),
+        );
+        resvg::render(&tree, by, &mut map.as_mut());
+        map
+    }
+
+    #[test]
+    fn an_image_under_everything_is_the_same_in_the_pixels_and_in_the_text() {
+        let mut sheet = sheet(2.0);
+        sheet.ground = Some(Color32::from_rgb(20, 60, 90));
+        let of = |i: usize| (i * 7919 % 251) as u8;
+        let pixels = (0..120 * 60).map(|i| Color32::from_rgb(of(i), of(i + 5), of(i / 120)));
+        let image = Arc::new(ColorImage::new([120, 60], pixels.collect()));
+        let rect = Rect::from_min_size(pos2(10.0, 5.0), vec2(60.0, 30.0));
+        sheet.push(What::Image(rect, image.clone(), 1.0), None);
+        put(&mut sheet, Shape::rect_filled(rect.shrink(8.0), 0.0, BLACK));
+        let (map, other) = (sheet.pixels().unwrap(), read(&sheet, [200, 100]));
+        for (i, (a, b)) in map.data().iter().zip(other.data()).enumerate() {
+            assert!(a.abs_diff(*b) <= 1, "{a} {b} at {} {}", i / 4 % 200, i / 800);
+        }
+        // Each of its own is one of the picture's, and what is beside it is the ground.
+        let at = |x, y| map.pixel(x, y).map(|p| [p.red(), p.green(), p.blue()]).unwrap();
+        let first = image.pixels[0];
+        assert_eq!((at(19, 10), at(20, 10)), ([20, 60, 90], [first.r(), first.g(), first.b()]));
+        assert_eq!(at(80, 40), [0, 0, 0]);
+    }
+
+    #[test]
+    fn every_pixel_of_a_large_image_counts_in_a_small_picture() {
+        let mut sheet = sheet(8.0);
+        // Every fourth column is white: all of it is a grey, however it is made smaller.
+        let ink = |i: usize| if (i % 800).is_multiple_of(4) { Color32::WHITE } else { BLACK };
+        let image = ColorImage::new([800, 400], (0..800 * 400).map(ink).collect());
+        sheet.push(What::Image(sheet.rect(), Arc::new(image), 1.0), None);
+        let map = sheet.pixels_at([200, 100]).unwrap();
+        assert!(map.pixels().iter().all(|p| p.red().abs_diff(64) <= 1), "{:?}", map.pixels()[0]);
+    }
+
+    #[test]
+    fn nothing_is_seen_between_the_colours_of_a_bar() {
+        let mut sheet = sheet(1.0);
+        let one = |i: usize| {
+            let rect = Rect::from_min_size(pos2(40.0, 5.0 + 0.7 * i as f32), vec2(20.0, 0.7));
+            let shape = Shape::rect_filled(rect, 0.0, BLACK);
+            ClippedShape {
+                clip_rect: Rect::EVERYTHING,
+                shape,
+                transform_after_tessellation: Default::default(),
+            }
+        };
+        sheet.take((0..50).map(one).collect(), &mut Fonts::default());
+        assert_eq!(sheet.drawn.len(), 50);
+        // As a preview has it, or another program: its pixels are not those it was made for.
+        let map = sheet.pixels_at([154, 77]).unwrap();
+        let column: Vec<u8> = (10..60).map(|y| map.pixel(77, y).unwrap().red()).collect();
+        assert!(column.iter().all(|red| *red == 0), "{column:?}");
+        // It is as long as it was.
+        assert_eq!([6, 63].map(|y| map.pixel(77, y).unwrap().red()), [255, 255]);
+    }
+
+    #[test]
+    fn what_is_around_a_name_is_one_line_along_its_letters() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(carbon::fonts());
+        ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
+        let around: Vec<Vec2> =
+            (0..8).map(|i| Vec2::angled(i as f32 * std::f32::consts::TAU / 8.0) * 1.5).collect();
+        let mut drawn = Vec::new();
+        for halo in [true, false] {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter().with_clip_rect(Rect::EVERYTHING);
+                let galley = p.layout_no_wrap("Bremen".into(), carbon::sans(24.0), BLACK);
+                let copy = |by: &Vec2| {
+                    let text = TextShape::new(pos2(10.0, 5.0) + *by, galley.clone(), BLACK);
+                    Shape::Text(text.with_override_text_color(BLACK))
+                };
+                let all: Vec<Shape> = around.iter().map(copy).collect();
+                match halo {
+                    true => _ = p.add(Shape::Vec(all)),
+                    false => p.extend(all),
+                }
+            });
+            let mut sheet = sheet(4.0);
+            sheet.take(output.shapes.clone(), &mut Fonts::default());
+            output.drop_without_applying_deltas();
+            let lines = sheet.drawn.iter().filter(|d| matches!(d.what, What::Line(..))).count();
+            drawn.push((sheet.drawn.len(), lines, sheet.pixels().unwrap()));
+        }
+        let [(one, lines, halo), (many, none, copies)] = &drawn[..] else { panic!() };
+        assert_eq!((*one, *lines, *many, *none), (1, 1, 8, 0));
+        // It covers what the copies do beside the letters; in the middle of one is the letter.
+        let dark = |map: &Pixmap| map.pixels().iter().map(|p| p.red() < 128).collect::<Vec<_>>();
+        let (a, b) = (dark(halo), dark(copies));
+        let missing = a.iter().zip(&b).filter(|(a, b)| **b && !**a).count();
+        let more = a.iter().zip(&b).filter(|(a, b)| **a && !**b).count();
+        let all = b.iter().filter(|b| **b).count();
+        assert!(missing * 25 < all && more * 10 < all, "{missing} and {more} of {all}");
     }
 
     #[test]

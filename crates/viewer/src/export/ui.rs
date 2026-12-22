@@ -1,5 +1,5 @@
-//! The Export window: how the picture of a plot, or of all of them, is to look, beside a preview
-//! of it that is drawn anew with every change.
+//! The Export window: how the picture of a plot, of all of them, or of the map is to look, beside
+//! a preview of it that is drawn anew with every change.
 //!
 //! Nothing that is set here is kept until a picture is copied or saved: then it is there again
 //! the next time, but for the title, which is of this picture.
@@ -10,21 +10,32 @@ use std::sync::Arc;
 use egui::{pos2, vec2, Color32, Context, Mesh, Rect, RichText, Sense, Ui, Vec2};
 
 use super::size::{self, Ratio, Size, Unit};
-use super::{copy_job, file_name, preview_job, save_job};
+use super::{file_name, preview_job, MAP, PLOT};
 use super::{AxisNames, Choices, Corner, Format, Look, Page, Subject};
 use crate::app::App;
 use crate::carbon::{self, Button, Dropdown, Hint as _, Severity};
+use crate::colourmap::Swatch;
 use crate::files::SeriesKey;
+use crate::geo::picture as geo;
 use crate::layout::ItemId;
-use crate::names::{FilePart, Legend, Name, SeriesPart};
+use crate::names::{FilePart, Legend, Name, Parts, SeriesPart};
 use crate::settings::LineWidths;
 use crate::text;
 use crate::watermark::Watermark;
 
+/// What a picture is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Of {
+    /// A plot or a group.
+    Plot(ItemId),
+    All,
+    /// The map, alone or with the plots below it.
+    Map,
+}
+
 /// The window while it is open.
 pub struct Window {
-    /// Whose picture it is: that of one item, or of all of them.
-    item: Option<ItemId>,
+    of: Of,
     subject: Arc<Subject>,
     pub choices: Choices,
     pub title: String,
@@ -32,11 +43,12 @@ pub struct Window {
     pub called: Legend,
     pub names: HashMap<SeriesKey, String>,
     pub watermark: bool,
-    /// The watermark there is, and how large the plots are on the screen, in pixels.
+    /// The watermark there is.
     mark: Watermark,
     /// How wide the lines are on the screen.
     lines: LineWidths,
-    screen: [u32; 2],
+    /// How large it is on the screen, in pixels: of the map alone, and with the plots.
+    screen: [[u32; 2]; 2],
     /// Of one file each, the one that is shown.
     shown: usize,
     preview: Preview,
@@ -88,12 +100,32 @@ pub struct Geom {
     pub more: Rect,
     /// The boxes under More Options: grid, axis names, pinned cursors, transparent.
     pub options: [Rect; 4],
+    pub map: MapGeom,
     /// The entries of the list that is open.
     pub list: Vec<(String, Rect)>,
     pub preview: Rect,
     pub cancel: Rect,
     pub copy: Rect,
     pub save: Rect,
+}
+
+/// The same of what is there for a picture of the map.
+#[derive(Clone, Copy, Debug)]
+pub struct MapGeom {
+    pub plots: Rect,
+    /// The slider of its share of the height.
+    pub share: Rect,
+    pub tiles: Rect,
+    pub scale: Rect,
+    /// What of it is there: as in the window, and all of every path.
+    pub part: [Rect; 2],
+}
+
+impl Default for MapGeom {
+    fn default() -> MapGeom {
+        let none = Rect::NOTHING;
+        MapGeom { plots: none, share: none, tiles: none, scale: none, part: [none; 2] }
+    }
 }
 
 impl Default for Geom {
@@ -114,6 +146,7 @@ impl Default for Geom {
             format: none,
             more: none,
             options: [none; 4],
+            map: MapGeom::default(),
             list: Vec::new(),
             preview: none,
             cancel: none,
@@ -126,7 +159,12 @@ impl Default for Geom {
 impl Window {
     /// Whether a file is written for each plot.
     fn each(&self) -> bool {
-        self.item.is_none() && self.choices.each && self.subject.plots.len() > 1
+        self.of == Of::All && self.choices.each && self.subject.plots.len() > 1
+    }
+
+    /// Whether there are plots in it.
+    fn plots(&self) -> bool {
+        !self.subject.plots.is_empty() && (self.of != Of::Map || self.choices.map.plots)
     }
 
     fn count(&self) -> usize {
@@ -141,11 +179,18 @@ impl Window {
     pub fn page(&self, n: usize) -> Page {
         let Choices { size, dark, transparent, grid, wider, pins, .. } = self.choices;
         let each = self.each();
-        let plots = if each { n..n + 1 } else { 0..self.subject.plots.len() };
-        let name = match &self.subject.plots[plots.clone()] {
-            [one] => one.name(self.called),
-            all => Name::plain(format!("{} plots", all.len())),
+        let plots = match (each, self.plots()) {
+            (true, _) => n..n + 1,
+            (false, true) => 0..self.subject.plots.len(),
+            (false, false) => 0..0,
         };
+        let map = self.subject.map.as_ref().filter(|_| self.of == Of::Map);
+        let name = match (map, &self.subject.plots[plots.clone()]) {
+            (Some(map), _) => map.name(),
+            (None, [one]) => one.name(self.called),
+            (None, all) => Name::plain(format!("{} plots", all.len())),
+        };
+        let map = map.map(|_| self.choices.map);
         let title = match (each, self.choices.titles) {
             (false, _) => Name::plain(self.title.trim()),
             (true, true) => name.clone(),
@@ -164,6 +209,7 @@ impl Window {
             transparent: transparent && self.choices.format.sees_through(),
             grid,
             lines: self.lines.times(wider),
+            wider,
             axes: if self.choices.axes { AxisNames::All } else { AxisNames::None },
             pins,
             watermark: self.watermark.then(|| self.mark.clone()),
@@ -171,7 +217,7 @@ impl Window {
         // A file is called what its picture is, if that has a title.
         let titled = !each && !self.title.trim().is_empty();
         let name = if titled { self.title.trim().to_owned() } else { name.to_string() };
-        Page { plots, look, name }.grown(&self.subject)
+        Page { plots, map, look, name }.grown(&self.subject)
     }
 
     /// The preview that was asked for with `stamp` is there.
@@ -204,16 +250,25 @@ impl Window {
 }
 
 impl App {
-    /// Open the Export window for an item, or for all of them.
-    pub(crate) fn open_export(&mut self, item: Option<ItemId>) {
-        let subject = self.export_subject(item);
-        if subject.plots.is_empty() {
+    /// Open the Export window for an item, for all of them, or for the map.
+    pub(crate) fn open_export(&mut self, of: Of) {
+        let subject = self.export_subject(of);
+        if subject.plots.is_empty() && subject.map.is_none() {
             return;
         }
-        let drawn = self.pane.drawn_size(item) * self.pixels_per_point;
+        let drawn = match (of, &subject.map) {
+            (Of::Map, Some(map)) => {
+                let there = !subject.plots.is_empty();
+                [false, true].map(|plots| self.map_size(map.size(), plots && there).0)
+            }
+            (Of::Plot(item), _) => [self.pane.drawn_size(Some(item)); 2],
+            _ => [self.pane.drawn_size(None); 2],
+        };
+        let pixels = |side: f32| (side * self.pixels_per_point).round().max(1.0) as u32;
+        let screen = drawn.map(|size| [size.x, size.y].map(pixels));
         let mark = self.settings.watermark.clone();
         self.export.window = Some(Window {
-            item,
+            of,
             subject: Arc::new(subject),
             choices: self.settings.export.clone(),
             title: String::new(),
@@ -222,7 +277,7 @@ impl App {
             watermark: mark.enabled,
             mark,
             lines: self.settings.lines,
-            screen: [drawn.x, drawn.y].map(|side| side.round().max(1.0) as u32),
+            screen,
             shown: 0,
             preview: Preview::default(),
             said: None,
@@ -232,10 +287,11 @@ impl App {
 
     /// All there is to draw: of every plot, also those on other pages, but for those that are
     /// minimised.
-    fn export_subject(&self, item: Option<ItemId>) -> Subject {
-        let items: Vec<ItemId> = match item {
-            Some(item) => vec![item],
-            None => {
+    fn export_subject(&self, of: Of) -> Subject {
+        let items: Vec<ItemId> = match of {
+            Of::Map => return self.map_subject(),
+            Of::Plot(item) => vec![item],
+            Of::All => {
                 let all = self.pane.model.items.iter();
                 all.filter(|i| !i.collapsed).map(|i| i.id).collect()
             }
@@ -258,15 +314,17 @@ pub fn dialog(ctx: &Context, app: &mut App) {
     let Some(mut window) = app.export.window.take() else { return };
     // What was still being read when it was opened.
     if window.subject.loading {
-        let now = app.export_subject(window.item);
-        let there =
-            |s: &Subject| s.plots.iter().flat_map(|p| &p.rows).filter(|r| !r.loading).count();
+        let now = app.export_subject(window.of);
+        let there = |s: &Subject| {
+            let rows = s.plots.iter().flat_map(|p| &p.rows).filter(|r| !r.loading).count();
+            rows + s.map.as_ref().map_or(0, geo::Chart::known)
+        };
         if there(&now) != there(&window.subject) || !now.loading {
             window.subject = Arc::new(now);
             window.preview.asked = None;
         }
     }
-    if window.subject.plots.is_empty() {
+    if window.subject.plots.is_empty() && window.subject.map.is_none() {
         app.close_export();
         return;
     }
@@ -291,13 +349,10 @@ pub fn dialog(ctx: &Context, app: &mut App) {
             let pages: Vec<Page> = (0..window.count()).map(|n| window.page(n)).collect();
             let name = (!window.each()).then(|| file_name(&pages[0].name));
             let order = app.order(window.subject.clone(), pages, true);
-            if doing == Answer::Copy {
-                app.export.doing = Some("Copying the plot…");
-                copy_job(&app.jobs, order, app.export.board.clone());
-            } else {
-                app.export.doing = Some("Saving the plot…");
-                let ask = app.ask(name, window.choices.format);
-                save_job(&app.jobs, order, ask);
+            let noun = if window.of == Of::Map { MAP } else { PLOT };
+            match doing {
+                Answer::Copy => app.copy(noun, order),
+                _ => app.save(noun, order, name, window.choices.format),
             }
         }
         _ => {}
@@ -341,7 +396,7 @@ const GAP: f32 = 24.0;
 /// A field's height: Carbon's small.
 const FIELD: f32 = 32.0;
 /// What is in the window besides its two columns: the margins, the heading and the buttons.
-const REST: f32 = 16.0 + 28.0 + 16.0 + 48.0;
+const REST: f32 = 16.0 + 28.0 + 8.0 + 16.0 + 48.0;
 
 fn show(ctx: &Context, window: &mut Window, busy: bool, geom: &mut Geom) -> Option<Answer> {
     let mut answer = None;
@@ -349,17 +404,17 @@ fn show(ctx: &Context, window: &mut Window, busy: bool, geom: &mut Geom) -> Opti
     let width = room.x.clamp(640.0, 1120.0).floor();
     let height = (room.y - REST).clamp(200.0, 640.0).floor();
     let many = window.subject.plots.len();
-    let heading = match window.item {
-        Some(_) => "Export Plot".to_owned(),
-        None if many == 1 => "Export All: 1 plot".to_owned(),
-        None => format!("Export All: {many} plots"),
+    let heading = match window.of {
+        Of::Plot(_) => "Export Plot".to_owned(),
+        Of::Map => "Export Map".to_owned(),
+        Of::All if many == 1 => "Export All: 1 plot".to_owned(),
+        Of::All => format!("Export All: {many} plots"),
     };
     let can = !busy && size::fits(window.page(0).look.pixels);
     let modal = carbon::modal(ctx, "export", width, |ui| {
-        let margin = egui::Margin { left: 16, right: 16, top: 16, bottom: 16 };
-        egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-            ui.label(RichText::new(heading).font(carbon::sans(carbon::HEADING)));
-            ui.add_space(8.0);
+        carbon::modal_close(ui);
+        egui::Frame::new().inner_margin(16.0).show(ui, |ui| {
+            carbon::modal_heading(ui, &heading);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
                 let down = egui::Layout::top_down(egui::Align::Min);
@@ -404,11 +459,7 @@ fn show(ctx: &Context, window: &mut Window, busy: bool, geom: &mut Geom) -> Opti
             copy.hint_disabled("One picture can be copied, not a file for each plot");
         }
     });
-    if answer.is_none()
-        && modal.is_top_modal
-        && !modal.any_popup_open
-        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-    {
+    if answer.is_none() && carbon::left(&modal) {
         answer = Some(Answer::Cancel);
     }
     geom.rect = modal.response.rect;
@@ -418,7 +469,11 @@ fn show(ctx: &Context, window: &mut Window, busy: bool, geom: &mut Geom) -> Opti
 /// What is set, from the top down.
 fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
     let width = ui.available_width();
-    if window.item.is_none() && window.subject.plots.len() > 1 {
+    if window.of == Of::Map {
+        map_of(ui, window, width, geom);
+        ui.add_space(4.0);
+    }
+    if window.of == Of::All && window.subject.plots.len() > 1 {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
             let each = &mut window.choices.each;
@@ -445,11 +500,12 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
     ui.add_space(4.0);
 
     ui.label(carbon::key(ui, "Size"));
-    size_of(ui, &mut window.choices.size, window.screen, geom);
+    let screen = window.screen[usize::from(window.plots())];
+    size_of(ui, &mut window.choices.size, screen, geom);
     ui.add_space(4.0);
 
     if window.each() {
-        let titles = carbon::checkbox(ui, &mut window.choices.titles, "Plot name as title");
+        let titles = carbon::checkbox(ui, &mut window.choices.titles, "Plot Name as Title");
         geom.title = titles.rect;
     } else {
         ui.label(carbon::key(ui, "Title"));
@@ -482,7 +538,8 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
     }
     ui.add_space(4.0);
 
-    ui.label(carbon::key(ui, "Theme of the Plot"));
+    let theme = if window.of == Of::Map { "Theme of the Map" } else { "Theme of the Plot" };
+    ui.label(carbon::key(ui, theme));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
         geom.themes = [(false, "Light"), (true, "Dark")]
@@ -498,33 +555,103 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
     ui.add_space(4.0);
 
     let (more, _) = carbon::accordion("More Options").show(ui, |ui| {
+        let plots = window.plots();
         let Window { choices, subject, .. } = window;
-        let pinned = subject.pinned();
-        let grid = carbon::checkbox(ui, &mut choices.grid, "Grid").rect;
-        let axes = carbon::checkbox(ui, &mut choices.axes, "Axis names");
+        let pinned = subject.pinned() && plots;
+        // A map of the Earth has neither.
+        let has_axes = plots || subject.map.as_ref().is_some_and(|map| !map.is_earth());
+        let boxes = ui.add_enabled_ui(has_axes, |ui| {
+            let grid = carbon::checkbox(ui, &mut choices.grid, "Grid");
+            (grid, carbon::checkbox(ui, &mut choices.axes, "Axis Names"))
+        });
+        let (grid, axes) = boxes.inner;
         let pins = ui.add_enabled_ui(pinned, |ui| {
             let mut none = false;
             let value = if pinned { &mut choices.pins } else { &mut none };
-            carbon::checkbox(ui, value, "Pinned cursors")
+            carbon::checkbox(ui, value, "Pinned Cursors")
         });
         let through = ui.add_enabled_ui(choices.format.sees_through(), |ui| {
             let mut none = false;
             let value =
                 if choices.format.sees_through() { &mut choices.transparent } else { &mut none };
-            carbon::checkbox(ui, value, "Transparent background")
+            carbon::checkbox(ui, value, "Transparent Background")
         });
-        geom.options = [grid, axes.rect, pins.inner.rect, through.inner.rect];
-        axes.hint("The time, and the unit of the values");
-        pins.inner.hint_disabled("None is pinned. A right click on a plot pins one");
+        geom.options = [grid.rect, axes.rect, pins.inner.rect, through.inner.rect];
+        const NONE: &str = "A map of the Earth has no axes";
+        grid.hint_disabled(NONE);
+        axes.hint("The time, and the unit of the values").hint_disabled(NONE);
+        pins.inner.hint_disabled(match plots {
+            true => "None is pinned. A right click on a plot pins one",
+            false => "There are no plots in it",
+        });
         through.inner.hint_disabled("A JPG has no transparent parts");
         ui.horizontal(|ui| {
             let value = egui::DragValue::new(&mut choices.wider).range(super::WIDER).speed(0.02);
             let value = value.max_decimals(2).suffix(" ×").update_while_editing(false);
             number(ui, 80.0, value);
-            ui.label("Line width").hint("As many times as wide as on the screen");
+            ui.label("Line Width").hint("As many times as wide as on the screen");
         });
     });
     geom.more = more.rect;
+}
+
+/// What there is to be in a picture of the map, and what of the map.
+fn map_of(ui: &mut Ui, window: &mut Window, width: f32, geom: &mut Geom) {
+    let plots = window.subject.plots.len();
+    let Some(chart) = &window.subject.map else { return };
+    let choices = &mut window.choices.map;
+    ui.label(carbon::key(ui, "On the Picture"));
+    let has = Has { plots: plots > 0, tiles: chart.has_tiles(), earth: chart.is_earth() };
+    geom.map = boxes_of(ui, choices, has);
+    ui.add_space(4.0);
+    if choices.plots && plots > 0 {
+        let (name, size) = ("Height of the Map", [width, FIELD]);
+        let slider = carbon::percent(ui, name, &mut choices.share, geo::SHARES, size);
+        geom.map.share = slider.rect;
+        slider.hint("How much of the picture's height the map has, over the plots");
+        ui.add_space(4.0);
+    }
+    ui.label(carbon::key(ui, "Part of the Map"));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        let seen = carbon::radio_value(ui, &mut choices.all, false, "As in the window");
+        let all = carbon::radio_value(ui, &mut choices.all, true, "All paths");
+        geom.map.part = [seen.rect, all.rect];
+        seen.hint("What the window shows of it now, and more to the sides if there is room");
+        all.hint("All of every path, as large as it can be");
+    });
+}
+
+/// What there is that can be in a picture of the map: plots, a map under the paths, and what a map
+/// of the Earth alone has.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Has {
+    pub plots: bool,
+    pub tiles: bool,
+    pub earth: bool,
+}
+
+/// The boxes of what is to be in it: in the window, and in the menu over the map.
+pub(crate) fn boxes_of(ui: &mut Ui, choices: &mut geo::Choices, has: Has) -> MapGeom {
+    let mut tick = |on: bool, value: &mut bool, name: &str, [says, why]: [&str; 2]| {
+        let response = ui.add_enabled_ui(on, |ui| {
+            let mut none = false;
+            carbon::checkbox(ui, if on { value } else { &mut none }, name)
+        });
+        let rect = response.inner.rect;
+        response.inner.hint(says).hint_disabled(why);
+        rect
+    };
+    let says = ["Every plot that is not minimized, below the map", "Nothing is plotted"];
+    let plots = tick(has.plots, &mut choices.plots, "Plots", says);
+    let says = [
+        "The map that is under the paths, with whom it is of",
+        "There is no map under the paths. The list over the map picks one",
+    ];
+    let tiles = tick(has.tiles, &mut choices.tiles, "Background Map", says);
+    let says = ["How long something on it is, and where north is", "Its axes say that"];
+    let scale = tick(has.earth, &mut choices.scale, "Scale and Wind Rose", says);
+    MapGeom { plots, tiles, scale, ..MapGeom::default() }
 }
 
 /// What a legend says of the file and of the series: a dropdown for each, `width` wide, one beside
@@ -576,9 +703,7 @@ pub(crate) fn legend_fields(
 
 /// A number in a field of its own, `width` wide.
 fn number(ui: &mut Ui, width: f32, value: egui::DragValue<'_>) -> egui::Response {
-    let response = ui.add_sized([width, FIELD], value.clip_text(true));
-    carbon::underline(ui, response.rect);
-    response
+    carbon::number_field(ui, vec2(width, FIELD), value)
 }
 
 /// How large: in which unit, by name, as two sides and their ratio, and how large the texts are.
@@ -586,7 +711,7 @@ fn size_of(ui: &mut Ui, size: &mut Size, screen: [u32; 2], geom: &mut Geom) {
     let width = ui.available_width();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
-        let units = [(Unit::Pixels, "Pixels"), (Unit::Millimetres, "Millimetres")];
+        let units = [(Unit::Pixels, "Pixels"), (Unit::Millimetres, "Millimeters")];
         geom.units =
             units.map(|(unit, name)| carbon::radio_value(ui, &mut size.unit, unit, name).rect);
     });
@@ -666,18 +791,12 @@ fn size_of(ui: &mut Ui, size: &mut Size, screen: [u32; 2], geom: &mut Geom) {
 
     match unit {
         Unit::Pixels => {
-            ui.label(carbon::key(ui, "Text Size"));
-            ui.horizontal(|ui| {
-                const NUMBER: f32 = 64.0;
-                ui.spacing_mut().item_spacing.x = 16.0;
-                let slide = width - NUMBER - 16.0;
-                carbon::slider(ui, &mut size.text, size::TEXT, slide, "Text size")
-                    .hint("Of the texts and the lines, which grow with the picture");
-                let value = egui::DragValue::new(&mut size.text).range(size::TEXT).suffix(" %");
-                number(ui, NUMBER, value.update_while_editing(false));
-            });
+            ui.add_space(4.0);
+            carbon::percent(ui, "Text Size", &mut size.text, size::TEXT, [width, FIELD])
+                .hint("Of the texts and the lines, which grow with the picture");
         }
         Unit::Millimetres => {
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let half = ((width - 8.0) / 2.0).floor();
                 ui.vertical(|ui| {
@@ -700,22 +819,30 @@ fn size_of(ui: &mut Ui, size: &mut Size, screen: [u32; 2], geom: &mut Geom) {
 fn names(ui: &mut Ui, window: &mut Window, width: f32, geom: &mut Geom) {
     let page = window.page(window.shown.min(window.count() - 1));
     let subject = window.subject.clone();
-    let plots = &subject.plots[page.plots];
-    let rows = || plots.iter().flat_map(|p| &p.rows);
-    let all: Vec<_> = rows().flat_map(|r| r.series()).collect();
+    let dark = window.choices.dark;
+    // Those on the map first, which are there in their colors even if their plots are not.
+    let mut all: Vec<(SeriesKey, Swatch, &Parts)> = Vec::new();
+    let map = subject.map.iter().filter(|_| page.map.is_some()).flat_map(geo::Chart::series);
+    all.extend(map.map(|(key, parts, scale)| (key, scale.swatch(), parts)));
+    let rows = subject.plots[page.plots].iter().flat_map(|p| &p.rows);
+    for (key, look) in rows.flat_map(super::Row::series) {
+        if page.map.is_none() || all.iter().all(|(other, ..)| *other != key) {
+            all.push((key, look.swatch(dark), &look.parts));
+        }
+    }
     /// With more of them they are in the way of what is below them.
     const FEW: usize = 6;
     let list = carbon::accordion("Names").default_open(all.len() <= FEW);
     list.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        for (key, look) in all {
+        for (key, swatch, parts) in all {
             ui.horizontal(|ui| {
                 let (dot, _) = ui.allocate_exact_size(vec2(8.0, FIELD), Sense::hover());
                 // As it is in the picture: on the ground of the picture's theme.
-                let ground = carbon::tokens(window.choices.dark).background;
+                let ground = carbon::tokens(dark).background;
                 ui.painter().circle_filled(dot.center(), 5.5, ground);
-                look.swatch(window.choices.dark).dot(ui.painter(), dot.center(), 4.5);
-                let called = look.parts.said(window.called);
+                swatch.dot(ui.painter(), dot.center(), 4.5);
+                let called = parts.said(window.called);
                 let own = window.names.get(&key);
                 let mut name = own.map_or(called.text(), String::as_str).to_owned();
                 let size = vec2(width - 16.0, FIELD);
@@ -835,7 +962,10 @@ fn said_of(window: &Window, page: &Page) -> Vec<(Severity, String)> {
     } else if let Some(why) = &window.preview.failure {
         out.push((Severity::Error, text::quoted(format!("It cannot be drawn: {why}"))));
     } else if h > asked[1] {
-        let text = "Made higher than asked for, so that its plots can be read";
+        let text = match window.of {
+            Of::Map => "Made higher than asked for, so that all of it can be read",
+            _ => "Made higher than asked for, so that its plots can be read",
+        };
         out.push((Severity::Info, text.to_owned()));
     }
     if window.subject.loading {

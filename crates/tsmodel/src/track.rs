@@ -6,8 +6,10 @@ use std::ops::Range;
 
 /// Samples without a position between two that have one are a gap, across which nobody knows
 /// where it was, once the two are this many times as far apart as two usually are. A position in
-/// every hundredth row of a table, which has rows for other things too, is no gap.
-const GAP: f64 = 1.5;
+/// every hundredth row of a table, which has rows for other things too, is no gap. Nor is it where
+/// one, two or three of them are missing: a receiver leaves one out now and then, and it was about on
+/// the line between those around it.
+const GAP: f64 = 4.5;
 
 /// The times of the two ends of a stay: a distance is reached at the first and left at the last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +37,8 @@ pub struct Track {
     y: Vec<f64>,
     /// How far it has come at each sample.
     along: Vec<f64>,
+    /// How long it usually is from one sample to the next.
+    usual: f64,
     /// The samples before which there is a gap, ascending.
     gaps: Vec<usize>,
     /// What an x and a y are multiplied by to be a distance.
@@ -125,12 +129,13 @@ impl Track {
             }
             after_none.clear();
         }
-        if !after_none.is_empty() {
-            let mut apart: Vec<f64> = time.windows(2).map(|w| w[1] - w[0]).collect();
-            let middle = apart.len() / 2;
-            let usual = *apart.select_nth_unstable_by(middle, f64::total_cmp).1;
-            after_none.retain(|&i| time[i] - time[i - 1] > GAP * usual);
-        }
+        let mut each: Vec<f64> = time.windows(2).map(|w| w[1] - w[0]).collect();
+        let middle = each.len() / 2;
+        let usual = match each.is_empty() {
+            true => 0.0,
+            false => *each.select_nth_unstable_by(middle, f64::total_cmp).1,
+        };
+        after_none.retain(|&i| time[i] - time[i - 1] > GAP * usual);
         let scale = scale(bounds);
         let mut far = 0.0;
         let mut along = Vec::with_capacity(time.len());
@@ -140,7 +145,7 @@ impl Track {
             along.push(far);
         }
         let mut track =
-            Track { time, x, y, along, gaps: after_none, scale, bounds, levels: Vec::new() };
+            Track { time, x, y, along, usual, gaps: after_none, scale, bounds, levels: Vec::new() };
         track.thin();
         Some(track)
     }
@@ -168,6 +173,18 @@ impl Track {
     /// How far it is from its start to its end, along the way.
     pub fn length(&self) -> f64 {
         self.along[self.along.len() - 1]
+    }
+
+    /// How long it usually is from one position to the next: between them it is on the straight
+    /// line from one to the other. 0 if there is only one.
+    pub fn usual(&self) -> f64 {
+        self.usual
+    }
+
+    /// The same, where whoever made it knows better how often it was measured: a sample at which
+    /// only one of x and y was is one more here.
+    pub fn measured_every(self, usual: f64) -> Track {
+        Track { usual, ..self }
     }
 
     /// How many gaps there are in it.
@@ -624,19 +641,19 @@ mod tests {
             (30., 5., 10.),
             (40., 5., -10.),
             (41., NAN, NAN),
-            (80., 5., 0.2),
-            (90., 5., 9.),
+            (90., 5., 0.2),
+            (100., 5., 9.),
         ]);
         assert_eq!(t.gaps(), 1);
         let times = |x, y| -> Vec<f64> {
             t.passes([x, y], [1.0, 1.0], 0.5, 0.1).iter().map(|p| p.time).collect()
         };
-        assert!(close(&times(5.0, 0.0), &[5.0, 35.0, 80.0]), "{:?}", times(5.0, 0.0));
+        assert!(close(&times(5.0, 0.0), &[5.0, 35.0, 90.0]), "{:?}", times(5.0, 0.0));
         assert!(close(&times(8.0, 0.0), &[8.0]));
         // Nobody knows that it was on the line across the gap.
         assert!(close(&times(5.0, -5.0), &[37.5]));
         let stay = t.passes([5.0, 0.2], [1.0, 1.0], 0.1, 0.1);
-        assert!(stay.iter().any(|p| p.stay[0] == 80.0), "{stay:?}");
+        assert!(stay.iter().any(|p| p.stay[0] == 90.0), "{stay:?}");
         // One that is nowhere but at one place is there.
         let dot = track(&[(3., 1., 1.)]);
         let there = dot.passes([1.2, 1.0], [1.0, 1.0], 0.5, 0.1);
@@ -668,12 +685,22 @@ mod tests {
 
     #[test]
     fn nobody_knows_where_it_is_in_a_gap() {
-        let t = track(&[(0., 0., 0.), (1., 1., 0.), (2., NAN, 0.), (3., 3., 0.), (4., 4., 0.)]);
+        let lost = |from: i32, to: i32| {
+            let at = |t| (f64::from(t), if t > from && t < to { NAN } else { f64::from(t) }, 0.0);
+            track(&(0..=to + 1).map(at).collect::<Vec<_>>())
+        };
+        let t = lost(1, 6);
         assert_eq!(t.gaps(), 1);
-        assert_eq!((t.at(1.0), t.at(2.0), t.at(3.0)), (Some([1., 0.]), None, Some([3., 0.])));
+        assert_eq!((t.at(1.0), t.at(2.0), t.at(6.0)), (Some([1., 0.]), None, Some([6., 0.])));
         // But it got on meanwhile.
-        assert_eq!((t.distance_at(2.0), t.length()), (2.0, 4.0));
-        let (x, _) = t.drawn([0.0, 4.0], ALL, 0.0);
+        assert_eq!((t.distance_at(2.0), t.length()), (2.0, 7.0));
+        // Where hardly anything is missing it was on its way.
+        for to in 3..=5 {
+            let t = lost(1, to);
+            assert_eq!((t.gaps(), t.at(2.0)), (0, Some([2., 0.])), "to {to}");
+        }
+        let t = lost(1, 6);
+        let (x, _) = t.drawn([0.0, 7.0], ALL, 0.0);
         assert!(x[2].is_nan() && x.len() == 5, "{x:?}");
         // One without a position first, or last, is before the start, or after the end.
         let t = track(&[(0., NAN, NAN), (1., 1., 0.), (2., 2., 0.), (3., 0., NAN)]);

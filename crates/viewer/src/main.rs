@@ -1,4 +1,4 @@
-//! multi-viewer: time series from MDF, RPC III, Parquet and HDF5 files, plotted together.
+//! multi-viewer: time series from MDF, RPC III, Parquet, HDF5 and CSV files, plotted together.
 //!
 //! ```text
 //! multi-viewer [FILE…]        open the files and show them
@@ -24,13 +24,31 @@ usage: multi-viewer [FILE…]
        multi-viewer --version
        multi-viewer --licenses
 
-Opens MDF 3/4, RPC III, Parquet and HDF5 files and plots their time series.
+Opens MDF 3/4, RPC III, Parquet, HDF5 and CSV files and plots their time series.
 
 On Linux it runs on Wayland where there is one. MULTI_VIEWER_BACKEND=x11 has it run on
 X11, or through XWayland, where it is less sharp on a screen that is scaled by a fraction.
 ";
 
+/// Have the memory a frame gives back kept for the next, up to this much. The triangles of a hundred
+/// series are some 50 MB, which glibc otherwise hands to the system and asks for again in every
+/// frame: half of what such a frame takes.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn keep_memory() {
+    const KEPT: libc::c_int = 128 << 20;
+    // SAFETY: two settings of the allocator, before there is another thread. If it has none such,
+    // nothing is set.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, KEPT);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, KEPT);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn keep_memory() {}
+
 fn main() -> eframe::Result {
+    keep_memory();
     console::attach();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {

@@ -10,7 +10,7 @@ use egui::emath::{GuiRounding, Rot2};
 use egui::epaint::TextShape;
 use egui::text::LayoutJob;
 use egui::{
-    Align, Color32, CornerRadius, FontFamily, FontId, Galley, Painter, Pos2, Rect, Stroke,
+    Align, Color32, CornerRadius, FontFamily, FontId, Galley, Painter, Pos2, Rect, Shape, Stroke,
     StrokeKind, Theme, Vec2,
 };
 
@@ -223,6 +223,9 @@ struct Written {
 
 #[derive(Default)]
 pub(crate) struct Names {
+    /// Each letter of a name that is turned is a text of its own: for where these are not painted
+    /// as they are, but looked at for what they say.
+    apart: bool,
     asked: Option<Asked>,
     written: Vec<Written>,
     /// Those that were painted last, and where.
@@ -466,6 +469,10 @@ fn origin(parts: &[Part]) -> [f64; 2] {
 }
 
 impl Names {
+    pub fn new(apart: bool) -> Names {
+        Names { apart, ..Names::default() }
+    }
+
     /// Nothing is written.
     pub fn clear(&mut self) {
         self.seen.clear();
@@ -507,7 +514,7 @@ impl Names {
             let rect = name.bounds.translate(at.to_vec2());
             let behind = || over.notes.iter().any(|note| note.intersects(rect));
             if rect.intersects(view.rect()) && !behind() {
-                name.paint(p, at, theme);
+                name.paint(p, at, theme, self.apart);
                 self.seen.push((i, rect));
             }
         }
@@ -515,7 +522,7 @@ impl Names {
 }
 
 impl Written {
-    fn paint(&self, p: &Painter, at: Pos2, theme: Theme) {
+    fn paint(&self, p: &Painter, at: Pos2, theme: Theme, apart: bool) {
         let galley = letters(p, &self.text, self.of, self.font.clone(), !self.letters.is_empty());
         let ink = colour(style(self.of).ink, theme);
         if let Called::Number(way) = self.of {
@@ -526,17 +533,48 @@ impl Written {
             p.galley(at - galley.rect.center().to_vec2(), galley, ink);
             return;
         }
-        let (at, galley) = match self.letters.is_empty() {
-            true => (at - galley.rect.center().to_vec2(), galley),
-            false => (at, bent(&galley, &self.letters)),
+        let texts = match self.letters.is_empty() {
+            true => vec![TextShape::new(at - galley.rect.center().to_vec2(), galley, ink)],
+            false if apart => one_by_one(p, &galley, &self.letters, at, ink),
+            false => vec![TextShape::new(at, bent(&galley, &self.letters), ink)],
         };
         let halo = colour(HALO, theme);
-        for i in 0..8 {
-            let by = HALO_W * Vec2::angled(std::f32::consts::TAU * i as f32 / 8.0);
-            p.add(TextShape::new(at + by, galley.clone(), halo).with_override_text_color(halo));
+        // What is around all of it first: no letter has its halo over the one before.
+        for text in &texts {
+            p.add(Shape::Vec(around(text, halo)));
         }
-        p.add(TextShape::new(at, galley, ink));
+        p.extend(texts.into_iter().map(Shape::Text));
     }
+}
+
+/// What is around a text, for it to be read on anything: the text itself, so many times.
+fn around(text: &TextShape, halo: Color32) -> Vec<Shape> {
+    let by = |i: u8| HALO_W * Vec2::angled(std::f32::consts::TAU * f32::from(i) / 8.0);
+    let moved = |i| TextShape { pos: text.pos + by(i), ..text.clone() };
+    (0..8).map(|i| moved(i).with_override_text_color(halo).into()).collect()
+}
+
+/// The letters of a line each where it is said to be, and turned, as a text of its own.
+fn one_by_one(
+    p: &Painter,
+    straight: &Galley,
+    letters: &[(Vec2, f32)],
+    at: Pos2,
+    ink: Color32,
+) -> Vec<TextShape> {
+    let size = size_of(straight);
+    let Some(row) = straight.rows.first() else { return Vec::new() };
+    let font = straight.job.sections.first().map(|s| s.format.font_id.clone());
+    let font = font.unwrap_or_default();
+    let letter = |(glyph, &(to, angle)): (&egui::epaint::text::Glyph, &(Vec2, f32))| {
+        let one = p.layout_no_wrap(glyph.chr.to_string(), font.clone(), ink);
+        let there = one.rows.first()?;
+        let from = there.pos + there.glyphs.first()?.pos.to_vec2();
+        let middle = from + Vec2::new(glyph.advance_width / 2.0, -MIDDLE * size);
+        let corner = at + to - Rot2::from_angle(angle) * middle.to_vec2();
+        Some(TextShape::new(corner, one, ink).with_angle(angle))
+    };
+    row.glyphs.iter().zip(letters).filter_map(letter).collect()
 }
 
 /// A line of letters with each where it is said to be, and turned.
@@ -1169,5 +1207,44 @@ mod tests {
             assert!(top < 100.0 && bottom > 100.0, "{top} {bottom}");
         };
         ctx.run_ui(RawInput::default(), |ui| run(ui.painter())).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn letters_one_by_one_are_where_they_are_together() {
+        let ctx = Context::default();
+        let run = |p: &Painter| {
+            let font = FontId::new(13.0, FontFamily::Proportional);
+            let galley = letters(p, "Ring Avenue", Called::Stream, font, true);
+            let bow = (0..=60).map(|i| i as f32 / 60.0 * 3.0);
+            let line = Along::new(bow.map(|a| Pos2::ZERO + 90.0 * Vec2::angled(a)).collect());
+            let there = line.letters(line.long() / 2.0, &galley).unwrap();
+            let is: Vec<_> = there.iter().map(|&(at, angle)| (at.to_vec2(), angle)).collect();
+            let at = Pos2::new(200.0, 100.0);
+            let ones = one_by_one(p, &galley, &is, at, Color32::BLACK);
+            assert_eq!(ones.len(), "Ring Avenue".chars().count());
+            let together = bent(&galley, &is);
+            let row = &together.rows[0];
+            for (one, glyph) in ones.iter().zip(&row.glyphs).filter(|(_, g)| g.chr != ' ') {
+                let corners = |galley: &Galley, first: usize| -> Vec<Pos2> {
+                    let vertices = &galley.rows[0].row.visuals.mesh.vertices;
+                    vertices[first..first + 4].iter().map(|v| v.pos).collect()
+                };
+                let first = one.galley.rows[0].glyphs[0].first_vertex as usize;
+                let alone = corners(&one.galley, first);
+                let turn = Rot2::from_angle(one.angle);
+                let from = one.galley.rows[0].pos.to_vec2();
+                let alone = alone.iter().map(|v| one.pos + turn * (v.to_vec2() + from));
+                let of = corners(&together, glyph.first_vertex as usize);
+                // The painter puts a letter on a pixel, and each of these on one of its own.
+                for (a, b) in alone.zip(of) {
+                    let off = a.distance(at + b.to_vec2());
+                    assert!(off < 0.3, "{} is {off} from where it is", glyph.chr);
+                }
+            }
+        };
+        let mut fine = RawInput::default();
+        let window = fine.viewports.entry(egui::ViewportId::ROOT).or_default();
+        window.native_pixels_per_point = Some(4.0);
+        ctx.run_ui(fine, |ui| run(ui.painter())).drop_without_applying_deltas();
     }
 }

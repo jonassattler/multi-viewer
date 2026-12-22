@@ -194,6 +194,46 @@ impl Fit {
         [0, 1].map(|i| self.lean[i] * left[i].max(0.0) / 2.0)
     }
 
+    /// As large as all of some places can be in `size`, on a map that is turned so far, with none of
+    /// them in `clear`, which is given from the upper left corner: beside the middle for that, if
+    /// that will do, and else smaller too. In the middle where nothing would.
+    pub fn clear_of(
+        places: impl IntoIterator<Item = [f64; 2]>,
+        size: Vec2,
+        turn: Turn,
+        clear: Rect,
+    ) -> Fit {
+        /// Smaller than this they are not for that.
+        const LEAST: i32 = 40;
+        const LEANS: [f64; 9] = [0.0, -0.25, 0.25, -0.5, 0.5, -0.75, 0.75, -1.0, 1.0];
+        let turned: Vec<[f64; 2]> = there(places).map(|at| turn.out(at)).collect();
+        let all @ [x0, x1, y0, y1] = extent(&turned, Turn::NORTH);
+        let fits = fits(all, size);
+        let whole = Fit::from(turn);
+        if turned.is_empty() || !fits.is_finite() {
+            return whole;
+        }
+        let [left, right] = [clear.left(), clear.right()].map(f64::from);
+        let [top, bottom] = [clear.top(), clear.bottom()].map(f64::from);
+        let [middle_x, middle_y] = [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
+        let [half_w, half_h] = [f64::from(size.x) / 2.0, f64::from(size.y) / 2.0];
+        let mut leans: Vec<[f64; 2]> = LEANS.iter().flat_map(|&x| LEANS.map(|y| [x, y])).collect();
+        leans.sort_by(|a, b| (a[0].hypot(a[1])).total_cmp(&b[0].hypot(b[1])));
+        let tries =
+            (LEAST..=100).rev().flat_map(|share| leans.iter().map(move |lean| (share, lean)));
+        let fit = tries.map(|(share, &lean)| Fit { turn, share: f64::from(share) / 100.0, lean });
+        let is_clear = |fit: &Fit| {
+            let per = fits * fit.share;
+            let by = fit.moved(all, per, size);
+            !turned.iter().any(|[x, y]| {
+                let x = half_w + by[0] + (x - middle_x) * per;
+                let y = half_h + by[1] + (y - middle_y) * per;
+                x > left && x < right && y > top && y < bottom
+            })
+        };
+        fit.into_iter().find(is_clear).unwrap_or(whole)
+    }
+
     /// Turned as it has to be for all of some places to be as large as they can be in `size`: as
     /// little as that takes. Where there is something to keep clear of, that can be any way round,
     /// and they can be a little smaller, and beside the middle.
@@ -494,13 +534,32 @@ impl View {
     }
 
     /// A line from place to place, each given by where it is on the world, and broken where one
-    /// is not a number.
+    /// is not a number. What of it is out of view is left out.
     pub fn line(&self, on_world: &[[f64; 2]], stroke: Stroke) -> Vec<Shape> {
-        on_world
-            .split(|p| p.iter().any(|v| v.is_nan()))
-            .filter(|run| run.len() > 1)
-            .map(|run| Shape::line(run.iter().map(|&p| self.on_screen(p)).collect(), stroke))
-            .collect()
+        let seen = self.rect.expand(2.0 * stroke.width.max(1.0));
+        let mut out = Vec::new();
+        for run in on_world.split(|p| p.iter().any(|v| v.is_nan())) {
+            let mut line: Vec<Pos2> = Vec::new();
+            let mut from: Option<Pos2> = None;
+            let mut end = |line: &mut Vec<Pos2>| {
+                if !line.is_empty() {
+                    out.push(Shape::line(std::mem::take(line), stroke));
+                }
+            };
+            for to in run.iter().map(|&p| self.on_screen(p)) {
+                let Some(from) = from.replace(to) else { continue };
+                if !seen.intersects(Rect::from_two_pos(from, to)) {
+                    end(&mut line);
+                    continue;
+                }
+                if line.is_empty() {
+                    line.push(from);
+                }
+                line.push(to);
+            }
+            end(&mut line);
+        }
+        out
     }
 
     /// The same, round at its ends and where it turns sharply. Its colour is to be one that
@@ -542,6 +601,67 @@ mod tests {
 
     fn same(a: [f64; 2], b: [f64; 2]) -> bool {
         distance(a, b) < 1e-3
+    }
+
+    #[test]
+    fn a_fit_leaves_a_corner_to_what_is_in_it() {
+        let size = room().size();
+        let corner = Rect::from_min_size(Pos2::new(size.x - 120.0, 0.0), Vec2::splat(120.0));
+        let at = |x: f64, y: f64| [11.0 + x, 48.0 + y];
+        let on = |places: &[[f64; 2]], turn: f64| {
+            let turn = Turn::degrees(turn);
+            let fit = Fit::clear_of(places.iter().copied(), size, turn, corner);
+            let view = View::new(
+                Camera::fitted(places.iter().copied(), size, fit).unwrap(),
+                Rect::from_min_size(Pos2::ZERO, size),
+            );
+            let there: Vec<Pos2> = places.iter().map(|&place| view.place(place)).collect();
+            assert!(there.iter().all(|at| view.rect().contains(*at)), "{there:?}");
+            (fit, there)
+        };
+        // A frame would be in it, whichever way it is turned: beside it, it is a little smaller.
+        let frame: Vec<[f64; 2]> = (0..=40)
+            .map(|i| f64::from(i) / 40.0)
+            .flat_map(|k| [at(k, 0.0), at(k, 0.5), at(0.0, k / 2.0), at(1.0, k / 2.0)])
+            .collect();
+        for turn in [0.0, 30.0, 90.0, 180.0, -100.0] {
+            let (fit, there) = on(&frame, turn);
+            assert!(!there.iter().any(|at| corner.contains(*at)), "{turn}: {fit:?}");
+            assert!(fit.share > 0.7, "{turn}: {fit:?}");
+        }
+        // What is not in it is as large as without, and in the middle.
+        let slope = [at(0.0, 0.5), at(0.5, 0.25), at(1.0, 0.0)];
+        assert_eq!(on(&slope, 0.0).0, Fit::default());
+        // Up into it: as large, to the side of it.
+        let up = [at(0.0, 0.0), at(0.0, 0.5), at(0.3, 0.5)];
+        assert_eq!(on(&up, 0.0).0.share, 1.0);
+        // One place is in the middle of everything.
+        assert_eq!(on(&[MUNICH], 0.0).0, Fit::default());
+    }
+
+    #[test]
+    fn of_a_line_only_what_is_in_view_is_drawn() {
+        let v = view(&[MUNICH, VIENNA]);
+        let stroke = Stroke::new(2.0, egui::Color32::RED);
+        let line = |places: &[[f64; 2]]| {
+            let on_world: Vec<_> = places.iter().map(|&p| world(p)).collect();
+            let shapes = v.line(&on_world, stroke);
+            let points = |shape: Shape| match shape {
+                Shape::Path(path) => path.points.len(),
+                _ => 0,
+            };
+            shapes.into_iter().map(points).collect::<Vec<_>>()
+        };
+        let (paris, rome, nowhere) = ([2.35, 48.86], [12.5, 41.9], [f64::NAN; 2]);
+        assert_eq!(line(&[MUNICH, VIENNA]), [2]);
+        assert_eq!(line(&[MUNICH, nowhere, VIENNA, MUNICH]), [2]);
+        // Out of it and in again, somewhere else.
+        assert_eq!(line(&[MUNICH, rome, [12.4, 41.8], rome, VIENNA]), [2, 2]);
+        // From one side of it to the other.
+        assert_eq!(line(&[paris, [30.0, 47.5]]), [2]);
+        assert_eq!(line(&[rome, [12.4, 41.8]]), [0; 0]);
+        // One that stands still is there.
+        assert_eq!(line(&[MUNICH, MUNICH]), [2]);
     }
 
     #[test]

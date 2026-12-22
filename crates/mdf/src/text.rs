@@ -106,6 +106,10 @@ impl XmlNode {
     }
 }
 
+/// Elements nested deeper than this are read as if they were side by side: what walks the tree
+/// goes one call deeper for every level.
+const MOST_NESTED: usize = 100;
+
 /// Parse an XML document into its root element; `None` when there is no element at all.
 pub fn parse_xml(s: &str) -> Option<XmlNode> {
     let mut p = XmlParser { s: s.as_bytes(), pos: 0, src: s };
@@ -137,7 +141,7 @@ pub fn parse_xml(s: &str) -> Option<XmlNode> {
             }
         } else {
             let (node, self_closing) = p.start_tag();
-            if self_closing {
+            if self_closing || stack.len() > MOST_NESTED {
                 stack.last_mut().expect("stack is never empty").children.push(node);
             } else {
                 stack.push(node);

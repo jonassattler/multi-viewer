@@ -1,6 +1,6 @@
 [package]
 name = "tsio"
-description = "Opens MDF, RPC III, Parquet and HDF5 files into the internal time-series model."
+description = "Opens MDF, RPC III, Parquet, HDF5 and CSV files into the internal time-series model."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ mdf.workspace = true
 dbc.workspace = true
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "simdutf8"] }
 arrow-array = "60"
+arrow-buffer = "60"
 arrow-schema = "60"
 arrow-cast = { version = "60", features = ["prettyprint"] }
 arrow-select = "60"
@@ -23,6 +24,8 @@ bytes = "1"
 # flate2 about as fast for both.
 hdf5-pure = "0.48"
 memmap2.workspace = true
+# CSV files that are not in UTF-8.
+encoding_rs.workspace = true
 # What the user says a time can be called.
 regex.workspace = true
 

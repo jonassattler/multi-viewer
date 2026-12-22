@@ -23,6 +23,7 @@ pub struct Found {
     pub len: u64,
     pub unit: Option<String>,
     pub comment: Option<String>,
+    pub alias: Option<String>,
     pub table: Option<ValueTable>,
     /// What there is to know of it as a time, where it is named like one.
     pub probe: Option<time::Probe>,
@@ -431,21 +432,48 @@ fn look(
     let unit = text("unit").or_else(|| text("units")).map(mended);
     let comment =
         ["description", "comment", "long_name"].into_iter().find_map(text).filter(|c| *c != name);
+    let alias = alias_of(&attrs).filter(|a| *a != name);
     let (dtype, table) = codec.describe();
     let numeric = dtype.is_numeric() && dtype != DType::Bool && table.is_none();
     let value = |i: u64| stored.read(files, Some(i..i + 1));
     let probe =
         numeric.then(|| time::Probe::of(&name, unit.as_deref(), len, names, value)).flatten();
-    Ok(Look::Series(Found { name, dtype, len, unit, comment, table, probe }))
+    Ok(Look::Series(Found { name, dtype, len, unit, comment, alias, table, probe }))
 }
 
 /// The text of an attribute, whatever the capitals in its name; None where it has none.
 fn text_of(attrs: &HashMap<String, AttrValue>, wanted: &str) -> Option<String> {
-    let mut named: Vec<(&String, &AttrValue)> =
-        attrs.iter().filter(|(name, _)| name.eq_ignore_ascii_case(wanted)).collect();
+    first_text(attrs, |name| name.eq_ignore_ascii_case(wanted).then_some(0))
+}
+
+/// The other name of a dataset: the text of the attribute `Alias`, or else of one whose name
+/// says as much, such as `alias_name`, `SignalAlias` or `Display Name`.
+fn alias_of(attrs: &HashMap<String, AttrValue>) -> Option<String> {
+    let text = first_text(attrs, |name| {
+        let letters = name.chars().filter(|c| c.is_alphanumeric());
+        match &*letters.collect::<String>().to_lowercase() {
+            "alias" => Some(0),
+            "aliases" | "aliasname" => Some(1),
+            other if other.contains("alias") => Some(2),
+            "displayname" => Some(3),
+            _ => None,
+        }
+    })?;
+    // It is written in a line.
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// The first text there is in the attributes that `rank` picks by their names, those with the
+/// least of it first.
+fn first_text(
+    attrs: &HashMap<String, AttrValue>,
+    rank: impl Fn(&str) -> Option<u8>,
+) -> Option<String> {
+    let mut named: Vec<(u8, &String, &AttrValue)> =
+        attrs.iter().filter_map(|(name, value)| Some((rank(name)?, name, value))).collect();
     // `Unit` and `UNIT` on one dataset: the same one every time.
-    named.sort_by_key(|(name, _)| *name);
-    named.into_iter().find_map(|(_, value)| {
+    named.sort_by_key(|&(rank, name, _)| (rank, name));
+    named.into_iter().find_map(|(_, _, value)| {
         let text = value.as_strings()?.first()?;
         let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
         (!text.is_empty()).then(|| text.to_owned())
@@ -487,6 +515,27 @@ mod tests {
         assert_eq!(mended("\u{FFFD}m".into()), "µm");
         assert_eq!(mended("m/s\u{FFFD}".into()), "m/s\u{FFFD}");
         assert_eq!(mended("V".into()), "V");
+    }
+
+    #[test]
+    fn an_alias_is_found_by_about_its_name() {
+        let of = |attrs: &[(&str, &str)]| {
+            let text = |v: &str| AttrValue::String(v.to_owned());
+            alias_of(&attrs.iter().map(|&(name, v)| (name.to_owned(), text(v))).collect())
+        };
+        for name in ["Alias", "ALIAS", "alias_name", "SignalAlias", "Aliases", "Display Name"] {
+            assert_eq!(
+                of(&[("Unit", "V"), (name, " Oil \n temperature\0")]).unwrap(),
+                "Oil temperature"
+            );
+        }
+        assert_eq!(of(&[("Unit", "V"), ("Name", "x"), ("Alias", " ")]), None);
+        // The one that is called just that, before others.
+        let all = [("a_alias", "3"), ("Display name", "4"), ("alias", "1"), ("alias_name", "2")];
+        assert_eq!(of(&all).unwrap(), "1");
+        assert_eq!(of(&all[..2]).unwrap(), "3");
+        let number = HashMap::from([("alias".to_owned(), AttrValue::F64(1.5))]);
+        assert_eq!(alias_of(&number), None);
     }
 
     #[test]

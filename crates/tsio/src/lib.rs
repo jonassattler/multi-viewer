@@ -2,13 +2,16 @@
 //!
 //! The format is recognised from the file's first bytes, not its extension: RPC III files
 //! come as `.rsp`, `.tim`, `.drv`, `.rpc`…, MDF as `.mf4`, `.mdf`, `.dat`…, HDF5 as `.h5`,
-//! `.hdf5`, `.mat`, `.nc`….
+//! `.hdf5`, `.mat`, `.nc`…. Only a CSV file says nothing of itself: it is one if it looks like a
+//! table, and what is called `.csv` or `.tsv` is one with less to show for it.
 
+pub mod csv_source;
 pub mod dbc_overlay;
 pub mod hdf5_source;
 pub mod mdf_source;
 pub mod parquet_source;
 pub mod rpc3_source;
+mod table;
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -18,7 +21,7 @@ use std::sync::Arc;
 use tsmodel::{DatasetHandle, Error, Result};
 
 pub use dbc_overlay::{apply_dbc, can_frames, embedded_dbcs, CanFrames, DbcReport};
-pub use parquet_source::Layout as ParquetLayout;
+pub use table::Layout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -26,6 +29,8 @@ pub enum Format {
     Rpc3,
     Parquet,
     Hdf5,
+    /// CSV and TSV.
+    Csv,
 }
 
 impl Format {
@@ -35,6 +40,7 @@ impl Format {
             Format::Rpc3 => "RPC III",
             Format::Parquet => "Parquet",
             Format::Hdf5 => "HDF5",
+            Format::Csv => "CSV",
         }
     }
 }
@@ -80,7 +86,11 @@ pub fn sniff(path: &Path) -> Result<Option<Format>> {
         }
         at *= 2;
     }
-    Ok(None)
+    // Any other is a text with a table in it, or none of these.
+    let mut beginning = Vec::new();
+    f.seek(SeekFrom::Start(0))?;
+    f.take(csv_source::LOOKED_AT as u64).read_to_end(&mut beginning)?;
+    Ok(csv_source::is_one(path, &beginning).then_some(Format::Csv))
 }
 
 /// How far opening a file is, seen from another thread, and the way to stop it.
@@ -111,21 +121,18 @@ impl Progress {
 
 #[derive(Clone, Debug)]
 pub struct OpenOptions {
-    pub parquet_layout: ParquetLayout,
+    /// How to read a table, Parquet or CSV.
+    pub layout: Layout,
     /// Files up to this size are read whole right after opening (by [`open_and_load`]).
     pub eager_bytes: u64,
     /// What a time is called besides what is known: it comes before that. For formats that do not
-    /// say themselves what their time is, Parquet and HDF5.
+    /// say themselves what their time is, Parquet, HDF5 and CSV.
     pub time_names: Option<regex::Regex>,
 }
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        OpenOptions {
-            parquet_layout: ParquetLayout::Auto,
-            eager_bytes: 64 * 1024 * 1024,
-            time_names: None,
-        }
+        OpenOptions { layout: Layout::Auto, eager_bytes: 64 * 1024 * 1024, time_names: None }
     }
 }
 
@@ -141,15 +148,16 @@ pub fn open_watched(
     progress: &Progress,
 ) -> Result<Arc<DatasetHandle>> {
     let format = sniff(path)?.ok_or_else(|| {
-        let formats = "MDF, RPC III, Parquet or HDF5";
+        let formats = "MDF, RPC III, Parquet, HDF5, CSV or TSV";
         Error::Unsupported(format!("{}: not an {formats} file", path.display()))
     })?;
     let names = options.time_names.as_ref();
     let (dataset, source) = match format {
         Format::Rpc3 => rpc3_source::open(path)?,
-        Format::Parquet => parquet_source::open(path, &options.parquet_layout, names)?,
+        Format::Parquet => parquet_source::open(path, &options.layout, names)?,
         Format::Mdf => mdf_source::open(path)?,
         Format::Hdf5 => hdf5_source::open(path, names, progress)?,
+        Format::Csv => csv_source::open(path, &options.layout, names, progress)?,
     };
     Ok(DatasetHandle::new(dataset, source))
 }

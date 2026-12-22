@@ -18,7 +18,7 @@ const MODAL_W: f32 = 720.0;
 const TEXT: f32 = 12.0;
 const ROW_H: f32 = 16.0;
 /// What of the dialog is not the licences: in a low window those are shown in less.
-const AROUND: f32 = 260.0;
+const AROUND: f32 = 268.0;
 /// How many characters of IBM Plex Mono at [`TEXT`] go beside the scroll bar.
 const COLUMNS: usize = 90;
 
@@ -63,7 +63,7 @@ pub fn window(ctx: &egui::Context, geom: &mut Option<Geom>) -> bool {
     let modal = carbon::modal(ctx, "about", MODAL_W, |ui| {
         carbon::modal_body(ui, "About multi-viewer", |ui| {
             ui.label(format!("Version {VERSION}"));
-            ui.label("Copyright (c) 2026, Jonas Sattler. Under the BSD 3-Clause License.");
+            ui.label("Copyright © 2026, Jonas Sattler. Under the BSD 3-Clause License.");
             ui.hyperlink(env!("CARGO_PKG_REPOSITORY"));
             ui.add_space(8.0);
             ui.label(carbon::key(ui, "Licenses of multi-viewer and of what it is made of"));
@@ -89,7 +89,7 @@ pub fn window(ctx: &egui::Context, geom: &mut Option<Geom>) -> bool {
         open = !close.clicked();
         close.rect
     });
-    if modal.is_top_modal && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if carbon::left(&modal) {
         open = false;
     }
     *geom = Some(Geom { rect: modal.response.rect, text, close: modal.inner, lines: seen });

@@ -601,7 +601,7 @@ pub fn window(
     let mut answer = None;
     let modal = carbon::modal(ctx, "watermarking", MODAL_W, |ui| {
         carbon::modal_body(ui, "Watermarking", |ui| {
-            let enabled = carbon::checkbox(ui, &mut draft.enabled, "Show the watermark");
+            let enabled = carbon::checkbox(ui, &mut draft.enabled, "Show Watermark");
             geom.enabled = enabled.rect;
             enabled.hint("Over the whole application. The Options menu switches it too");
             ui.add_space(4.0);
@@ -643,7 +643,7 @@ pub fn window(
             }
             ui.add_space(4.0);
 
-            ui.label(carbon::key(ui, "Colour"));
+            ui.label(carbon::key(ui, "Color"));
             let text = draft.kind == Kind::Text;
             ui.add_enabled_ui(text, |ui| geom.inks = swatches(ui, &mut draft.ink));
             ui.add_space(4.0);
@@ -659,7 +659,7 @@ pub fn window(
             });
             geom.density = percent(ui, "Density", &mut draft.density, draft.lines);
             geom.lines_opacity =
-                percent(ui, "Opacity of the lines", &mut draft.lines_opacity, draft.lines);
+                percent(ui, "Opacity of the Lines", &mut draft.lines_opacity, draft.lines);
         });
         let [discard, apply] = carbon::modal_buttons(ui, MODAL_W, "Discard", "Apply");
         if discard.clicked() {
@@ -670,11 +670,7 @@ pub fn window(
         }
         (geom.discard, geom.apply) = (discard.rect, apply.rect);
     });
-    if answer.is_none()
-        && modal.is_top_modal
-        && !modal.any_popup_open
-        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-    {
+    if answer.is_none() && carbon::left(&modal) {
         answer = Some(Answer::Discard);
     }
     geom.rect = modal.response.rect;
@@ -709,7 +705,7 @@ fn swatches(ui: &mut Ui, ink: &mut Ink) -> [Rect; Ink::ALL.len()] {
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, picked, one.label())
             });
-            response.hint(one.label()).hint_disabled("An image keeps its own colours");
+            response.hint(one.label()).hint_disabled("An image keeps its own colors");
             rect
         })
     })
@@ -718,19 +714,9 @@ fn swatches(ui: &mut Ui, ink: &mut Ink) -> [Rect; Ink::ALL.len()] {
 
 /// A share in percent under its name: a slider, and the number beside it. Where the slider is.
 fn percent(ui: &mut Ui, name: &str, value: &mut u8, enabled: bool) -> Rect {
-    const NUMBER_W: f32 = 64.0;
-    ui.label(carbon::key(ui, name));
     ui.add_enabled_ui(enabled, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0;
-            let width = ui.available_width() - NUMBER_W - 16.0;
-            let slider = carbon::slider(ui, value, 1..=100, width, name);
-            let number = egui::DragValue::new(value).range(1..=100).suffix(" %");
-            let number = ui.add_sized([NUMBER_W, 24.0], number);
-            carbon::underline(ui, number.rect);
-            slider.rect
-        })
-        .inner
+        let size = [ui.available_width(), 24.0];
+        carbon::percent(ui, name, value, 1..=100, size).rect
     })
     .inner
 }

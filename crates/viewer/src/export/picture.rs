@@ -7,20 +7,23 @@
 //! a [`Subject`]: everything of the application there is to know for it, taken when it was asked
 //! for.
 //!
-//! In a picture are the plots and nothing around them: no names over them, which their legend has,
+//! In a picture are the plots, and over them the map if it is one of that ([`geo`]), and nothing
+//! around them: no names over them, which their legend has,
 //! and no buttons. Several of them, the plots of a group drawn apart or all there are, are one
 //! below the other on one time axis, which is numbered once, at the foot.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use egui::{pos2, vec2, Align2, Color32, Context, FontId, Pos2, RawInput, Rect, Shape, Vec2};
 use plotcore::{Axis, Figure, Scene, SceneRequest, TextRole, FORM_BARS, FORM_RUNS};
 
-use super::sheet::{bar, in_the_colours, Extent, Fonts, Sheet};
+use super::sheet::{bar, in_the_colours, Extent, Fonts, Sheet, What};
 use crate::carbon;
 use crate::colourmap::{Scale, Swatch};
 use crate::cursor::{self, Note};
 use crate::files::SeriesKey;
+use crate::geo::picture::{self as geo, Chart};
 use crate::layout::ItemId;
 use crate::names::{self, Name};
 use crate::pane::{self, Built, Dress, Paint, Pin, Recipe, RowId, Told};
@@ -34,6 +37,8 @@ use crate::watermark::{self, Watermark};
 /// What there is to draw, as it was shown when it was asked for.
 pub struct Subject {
     pub plots: Vec<Plot>,
+    /// The map over them, where it is that which a picture was asked of.
+    pub map: Option<Chart>,
     /// The time window the plots show, and all there is of time.
     pub x: Option<[f64; 2]>,
     pub whole: Option<[f64; 2]>,
@@ -142,7 +147,7 @@ impl Corner {
     }
 
     /// Where a legend of `size` is in `area`, `gap` from its edges.
-    fn place(self, area: Rect, size: Vec2, gap: f32) -> Rect {
+    pub(crate) fn place(self, area: Rect, size: Vec2, gap: f32) -> Rect {
         let inside = area.shrink(gap);
         match self {
             Corner::Auto | Corner::TopRight => Align2::RIGHT_TOP,
@@ -172,8 +177,9 @@ pub struct Look {
     pub names: HashMap<SeriesKey, String>,
     pub transparent: bool,
     pub grid: bool,
-    /// How wide the lines are, in units.
+    /// How wide the lines are, in units, and as how many times as wide as on the screen.
     pub lines: LineWidths,
+    pub wider: f32,
     /// What the axes are named, if they are: the time as well as the unit of the values.
     pub axes: AxisNames,
     pub pins: bool,
@@ -192,22 +198,29 @@ pub enum AxisNames {
 /// The least a pane is high, in units, with some lines in it and with those of several series: a
 /// picture too low for all of its plots is made higher.
 const PANE_MIN: [f32; 2] = [84.0, 112.0];
-/// Around the plots, and between two of them.
-const MARGIN: f32 = 8.0;
+/// Around the plots, between two of them, and between a map and the plots below it.
+pub(super) const MARGIN: f32 = 8.0;
 const GAP: f32 = 10.0;
+pub(super) const UNDER_MAP: f32 = 16.0;
 /// The title, and what is under it.
 const TITLE: f32 = 16.0;
 const TITLE_GAP: f32 = 8.0;
 
-/// What is in a picture with some plots in it, besides their panes: how high it has to be at the
-/// least, in units.
-pub fn least_height(plots: &[Plot], title: bool) -> f32 {
+/// How high a picture has to be at the least, in units, with some plots in it, and a map over them
+/// that has so much of the height.
+pub fn least_height(plots: &[Plot], map: Option<f32>, title: bool) -> f32 {
     // The foot: the numbers of the time, and its name.
     const FOOT: f32 = 40.0;
     let rows: Vec<&Row> = plots.iter().flat_map(|p| &p.rows).collect();
     let gaps = GAP * rows.len().saturating_sub(1) as f32;
-    let head = if title { TITLE + TITLE_GAP + 4.0 } else { 0.0 };
-    rows.iter().map(|r| r.least()).sum::<f32>() + gaps + head + 2.0 * MARGIN + FOOT
+    let head = if title { TITLE + TITLE_GAP + 4.0 } else { 0.0 } + 2.0 * MARGIN;
+    let plots = rows.iter().map(|r| r.least()).sum::<f32>() + gaps + FOOT;
+    head + match map {
+        None => plots,
+        Some(_) if rows.is_empty() => geo::LEAST,
+        // Each has its share, and what it needs.
+        Some(share) => (geo::LEAST / share).max(plots / (1.0 - share)) + UNDER_MAP,
+    }
 }
 
 impl Row {
@@ -230,11 +243,13 @@ struct Kept {
     lines: Vec<(SeriesKey, i32)>,
 }
 
-/// What pictures are drawn with: a painter with no window, the fonts, and the figures.
+/// What pictures are drawn with: a painter with no window, the fonts, the figures, and what the
+/// map is drawn with.
 pub struct Studio {
     ctx: Context,
     fonts: Fonts,
     figures: HashMap<RowId, Kept>,
+    map: geo::Kit,
 }
 
 /// The pixels a point has for the painter. It places letters on them, though there are none here:
@@ -257,7 +272,7 @@ impl Default for Studio {
         ctx.set_fonts(carbon::fonts());
         // Its fonts are there after its first frame.
         ctx.run_ui(input(vec2(100.0, 100.0)), |_| {}).drop_without_applying_deltas();
-        Studio { ctx, fonts: Fonts::default(), figures: HashMap::new() }
+        Studio { ctx, fonts: Fonts::default(), figures: HashMap::new(), map: geo::Kit::default() }
     }
 }
 
@@ -286,20 +301,25 @@ impl Gutters {
 }
 
 impl Studio {
-    /// Let go of the figures: they are as large as what is plotted.
+    /// Let go of the figures: they are as large as what is plotted; and of the map, whose file
+    /// would stay open.
     pub fn forget(&mut self) {
-        crate::app::let_go(std::mem::take(&mut self.figures));
+        let map = std::mem::take(&mut self.map);
+        crate::app::let_go((std::mem::take(&mut self.figures), map));
     }
 
-    /// Draw `plots`, some of a subject's, one below the other.
+    /// Draw `plots`, some of a subject's, one below the other; and with a `map` what that says of
+    /// the subject's, over them.
     pub fn draw(
         &mut self,
         subject: &Subject,
         plots: &[Plot],
+        map: Option<geo::Choices>,
         look: &Look,
     ) -> Result<Sheet, String> {
         let rows: Vec<&Row> = plots.iter().flat_map(|p| &p.rows).collect();
-        if rows.iter().all(|r| r.recipe.lines.is_empty()) {
+        let map = map.zip(subject.map.as_ref());
+        if rows.iter().all(|r| r.recipe.lines.is_empty()) && map.is_none() {
             return Err(match subject.loading {
                 true => "its samples are still being read".to_owned(),
                 false => "there is nothing in it to draw".to_owned(),
@@ -324,9 +344,24 @@ impl Studio {
             self.ctx.fonts_mut(|f| f.layout_job(job))
         });
         let head = title.as_ref().map_or(0.0, |g| g.size().y + TITLE_GAP);
-        let placed = self.place(&rows, whole.with_min_y(whole.top() + head), look)?;
+        let mut room = whole.with_min_y(whole.top() + head);
+        let map = map.map(|(choices, chart)| {
+            let mut rect = room;
+            if !rows.is_empty() {
+                let high = (room.height() - UNDER_MAP) * choices.part();
+                rect.max.y = room.top() + high.round();
+                room.min.y = rect.bottom() + UNDER_MAP;
+            }
+            chart.lay(&mut self.map, &self.ctx, rect, look, choices)
+        });
+        let mut map = map.transpose()?;
+        // Under everything else there is.
+        if let Some((pane, image)) = map.as_mut().and_then(|m| Some((m.pane, m.ground.take()?))) {
+            sheet.push(What::Image(pane, Arc::new(image), 1.0), None);
+        }
+        let placed = self.place(&rows, room, look)?;
 
-        let (figures, ctx) = (&mut self.figures, &self.ctx);
+        let (figures, ctx, kit) = (&mut self.figures, &self.ctx, &mut self.map);
         let fonts: [FontId; TextRole::ALL.len()] = TextRole::ALL.map(pane::font_of);
         let mut once = true;
         let output = ctx.run_ui(input(sheet.rect().size()), |ui| {
@@ -337,14 +372,18 @@ impl Studio {
             let p = ui.painter().with_clip_rect(sheet.rect());
             if let Some(title) = title.clone() {
                 // Over the panes, not over the numbers beside them.
-                let pane = placed.first().map_or(whole, Placed::pane);
+                let first = placed.first().map_or(whole, Placed::pane);
+                let pane = map.as_ref().map_or(first, |map| map.pane);
                 let half = title.size().x / 2.0;
                 let middle = pane.center().x.min(whole.right() - half).max(whole.left() + half);
                 p.galley(pos2(middle, whole.top()), title, t.text_primary);
             }
+            if let Some(map) = &map {
+                map.paint(&p, kit);
+            }
             for one in &placed {
                 let Some(kept) = figures.get_mut(&one.row.id) else { continue };
-                let mut lines = one.lines();
+                let mut lines = lines_of(&one.scene, one.rect.min);
                 lines.extend(one.marks(kept, look));
                 plotcore_egui::paint_frame(&p, one.rect.min.to_vec2(), &one.scene, &fonts, &lines);
             }
@@ -369,8 +408,7 @@ impl Studio {
         if self.figures.get(&row.id).is_none_or(|k| k.built != row.built) {
             let mut figure = pane::base_figure();
             let lines = pane::make(&mut figure, &row.recipe);
-            let measure = measure(&self.ctx);
-            let _ = figure.set_text_measure(Some(measure));
+            measure_with(&mut figure, &self.ctx);
             self.figures.insert(row.id, Kept { built: row.built.clone(), figure, lines });
         }
         let Some(Kept { figure: f, lines, .. }) = self.figures.get_mut(&row.id) else { return };
@@ -477,11 +515,9 @@ impl Studio {
     }
 }
 
-type Measures = (Box<dyn Fn(&str, TextRole) -> f64 + Send>, Box<dyn Fn(TextRole) -> f64 + Send>);
-
-/// How plotcore is told how large a text is: as the painter sets it.
-fn measure(ctx: &Context) -> Measures {
-    let (wide, tall) = (ctx.clone(), ctx.clone());
+/// Tell a figure how large a text is: as the painter sets it.
+pub(crate) fn measure_with(figure: &mut Figure, ctx: &Context) {
+    let [wide, tall, high] = [(); 3].map(|()| ctx.clone());
     let width = move |text: &str, role: TextRole| {
         let galley = wide
             .fonts_mut(|f| f.layout_no_wrap(text.to_owned(), pane::font_of(role), Color32::WHITE));
@@ -489,10 +525,11 @@ fn measure(ctx: &Context) -> Measures {
     };
     let height =
         move |role: TextRole| f64::from(tall.fonts_mut(|f| f.row_height(&pane::font_of(role))));
-    (Box::new(width), Box::new(height))
+    let digits = move |role: TextRole| plotcore_egui::digit_height(&high, &pane::font_of(role));
+    let _ = figure.set_text_measure_digits(Box::new(width), Box::new(height), Box::new(digits));
 }
 
-fn area_of(scene: &Scene) -> Rect {
+pub(crate) fn area_of(scene: &Scene) -> Rect {
     let a = &scene.area;
     let [x, y, w, h] = [a.x, a.y, a.width, a.height].map(|v| v as f32);
     Rect::from_min_size(pos2(x, y), vec2(w, h))
@@ -517,7 +554,7 @@ fn hidden(scene: &Scene, rect: Rect) -> f32 {
 }
 
 /// How long the part of `a`..`b` is that is in `rect`.
-fn within(rect: Rect, a: Pos2, b: Pos2) -> f32 {
+pub(crate) fn within(rect: Rect, a: Pos2, b: Pos2) -> f32 {
     let (mut from, mut to) = (0.0f32, 1.0f32);
     for (a, d, range) in [(a.x, b.x - a.x, rect.x_range()), (a.y, b.y - a.y, rect.y_range())] {
         if d == 0.0 {
@@ -533,29 +570,30 @@ fn within(rect: Rect, a: Pos2, b: Pos2) -> f32 {
     (to - from).max(0.0) * (b - a).length()
 }
 
+/// The lines of a scene that begins at `min`, as shapes: those of a dense one, its bars, as they
+/// are, and not on whole pixels.
+pub(crate) fn lines_of(scene: &Scene, min: Pos2) -> Vec<Shape> {
+    let at = |p: &[f64; 2]| min + vec2(p[0] as f32, p[1] as f32);
+    let mut out = Vec::new();
+    for line in &scene.lines {
+        let ink = plotcore_egui::colour(line.colour);
+        let stroke = plotcore_egui::stroke_of(line, min.to_vec2());
+        if !line.bars.is_empty() {
+            let bars = line.bars.chunks_exact(2);
+            let bars = bars.map(|c| bar(Rect::from_two_pos(at(&c[0]), at(&c[1])), ink));
+            let colours = (!line.shades.is_empty()).then(|| in_the_colours(stroke.clone()));
+            out.push(Shape::Vec(bars.chain(colours).collect()));
+        }
+        for run in &line.runs {
+            out.push(Shape::line(run.iter().map(at).collect(), stroke.clone()));
+        }
+    }
+    out
+}
+
 impl Placed<'_> {
     fn pane(&self) -> Rect {
         area_of(&self.scene).translate(self.rect.min.to_vec2())
-    }
-
-    /// The lines as shapes: those of a dense one, its bars, as they are, and not on whole pixels.
-    fn lines(&self) -> Vec<Shape> {
-        let at = |p: &[f64; 2]| self.rect.min + vec2(p[0] as f32, p[1] as f32);
-        let mut out = Vec::new();
-        for line in &self.scene.lines {
-            let ink = plotcore_egui::colour(line.colour);
-            let stroke = plotcore_egui::stroke_of(line, self.rect.min.to_vec2());
-            if !line.bars.is_empty() {
-                let bars = line.bars.chunks_exact(2);
-                let bars = bars.map(|c| bar(Rect::from_two_pos(at(&c[0]), at(&c[1])), ink));
-                let colours = (!line.shades.is_empty()).then(|| in_the_colours(stroke.clone()));
-                out.push(Shape::Vec(bars.chain(colours).collect()));
-            }
-            for run in &line.runs {
-                out.push(Shape::line(run.iter().map(at).collect(), stroke.clone()));
-            }
-        }
-        out
     }
 
     /// The marks on the samples, as the window has them.

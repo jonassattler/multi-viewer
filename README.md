@@ -1,7 +1,7 @@
 # multi-viewer
 
-A viewer for the time series in measurement files. It opens MDF, RPC III, Parquet and
-HDF5 files side by side and plots their series over one time axis, whatever time each
+A viewer for the time series in measurement files. It opens MDF, RPC III, Parquet, HDF5
+and CSV files side by side and plots their series over one time axis, whatever time each
 of them was sampled at.
 
 ![Series from an MDF and an RPC III file, plotted below one another over one time axis, with the list of every open file beside them](docs/screenshot.png)
@@ -17,6 +17,7 @@ of them was sampled at.
   | RPC III (`.rsp`, `.tim`, `.drv`, `.rpc`) | Time histories |
   | Parquet (`.parquet`) | Numeric columns; the time is found or chosen |
   | HDF5 (`.h5`, `.hdf5`) | 1D datasets, with the time found in their group or one above; virtual datasets too, out of the files they are put together from |
+  | CSV and TSV (`.csv`, `.tsv`, `.txt`) | Columns of numbers, whatever is between them; the time is found or chosen |
 
 - **CAN logs, decoded** with a DBC file, for one log or for all that are open.
 - **Large files.** Series are read when they are looked at, and kept. Lists of hundreds of
@@ -33,7 +34,8 @@ of them was sampled at.
   another, with settings the viewer shows. See
   [how a script is written](crates/viewer/assets/scripts/README.md).
 - **Aliases.** A file or a series can be given another name, which is shown in italics
-  before its own. Legends say the names or the aliases, as *Options ▸ Plot Settings* has it.
+  before its own. An HDF5 dataset with an attribute such as `Alias` comes with one. Legends say the
+  names or the aliases, as *Options ▸ Plot Settings* has it.
 - **Colour maps.** A plot can be drawn in the colours of its values, with a bar beside its axis
   that says which is which. There are maps of many colours, and from
   [Carbon](https://carbondesignsystem.com) maps of one and maps from one colour to another.
@@ -41,7 +43,7 @@ of them was sampled at.
   and a y that the file has. What the plots show is highlighted on it, and time series can be
   drawn beside the path in the colours of their values.
 - **Cursors** in one plot or all of them, which can be pinned.
-- **Plots as pictures:** copied to the clipboard, or saved as PNG, JPG, SVG or PDF.
+- **Plots and maps as pictures:** copied to the clipboard, or saved as PNG, JPG, SVG or PDF.
 
 Files are opened read-only.
 
@@ -77,7 +79,8 @@ multi-viewer drive.mf4 rig.rsp
 
 *Recent* lists the files that were opened last. A right click on a file or a series in the
 list on the left sets its alias, as does the field under its name on the right. Aliases are
-not kept when the file is closed.
+not kept when the file is closed. A search finds a file and a series by either, unless *Additional
+Options*, below the search, says otherwise.
 
 | Mouse | |
 |---|---|
@@ -126,29 +129,46 @@ and a filled one where it ends, each with an arrow the way it went. Of paths fro
 channels each has a colour, which outlines its plots too. Each has a button over the map, whose menu
 shows it alone and leads to its position.
 
-A time series is put on the map by the button with the map at the right of its plot, by a right
-click on it in the list on the left, or by dragging it there from either. It is drawn beside the
-path it was recorded on, to the right of the way it went, in the colours of its values, and its plot
-has a small map before its name. Where many of its samples are in one place it has the colour of the
-one that is the farthest from its mean, so that nothing out of the ordinary is lost. It has a slider
-of its own in these colours, and a box below that which hides it for a while. The button below the
-slider of a path adds and removes such series, those that are plotted first, sets their colour maps,
-and gives the path another colour.
+A time series is put on the map by the button with the map at the right of its plot, by a right click
+on it in the list on the left, or by dragging it there from either. It is drawn beside the path it was
+recorded on, to the right of the way it went, in the colours of its values, and its plot has a small
+map before its name. Where many of its samples are in one place it has the colour of the one that is
+the farthest from its mean, so that nothing out of the ordinary is lost. Where a path crosses itself,
+what was later is over what was before. A road that was taken there and back is one line with the
+series of either way on its own side, though a receiver has the two some metres apart: what is closer
+together on the screen than it is wide is moved to have its place, less and less the nearer the map
+is. A lap is right on the last one, and another path beside it. A series has a slider of its own in
+these colours, and a red cross below that which takes it off the map. The button below the slider of a
+path adds and removes such series, those that are plotted first, sets their colour maps, and gives the
+path another colour.
 
 The map is moved and zoomed with the same mouse buttons as a plot, always both ways at once, and
 by spreading two fingers on a touchpad. Latitudes and longitudes are on a map as the web has it
 (Web Mercator), with a scale in its corner and the coordinates under the pointer, or of the path it
 is at. Shift and the wheel turn it, or the key that *Options ▸ Controls* has for that, and so does
-the wheel alone over the wind rose; a letter of that is up once it is clicked. *Rotate & Fit* turns
-the map for the paths to be as large as they can be, and out of the corner at the lower right, where
-the values are written.
+the wheel alone over the wind rose; a letter of that is up once it is clicked. *Fit* shows all of the
+paths, with nothing of them under the wind rose. *Rotate & Fit* turns the map as well, for the paths to
+be as large as they can be, and out of the corner at the lower right, where the values are written.
 Distances along a path are those on the globe. A position is forgotten when its file is closed, and
 so are colour maps.
 
+A position that is new less often than its file has samples, such as one of a receiver at 1 Hz in a
+file at 100 Hz, repeats the last one until then. That is not a stop every second: what was recorded in
+the meantime is put on the straight line from one position to the next, by its time. Where a position
+repeats for much longer, it did stop if it goes on from about there; if the next one is far away, the
+receiver had lost it, and the line goes there over all of that time. The hint of a path over the map
+says how far apart in time its positions are.
+
+*Export* over the map copies it or saves it as a picture, as it is shown or with a size, a title and
+a theme of its own. Its menu has what is to be on that: the plots below the map, the map under the
+paths, the scale and the wind rose, and a legend that says which path is which and what the colours of
+the series stand for. *Export Map* can show all of every path, too, whatever the window shows of
+them. Whom the map under the paths is of is said on every picture.
+
 Under the paths there can be a map of yours: [where to get one](#getting-a-map) is said below.
 *Options ▸ Maps* adds one from an MBTiles file, and the list at the top right of the map picks
-which one is shown. *Add a copy* puts it into the viewer's own folder, *Use in place* leaves a
-large one where it is. *Clear all* deletes the copies, and never the files they came from. Nothing
+which one is shown. *Add a Copy* puts it into the viewer's own folder, *Use in Place* leaves a
+large one where it is. *Clear All* deletes the copies, and never the files they came from. Nothing
 is loaded from the network, and who made a map is named on it, as most of them ask for.
 
 The tiles of a map are PNG, JPEG or WebP pictures, or vector tiles in the
@@ -186,14 +206,14 @@ an alpha version.
 toolbox writes what a project shows as pictures. Whether you may do that with a map that is not
 yours is for its owner to say; OpenStreetMap's own servers do not allow it.
 
-Then *Options ▸ Maps ▸ Add a copy…* takes the file. Others are refused with the reason: `.pmtiles`,
+Then *Options ▸ Maps ▸ Add a Copy…* takes the file. Others are refused with the reason: `.pmtiles`,
 `.versatiles` and `.osm.pbf` files are no MBTiles, and vector tiles in other schemas, such as
 OpenMapTiles or Protomaps, cannot be drawn.
 
 The first two are made of [OpenStreetMap](https://www.openstreetmap.org/copyright)'s data, which is
-free to use if its contributors are named: leave the line at the upper left of the map on a picture
-that you pass on. The satellite pictures are of others, and a map that does not say whose it is has no
-such line.
+free to use if its contributors are named: that is what the line at the upper left of the map is for,
+on the screen and on pictures. The satellite pictures are of others, and a map that does not say whose
+it is has no such line.
 
 ## Building
 

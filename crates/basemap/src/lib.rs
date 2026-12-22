@@ -20,7 +20,6 @@
 //! // North is up, unless the camera is turned.
 //! assert!(view.place(odeonsplatz).y < view.place(marienplatz).y);
 //! ```
-
 //!
 //! What the map is of comes from files of tiles ([`Library`]): the whole world on one, and ever
 //! more of them for a closer look. They are pictures, or say what there is and where, and are
@@ -39,6 +38,7 @@ mod names;
 mod sample;
 mod scale;
 mod shortbread;
+mod still;
 
 use std::path::{Path, PathBuf};
 

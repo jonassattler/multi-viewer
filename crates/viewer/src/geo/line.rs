@@ -1,0 +1,282 @@
+//! The line of a path as it is drawn: the places where it bends, and no more of them than can be
+//! seen, each with its time. What the plots show of it is cut from that by those times, so that it
+//! need not be made again for as long as their window moves.
+
+use tsmodel::Track;
+
+/// A line is nowhere farther than so many points from the path it is of.
+const FLAT: f64 = 0.05;
+/// Where it is broken.
+const NOWHERE: [f64; 2] = [f64::NAN; 2];
+
+/// A line from place to place on a map, broken where one is not a number.
+#[derive(Default)]
+pub struct Line {
+    pub at: Vec<[f64; 2]>,
+    /// When it was at each; where it is broken, when it was at the one before.
+    time: Vec<f64>,
+}
+
+/// Where the places of a path are on a map, and how large it is there.
+pub struct OnMap<F> {
+    /// How many points of the screen what a place is given in is long, at the most: across and up.
+    pub scale: [f64; 2],
+    pub place: F,
+}
+
+impl Line {
+    /// That of a path as far as it is in `area`, `[x0, x1, y0, y1]`, where what is closer than
+    /// `fine`, a distance, cannot be told apart.
+    pub fn new(
+        track: &Track,
+        area: [f64; 4],
+        fine: f64,
+        map: &OnMap<impl Fn([f64; 2]) -> [f64; 2]>,
+    ) -> Line {
+        let drawn = track.timed(track.times(), area, fine);
+        let mut line = Line::default();
+        // Which stay is found by where they would be on a map that is as large everywhere as it is
+        // where it is the largest: to have each of them on the map as it is takes far longer.
+        let mut bends = Bends::new();
+        let [sx, sy] = map.scale;
+        for ((&x, &y), &time) in drawn.x.iter().zip(&drawn.y).zip(&drawn.time) {
+            if time.is_nan() {
+                if let Some(at) = bends.end() {
+                    line.put((map.place)([at.x / sx, at.y / sy]), at.time);
+                }
+                if let Some(&last) = line.time.last() {
+                    line.put(NOWHERE, last);
+                }
+            } else if let Some(at) = bends.to(Passed { x: x * sx, y: y * sy, time }) {
+                line.put((map.place)([at.x / sx, at.y / sy]), at.time);
+            }
+        }
+        if let Some(at) = bends.end() {
+            line.put((map.place)([at.x / sx, at.y / sy]), at.time);
+        }
+        line
+    }
+
+    fn put(&mut self, at: [f64; 2], time: f64) {
+        self.at.push(at);
+        self.time.push(time);
+    }
+
+    /// What of it is between two times. It begins and ends right there: `place` is where it was
+    /// at a time.
+    pub fn between(
+        &self,
+        [a, b]: [f64; 2],
+        place: impl Fn(f64) -> Option<[f64; 2]>,
+    ) -> Vec<[f64; 2]> {
+        if a.is_nan() || b.is_nan() || a > b {
+            return Vec::new();
+        }
+        let from = self.time.partition_point(|&t| t < a);
+        let to = self.time.partition_point(|&t| t <= b).max(from);
+        // Whether the line goes on from the one before a place to that.
+        let goes = |i: usize| {
+            let is = |i: usize| self.at.get(i).is_some_and(|at| !at[0].is_nan());
+            i > 0 && is(i - 1) && is(i)
+        };
+        let start = Some(a).filter(|_| goes(from)).and_then(&place);
+        let end = Some(b).filter(|_| goes(to)).and_then(&place);
+        start.into_iter().chain(self.at[from..to].iter().copied()).chain(end).collect()
+    }
+}
+
+/// A place a path came by, in points, and when.
+#[derive(Clone, Copy)]
+struct Passed {
+    x: f64,
+    y: f64,
+    time: f64,
+}
+
+/// What leaves out of a line the places that are on it anyway: those between two others that are
+/// no farther than [`FLAT`] from the straight line from one of these to the other.
+struct Bends {
+    /// The last place that stays, the last there was, and how far any was from the first of them.
+    from: Option<Passed>,
+    last: Option<Passed>,
+    far: f64,
+    /// The straight lines from the first that are near enough to all since: those between two.
+    between: Option<[[f64; 2]; 2]>,
+}
+
+impl Bends {
+    fn new() -> Bends {
+        Bends { from: None, last: None, far: 0.0, between: None }
+    }
+
+    /// The next place. The one before, or the first, if that has to stay.
+    fn to(&mut self, at: Passed) -> Option<Passed> {
+        let Some(from) = self.from else {
+            self.from = Some(at);
+            return Some(at);
+        };
+        if self.reaches(from, at) {
+            self.last = Some(at);
+            return None;
+        }
+        // The first after one that stays is never out of reach of it: there is a last one.
+        let last = self.last?;
+        *self = Bends { from: Some(last), ..Bends::new() };
+        self.reaches(last, at);
+        self.last = Some(at);
+        Some(last)
+    }
+
+    /// Whether the line can go straight to a place. If so it is one of those it has to be near.
+    fn reaches(&mut self, from: Passed, at: Passed) -> bool {
+        let [x, y] = [at.x - from.x, at.y - from.y];
+        let far = x.hypot(y);
+        // It has turned back: there is an end of it that would be missing.
+        if far < self.far - FLAT {
+            return false;
+        }
+        if far > FLAT {
+            let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+            if self.between.is_some_and(|[a, b]| cross(a, [x, y]) < 0.0 || cross([x, y], b) < 0.0) {
+                return false;
+            }
+            // From where it begins, the two lines past the place that are as far from it as that.
+            let sin = FLAT / far;
+            let cos = (1.0 - sin * sin).sqrt();
+            let [a, b] =
+                [[x * cos + y * sin, y * cos - x * sin], [x * cos - y * sin, y * cos + x * sin]];
+            self.between = Some(match self.between {
+                Some([c, d]) => {
+                    [if cross(c, a) > 0.0 { a } else { c }, if cross(b, d) > 0.0 { b } else { d }]
+                }
+                None => [a, b],
+            });
+        }
+        self.far = self.far.max(far);
+        true
+    }
+
+    /// The line ends, or is broken: the last place, if it is not one that stays already.
+    fn end(&mut self) -> Option<Passed> {
+        std::mem::replace(self, Bends::new()).last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [f64; 4] = [f64::MIN, f64::MAX, f64::MIN, f64::MAX];
+
+    fn track(places: impl IntoIterator<Item = [f64; 2]>) -> Track {
+        let places = places.into_iter().enumerate().map(|(i, [x, y])| (i as f64, x, y));
+        Track::new(places, |_| [1.0, 1.0]).unwrap()
+    }
+
+    fn line(track: &Track) -> Line {
+        Line::new(track, ALL, 0.0, &OnMap { scale: [1.0; 2], place: |at| at })
+    }
+
+    /// How far a place is from a line.
+    fn off(line: &[[f64; 2]], at: [f64; 2]) -> f64 {
+        let one = |w: &[[f64; 2]]| {
+            let [d, to] =
+                [[w[1][0] - w[0][0], w[1][1] - w[0][1]], [at[0] - w[0][0], at[1] - w[0][1]]];
+            let long = d[0] * d[0] + d[1] * d[1];
+            let part = if long > 0.0 { (to[0] * d[0] + to[1] * d[1]) / long } else { 0.0 };
+            let part = part.clamp(0.0, 1.0);
+            (to[0] - d[0] * part).hypot(to[1] - d[1] * part)
+        };
+        line.windows(2).map(one).filter(|off| !off.is_nan()).fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn a_straight_line_is_its_two_ends() {
+        let straight = line(&track((0..1000).map(|i| [f64::from(i), f64::from(i) * 0.5])));
+        assert_eq!(straight.at, [[0.0, 0.0], [999.0, 499.5]]);
+        let corner = track((0..200).map(|i| [f64::from(i.min(100)), f64::from((i - 100).max(0))]));
+        assert_eq!(line(&corner).at, [[0.0, 0.0], [100.0, 0.0], [100.0, 99.0]]);
+    }
+
+    #[test]
+    fn where_it_turns_back_it_has_gone_all_the_way() {
+        let there = (0..=100).chain((50..100).rev()).chain(51..=80);
+        let line = line(&track(there.map(|x| [f64::from(x), 0.0])));
+        assert_eq!(line.at, [[0.0, 0.0], [100.0, 0.0], [50.0, 0.0], [80.0, 0.0]]);
+    }
+
+    #[test]
+    fn it_is_as_near_to_the_path_as_can_be_seen_and_has_far_fewer_places() {
+        // A round that gets ever smaller, with something on it that shakes.
+        let at = |i: usize| {
+            let (a, r) = (i as f64 * 0.004, 300.0 / (1.0 + i as f64 * 4e-4));
+            [r * a.cos() + 0.02 * (i as f64 * 1.7).sin(), r * a.sin()]
+        };
+        let track = track((0..20_000).map(at));
+        let line = line(&track);
+        assert!(line.at.len() < 2000, "{}", line.at.len());
+        let most = (0..20_000).step_by(7).map(|i| off(&line.at, at(i))).fold(0.0, f64::max);
+        assert!(most <= FLAT * 1.001, "{most}");
+        assert_eq!((line.at[0], line.at[line.at.len() - 1]), (at(0), at(19_999)));
+    }
+
+    #[test]
+    fn it_is_as_near_to_the_path_on_a_map_that_is_not_as_large_everywhere() {
+        // Of the north of Norway, a point of which is a third of a kilometre there.
+        let per = 40_000_000.0 / 111.0;
+        let at = |i: usize| {
+            let a = i as f64 * 0.001;
+            [20.0 + a.sin() * (1.0 + a / 30.0), 69.0 + 0.8 * a.cos()]
+        };
+        let track = track((0..30_000).map(at));
+        let scale = [per / 360.0, per / 360.0 / 69.8f64.to_radians().cos()];
+        let line = Line::new(&track, ALL, 0.0, &OnMap { scale, place: basemap::world });
+        let points: Vec<_> = line.at.iter().map(|at| at.map(|v| v * per)).collect();
+        let most = (0..30_000).map(|i| off(&points, basemap::world(at(i)).map(|v| v * per)));
+        let most = most.fold(0.0, f64::max);
+        assert!(most <= FLAT * 1.02 && line.at.len() < 9000, "{most} {}", line.at.len());
+    }
+
+    #[test]
+    fn what_is_between_two_times_begins_and_ends_right_there() {
+        let nobody = [f64::NAN; 2];
+        // 10 to the east, a gap, and from 20 on to the north.
+        let east = (0..=10).map(|i| [f64::from(i), 0.0]);
+        let north = (0..=10).map(|i| [20.0, f64::from(i)]);
+        let track = track(east.chain([nobody; 9]).chain(north));
+        let line = line(&track);
+        let between = |a: f64, b: f64| line.between([a, b], |t| track.at(t));
+        let same = |a: &[[f64; 2]], b: &[[f64; 2]]| format!("{a:?}") == format!("{b:?}");
+        assert!(same(&between(0.0, 30.0), &line.at) && same(&between(-9.0, 99.0), &line.at));
+        assert_eq!(line.at.iter().filter(|at| at[0].is_nan()).count(), 1);
+        assert_eq!(between(2.5, 7.5), [[2.5, 0.0], [7.5, 0.0]]);
+        assert_eq!(between(-5.0, 3.5), [[0.0, 0.0], [3.5, 0.0]]);
+        assert_eq!(between(25.0, 99.0), [[20.0, 5.0], [20.0, 10.0]]);
+        let over = [[8.0, 0.0], [10.0, 0.0], nobody, [20.0, 0.0], [20.0, 2.0]];
+        assert!(same(&between(8.0, 22.0), &over), "{:?}", between(8.0, 22.0));
+        assert!(between(12.0, 18.0).is_empty() && between(31.0, 40.0).is_empty());
+        assert!(between(-3.0, -1.0).is_empty() && between(7.0, 3.0).is_empty());
+    }
+
+    #[test]
+    fn each_piece_of_it_has_both_ends_and_little_of_what_stood_still() {
+        let nobody = [f64::NAN; 2];
+        let still = |x: f64, n: usize| std::iter::repeat_n([x, 0.0], n);
+        let places = still(10.0, 3).chain(still(10.1, 2)).chain([nobody; 9]);
+        let line = line(&track(places.chain(still(10.1, 2)).chain(still(11.0, 2))));
+        let is = [[10.0, 0.0], [10.1, 0.0], nobody, [10.1, 0.0], [11.0, 0.0]];
+        assert_eq!(format!("{:?}", line.at), format!("{is:?}"));
+    }
+
+    #[test]
+    fn where_it_stood_it_is_there_for_as_long() {
+        // To 10, there for 100, and on.
+        let at = |i: i32| [f64::from(i.min(10) + (i - 110).max(0)), 0.0];
+        let track = track((0..=120).map(at));
+        let line = line(&track);
+        let between = |a: f64, b: f64| line.between([a, b], |t| track.at(t));
+        assert_eq!(between(5.0, 60.0), [[5.0, 0.0], [10.0, 0.0]]);
+        assert_eq!(between(20.0, 60.0), [[10.0, 0.0], [10.0, 0.0]]);
+        assert_eq!(between(60.0, 112.0), [[10.0, 0.0], [12.0, 0.0]]);
+    }
+}

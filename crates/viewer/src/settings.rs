@@ -190,6 +190,9 @@ pub struct Settings {
     pub post: crate::post::PostSettings,
     /// Options > Advanced: what a time and a position are called in the user's files.
     pub terms: crate::advanced::SearchTerms,
+    /// Additional Options, over the list of files: whether a search finds a series by its alias
+    /// too, not only by its name.
+    pub search_aliases: bool,
     /// What the Export window was set to.
     pub export: crate::export::Choices,
 }
@@ -219,6 +222,7 @@ impl Default for Settings {
             controls: crate::controls::Controls::default(),
             post: crate::post::PostSettings::default(),
             terms: crate::advanced::SearchTerms::default(),
+            search_aliases: true,
             export: crate::export::Choices::default(),
         }
     }

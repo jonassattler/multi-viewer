@@ -67,5 +67,5 @@ A script makes a time series, and only that: a single value, or values over anyt
 spectrum over Hz), is an error. An exception is shown beside the result with where it was raised, so
 `raise ValueError("...")` is how to say that a setting makes no sense.
 
-The process that runs the scripts is kept running. After a change to a script choose Reload scripts in
+The process that runs the scripts is kept running. After a change to a script choose Reload Scripts in
 the menu, or open the menu again: what changed is read, and the results are made anew.

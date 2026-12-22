@@ -152,7 +152,7 @@ pub fn script_menu(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action
         }),
         Registry::Loaded(scripts) if scripts.is_empty() => {
             carbon::in_menu(ui, |ui| say(ui, "There are no scripts in the folder yet."));
-            if item(ui, "Add example scripts")
+            if item(ui, "Add Example Scripts")
                 .hint(format!("Into {}", app.settings.post.folder().display()))
                 .clicked()
             {
@@ -188,21 +188,21 @@ pub fn script_menu(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action
     carbon::menu_divider(ui);
     let reading = matches!(registry, Registry::Loading);
     if ui
-        .add_enabled_ui(!reading, |ui| item(ui, "Reload scripts"))
+        .add_enabled_ui(!reading, |ui| item(ui, "Reload Scripts"))
         .inner
         .hint("Read the scripts again, and make anew what they made")
         .clicked()
     {
         acts.push(Action::ReloadScripts);
     }
-    if item(ui, "Open scripts folder")
+    if item(ui, "Open Scripts Folder")
         .hint(app.settings.post.folder().display().to_string())
         .clicked()
     {
         acts.push(Action::OpenScripts);
         ui.close();
     }
-    if item(ui, "Python and folder…")
+    if item(ui, "Python and Folder…")
         .hint("Options › Post Processing: which Python runs the scripts, and where they are")
         .clicked()
     {
@@ -264,7 +264,7 @@ fn settings_menu(ui: &mut Ui, app: &mut App, id: FileId) {
             carbon::notification(ui, Severity::Error, |ui| sentence(ui, &failure.text));
         }
         ui.add_space(4.0);
-        let reset = Button::ghost("Reset to defaults").size(Size::Xs);
+        let reset = Button::ghost("Reset to Defaults").size(Size::Xs);
         let reset = ui.add_enabled(!set.is_empty(), reset);
         app.post.last.reset = Some(reset.rect);
         if reset.clicked() {
@@ -297,9 +297,7 @@ fn field(ui: &mut Ui, id: FileId, s: &Setting, now: &Value) -> (Rect, Option<Val
         ui.painter().galley(at, galley, ink);
         // While a number is written, or dragged, the pointer is off its field.
         let number = |ui: &mut Ui, value: egui::DragValue<'_>| {
-            let response = ui.add_sized(size, value.update_while_editing(false));
-            carbon::underline(ui, response.rect);
-            response.rect
+            carbon::number_field(ui, size, value.update_while_editing(false)).rect
         };
         match &s.kind {
             Kind::Bool => {
@@ -483,7 +481,6 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
                 })
                 .inner
             };
-            ui.add_space(8.0);
             ui.label(carbon::key(ui, "Python"));
             let names = ["Interpreter…", "Environment…"];
             let (field, [interpreter, environment]) =
@@ -503,7 +500,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             says_python(ui, draft.answer.as_ref());
 
             ui.add_space(8.0);
-            ui.label(carbon::key(ui, "Scripts folder"));
+            ui.label(carbon::key(ui, "Scripts Folder"));
             let usual = default_folder().display().to_string();
             let (field, [choose, show]) =
                 line(ui, &mut draft.folder, "post folder", &usual, ["Choose…", "Open"]);
@@ -517,13 +514,9 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
                     app.notify(e, true);
                 }
             }
-            let t = carbon::of(ui);
-            ui.label(
-                RichText::new(
-                    "Every Python file in it is a script, except those whose name begins with _.",
-                )
-                .size(carbon::LABEL)
-                .color(t.text_helper),
+            carbon::helper(
+                ui,
+                "Every Python file in it is a script, except those whose name begins with _.",
             );
 
             // Once a folder is written: what is in it.
@@ -531,7 +524,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
                 draft.look();
             }
             ui.add_space(8.0);
-            ui.label(carbon::key(ui, "Scripts in this folder"));
+            ui.label(carbon::key(ui, "Scripts in This Folder"));
             let scripts = draft.scripts.as_deref().unwrap_or_default();
             let shown = if scripts.is_empty() { "No scripts" } else { &draft.script };
             let mut picked = draft.script.clone();
@@ -552,7 +545,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
                     geom.source = draft.source.show(ui, "post source", height, false).rect;
                 }
                 Err(why) => {
-                    ui.label(RichText::new(why).size(carbon::LABEL).color(t.text_helper));
+                    carbon::helper(ui, why);
                 }
             }
             draft.script = picked;
@@ -566,11 +559,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
         }
         (geom.discard, geom.apply) = (discard.rect, apply.rect);
     });
-    if answer.is_none()
-        && modal.is_top_modal
-        && !modal.any_popup_open
-        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-    {
+    if answer.is_none() && carbon::left(&modal) {
         answer = Some(false);
     }
     app.post.last.dialog = Some(geom);

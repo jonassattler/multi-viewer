@@ -79,7 +79,7 @@ pub fn show(
             return;
         }
         carbon::menu_divider(ui);
-        carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "On the map")));
+        carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "On the Map")));
         for key in those {
             let name = app.label(key);
             let font = egui::TextStyle::Button.resolve(ui.style());
@@ -230,13 +230,13 @@ fn add(
     });
 }
 
-/// The series that can be put beside a path, of those whose names have `query` in them: those
-/// that are plotted, and the others.
+/// The series that can be put beside a path, of those `query` finds: those that are plotted, and
+/// the others.
 fn rows(app: &App, path: &PathKey, query: &str) -> Vec<Row> {
     let pattern = Pattern::new(query, false);
     let on_map = app.geo.on_map();
     let fits = |key: &SeriesKey| {
-        let said = || app.info(*key).map(|s| pattern.matches(&s.name));
+        let said = || app.info(*key).map(|s| app.finds(&pattern, *key, &s.name));
         app.plottable(*key)
             && !on_map.contains(key)
             && (pattern.is_empty() || said() == Some(true))

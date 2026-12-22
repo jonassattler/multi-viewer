@@ -1,5 +1,5 @@
-//! What files and series are called: by the name they have, and by the alias the user gave them,
-//! which is always set in italics and before the name, `Alias • Name`. And what of that a legend
+//! What files and series are called: by the name they have, and by the alias the user gave them or
+//! their file has for them, which is always set in italics and before the name, `Alias • Name`. And what of that a legend
 //! says ([`Legend`]), which Options and the Export window set.
 
 use std::collections::HashMap;
@@ -9,10 +9,12 @@ use std::ops::Range;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, Context, FontId};
 use serde::{Deserialize, Serialize};
+use tsmodel::SeriesInfo;
 
 use crate::app::App;
 use crate::carbon;
 use crate::files::{FileId, OpenFile, SeriesKey};
+use crate::search::Pattern;
 use crate::text;
 use crate::units;
 
@@ -50,6 +52,34 @@ impl Name {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Where a search finds a series that is called `name`, in what [`Name::after`] makes of it
+    /// and its alias. `aliases`, whether it looks at that at all, and then its words may be in
+    /// either of the two; without, only the name decides.
+    pub fn find(
+        pattern: &Pattern,
+        alias: Option<&str>,
+        name: &str,
+        aliases: bool,
+    ) -> Option<Vec<Range<usize>>> {
+        match alias {
+            None => pattern.find(name),
+            Some(_) if aliases => pattern.find(Name::after(alias, name).text()),
+            Some(alias) => {
+                let before = alias.len() + APART.len();
+                let found = pattern.find(name)?.into_iter();
+                Some(found.map(|r| r.start + before..r.end + before).collect())
+            }
+        }
+    }
+
+    /// Whether it finds it, which is quicker than to say where.
+    pub fn found(pattern: &Pattern, alias: Option<&str>, name: &str, aliases: bool) -> bool {
+        match alias.filter(|_| aliases) {
+            Some(alias) => pattern.matches(Name::after(Some(alias), name).text()),
+            None => pattern.matches(name),
+        }
     }
 
     pub fn has_alias(&self) -> bool {
@@ -108,6 +138,11 @@ impl Name {
         cuts.dedup();
         let within = |ranges: &[Range<usize>], at: usize| ranges.iter().any(|r| r.contains(&at));
         let mut job = LayoutJob::default();
+        if self.text.is_empty() {
+            // A line all the same, or it has no height: where one is written, the caret would hang
+            // from the middle of the field.
+            job.append("", 0.0, format.clone());
+        }
         for part in cuts.windows(2) {
             let mut format = format.clone();
             if within(&self.aliases, part[0]) {
@@ -235,6 +270,14 @@ impl Aliases {
         self.changes += 1;
     }
 
+    /// Take over those that a file itself has for its series.
+    pub fn of_file(&mut self, file: FileId, series: &[SeriesInfo]) {
+        let own = series.iter().filter_map(|s| Some((s.id, s.alias.clone()?)));
+        let own = own.map(|(series, a)| (Named::Series(SeriesKey { file, series }), a));
+        self.given.extend(own);
+        self.changes += 1;
+    }
+
     pub fn retain(&mut self, stays: impl Fn(Named) -> bool) {
         self.given.retain(|&what, _| stays(what));
         self.changes += 1;
@@ -353,6 +396,16 @@ impl App {
         Name::after(self.aliases.of(Named::File(f.id)), &f.name())
     }
 
+    /// Whether a search by name finds a series that is called `name` in its file.
+    pub fn finds(&self, pattern: &Pattern, key: SeriesKey, name: &str) -> bool {
+        Name::found(
+            pattern,
+            self.aliases.of(Named::Series(key)),
+            name,
+            self.settings.search_aliases,
+        )
+    }
+
     /// A series' name, after its alias.
     pub fn series_name(&self, key: SeriesKey) -> Name {
         let name = self.info(key).map_or("", |s| s.name.as_str());
@@ -443,6 +496,28 @@ mod tests {
         assert_eq!(Name::list(&names, 1), "Öl • T_oil +2");
         assert_eq!(Name::list(&[], 3), "");
         assert_eq!(slanted(&Name::alias("")), [""; 0]);
+    }
+
+    #[test]
+    fn a_search_finds_an_alias_or_only_the_name() {
+        let find = |words: &str, alias: Option<&str>, aliases: bool| {
+            let pattern = Pattern::new(words, false);
+            let at = Name::find(&pattern, alias, "ch_17", aliases);
+            assert_eq!(at.is_some(), Name::found(&pattern, alias, "ch_17", aliases), "{words}");
+            let whole = Name::after(alias, "ch_17");
+            at.map(|at| at.into_iter().map(|r| whole.text()[r].to_owned()).collect::<Vec<_>>())
+        };
+        let axle = Some("Öl vorn");
+        // Its words may be in either of the two.
+        assert_eq!(find("vorn", axle, true).unwrap(), ["vorn"]);
+        assert_eq!(find("vorn 17", axle, true).unwrap(), ["vorn", "17"]);
+        assert_eq!(find("vorn", axle, false), None);
+        assert_eq!(find("vorn 17", axle, false), None);
+        // The name is found either way, and marked where it is in the row, after the alias.
+        assert_eq!(find("CH*7", axle, true).unwrap(), ["ch", "7"]);
+        assert_eq!(find("CH*7", axle, false).unwrap(), ["ch", "7"]);
+        assert_eq!(find("17", None, false).unwrap(), ["17"]);
+        assert_eq!(find("", axle, false).unwrap(), [""; 0]);
     }
 
     #[test]

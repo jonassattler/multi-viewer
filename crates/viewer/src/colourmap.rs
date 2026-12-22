@@ -744,8 +744,7 @@ fn range(
                 let mut set = [from, to];
                 let mut field = |ui: &mut Ui, n: usize, name: &str| {
                     let value = egui::DragValue::new(&mut set[n]).speed(speed).max_decimals(6);
-                    let field = ui.add_sized([VALUE_W, 24.0], value.clip_text(true));
-                    carbon::underline(ui, field.rect);
+                    let field = carbon::number_field(ui, egui::vec2(VALUE_W, 24.0), value);
                     seen.push((name.to_owned(), field.rect));
                     field.changed()
                 };

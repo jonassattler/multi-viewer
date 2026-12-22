@@ -39,6 +39,7 @@ pub mod pane;
 mod pixels;
 pub mod plot_settings;
 pub mod post;
+mod same;
 pub mod search;
 pub mod self_test;
 pub mod settings;

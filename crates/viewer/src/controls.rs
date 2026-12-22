@@ -653,7 +653,7 @@ const KEY_W: f32 = 80.0;
 /// Between the gestures of the view and those of a plot.
 const PART_GAP: f32 = 12.0;
 /// What of the dialog is not its table: in a window too short for both, the table scrolls.
-const AROUND: f32 = 412.0;
+const AROUND: f32 = 420.0;
 /// The dropdown of what the cursor snaps to.
 const SNAP_W: f32 = 232.0;
 
@@ -708,12 +708,7 @@ pub fn window(
         }
         (geom.discard, geom.apply) = (discard.rect, apply.rect);
     });
-    // Escape while one of its lists is open closes that list, not the dialog.
-    if answer.is_none()
-        && modal.is_top_modal
-        && !modal.any_popup_open
-        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-    {
+    if answer.is_none() && carbon::left(&modal) {
         answer = Some(false);
     }
     geom.rect = modal.response.rect;

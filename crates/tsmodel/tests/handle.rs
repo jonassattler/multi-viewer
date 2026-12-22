@@ -286,3 +286,56 @@ fn a_dataset_in_memory_needs_samples_that_fit_it() {
     ds.add_time_base(TimeBase::uniform(TimeBaseId(0), "even", 2, 1.0, 0.5));
     assert!(DatasetHandle::in_memory(ds, vec![], vec![]).is_err(), "a time base left out");
 }
+
+/// A source whose time is read slowly: it waits for the user to change it meanwhile.
+struct Slow {
+    begun: std::sync::Barrier,
+    changed: std::sync::Barrier,
+}
+
+impl Source for Slow {
+    fn read_series(
+        &self,
+        _ctx: &dyn Context,
+        id: SeriesId,
+        _range: Option<Range<u64>>,
+    ) -> Result<Values> {
+        Ok(match id.0 {
+            0 => {
+                self.begun.wait();
+                self.changed.wait();
+                Data::F64(vec![0.0, 0.5, 1.0, 2.0, 4.0]).into()
+            }
+            _ => Data::I32(vec![10, 20, 30, 40, 50]).into(),
+        })
+    }
+}
+
+#[test]
+fn a_time_that_is_changed_while_it_is_read_is_the_new_one_from_then_on() {
+    let slow =
+        Arc::new(Slow { begun: std::sync::Barrier::new(2), changed: std::sync::Barrier::new(2) });
+    let h = DatasetHandle::new(dataset(), slow.clone());
+    std::thread::scope(|s| {
+        let reading = s.spawn(|| h.time(TimeBaseId(0)).unwrap());
+        slow.begun.wait();
+        h.set_time_override(TimeBaseId(0), TimeOverride::Series(SeriesId(1))).unwrap();
+        slow.changed.wait();
+        assert_eq!(reading.join().unwrap().last(), Some(4.0), "what was asked for");
+    });
+    assert_eq!(h.time(TimeBaseId(0)).unwrap().last(), Some(50.0));
+}
+
+#[test]
+fn a_value_between_two_ranges_is_in_the_one_that_begins_there() {
+    let range = |lo: f64, hi: f64, text: &str| (lo, hi, text.to_owned());
+    let table = ValueTable {
+        entries: vec![range(0.0, 10.0, "low"), range(10.0, 20.0, "high"), range(30.0, 30.0, "one")],
+        default: Some("else".into()),
+    };
+    for (raw, text) in [(0.0, "low"), (9.9, "low"), (10.0, "high"), (20.0, "high"), (30.0, "one")] {
+        assert_eq!(table.lookup(raw), Some(text), "{raw}");
+    }
+    assert_eq!(table.lookup(25.0), Some("else"));
+    assert_eq!(table.lookup(f64::NAN), Some("else"));
+}

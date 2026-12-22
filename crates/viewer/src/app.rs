@@ -19,6 +19,7 @@ use tsmodel::{
 use crate::advanced;
 use crate::colourmap::ColourMap;
 use crate::controls::{self, Controls};
+use crate::export::ui::Of;
 use crate::export::Export;
 use crate::files::{
     self, attributes_job, dbc_job, open_job, pick_job, series_job, DbcApplied, DbcSource, FileId,
@@ -121,7 +122,7 @@ pub enum Action {
     /// Apply a DBC file to every open file that holds CAN frames and does not have it yet.
     ApplyDbcAll(String, DbcSource),
     SetTime(FileId, TimeBaseId, TimeOverride),
-    Reopen(FileId, tsio::ParquetLayout),
+    Reopen(FileId, tsio::Layout),
     Drop(Dragged, Target),
     RemoveItem(ItemId),
     Ungroup(ItemId),
@@ -149,8 +150,6 @@ pub enum Action {
     /// Put series on the map, each beside the path it was recorded on; or take one off it.
     AddToMap(Vec<SeriesKey>),
     TakeOffMap(SeriesKey),
-    /// Have a series on the map not seen there, or seen again.
-    HideOnMap(SeriesKey, bool),
     /// The colour of a path on the map.
     SetPathColour(PathKey, LineColour),
     /// Make a new series of one with a script, by its key, and plot it.
@@ -191,6 +190,10 @@ pub enum Action {
     /// Open the Export window for a plot or a group, or for all there are.
     Export(ItemId),
     ExportAll,
+    /// The same three of the map.
+    CopyMap,
+    SaveMap,
+    ExportMap,
     /// Options ▸ Maps: open it, ask for the file of a map to copy or to use where it is, add that,
     /// and rename, delete and show the maps there are.
     MapsDialog,
@@ -736,6 +739,9 @@ impl App {
                         let path = std::path::absolute(&f.path).unwrap_or_else(|_| f.path.clone());
                         let kind = f.format().unwrap_or(FileKind::Other);
                         self.settings.opened(&path, kind);
+                        if let Some(ds) = self.dataset(file).cloned() {
+                            self.aliases.of_file(file, &ds.series);
+                        }
                         if warnings > 0 {
                             self.notify(format!("{name}: opened with {warnings} warnings"), false);
                         }
@@ -1122,7 +1128,7 @@ impl App {
                 let Some(f) = self.file_mut(file) else { return };
                 let path = f.path.clone();
                 let mut options = f.options.clone();
-                options.parquet_layout = layout;
+                options.layout = layout;
                 // The series are new: what was plotted of the file goes, and what was made of
                 // them.
                 *f = OpenFile::new(file, path.clone(), options.clone());
@@ -1241,7 +1247,6 @@ impl App {
                 }
             }
             Action::TakeOffMap(key) => self.geo.take_off(|k| k == key),
-            Action::HideOnMap(key, yes) => self.geo.hide(key, yes),
             Action::SetPathColour(path, colour) => self.geo.set_colour(&path, colour),
             Action::FitAll => self.pane.fit_all(),
             Action::Equalize => self.pane.equalize(),
@@ -1256,8 +1261,11 @@ impl App {
             }
             Action::CopyPlot(item) => self.copy_plot(item, self.pixels_per_point),
             Action::SavePlot(item) => self.save_plot(item, self.pixels_per_point),
-            Action::Export(item) => self.open_export(Some(item)),
-            Action::ExportAll => self.open_export(None),
+            Action::Export(item) => self.open_export(Of::Plot(item)),
+            Action::ExportAll => self.open_export(Of::All),
+            Action::CopyMap => self.copy_map(self.pixels_per_point),
+            Action::SaveMap => self.save_map(self.pixels_per_point),
+            Action::ExportMap => self.open_export(Of::Map),
             Action::CollapseInfo(yes) => self.settings.info_collapsed = yes,
             Action::MapsDialog => self.open_maps(),
             Action::PickMap(copy) => pick_job(&self.jobs, Pick::Map { copy }, None),

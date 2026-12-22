@@ -172,6 +172,10 @@ pub fn write(sheet: &Sheet) -> Vec<u8> {
         Extent::Dpi(dpi) => dpi,
     };
     let points = sheet.scale * 72.0 / dpi;
+    // A page may not be longer than this. On one that would be, a unit is more than a point.
+    const LONGEST: f32 = 14_400.0;
+    let unit = (sheet.rect().size().max_elem() * points / LONGEST).max(1.0);
+    let points = points / unit;
     let mut names = Names::default();
     let (content, images) = content(sheet, &mut names, points);
 
@@ -191,6 +195,9 @@ pub fn write(sheet: &Sheet) -> Vec<u8> {
     let size = sheet.rect().size() * points;
     let mut p = pdf.page(page);
     p.parent(pages).media_box(pdf_writer::Rect::new(0.0, 0.0, size.x, size.y)).contents(stream);
+    if unit > 1.0 {
+        p.user_unit(unit);
+    }
     let mut resources = p.resources();
     let mut states = resources.ext_g_states();
     for (n, id) in alphas.iter().enumerate() {
@@ -286,5 +293,19 @@ mod tests {
         sheet.extent = Extent::Pixels;
         let page = numbers(&write(&sheet), "/MediaBox");
         assert!((page[2] - 1063.0 * 0.75).abs() < 0.1, "{page:?}");
+    }
+
+    #[test]
+    fn a_page_that_would_be_too_long_has_larger_units() {
+        let file = write(&Sheet::new([20_000, 1000], 2.0, Extent::Pixels));
+        let page = numbers(&file, "/MediaBox");
+        assert!((page[2] - 14_400.0).abs() < 0.1 && (page[3] - 720.0).abs() < 0.1, "{page:?}");
+        let text = String::from_utf8_lossy(&file);
+        let unit =
+            text.split_once("/UserUnit ").and_then(|(_, rest)| rest.split_whitespace().next());
+        let unit: f32 = unit.and_then(|unit| unit.parse().ok()).unwrap();
+        assert!((page[2] * unit - 20_000.0 * 0.75).abs() < 1.0, "{unit}");
+        let usual = write(&Sheet::new([1920, 1080], 1.5, Extent::Pixels));
+        assert!(!String::from_utf8_lossy(&usual).contains("/UserUnit"));
     }
 }

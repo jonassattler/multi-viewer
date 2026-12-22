@@ -4,15 +4,18 @@
 
 use std::collections::{HashMap, HashSet};
 
-use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use basemap::{Camera, Corner, Faces, Fit, Keep, Layer, Look, Over, Sight, Turn, View};
+use tsmodel::Track;
 
-use super::bands::{Ground, CASING};
-use super::map::{self, Move, On, Shown, Told, Wheel};
+use super::bands::{right_of_line, Bands, Ground, CASING};
+use super::line::{Line, OnMap};
+use super::map::{self, track_id, Move, On, Shown, Told, Wheel};
 use super::{rose, PathKey};
 use crate::app::App;
 use crate::carbon;
+use crate::same::Same;
 
 /// What is between the map and the sliders at its right.
 const BESIDE: f32 = 14.0;
@@ -29,29 +32,33 @@ const ROSE: f64 = 0.1;
 const OTHERS: f64 = 0.04;
 
 /// The lines of the paths, by where on the world they are.
-struct Drawn {
-    of: map::Lines,
+pub(super) struct Drawn {
     /// What of the Earth they were made for, `[west, east, south, north]`, and how many points
     /// the world was wide.
     area: [f64; 4],
     per: f64,
-    /// With each the colour of its path, which the line is in where the plots show it, and whether
-    /// there are series beside that.
-    lines: Vec<(Vec<[f64; 2]>, Stroke, Color32, bool)>,
+    /// Each with the path it is of.
+    lines: Vec<(Same<Track>, Line)>,
 }
+
+/// What a fit clear of the wind rose depends on: the paths, how wide they are with what is beside
+/// them, how large the map is, and how far it is turned.
+type ClearOf = (Vec<Same<Track>>, f32, Vec2, Turn);
 
 #[derive(Default)]
 pub(super) struct Earth {
     /// None shows everything, whatever there is, put into the room like this.
     camera: Option<Camera>,
     fit: Fit,
+    /// How that is for nothing to be under the wind rose, and of what it was found.
+    clear: Option<(ClearOf, Fit)>,
     /// The path that is to be shown as large as it can be.
     pub only: Option<PathKey>,
     /// The map is to be turned for something to be as large as it can be: for a path, or for all
     /// of them.
     pub best: Option<Option<PathKey>>,
-    /// What is around each path, by where that is in memory.
-    outlines: HashMap<usize, Vec<[f64; 2]>>,
+    /// What is around each path.
+    outlines: HashMap<Same<Track>, Vec<[f64; 2]>>,
     /// What it showed last, and where.
     view: Option<View>,
     drawn: Option<Drawn>,
@@ -106,7 +113,7 @@ impl Earth {
                 (self.camera, self.fit) = (None, Fit::default());
             }
             self.had = shown.iter().map(|s| s.key.clone()).collect();
-            self.outlines.retain(|of, _| shown.iter().any(|s| map::track_id(s) == *of));
+            self.outlines.retain(|of, _| shown.iter().any(|s| track_id(s) == *of));
         }
         if let Some(of) = self.best.take() {
             let those = || shown.iter().filter(|s| of.as_ref().is_none_or(|of| s.key == *of));
@@ -124,10 +131,11 @@ impl Earth {
                 };
             }
         }
-        let all = self.over(shown.iter(), size);
         if let Some(only) = self.only.take() {
-            self.camera = self.over(shown.iter().filter(|s| s.key == only), size);
+            let those: Vec<&Shown> = shown.iter().filter(|s| s.key == only).collect();
+            self.camera = self.over(&those, size);
         }
+        let all = self.over(&shown.iter().collect::<Vec<_>>(), size);
         let id = Id::unique("the map of the Earth");
         let response = ui.interact(pane, id, Sense::click_and_drag());
         let label = || egui::WidgetInfo::labeled(egui::Role::Image, true, "Map");
@@ -171,28 +179,11 @@ impl Earth {
                 self.sight = Some(layer.paint(&p, view, *theme));
                 failure = layer.failure().map(str::to_owned);
             }
-            self.lines(app, view, shown, t.background);
+            self.lines(view, shown);
             let on_map = matches!(self.sight, Some(Sight::Map | Sight::Rough));
-            // What is around them can not be seen through: it is over itself where a path is.
-            let under = t.background;
-            let lines = || self.drawn.iter().flat_map(|d| &d.lines);
-            for (line, stroke, colour, _) in lines().filter(|(_, s, c, _)| s.color != *c) {
-                let stroke = match on_map {
-                    true => Stroke::new(stroke.width + 1.0, colour.gamma_multiply(THROUGH)),
-                    false => *stroke,
-                };
-                p.extend(view.line(line, stroke));
-            }
-            let fine = |s: &Shown, area: [f64; 4]| fine(view, s, area);
-            bands.make(shown, view.bounds(), view.world_width(), fine, basemap::world);
-            let ground = Ground { colour: t.background, casing: on_map.then_some(under) };
-            bands.paint(&p, shown, &ground, |s| map::window(app, s), |at| view.on_screen(at));
-            for (line, stroke, _, banded) in lines().filter(|(_, s, c, _)| s.color == *c) {
-                if on_map && !banded {
-                    let wide = stroke.width + 2.0 * CASING;
-                    p.extend(view.round_line(line, Stroke::new(wide, under)));
-                }
-                p.extend(view.round_line(line, *stroke));
+            let ground = Ground::on_screen(t, on_map);
+            if let Some(drawn) = &self.drawn {
+                drawn.paint(&p, view, shown, bands, &ground);
             }
             let look = Look {
                 ink: t.text_secondary,
@@ -253,13 +244,9 @@ impl Earth {
                 }
             }
             if let Some((layer, _)) = layer {
-                let plain = carbon::sans(carbon::LABEL);
-                let slanted = carbon::italic(&plain).family;
-                let strong = carbon::semibold(carbon::LABEL).family;
-                let faces = Faces { plain: plain.family, strong, slanted };
-                let lines = self.drawn.iter().flat_map(|d| &d.lines).map(|(line, ..)| &line[..]);
-                let over = Over { lines: lines.collect(), round: self.round, notes };
-                layer.paint_names(&p, view, &faces, &over);
+                let lines = self.drawn.iter().flat_map(Drawn::over).collect();
+                let over = Over { lines, round: self.round, notes };
+                layer.paint_names(&p, view, &faces(), &over);
                 self.names.extend(layer.names().map(|(text, at)| (text.to_owned(), at)));
             }
         }
@@ -275,54 +262,123 @@ impl Earth {
     fn around<'a>(&mut self, shown: impl Iterator<Item = &'a Shown>) -> Vec<[f64; 2]> {
         let mut out = Vec::new();
         for s in shown {
-            let of = self.outlines.entry(map::track_id(s)).or_insert_with(|| {
-                let [x0, x1, y0, y1] = s.track.bounds();
-                // Less than that is not seen when all of it is.
-                let fine = basemap::distance([x0, y0], [x1, y1]) / 4000.0;
-                let (x, y) = s.track.drawn(s.track.times(), s.track.bounds(), fine);
-                basemap::outline(x.into_iter().zip(y).map(|(x, y)| [x, y]))
-            });
-            out.extend_from_slice(of);
+            let of = self.outlines.entry(track_id(s));
+            out.extend_from_slice(of.or_insert_with(|| outline_of(s)));
         }
         out
     }
 
-    /// All of some paths in a room, on the map as it is turned.
-    fn over<'a>(&mut self, shown: impl Iterator<Item = &'a Shown>, size: Vec2) -> Option<Camera> {
-        if self.fit != Fit::default() {
-            return Camera::fitted(self.around(shown), size, self.fit);
+    /// All of some paths in a room, on the map as it is turned, with none of them under the wind
+    /// rose.
+    fn over(&mut self, shown: &[&Shown], size: Vec2) -> Option<Camera> {
+        let turn = self.fit.turn();
+        if self.fit != turn.into() {
+            // That has been found with the rose in mind.
+            return Camera::fitted(self.around(shown.iter().copied()), size, self.fit);
         }
-        let corners = shown.flat_map(|s| {
-            let [x0, x1, y0, y1] = s.track.bounds();
-            [[x0, y0], [x1, y1]]
-        });
-        Camera::over(corners, size)
+        let of = (shown.iter().map(|s| track_id(s)).collect(), widest(shown), size, turn);
+        let fit = match &self.clear {
+            Some((was, fit)) if *was == of => *fit,
+            _ => {
+                let fit = clear_of_rose(shown, size, turn);
+                self.clear = Some((of, fit));
+                fit
+            }
+        };
+        Camera::fitted(self.around(shown.iter().copied()), size, fit)
     }
 
     /// Have the lines made anew, if those there are would not do.
-    fn lines(&mut self, app: &App, view: &View, shown: &[Shown], ground: Color32) {
-        let of = map::Lines::of(app, shown, ground);
-        let sees = view.bounds();
-        let per = view.world_width();
+    fn lines(&mut self, view: &View, shown: &[Shown]) {
         let good = self.drawn.as_ref().is_some_and(|d| {
-            let [w, e, s, n] = d.area;
+            let ([w, e, s, n], sees) = (d.area, view.bounds());
             let there = sees[0] >= w && sees[1] <= e && sees[2] >= s && sees[3] <= n;
-            d.of == of && there && (0.3..=2.0).contains(&(per / d.per))
+            let as_large = (0.3..=2.0).contains(&(view.world_width() / d.per));
+            there
+                && as_large
+                && d.lines.iter().map(|(of, _)| of.clone()).eq(shown.iter().map(track_id))
         });
-        if good {
-            return;
+        if !good {
+            self.drawn = Some(Drawn::new(view, shown));
+            self.round += 1;
         }
+    }
+}
+
+impl Drawn {
+    /// The lines as they are in a view of the map.
+    pub fn new(view: &View, shown: &[Shown]) -> Drawn {
+        let (sees, per) = (view.bounds(), view.world_width());
         // Some way around what is shown, so that it can be moved a little without.
         let (w, h) = ((sees[1] - sees[0]) / 2.0, (sees[3] - sees[2]) / 2.0);
         let area = [sees[0] - w, sees[1] + w, sees[2] - h, sees[3] + h];
-        let mut lines = Vec::new();
-        map::each_line(app, shown, ground, |s, times, stroke| {
-            let (x, y) = s.track.drawn(times, area, fine(view, s, area));
-            lines.push((on_world(&x, &y, FINE / per), stroke, s.colour, s.is_banded()));
-        });
-        self.drawn = Some(Drawn { of, area, per, lines });
-        self.round += 1;
+        let line =
+            |s: &Shown| Line::new(&s.track, area, fine(view, s, area), &on_map(per, s, area));
+        Drawn { area, per, lines: shown.iter().map(|s| (track_id(s), line(s))).collect() }
     }
+
+    /// Where the paths go, for no name to be written on them.
+    pub fn over(&self) -> impl Iterator<Item = &[[f64; 2]]> {
+        self.lines.iter().map(|(_, line)| &line.at[..])
+    }
+
+    /// Paint the paths over the map: first what the plots do not show of them, then those with
+    /// series beside them, and last what the plots show.
+    pub fn paint(
+        &self,
+        p: &egui::Painter,
+        view: &View,
+        shown: &[Shown],
+        bands: &mut Bands,
+        ground: &Ground,
+    ) {
+        let wider = ground.wider;
+        // Those with series beside them are painted with these.
+        let alone = || shown.iter().zip(&self.lines).filter(|(s, _)| !s.is_banded());
+        for (s, (_, line)) in alone() {
+            let stroke = match ground.on_map {
+                true => {
+                    let width = (map::FAINT_W + 1.0) * wider;
+                    Stroke::new(width, s.colour.gamma_multiply(THROUGH))
+                }
+                false => map::faint(s, ground.colour, wider),
+            };
+            p.extend(view.line(&line.at, stroke));
+        }
+        let fine = |s: &Shown, area: [f64; 4]| fine(view, s, area);
+        let world = basemap::world;
+        let per = view.world_width();
+        let large = |s: &Shown, area: [f64; 4]| on_map(per, s, area).scale;
+        bands.make(shown, view.bounds(), per, fine, large, world);
+        bands.paint(p, shown, ground, |at| view.on_screen(at), world);
+        for (s, (_, line)) in alone() {
+            let line = line.between(s.window, |t| s.track.at(t).map(world));
+            let stroke = Stroke::new(map::BRIGHT_W * wider, s.colour);
+            if ground.on_map {
+                // It can not be seen through: it is over itself where a path is.
+                let around = Stroke::new(stroke.width + 2.0 * CASING * wider, ground.colour);
+                p.extend(view.round_line(&line, around));
+            }
+            p.extend(view.round_line(&line, stroke));
+        }
+    }
+}
+
+/// What is around a path.
+pub(super) fn outline_of(s: &Shown) -> Vec<[f64; 2]> {
+    let [x0, x1, y0, y1] = s.track.bounds();
+    // Less than that is not seen when all of it is.
+    let fine = basemap::distance([x0, y0], [x1, y1]) / 4000.0;
+    let (x, y) = s.track.drawn(s.track.times(), s.track.bounds(), fine);
+    basemap::outline(x.into_iter().zip(y).map(|(x, y)| [x, y]))
+}
+
+/// The letters of the names on a map.
+pub(super) fn faces() -> Faces {
+    let plain = carbon::sans(carbon::LABEL);
+    let slanted = carbon::italic(&plain).family;
+    let strong = carbon::semibold(carbon::LABEL).family;
+    Faces { plain: plain.family, strong, slanted }
 }
 
 /// Where a path is, as far as that matters to whether it is under something in a corner of the
@@ -339,6 +395,23 @@ fn places(s: &Shown) -> Vec<[f64; 2]> {
     all.filter(|(x, y)| there.insert((cell(*x, x0), cell(*y, y0)))).map(|(x, y)| [x, y]).collect()
 }
 
+/// How far to the right of any of the paths there is something, with the series beside them.
+fn widest(shown: &[&Shown]) -> f32 {
+    right_of_line(shown.iter().map(|s| s.bands.len()).max().unwrap_or(0))
+}
+
+/// Put some paths into a room so that nothing of them is under the wind rose, if there is one.
+pub(super) fn clear_of_rose(shown: &[&Shown], size: Vec2, turn: Turn) -> Fit {
+    // What is between two of the places that are looked at may be so much farther.
+    const AROUND: f32 = 10.0;
+    if !rose::fits(size) {
+        return turn.into();
+    }
+    let side = rose::INSET + rose::SIDE + AROUND + widest(shown);
+    let clear = Rect::from_min_size(Pos2::new(size.x - side, 0.0), Vec2::splat(side));
+    Fit::clear_of(shown.iter().flat_map(|s| places(s)), size, turn, clear)
+}
+
 /// The corners of a map that something is written into, or drawn, over whatever is there; what is
 /// in the `others` is there already.
 fn keep(
@@ -349,7 +422,7 @@ fn keep(
     // What is between two of the places that are looked at may be so much farther.
     const AROUND: f32 = 10.0;
     let room = Rect::from_min_size(Pos2::ZERO, size);
-    let lines: usize = shown.iter().map(|s| 1 + s.seen().count()).sum();
+    let lines: usize = shown.iter().map(|s| 1 + s.bands.len()).sum();
     // However much there is to be said, the paths are to be somewhere too.
     let told = (Told::size(READOUT_W, lines.max(1)) + Vec2::splat(AROUND)).min(size / 2.0);
     let told = Rect::from_min_max(room.max - told, room.max);
@@ -380,9 +453,21 @@ fn keep(
 /// The distance on a path that cannot be told apart, in a part of the Earth.
 fn fine(view: &View, s: &Shown, area: [f64; 4]) -> f64 {
     // A point is the fewest metres where the path is the farthest from the equator.
+    FINE * view.metres_per_point(farthest(s, area))
+}
+
+/// The latitude of a path in a part of the Earth where that is drawn the largest.
+fn farthest(s: &Shown, area: [f64; 4]) -> f64 {
     let [.., south, north] = s.track.bounds();
     let [south, north] = [south, north].map(|v| v.clamp(area[2], area[3]));
-    FINE * view.metres_per_point(south.abs().max(north.abs()).min(89.0))
+    south.abs().max(north.abs()).min(89.0)
+}
+
+/// Where the places of a path are on the world, which is so many points wide.
+fn on_map(per: f64, s: &Shown, area: [f64; 4]) -> OnMap<impl Fn([f64; 2]) -> [f64; 2]> {
+    let degree = per / 360.0;
+    let up = degree / farthest(s, area).to_radians().cos();
+    OnMap { scale: [degree, up], place: basemap::world }
 }
 
 /// Whether two parts of the Earth, `[west, east, south, north]`, have something in common. One of
@@ -399,22 +484,6 @@ fn middle(shown: &[Shown]) -> Option<[f64; 2]> {
     Some([(x0 + x1) / 2.0, (y0 + y1) / 2.0])
 }
 
-/// Where a line from place to place is on the world, without those of its points that are no
-/// farther than `fine` from the one before. Where it ends, and where it is broken, stays.
-fn on_world(x: &[f64], y: &[f64], fine: f64) -> Vec<[f64; 2]> {
-    let mut out: Vec<[f64; 2]> = Vec::new();
-    for (i, (&x_i, &y_i)) in x.iter().zip(y).enumerate() {
-        let at = basemap::world([x_i, y_i]);
-        let ends = x.get(i + 1).is_none_or(|next| next.is_nan());
-        // One next to no place is as far from it as nobody knows.
-        let near = out.last().is_some_and(|last| (at[0] - last[0]).hypot(at[1] - last[1]) <= fine);
-        if ends || !near {
-            out.push(at);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,20 +496,5 @@ mod tests {
         assert!(meet([-180.0, 180.0, -85.0, 85.0], fiji));
         assert!(!meet([-178.0, -170.0, -18.0, -17.0], fiji));
         assert!(!meet([177.0, 180.0, -14.0, 14.0], fiji));
-    }
-
-    #[test]
-    fn a_line_keeps_its_ends_and_its_gaps_and_little_of_what_stood_still() {
-        const NAN: f64 = f64::NAN;
-        let x = [10.0, 10.0, 10.0, 10.1, 10.1, NAN, 10.1, 10.1, 11.0, 11.0];
-        let y = [50.0, 50.0, 50.0, 50.0, 50.0, NAN, 50.0, 50.0, 50.0, 50.0];
-        let line = on_world(&x, &y, 1e-6);
-        let lons: Vec<f64> = line.iter().map(|p| (p[0] - 0.5) * 360.0).collect();
-        let near = |a: f64, b: f64| (a - b).abs() < 1e-9 || a.is_nan() && b.is_nan();
-        let is = [10.0, 10.1, 10.1, NAN, 10.1, 11.0, 11.0];
-        assert!(
-            lons.len() == is.len() && lons.iter().zip(is).all(|(a, b)| near(*a, b)),
-            "{lons:?}"
-        );
     }
 }

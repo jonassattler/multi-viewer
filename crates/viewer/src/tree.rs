@@ -158,6 +158,9 @@ pub struct TreeState {
 pub struct Drawn {
     /// The first line: the search.
     pub head: Option<Rect>,
+    /// The row that opens what else it goes by, and in that whether aliases are searched.
+    pub options: Option<Rect>,
+    pub by_alias: Option<Rect>,
     pub files: Vec<(FileId, Rect)>,
     pub groups: Vec<(FileId, GroupId, Rect)>,
     pub series: Vec<(SeriesKey, Rect, String)>,
@@ -189,7 +192,7 @@ impl TreeState {
 
     /// Rebuild the rows if anything they depend on changed. `assigned` holds the units
     /// set by hand, which the quantity and unit filters read instead of the file's, and
-    /// `aliases` what is found and sorted by besides the names.
+    /// `aliases` what is sorted by besides the names, and found by where `by_alias` is set.
     pub fn refresh(
         &mut self,
         app_files: &[OpenFile],
@@ -197,7 +200,7 @@ impl TreeState {
         plotted: &[SeriesKey],
         generation: u64,
         assigned: &HashMap<SeriesKey, Unit>,
-        aliases: &Aliases,
+        (aliases, by_alias): (&Aliases, bool),
     ) {
         let query = (self.search.clone(), self.filters.clone());
         if self.last_query.as_ref() != Some(&query) {
@@ -217,6 +220,7 @@ impl TreeState {
         self.filters.hash(&mut h);
         self.expanded_version.hash(&mut h);
         aliases.changes().hash(&mut h);
+        by_alias.hash(&mut h);
         if self.filters.only_plotted {
             plotted.hash(&mut h);
         }
@@ -229,7 +233,7 @@ impl TreeState {
             self.units_for = units_for;
             self.units = count_units(app_files, results, assigned);
         }
-        self.build(app_files, results, plotted, assigned, aliases);
+        self.build(app_files, results, plotted, assigned, aliases, by_alias);
     }
 
     fn build(
@@ -239,6 +243,7 @@ impl TreeState {
         plotted: &[SeriesKey],
         assigned: &HashMap<SeriesKey, Unit>,
         aliases: &Aliases,
+        by_alias: bool,
     ) {
         let pattern = Pattern::new(&self.search, self.filters.case_sensitive);
         let searching = !pattern.is_empty() || self.filters.narrows();
@@ -257,8 +262,10 @@ impl TreeState {
                 && passes(f, &d.dataset, s, d.key(), unit, plotted, d.handle.is_some());
             let found = passes.then(|| {
                 let alias = aliases.of(Named::Series(d.key()));
-                let whole = || found(&pattern, f, s, &s.name).map(|_| Vec::new());
-                found(&pattern, f, s, Name::after(alias, &d.label()).text()).or_else(whole)
+                Name::find(&pattern, alias, &d.label(), by_alias).or_else(|| {
+                    let whole = pattern.matches(&s.name) || besides(&pattern, f, s);
+                    whole.then(Vec::new)
+                })
             });
             marks.push(found.flatten());
         }
@@ -290,10 +297,8 @@ impl TreeState {
                 for s in *part {
                     let key = SeriesKey { file: file.id, series: s.id };
                     let unit = assigned.get(&key).unwrap_or(&s.unit);
-                    let named = || match aliases.of(Named::Series(key)) {
-                        Some(alias) => pattern.matches(Name::after(Some(alias), &s.name).text()),
-                        None => pattern.matches(&s.name),
-                    };
+                    let alias = aliases.of(Named::Series(key));
+                    let named = || Name::found(&pattern, alias, &s.name, by_alias);
                     let matched = passes(f, ds, s, key, unit, plotted, true)
                         && (named() || besides(&pattern, f, s));
                     if matched || made.contains_key(&key) {
@@ -338,7 +343,7 @@ impl TreeState {
                 continue;
             }
             let mut hits = hits;
-            let list = Listing { ds, file: id, made: &made, pattern: &pattern, aliases };
+            let list = Listing { ds, file: id, made: &made, pattern: &pattern, aliases, by_alias };
             if f.sort_by_name {
                 // By what is read in the row, which begins with the alias.
                 hits.sort_by_cached_key(|hit| list.name(hit.series).text().to_lowercase());
@@ -479,12 +484,25 @@ struct Listing<'a> {
     made: &'a Made,
     pattern: &'a Pattern,
     aliases: &'a Aliases,
+    by_alias: bool,
 }
 
 impl Listing<'_> {
-    fn name(&self, series: SeriesId) -> Name {
+    /// The alias and the name of a series.
+    fn called(&self, series: SeriesId) -> (Option<&str>, &str) {
         let alias = self.aliases.of(Named::Series(SeriesKey { file: self.file, series }));
-        Name::after(alias, self.ds.series(series).map_or("", |s| s.name.as_str()))
+        (alias, self.ds.series(series).map_or("", |s| s.name.as_str()))
+    }
+
+    fn name(&self, series: SeriesId) -> Name {
+        let (alias, name) = self.called(series);
+        Name::after(alias, name)
+    }
+
+    /// What of its name in the row the search found.
+    fn hits(&self, series: SeriesId) -> Vec<Range<usize>> {
+        let (alias, name) = self.called(series);
+        Name::find(self.pattern, alias, name, self.by_alias).unwrap_or_default()
     }
 
     /// The rows of some series of the file, each with what was made from it below it.
@@ -492,7 +510,7 @@ impl Listing<'_> {
         for Hit { series, matched, .. } in hits {
             // What of its name matched is made out only now, for those that are listed.
             let hits = match matched && !self.pattern.is_empty() {
-                true => self.pattern.find(self.name(series).text()).unwrap_or_default(),
+                true => self.hits(series),
                 false => Vec::new(),
             };
             let key = SeriesKey { file: self.file, series };
@@ -555,11 +573,6 @@ fn passes(
     !f.only_plotted || plotted.contains(&key)
 }
 
-/// Whether the search finds a series under `name`, and what of it to highlight.
-fn found(pattern: &Pattern, f: &Filters, s: &SeriesInfo, name: &str) -> Marks {
-    pattern.find(name).or_else(|| besides(pattern, f, s).then(Vec::new))
-}
-
 /// Whether the search finds a series by what else it looks at: its comment and its unit.
 fn besides(pattern: &Pattern, f: &Filters, s: &SeriesInfo) -> bool {
     let extra = [s.comment.as_deref(), s.unit.raw.as_deref(), s.unit.ucum.as_deref()];
@@ -597,14 +610,15 @@ fn after(icon: Rect) -> f32 {
 pub fn show(ui: &mut Ui, app: &mut App) {
     app.tree.drawn = Drawn::default();
     search_field(ui, app);
-    let more = carbon::accordion("Additional options").id_salt("tree options").no_line();
-    more.show(ui, |ui| options(ui, app));
+    let more = carbon::accordion("Additional Options").id_salt("tree options").no_line();
+    app.tree.drawn.options = Some(more.show(ui, |ui| options(ui, app)).0.rect);
     ui.add_space(4.0);
 
     let plotted: Vec<SeriesKey> = app.pane.model.plotted().collect();
     let results = &app.post.results;
     let (units, aliases) = (&app.unit_overrides, &app.aliases);
-    app.tree.refresh(&app.files, results, &plotted, app.generation, units, aliases);
+    let by_alias = app.settings.search_aliases;
+    app.tree.refresh(&app.files, results, &plotted, app.generation, units, (aliases, by_alias));
 
     let t = carbon::of(ui);
     egui::Panel::bottom("tree bottom")
@@ -674,12 +688,12 @@ fn empty(ui: &mut Ui, app: &mut App) {
         ui.label(RichText::new("No files open").font(carbon::semibold(carbon::BODY)));
         ui.label(
             RichText::new(
-                "Open MDF, RPC III, Parquet or HDF5 files, or drop them onto the window.",
+                "Open MDF, RPC III, Parquet, HDF5 or CSV files, or drop them onto the window.",
             )
             .color(t.text_secondary),
         );
         ui.add_space(8.0);
-        if ui.add(Button::primary("Open files").icon(Icon::FolderOpen)).clicked() {
+        if ui.add(Button::primary("Open Files").icon(Icon::FolderOpen)).clicked() {
             app.act(Action::OpenDialog);
         }
     });
@@ -722,7 +736,7 @@ fn confirm_select_all(ui: &mut Ui, app: &mut App) {
             ui.label("Each gets a plot of its own. Reading them all may take a while.");
             ui.add_space(8.0);
         });
-        let [cancel, plot] = carbon::modal_buttons(ui, width, "Cancel", &format!("Plot all {n}"));
+        let [cancel, plot] = carbon::modal_buttons(ui, width, "Cancel", &format!("Plot All {n}"));
         if cancel.clicked() {
             answer = Some(false);
         }
@@ -730,7 +744,7 @@ fn confirm_select_all(ui: &mut Ui, app: &mut App) {
             answer = Some(true);
         }
     });
-    if answer.is_some() || modal.should_close() {
+    if answer.is_some() || carbon::left(&modal) {
         if let Some(keys) = app.tree.confirm.take().filter(|_| answer == Some(true)) {
             app.act(Action::PlotAll(keys));
         }
@@ -809,24 +823,33 @@ fn options(ui: &mut Ui, app: &mut App) {
             carbon::option(ui, &mut f.file, Some(file.id), called(file));
         }
     });
-    carbon::checkbox(ui, &mut f.case_sensitive, "Match case");
-    carbon::checkbox(ui, &mut f.search_comments, "Search comments and units too");
-    carbon::checkbox(ui, &mut f.only_plotted, "Only plotted series");
-    carbon::checkbox(ui, &mut f.only_unclear, "Only series whose time is unclear");
+    carbon::checkbox(ui, &mut f.case_sensitive, "Match Case");
+    let aliases = &mut app.settings.search_aliases;
+    let by_alias = carbon::checkbox(ui, aliases, "Search Aliases Too");
+    app.tree.drawn.by_alias = Some(by_alias.rect);
+    by_alias.hint(
+        "A file or a series is found by the alias it was given and by its name; off, by its name \
+         alone. In the lists channels are picked from, too",
+    );
+    carbon::checkbox(ui, &mut f.search_comments, "Search Comments and Units Too");
+    carbon::checkbox(ui, &mut f.only_plotted, "Only Plotted Series");
+    carbon::checkbox(ui, &mut f.only_unclear, "Only Series with Unclear Time");
     carbon::checkbox(
         ui,
         &mut f.hide_unplottable,
         "Hide series that cannot be plotted (text, bytes)",
     );
-    carbon::checkbox(ui, &mut f.hide_empty, "Hide empty series");
+    carbon::checkbox(ui, &mut f.hide_empty, "Hide Empty Series");
     let mut groups = !f.flat;
-    carbon::checkbox(ui, &mut groups, "Show groups");
+    carbon::checkbox(ui, &mut groups, "Show Groups");
     f.flat = !groups;
-    carbon::checkbox(ui, &mut f.sort_by_name, "Sort by name");
+    carbon::checkbox(ui, &mut f.sort_by_name, "Sort by Name");
     ui.add_space(4.0);
-    let reset = Button::ghost("Reset options").size(Size::Xs);
-    if ui.add_enabled(*f != Filters::default(), reset).clicked() {
+    let reset = Button::ghost("Reset Options").size(Size::Xs);
+    let changed = *f != Filters::default() || !*aliases;
+    if ui.add_enabled(changed, reset).clicked() {
         *f = Filters::default();
+        *aliases = true;
     }
 }
 
@@ -1393,7 +1416,7 @@ pub fn alias_dialog(ctx: &egui::Context, app: &mut App) {
         }
         app.tree.drawn.alias = Some([field.rect, cancel.rect, set.rect]);
     });
-    if answer.is_none() && modal.should_close() {
+    if answer.is_none() && carbon::left(&modal) {
         answer = Some(false);
     }
     match answer {

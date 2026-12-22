@@ -220,3 +220,12 @@ proptest! {
         exercise(b);
     }
 }
+
+#[test]
+fn metadata_nested_without_end_is_read_without_going_down_all_the_way() {
+    let deep = format!("<CNcomment><TX>hello</TX>{}", "<a>".repeat(200_000));
+    let (comment, _) = mdf::comment_and_properties(&deep);
+    assert_eq!(comment, "hello");
+    let closed = format!("{}{}", "<a>".repeat(200_000), "</a>".repeat(200_000));
+    assert!(mdf::parse_xml(&closed).is_some());
+}

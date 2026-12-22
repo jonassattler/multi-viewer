@@ -16,20 +16,23 @@
 //! of them is the one every map on the web is ([`earth`]), with a map that the user has under it
 //! ([`maps`]). An x and a y are on a plane.
 
+mod aside;
 pub mod bands;
 pub mod dialog;
 pub mod earth;
 pub mod guess;
+mod line;
 pub mod map;
 pub mod maps;
 pub mod path_menu;
+pub mod picture;
 pub mod rose;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use egui::Color32;
-use tsmodel::{DatasetHandle, F64s, SeriesId, TimeBase, TimeBaseId, Track, Unit};
+use tsmodel::{held, DatasetHandle, F64s, SeriesId, TimeBase, TimeBaseId, Track, Unit};
 
 use crate::app::{App, LineColour};
 use crate::carbon;
@@ -150,8 +153,6 @@ pub struct Geo {
     custom: HashMap<PathKey, Color32>,
     /// The series on the map, beside their paths, in the order they came there.
     on_map: Vec<SeriesKey>,
-    /// Those of them that are not to be seen beside their paths for now.
-    hidden: HashSet<SeriesKey>,
     next_stamp: u64,
     /// What is being picked for a time, in the Issues and on the map.
     pub edits: HashMap<(FileId, TimeBaseId), dialog::Edit>,
@@ -193,20 +194,6 @@ impl Geo {
 
     pub(crate) fn take_off(&mut self, gone: impl Fn(SeriesKey) -> bool) {
         self.on_map.retain(|&key| !gone(key));
-        self.hidden.retain(|&key| !gone(key));
-    }
-
-    /// Whether a series on the map is not to be seen there for now: only its slider is.
-    pub fn is_hidden(&self, key: SeriesKey) -> bool {
-        self.hidden.contains(&key)
-    }
-
-    pub(crate) fn hide(&mut self, key: SeriesKey, yes: bool) {
-        if !yes {
-            self.hidden.remove(&key);
-        } else if self.on_map.contains(&key) {
-            self.hidden.insert(key);
-        }
     }
 
     pub fn colour(&self, path: &PathKey, dark: bool) -> Color32 {
@@ -598,45 +585,65 @@ fn track_of(handle: &DatasetHandle, channels: &Channels, of: &MadeOf) -> Result<
         return Err(text::quoted(e));
     }
     let (tx, mut x) = summed(handle, &channels.x, &of.factors[0])?;
-    let (ty, y) = summed(handle, &channels.y, &of.factors[1])?;
-    let time = |id| handle.time(id).map_err(text::quoted);
+    let (ty, mut y) = summed(handle, &channels.y, &of.factors[1])?;
+    let time = |id| handle.time(id).map(|t| t.to_vec()).map_err(text::quoted);
     let kind = channels.kind;
     if kind == Kind::LatLon {
         go_on(&mut x);
     }
     // A receiver that does not know where it is says so, in a file that tells, by samples that
     // are not valid; else by what is nowhere, or by 0, 0, which is in the sea off Ghana.
-    let known = |(t, x, y): (f64, f64, f64)| {
+    let known = |x: f64, y: f64| {
         let nowhere = kind == Kind::LatLon && (y.abs() > 90.0 || (x == 0.0 && y == 0.0));
-        if nowhere {
-            (t, f64::NAN, f64::NAN)
-        } else {
-            (t, x, y)
-        }
+        x.is_finite() && y.is_finite() && !nowhere
     };
     let scale = |bounds| scale(kind, bounds);
     let apart = |[sx, sy]: [f64; 2], a: [f64; 2], b: [f64; 2]| match kind {
         Kind::LatLon => basemap::distance(a, b),
         Kind::Plane => ((b[0] - a[0]) * sx).hypot((b[1] - a[1]) * sy),
     };
-    let track = if tx == ty {
+    // In a table with a row for whatever comes in there may be none that has both of them.
+    let both = x.iter().zip(&y).filter(|(x, y)| x.is_finite() && y.is_finite()).count();
+    let either = [&x, &y].map(|v| v.iter().filter(|v| v.is_finite()).count());
+    let track = if tx == ty && 2 * both >= either[0].min(either[1]) {
         let t = time(tx)?;
-        let t = (0..x.len()).map(|i| t.get(i as u64).unwrap_or(f64::NAN));
-        let samples = t.zip(x.iter().zip(&y)).map(|(t, (&x, &y))| known((t, x, y)));
-        Track::measured(samples, scale, apart)
+        let all = x.len().min(y.len()).min(t.len());
+        let (t, x, y) = (&t[..all], &mut x[..all], &mut y[..all]);
+        for (x, y) in x.iter_mut().zip(y.iter_mut()).filter(|(x, y)| !known(**x, **y)) {
+            (*x, *y) = (f64::NAN, f64::NAN);
+        }
+        let mut kept = vec![false; all];
+        let usual = held::release(t, &mut [x, y], &mut kept);
+        let samples = (0..all).filter(|&i| kept[i]).map(|i| (t[i], x[i], y[i]));
+        let track = Track::measured(samples, scale, apart);
+        match usual {
+            Some(usual) => track.map(|track| track.measured_every(usual.time)),
+            None => track,
+        }
     } else {
         // Each with times of its own: at those of the one that has more of them, the other is
         // between its samples.
-        let (x_has, t, o) = if x.len() >= y.len() { (true, tx, ty) } else { (false, ty, tx) };
-        let (more, fewer) = if x_has { (&x, &y) } else { (&y, &x) };
-        let (t, o) = (time(t)?, time(o)?);
-        let others = fewer.iter().enumerate();
-        let others = others.map(|(i, &v)| (o.get(i as u64).unwrap_or(f64::NAN), v, 0.0));
+        let (mut tx, mut ty) = (time(tx)?, time(ty)?);
+        for (t, v) in [(&mut tx, &mut x), (&mut ty, &mut y)] {
+            t.resize(v.len(), f64::NAN);
+            // On its own a 0 may be no degree at all: nothing is on its way there.
+            let zero = |v: f64| kind == Kind::LatLon && v == 0.0;
+            let mut of: Vec<f64> = v.iter().map(|&v| if zero(v) { f64::NAN } else { v }).collect();
+            held::release(t, &mut [&mut of], &mut vec![false; v.len()]);
+            v.iter_mut().zip(of).filter(|(_, of)| !of.is_nan()).for_each(|(v, of)| *v = of);
+        }
+        let x_has = x.len() >= y.len();
+        let (more, fewer) = if x_has { ((&tx, &x), (&ty, &y)) } else { ((&ty, &y), (&tx, &x)) };
+        let others = fewer.0.iter().zip(fewer.1).map(|(&t, &v)| (t, v, 0.0));
         let other = Track::new(others, |_| [1.0, 1.0]);
         let at = |t: f64| other.as_ref().and_then(|o| o.at(t)).map_or(f64::NAN, |[v, _]| v);
-        let samples = more.iter().enumerate().map(|(i, &v)| {
-            let t = t.get(i as u64).unwrap_or(f64::NAN);
-            known(if x_has { (t, v, at(t)) } else { (t, at(t), v) })
+        let samples = more.0.iter().zip(more.1).map(|(&t, &v)| {
+            let (x, y) = if x_has { (v, at(t)) } else { (at(t), v) };
+            if known(x, y) {
+                (t, x, y)
+            } else {
+                (t, f64::NAN, f64::NAN)
+            }
         });
         Track::measured(samples, scale, apart)
     };

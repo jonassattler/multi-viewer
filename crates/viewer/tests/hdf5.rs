@@ -178,6 +178,52 @@ fn legends_say_the_names_or_the_aliases() {
     assert_eq!(run.app.label(a), "run_1 › speed_1 [km/h]");
 }
 
+/// The attribute `Alias` of a dataset is its alias from the start; it is changed and taken away as
+/// any other.
+#[test]
+fn an_alias_in_the_file_is_taken_over() {
+    let mut file = hdf5_pure::FileBuilder::new();
+    let text = |s: &str| hdf5_pure::AttrValue::String(s.to_owned());
+    file.create_dataset("ch_17")
+        .with_f64_data(&[1.0, 2.0])
+        .set_attr("Alias", text("Oil temperature"));
+    file.create_dataset("ch_18").with_f64_data(&[1.0, 2.0]).set_attr("ALIAS_NAME", text("ch_18"));
+    file.create_dataset("ch_19").with_f64_data(&[1.0, 2.0]);
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("aliases.h5");
+    std::fs::write(&path, file.finish().unwrap()).unwrap();
+
+    let mut run = Run::new();
+    let file = run.open(path.clone());
+    let ds = run.app.dataset(file).unwrap().clone();
+    let key = |name: &str| {
+        let series = ds.series.iter().find(|s| s.name == name).unwrap().id;
+        SeriesKey { file, series }
+    };
+    let oil = key("ch_17");
+    assert_eq!(run.app.series_name(oil), "Oil temperature • ch_17");
+    // One that says no more than the name is none.
+    assert_eq!(run.app.series_name(key("ch_18")), "ch_18");
+    assert_eq!(run.app.series_name(key("ch_19")), "ch_19");
+
+    // The search finds it by that, unless it is not to.
+    let found = |run: &mut Run, by_alias: bool| {
+        run.app.settings.search_aliases = by_alias;
+        run.app.tree.search = "oil".into();
+        run.settle();
+        run.app.tree.matches
+    };
+    assert_eq!([found(&mut run, true), found(&mut run, false)], [1, 0]);
+
+    run.act(Action::SetAlias(Named::Series(oil), "Water".into()));
+    assert_eq!(run.app.series_name(oil), "Water • ch_17");
+    run.act(Action::SetAlias(Named::Series(oil), String::new()));
+    assert_eq!(run.app.series_name(oil), "ch_17");
+    // Opened another time it has it again.
+    run.act(Action::CloseFile(file));
+    let file = run.open(path);
+    assert_eq!(run.app.series_name(SeriesKey { file, ..oil }), "Oil temperature • ch_17");
+}
+
 #[test]
 fn attributes_are_read_once_something_is_selected() {
     let mut run = Run::new();

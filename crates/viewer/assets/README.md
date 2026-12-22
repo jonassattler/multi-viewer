@@ -19,4 +19,4 @@ Embedded in the binary with `include_bytes!` (see `src/carbon.rs`), the scripts 
 - The colours of paths on the map (`PATHS`) are of the same families, of which five were picked so
   that each is told from its neighbours without red or green, on white and on Gray 100.
 - `scripts/`: the example scripts for post processing, and the README that says how one is
-  written. "Add example scripts" writes them into the user's scripts folder.
+  written. "Add Example Scripts" writes them into the user's scripts folder.

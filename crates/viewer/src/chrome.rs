@@ -40,7 +40,7 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
     ui.horizontal(|ui| {
         carbon::header_name(ui, "multi-viewer");
         if carbon::header_item(ui, "Open…", false)
-            .hint("Open MDF, RPC III, Parquet or HDF5 files (Ctrl+O)")
+            .hint("Open MDF, RPC III, Parquet, HDF5 or CSV files (Ctrl+O)")
             .clicked()
         {
             app.act(Action::OpenDialog);
@@ -53,9 +53,9 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let close = carbon::window_button(ui, Icon::Close, "Close", true);
             let (icon, label) =
-                if maximised { (Icon::Popup, "Restore") } else { (Icon::Square, "Maximise") };
+                if maximised { (Icon::Popup, "Restore") } else { (Icon::Square, "Maximize") };
             let size = carbon::window_button(ui, icon, label, false);
-            let minimise = carbon::window_button(ui, Icon::Subtract, "Minimise", false);
+            let minimise = carbon::window_button(ui, Icon::Subtract, "Minimize", false);
             buttons = [minimise.rect, size.rect, close.rect];
             let ctx = ui.ctx();
             if close.hint("Close").clicked() {
@@ -64,7 +64,7 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
             if size.hint(label).clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximised));
             }
-            if minimise.hint("Minimise").clicked() {
+            if minimise.hint("Minimize").clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
         });
@@ -195,11 +195,6 @@ pub fn let_go(ctx: &egui::Context, input: &mut egui::RawInput) {
     input.events.splice(0..0, std::iter::once(release).chain(gone));
 }
 
-/// A heading inside a menu: `label-01`, secondary.
-fn menu_heading(ui: &mut Ui, text: &str) {
-    carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, text)));
-}
-
 /// The files that were opened last, to open them again: each after the badge of its format. Where
 /// the menu and what is in it is.
 fn recent_menu(ui: &mut Ui, app: &mut App) -> RecentGeom {
@@ -296,7 +291,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     carbon::menu(&response).show(|ui| {
         ui.set_min_width(260.0);
         ui.spacing_mut().item_spacing.y = 0.0;
-        menu_heading(ui, "Theme");
+        carbon::menu_heading(ui, "Theme");
         carbon::in_menu(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
@@ -306,7 +301,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
             });
         });
         carbon::menu_divider(ui);
-        menu_heading(ui, "Time");
+        carbon::menu_heading(ui, "Time");
         carbon::in_menu(ui, |ui| {
             let seconds = carbon::checkbox(ui, &mut s.only_seconds, "Only Seconds");
             last.only_seconds = Some(seconds.rect);
@@ -314,7 +309,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
                 "Write times as seconds, 3725.5 s. Off, they are written as a clock, \
                      1:02:05.5, and as seconds only under a minute, 5.25 s.",
             );
-            ui.add_enabled(starts >= 2, Checkbox::new(align, "Align files by recording start"))
+            ui.add_enabled(starts >= 2, Checkbox::new(align, "Align Files by Recording Start"))
                 .hint(
                     "Place each file's series at its recording's start time relative to \
                          the earliest file, rather than every file from 0",
@@ -322,17 +317,18 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
                 .hint_disabled("Needs two or more files that know when they were recorded");
         });
         carbon::menu_divider(ui);
-        load_dbc = ui
-            .add_enabled_ui(can > 0, |ui| carbon::menu_item(ui, "Load DBC for all files…"))
-            .inner
-            .hint(format!(
-                "Decode the CAN frames of every open file that holds them ({can}) with a \
-                     DBC file. The DBC button beside a file in the list loads one for that \
-                     file alone."
-            ))
-            .hint_disabled("No open file holds CAN frames")
-            .clicked();
-        if load_dbc {
+        let plots_item = carbon::menu_item(ui, "Plot Settings")
+            .hint("How plots are drawn, what their legends say, and the colors they have");
+        last.plot_settings_item = Some(plots_item.rect);
+        open_plots = plots_item.clicked();
+        if open_plots {
+            ui.close();
+        }
+        let controls_item = carbon::menu_item(ui, "Controls")
+            .hint("What the mouse does on a plot, and the keys held with it");
+        last.controls_item = Some(controls_item.rect);
+        open_controls = controls_item.clicked();
+        if open_controls {
             ui.close();
         }
         // A plain item, not a submenu: the table it opens holds dropdowns, and egui
@@ -344,11 +340,11 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         if open_units {
             ui.close();
         }
-        let controls_item = carbon::menu_item(ui, "Controls")
-            .hint("What the mouse does on a plot, and the keys held with it");
-        last.controls_item = Some(controls_item.rect);
-        open_controls = controls_item.clicked();
-        if open_controls {
+        let maps_item = carbon::menu_item(ui, "Maps")
+            .hint("The maps that can be under a path: add them, and take them away");
+        last.maps_item = Some(maps_item.rect);
+        open_maps = maps_item.clicked();
+        if open_maps {
             ui.close();
         }
         let post_item = carbon::menu_item(ui, "Post Processing")
@@ -358,20 +354,6 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         if open_post {
             ui.close();
         }
-        let maps_item = carbon::menu_item(ui, "Maps")
-            .hint("The maps that can be under a path: add them, and take them away");
-        last.maps_item = Some(maps_item.rect);
-        open_maps = maps_item.clicked();
-        if open_maps {
-            ui.close();
-        }
-        let watermark_item = carbon::menu_item(ui, "Watermarking")
-            .hint("A text or an image over the whole application, and lines under it");
-        last.watermark_item = Some(watermark_item.rect);
-        open_watermark = watermark_item.clicked();
-        if open_watermark {
-            ui.close();
-        }
         let advanced_item = carbon::menu_item(ui, "Advanced")
             .hint("What channels are called in your files that are a time or a position");
         last.advanced_item = Some(advanced_item.rect);
@@ -379,16 +361,30 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         if open_advanced {
             ui.close();
         }
+        carbon::menu_divider(ui);
+        let watermark_item = carbon::menu_item(ui, "Watermarking")
+            .hint("A text or an image over the whole application, and lines under it");
+        last.watermark_item = Some(watermark_item.rect);
+        open_watermark = watermark_item.clicked();
+        if open_watermark {
+            ui.close();
+        }
         carbon::in_menu(ui, |ui| {
-            let on = carbon::checkbox(ui, &mut s.watermark.enabled, "Show watermark");
+            let on = carbon::checkbox(ui, &mut s.watermark.enabled, "Show Watermark");
             last.watermark_on = Some(on.rect);
         });
         carbon::menu_divider(ui);
-        let plots_item = carbon::menu_item(ui, "Plot Settings")
-            .hint("How plots are drawn, what their legends say, and the colors they have");
-        last.plot_settings_item = Some(plots_item.rect);
-        open_plots = plots_item.clicked();
-        if open_plots {
+        load_dbc = ui
+            .add_enabled_ui(can > 0, |ui| carbon::menu_item(ui, "Load DBC for All Files…"))
+            .inner
+            .hint(format!(
+                "Decode the CAN frames of every open file that holds them ({can}) with a \
+                     DBC file. The DBC button beside a file in the list loads one for that \
+                     file alone."
+            ))
+            .hint_disabled("No open file holds CAN frames")
+            .clicked();
+        if load_dbc {
             ui.close();
         }
         carbon::menu_divider(ui);
@@ -558,9 +554,7 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
                 None if maps.is_some() => maps.unwrap_or_default(),
                 None if reading == 1 => "Reading a time series…".to_owned(),
                 None if reading > 1 => format!("Reading {reading} time series…"),
-                None if app.export.doing.is_some() => {
-                    app.export.doing.unwrap_or_default().to_owned()
-                }
+                None if app.export.doing.is_some() => app.export.doing.clone().unwrap_or_default(),
                 None => "Reading…".to_owned(),
             };
             ui.label(RichText::new(text).size(carbon::LABEL).color(t.text_secondary));
@@ -613,6 +607,7 @@ pub fn badge(kind: Option<FileKind>) -> (&'static str, &'static str) {
         Some(FileKind::Rpc3) => ("R", "RPC III"),
         Some(FileKind::Parquet) => ("P", "Parquet"),
         Some(FileKind::Hdf5) => ("H", "HDF5"),
+        Some(FileKind::Csv) => ("C", "CSV"),
         Some(FileKind::Other) => ("?", "other"),
         None => ("…", "not open yet"),
     }
@@ -626,6 +621,7 @@ pub fn badge_tag(t: &Tokens, kind: Option<FileKind>) -> Tag {
         Some(FileKind::Rpc3) => t.tag_purple,
         Some(FileKind::Parquet) => t.tag_magenta,
         Some(FileKind::Hdf5) => t.tag_green,
+        Some(FileKind::Csv) => t.tag_cyan,
         Some(FileKind::Other) | None => t.tag_gray,
     }
 }

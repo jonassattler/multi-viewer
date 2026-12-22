@@ -49,7 +49,7 @@ use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, Vec2,
 };
-use plotcore::{Axis, Figure, TextRole};
+use plotcore::{Axis, Figure, Layer, Mark, MarkKind, TextRole};
 use plotcore_egui::{PlotView, Strokes};
 use tsmodel::TimeData;
 
@@ -66,6 +66,7 @@ use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
 use crate::names::{FilePart, Name};
 use crate::pixels::{self, Pixels};
 use crate::post;
+use crate::same::Same;
 use crate::settings::LineMode;
 use crate::slider::{Hold, Marked, Slider, STEP_INSET};
 use crate::style::{self, Interp, Marks};
@@ -153,6 +154,8 @@ pub struct Geometry {
     pub menu: Vec<(String, Rect)>,
     /// What says on a band that is drawn over a plot what it is of, a line each.
     pub band_marks: Vec<Vec<Pos2>>,
+    /// The numbers beside it, those of its two corners last.
+    pub band_says: Vec<String>,
 }
 
 impl Default for Geometry {
@@ -171,6 +174,7 @@ impl Default for Geometry {
             pinned: Vec::new(),
             menu: Vec::new(),
             band_marks: Vec::new(),
+            band_says: Vec::new(),
         }
     }
 }
@@ -254,9 +258,18 @@ struct Fig {
 pub(crate) struct Built {
     /// Each series, its samples, its transform and unit conversion, and whether it is a
     /// staircase.
-    members: Vec<(SeriesKey, usize, [u64; 4], bool)>,
+    members: Vec<(SeriesKey, MadeOf, [u64; 4], bool)>,
     /// Several series in one figure, and how.
     shared: Option<GroupMode>,
+}
+
+/// The samples of a series: which those are, or why there are none.
+#[derive(Clone, Debug, PartialEq)]
+enum MadeOf {
+    Unplaced,
+    Loading,
+    Nothing,
+    Samples(Same<Prepared>),
 }
 
 /// A plot being moved by hand, with the transform modifier: what was taken hold of is kept
@@ -589,6 +602,7 @@ impl PaneState {
         let loading = plots.iter().flat_map(|p| &p.rows).any(|r| r.loading);
         Subject {
             plots,
+            map: None,
             x: self.x_view.or(self.extent),
             whole: self.extent,
             clock: !app.settings.only_seconds,
@@ -667,10 +681,10 @@ fn signature(
         .iter()
         .map(|&key| {
             let data = match app.data.get(&key) {
-                _ if app.unplaced(key).is_some() => 2,
-                Some(SeriesData::Ready(p)) => std::sync::Arc::as_ptr(p) as usize,
-                Some(SeriesData::Loading) => 1,
-                _ => 0,
+                _ if app.unplaced(key).is_some() => MadeOf::Unplaced,
+                Some(SeriesData::Ready(p)) => MadeOf::Samples(Same::of(p)),
+                Some(SeriesData::Loading) => MadeOf::Loading,
+                _ => MadeOf::Nothing,
             };
             let t = app.transform(key);
             let shift = t.shift + offsets.get(&key.file).copied().unwrap_or(0.0);
@@ -1846,6 +1860,7 @@ impl PaneState {
         let mut regauged = false;
         self.last.menu.clear();
         self.last.band_marks.clear();
+        self.last.band_says.clear();
         for it in &mut items {
             let Some(item) = self.model.item(it.id).cloned() else { continue };
             if item.is_group() {
@@ -1997,6 +2012,11 @@ impl PaneState {
                     let marks = controls.band_marks(keys, band, Rect::from_min_max(min, max));
                     paint_band_marks(ui, row.pane.unwrap_or(row.figure), &marks);
                     self.last.band_marks = marks;
+                    let over = fig.view.last_scene().map_or(&[][..], |scene| &scene.over);
+                    let says =
+                        |mark: &&Mark| mark.kind == MarkKind::Text && mark.layer == Layer::Overlay;
+                    self.last.band_says =
+                        over.iter().filter(says).map(|mark| mark.text.clone()).collect();
                 }
             }
             it.outlines = outlines(app, &item, it);
@@ -2463,8 +2483,8 @@ impl PaneState {
             });
         }
         let (icon, hint) = match (item.collapsed, group) {
-            (false, false) => (Icon::Subtract, "Minimise: only this line of the plot stays"),
-            (false, true) => (Icon::Subtract, "Minimise: only this line of the group stays"),
+            (false, false) => (Icon::Subtract, "Minimize: only this line of the plot stays"),
+            (false, true) => (Icon::Subtract, "Minimize: only this line of the group stays"),
             (true, false) => (Icon::Maximize, "Show the plot again"),
             (true, true) => (Icon::Maximize, "Show the group's plots again"),
         };
@@ -3254,9 +3274,9 @@ fn options_button(
     seen: &mut Vec<(String, Rect)>,
 ) {
     let hint = if item.is_group() {
-        "Plot Options of the plots in this group: their colours, marks, and the line"
+        "Plot Options of the plots in this group: their colors, marks, and the line"
     } else {
-        "Plot Options: the colour, marks, and the line"
+        "Plot Options: the color, marks, and the line"
     };
     let id = Id::unique(("plot options", item.id));
     let response = menu_button(ui, rect, id, Icon::Settings, hint);
@@ -3282,7 +3302,7 @@ pub fn plot_options(
     let mut note = |text: &str, rect: Rect| seen.push((text.to_owned(), rect));
     let other = carbon::menu_item(ui, "Different Color");
     note("Different Color", other.rect);
-    if other.hint("The next of the palette's colours that no other plot has").clicked() {
+    if other.hint("The next of the palette's colors that no other plot has").clicked() {
         acts.push(Action::OtherColour(key));
     }
     let now = app.colour_of(key);
@@ -3336,7 +3356,7 @@ fn group_options(
     seen: &mut Vec<(String, Rect)>,
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
+    carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in This Group")));
     for &key in members {
         let name = in_menu(ui, &app.label(key));
         carbon::submenu(ui, name, app.swatch(key), |ui| plot_options(ui, app, key, acts, seen));
@@ -3386,7 +3406,7 @@ fn plot_menu(
                 return;
             }
             ui.spacing_mut().item_spacing.y = 0.0;
-            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in this group")));
+            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in This Group")));
             for &key in members {
                 let name = app.label(key);
                 let item = in_menu(ui, &name);

@@ -110,6 +110,7 @@ pub struct Tokens {
     pub tag_gray: Tag,
     pub tag_green: Tag,
     pub tag_blue: Tag,
+    pub tag_cyan: Tag,
     pub tag_purple: Tag,
     pub tag_teal: Tag,
     pub tag_magenta: Tag,
@@ -202,6 +203,7 @@ pub const WHITE: Tokens = Tokens {
     tag_gray: tag(0xe0e0e0, 0x161616, 0xd1d1d1),
     tag_green: tag(0xa7f0ba, 0x0e6027, 0x74e792),
     tag_blue: tag(0xd0e2ff, 0x0043ce, 0xb8d3ff),
+    tag_cyan: tag(0xbae6ff, 0x00539a, 0x99daff),
     tag_purple: tag(0xe8daff, 0x6929c4, 0xdcc7ff),
     tag_teal: tag(0x9ef0f0, 0x005d5d, 0x57e5e5),
     tag_magenta: tag(0xffd6e8, 0x9f1853, 0xffbdda),
@@ -273,6 +275,7 @@ pub const G100: Tokens = Tokens {
     tag_gray: tag(0x525252, 0xf4f4f4, 0x636363),
     tag_green: tag(0x0e6027, 0xa7f0ba, 0x11742f),
     tag_blue: tag(0x0043ce, 0xd0e2ff, 0x0053ff),
+    tag_cyan: tag(0x00539a, 0xbae6ff, 0x0066bd),
     tag_purple: tag(0x6929c4, 0xe8daff, 0x7c3dd6),
     tag_teal: tag(0x005d5d, 0x9ef0f0, 0x007070),
     tag_magenta: tag(0x9f1853, 0xffd6e8, 0xbf1d63),
@@ -416,7 +419,7 @@ pub fn of(ui: &Ui) -> &'static Tokens {
 pub const BODY: f32 = 14.0;
 /// `label-01` and `helper-text-01`: labels of fields, counts, helper text.
 pub const LABEL: f32 = 12.0;
-/// `heading-03`: the name at the top of the right panel.
+/// `heading-03`: what a modal is called.
 pub const HEADING: f32 = 20.0;
 /// Numbers, in Plex Mono: between `code-01` and `code-02`, to sit beside 14 px text.
 pub const CODE: f32 = 13.0;
@@ -715,11 +718,11 @@ impl Icon {
     }
 }
 
-/// The textures icons were rasterised into, by icon, layer and size in pixels; kept with the
-/// context, whose textures they are.
 /// An icon's texture: the icon, whether it is its inner part, its size in pixels.
 type TextureKey = (Icon, bool, u32);
 
+/// The textures icons were rasterised into, by icon, layer and size in pixels; kept with the
+/// context, whose textures they are.
 #[derive(Clone, Default)]
 struct Textures(Arc<Mutex<HashMap<TextureKey, TextureHandle>>>);
 
@@ -1962,11 +1965,60 @@ pub fn name_field(
     response
 }
 
+/// Carbon's number input, without its label, of `size` whatever it says: a drag value is as wide as
+/// its text, and one with a long unit would push away what is beside it. A line under it, or the
+/// focus around it while it is written.
+pub fn number_field(ui: &mut Ui, size: Vec2, value: egui::DragValue<'_>) -> Response {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let mut within = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    within.shrink_clip_rect(rect);
+    let response = within.add_sized(size, value.clip_text(true));
+    if response.has_focus() {
+        focus_ring(ui.painter(), of(ui), rect, false);
+    } else {
+        underline(ui, rect);
+    }
+    response
+}
+
+/// A share in percent under its name, `width` wide: Carbon's slider, and beside it the number in a
+/// field `height` tall. The slider.
+pub fn percent(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+    [width, height]: [f32; 2],
+) -> Response {
+    const NUMBER: f32 = 64.0;
+    ui.label(key(ui, name));
+    // As tall as the field from the start, or the slider would be in the middle of a lower line.
+    let line = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(vec2(width, height), line, |ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        let slider = slider(ui, value, range.clone(), width - NUMBER - 16.0, name);
+        let number = egui::DragValue::new(value).range(range).suffix(" %");
+        number_field(ui, vec2(NUMBER, height), number.update_while_editing(false));
+        slider
+    })
+    .inner
+}
+
+/// Text that helps with what is above it, or below: Carbon's `helper-text-01`.
+pub fn helper(ui: &mut Ui, text: impl Into<String>) -> Response {
+    ui.label(RichText::new(text).size(LABEL).color(of(ui).text_helper))
+}
+
 /// What is not an item in a menu -- a heading, radio buttons, a checkbox -- inset as far as
 /// an item's text is, as Carbon's menus have everything.
 pub fn in_menu<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let inset = Margin::symmetric(MENU_INSET as i8, 2);
     egui::Frame::new().inner_margin(inset).show(ui, add).inner
+}
+
+/// What some of the things in a menu are about, over them.
+pub fn menu_heading(ui: &mut Ui, text: &str) {
+    in_menu(ui, |ui| ui.label(key(ui, text)));
 }
 
 /// Say in the middle of `room` what can be done to have something there, in as many lines as that
@@ -2123,14 +2175,50 @@ pub fn modal<R>(
 
 /// What a modal says, under its heading.
 pub fn modal_body<R>(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    modal_close(ui);
     egui::Frame::new()
         .inner_margin(Margin { left: 16, right: 16, top: 16, bottom: 32 })
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            ui.label(RichText::new(heading).font(sans(HEADING)));
+            modal_heading(ui, heading);
             add(ui)
         })
         .inner
+}
+
+/// How large the × of a modal is.
+pub const MODAL_CLOSE: f32 = 40.0;
+
+/// The × in the corner of a modal that nothing is in yet: it leaves everything as it is, as Escape
+/// does, and [`left`] says so.
+pub fn modal_close(ui: &mut Ui) {
+    let at = ui.cursor().min + vec2(ui.available_width() - MODAL_CLOSE, 0.0);
+    let rect = Rect::from_min_size(at, Vec2::splat(MODAL_CLOSE));
+    let id = ui.scope_id().with("close the modal");
+    if icon_button_at(ui, rect, id, Icon::Close).hint("Close").clicked() {
+        ui.close();
+    }
+}
+
+/// What a modal is called, and the gap under that. It is as wide as the × beside it lets it be.
+pub fn modal_heading(ui: &mut Ui, heading: &str) {
+    ui.scope(|ui| {
+        // The × reaches as far into the margin as that is wide.
+        ui.set_max_width(ui.available_width() - MODAL_CLOSE + 16.0);
+        ui.add(egui::Label::new(RichText::new(heading).font(sans(HEADING))).truncate());
+    });
+    ui.add_space(16.0 - ui.spacing().item_spacing.y);
+}
+
+/// Whether a modal is to be closed with nothing done: by its ×, or by Escape, unless that is for a
+/// list that is open in it. A click beside it is none of them, or one that misses would throw away
+/// what was picked.
+pub fn left<R>(modal: &egui::ModalResponse<R>) -> bool {
+    let ctx = &modal.response.ctx;
+    let escape = modal.is_top_modal
+        && !modal.any_popup_open
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    escape || modal.response.should_close()
 }
 
 /// The buttons across a modal's foot: the one that leaves things as they are, and the one
@@ -2139,7 +2227,8 @@ pub fn modal_buttons(ui: &mut Ui, width: f32, leave: &str, go: &str) -> [Respons
     button_row(ui, width, [(Button::secondary(leave), true), (Button::primary(go), true)])
 }
 
-/// Buttons across a modal's foot, as wide as one another, and whether each can be clicked.
+/// Buttons across a modal's foot, as wide as one another, and whether each can be clicked. One
+/// that is alone is as wide as one of two, at the right.
 pub fn button_row<const N: usize>(
     ui: &mut Ui,
     width: f32,
@@ -2147,8 +2236,13 @@ pub fn button_row<const N: usize>(
 ) -> [Response; N] {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
-        let each = ((width - (N - 1) as f32) / N as f32).floor();
+        let of = N.max(2);
+        let each = ((width - (of - 1) as f32) / of as f32).floor();
         let mut room = width;
+        if N == 1 {
+            ui.add_space(each + 1.0);
+            room -= each + 1.0;
+        }
         let mut n = 0;
         buttons.map(|(button, enabled)| {
             n += 1;
@@ -2178,7 +2272,9 @@ pub fn on_layer(ui: &mut Ui) {
 
 /// The line under a Carbon field -- a text box, a dropdown, a number -- at `rect`'s bottom.
 pub fn underline(ui: &Ui, rect: Rect) {
-    let stroke = Stroke::new(1.0, of(ui).border_strong_01);
+    let t = of(ui);
+    let ink = if ui.is_enabled() { t.border_strong_01 } else { t.border_subtle_01 };
+    let stroke = Stroke::new(1.0, ink);
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, stroke);
 }
 
@@ -2435,9 +2531,11 @@ mod tests {
     #[test]
     fn every_icon_rasterises() {
         let all = [
+            Icon::Add,
             Icon::ArrowsHorizontal,
             Icon::CaretDown,
             Icon::CaretRight,
+            Icon::ChartLine,
             Icon::Checkmark,
             Icon::CheckmarkFilled,
             Icon::ChevronDown,
@@ -2456,11 +2554,14 @@ mod tests {
             Icon::LineHorizontal,
             Icon::LineRising,
             Icon::LineFalling,
+            Icon::Map,
             Icon::Maximize,
+            Icon::Pointer,
             Icon::Popup,
             Icon::Reset,
             Icon::RightPanelClose,
             Icon::RightPanelOpen,
+            Icon::RotateFit,
             Icon::Search,
             Icon::Settings,
             Icon::Square,
@@ -2475,6 +2576,110 @@ mod tests {
                 assert!(rasterise(inner, 16).is_some_and(|i| i.pixels.iter().any(|p| p.a() > 0)));
             }
         }
+    }
+
+    /// The caret is where the text is, and both are in the middle of the field: in one that says
+    /// only its hint, in one with an alias, and in one whose text is longer than it is.
+    #[test]
+    fn the_caret_and_the_text_are_in_the_middle_of_a_field() {
+        type Field = fn(&mut Ui, &mut String) -> Response;
+        let fields: [(&str, f32, Field); 4] = [
+            ("text", 40.0, |ui, s| text_field(ui, s, "a", "None", vec2(200.0, 40.0))),
+            ("alias", 40.0, |ui, s| {
+                name_field(ui, s, "b", "None", vec2(200.0, 40.0), |a| Name::alias(a))
+            }),
+            ("small alias", 24.0, |ui, s| {
+                name_field(ui, s, "c", "None", vec2(200.0, 24.0), |a| Name::alias(a))
+            }),
+            ("search", 32.0, |ui, s| search(ui, s, "d", "None", 32.0)),
+        ];
+        for (name, height, field) in fields {
+            for text in ["", "speed", "The speed over ground as the receiver has it"] {
+                let ctx = Context::default();
+                install(&ctx);
+                let mut text = text.to_owned();
+                let mut middle = 0.0;
+                let mut out = None;
+                for _ in 0..3 {
+                    let one = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let response = field(ui, &mut text);
+                        middle = response.rect.center().y;
+                        assert_eq!(response.rect.height(), height);
+                        response.request_focus();
+                    });
+                    out = Some((one.platform_output.ime, one.shapes.clone()));
+                    one.drop_without_applying_deltas();
+                }
+                let (ime, shapes) = out.unwrap();
+                let caret = ime.expect("the field has the focus").cursor_rect;
+                let off = caret.center().y - middle;
+                assert!(off.abs() <= 1.0, "{name}, {text:?}: the caret is off by {off}");
+                assert!(caret.height() > 10.0, "{name}, {text:?}: {caret:?}");
+                let said = shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if !t.galley.text().is_empty() => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                });
+                for said in said {
+                    // Its letters hang a little below or above the middle of their line.
+                    let off = said.center().y - middle;
+                    assert!(off.abs() <= 4.0, "{name}, {text:?}: the text is off by {off}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_modal_is_left_by_its_cross_or_by_escape_and_not_by_a_click_beside_it() {
+        let ctx = Context::default();
+        install(&ctx);
+        let window = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        // Whether it is left in a frame with these events, where it is, and where its button.
+        let frame = |events: Vec<egui::Event>| {
+            let input =
+                egui::RawInput { screen_rect: Some(window), events, ..egui::RawInput::default() };
+            let mut seen = None;
+            let out = ctx.run_ui(input, |ui| {
+                let shown = modal(ui.ctx(), "test", 400.0, |ui| {
+                    modal_body(ui, "A heading that is longer than there is room for", |ui| {
+                        ui.label("What it says");
+                    });
+                    let [close] = button_row(ui, 400.0, [(Button::primary("Close"), true)]);
+                    close.rect
+                });
+                seen = Some((left(&shown), shown.response.rect, shown.inner));
+            });
+            out.drop_without_applying_deltas();
+            seen.unwrap()
+        };
+        let click = |at: Pos2| {
+            frame(vec![egui::Event::PointerMoved(at)]);
+            [true, false].map(|pressed| {
+                let button = egui::PointerButton::Primary;
+                let modifiers = egui::Modifiers::NONE;
+                frame(vec![egui::Event::PointerButton { pos: at, button, pressed, modifiers }]).0
+            })
+        };
+        for _ in 0..3 {
+            assert!(!frame(vec![]).0);
+        }
+        let (_, rect, close) = frame(vec![]);
+        assert_eq!(rect.width(), 400.0);
+        // The button is in the right half, up to the edge.
+        assert_eq!((close.right(), close.bottom()), (rect.right(), rect.bottom()));
+        assert!((close.width() - 200.0).abs() <= 1.0, "{close:?}");
+        assert_eq!(click(rect.min - vec2(40.0, 40.0)), [false, false]);
+        assert_eq!(click(rect.center()), [false, false]);
+        assert_eq!(click(rect.right_top() + vec2(-20.0, 20.0)), [false, true]);
+        let key = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(frame(vec![key]).0);
     }
 
     /// How much lighter one colour is than the other, as WCAG has it.

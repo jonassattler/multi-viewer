@@ -108,7 +108,7 @@ const MODAL_W: f32 = 752.0;
 const LEFT_W: f32 = 312.0;
 const COLUMN_GAP: f32 = 32.0;
 /// What of the dialog is not these: in a window too short for them, they scroll.
-const AROUND: f32 = 180.0;
+const AROUND: f32 = 188.0;
 /// Between two parts of a column.
 const PART_GAP: f32 = 16.0;
 const FIELD_W: f32 = 72.0;
@@ -146,12 +146,7 @@ pub fn window(ctx: &Context, draft: &mut Draft, dark: bool, geom: &mut Geom) -> 
         }
         (geom.discard, geom.apply) = (discard.rect, apply.rect);
     });
-    // Escape while one of its lists is open closes that list, not the dialog.
-    if answer.is_none()
-        && modal.is_top_modal
-        && !modal.any_popup_open
-        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-    {
+    if answer.is_none() && carbon::left(&modal) {
         answer = Some(false);
     }
     geom.rect = modal.response.rect;
@@ -185,8 +180,7 @@ fn of_lines(ui: &mut Ui, draft: &mut Draft, dark: bool, geom: &mut Geom) {
                 .max_decimals(2)
                 .suffix(" px")
                 .update_while_editing(false);
-            let field = ui.add_sized([FIELD_W, FIELD_H], value.clip_text(true));
-            carbon::underline(ui, field.rect);
+            let field = carbon::number_field(ui, Vec2::new(FIELD_W, FIELD_H), value);
             geom.widths[n] = field.rect;
             field.hint(hint);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(72.0, FIELD_H), Sense::hover());
@@ -217,14 +211,13 @@ fn of_lines(ui: &mut Ui, draft: &mut Draft, dark: bool, geom: &mut Geom) {
             .range(0..=DISTINCT_MOST)
             .speed(1.0)
             .update_while_editing(false);
-        let field = ui.add_sized([FIELD_W, FIELD_H], value.clip_text(true));
-        carbon::underline(ui, field.rect);
+        let field = carbon::number_field(ui, Vec2::new(FIELD_W, FIELD_H), value);
         geom.few_values = field.rect;
         let hint = "A series that has no more different values than this is drawn as a staircase: \
                     each value is held until the next one. Integers are, however many they have. \
                     The Plot Options of a plot change it for that one. 0: only integers";
         field.hint(hint);
-        ui.add(egui::Label::new("Staircase up to so many values").extend()).hint(hint);
+        ui.add(egui::Label::new("Staircase Up to This Many Values").extend()).hint(hint);
     });
     let smooth = carbon::checkbox(ui, &mut draft.antialias, "Antialiasing");
     geom.antialias = smooth.rect;

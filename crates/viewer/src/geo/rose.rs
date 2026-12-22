@@ -43,36 +43,11 @@ pub(super) fn show(
     pane: Rect,
     turn: Turn,
 ) -> Option<(Geom, Option<Turn>)> {
-    if !fits(pane.size()) {
-        return None;
-    }
     let t = carbon::of(ui);
-    let corner = pane.right_top() + Vec2::new(-INSET - SIDE, INSET);
-    let rect = Rect::from_min_size(corner.round(), Vec2::splat(SIDE));
-    let middle = rect.center();
-    let north = turn.in_degrees() as f32;
-    // A direction, so far clockwise from north, as it is on the screen.
-    let to = |degrees: f32| {
-        let (sin, cos) = (north + degrees).to_radians().sin_cos();
-        Vec2::new(sin, -cos)
-    };
-    p.circle(
-        middle,
-        SIDE / 2.0 - 0.5,
-        t.background.gamma_multiply(0.85),
-        Stroke::new(1.0, t.border_strong_01),
-    );
-    // A stroke every 15°, longer for the directions with a letter.
-    for i in 0..24u8 {
-        let way = to(f32::from(i) * 15.0);
-        let long = if i % 6 == 0 { 5.0 } else { 3.0 };
-        let ends = [SIDE / 2.0 - 1.0, SIDE / 2.0 - 1.0 - long].map(|far| middle + way * far);
-        p.line_segment(ends, Stroke::new(1.0, t.border_strong_01));
-    }
-    star(p, middle, to, [t.interactive, t.icon_secondary], t.background);
+    let rect = dial(p, t, pane, turn)?;
     let mut clicked = None;
     let letters = DIRECTIONS.map(|(letter, degrees, name)| {
-        let at = middle + to(degrees) * LETTERS;
+        let at = rect.center() + way(turn, degrees) * LETTERS;
         let rect = Rect::from_center_size(at, Vec2::splat(LETTER));
         let says = format!("Turn the map so that {name} is up; the wheel turns it bit by bit");
         let response = ui.interact(rect, Id::unique(("wind rose", letter)), Sense::click());
@@ -93,6 +68,45 @@ pub(super) fn show(
         (letter, rect)
     });
     Some((Geom { rect, letters }, clicked))
+}
+
+/// Draw it for a picture, which nobody can click on. Where it is, if there is room for it.
+pub(super) fn draw(p: &Painter, t: &carbon::Tokens, pane: Rect, turn: Turn) -> Option<Rect> {
+    let rect = dial(p, t, pane, turn)?;
+    for (letter, degrees, _) in DIRECTIONS {
+        let at = rect.center() + way(turn, degrees) * LETTERS;
+        let ink = if letter == "N" { t.text_primary } else { t.text_secondary };
+        p.text(at, Align2::CENTER_CENTER, letter, carbon::semibold(carbon::LABEL), ink);
+    }
+    Some(rect)
+}
+
+/// A direction, so far clockwise from north, as it is on a map that is turned.
+fn way(turn: Turn, degrees: f32) -> Vec2 {
+    let (sin, cos) = (turn.in_degrees() as f32 + degrees).to_radians().sin_cos();
+    Vec2::new(sin, -cos)
+}
+
+/// All of it but its letters.
+fn dial(p: &Painter, t: &carbon::Tokens, pane: Rect, turn: Turn) -> Option<Rect> {
+    if !fits(pane.size()) {
+        return None;
+    }
+    let corner = pane.right_top() + Vec2::new(-INSET - SIDE, INSET);
+    let rect = Rect::from_min_size(corner.round(), Vec2::splat(SIDE));
+    let middle = rect.center();
+    let line = Stroke::new(1.0, t.border_strong_01);
+    p.circle(middle, SIDE / 2.0 - 0.5, t.background.gamma_multiply(0.85), line);
+    // A stroke every 15°, longer for the directions with a letter.
+    for i in 0..24u8 {
+        let way = way(turn, f32::from(i) * 15.0);
+        let long = if i % 6 == 0 { 5.0 } else { 3.0 };
+        let ends = [SIDE / 2.0 - 1.0, SIDE / 2.0 - 1.0 - long].map(|far| middle + way * far);
+        p.line_segment(ends, line);
+    }
+    let to = |degrees| way(turn, degrees);
+    star(p, middle, to, [t.interactive, t.icon_secondary], t.background);
+    Some(rect)
 }
 
 /// The star in its middle, each of its points half in its colour and half empty: north in the

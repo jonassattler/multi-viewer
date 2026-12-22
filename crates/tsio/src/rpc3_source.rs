@@ -89,6 +89,8 @@ fn partitions(file: &Rpc3File, ds: &mut Dataset) -> Vec<(Range<usize>, GroupId)>
     if count <= 1 {
         return Vec::new();
     }
+    // There is a channel in every partition at least, whatever the header counts.
+    let count = count.min(file.channels.len() as i64);
     let mut out = Vec::new();
     for p in 1..=count {
         let first = file.header.integer(&format!("PART.CHAN_{p}")).unwrap_or(1);
@@ -97,6 +99,9 @@ fn partitions(file: &Rpc3File, ds: &mut Dataset) -> Vec<(Range<usize>, GroupId)>
             continue;
         }
         let start = (first - 1) as usize;
+        if start >= file.channels.len() {
+            continue;
+        }
         let range = start..(start + n as usize).min(file.channels.len());
         let g = ds.add_group(&format!("Partition {p}"), GroupKind::Channels, None);
         out.push((range, g));

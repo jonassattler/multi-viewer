@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use basemap::Sight;
@@ -11,6 +12,7 @@ use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 use multi_viewer::app::{Action, App, Selection, SeriesData, Transform};
 use multi_viewer::colourmap::{ColourMap, Scheme};
 use multi_viewer::controls::{Controls, Key};
+use multi_viewer::export::Board;
 use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::geo::guess::guess;
 use multi_viewer::geo::maps::Colours;
@@ -842,6 +844,8 @@ fn the_map_of_the_earth_is_turned_with_the_wheel_and_by_its_wind_rose() {
         assert!(seen.all(|at| pane.contains(at)), "{}", rose.letters[i].0);
         // Its letters are where the directions are.
         let rose = run.app.map.last.rose.unwrap();
+        let mut seen = places.iter().filter_map(|&p| run.app.map.on_screen(p));
+        assert!(!seen.any(|at| rose.rect.contains(at)), "under the rose: {}", rose.letters[i].0);
         let top = rose.letters.iter().min_by(|a, b| a.1.top().total_cmp(&b.1.top())).unwrap();
         assert_eq!(top.0, rose.letters[i].0);
     }
@@ -1405,13 +1409,11 @@ fn nothing_out_of_the_ordinary_is_lost_beside_a_path() {
         run.wheel(pane.center(), notches);
         let steps = run.app.map.bands.steps(speed);
         let values: Vec<f64> = steps.iter().map(|(_, v)| *v).collect();
-        // The fastest and the slowest of it, as far away as that is; the farthest from the mean
-        // is painted last.
+        // The fastest and the slowest of it, as far away as that is.
         let has = |v: f64| values.iter().any(|x| near(*x, v, 1e-9 * v.abs().max(1.0)));
         let off = |v: f64| (v - stats.mean).abs();
         let far = if off(stats.max) > off(stats.min) { stats.max } else { stats.min };
         assert!(has(far), "{far} of {} steps at {notches}", values.len());
-        assert!(values.windows(2).all(|w| off(w[0]) <= off(w[1])));
     }
     // Where nobody knows where it was there is nothing.
     let track = run.app.geo.track(&path).unwrap();
@@ -1642,37 +1644,295 @@ fn at_a_path_it_is_not_said_where_the_pointer_is() {
 }
 
 #[test]
-fn a_series_is_hidden_on_the_map_and_shown_again_below_its_slider() {
+fn a_series_is_taken_off_the_map_below_its_slider() {
     let mut run = Run::new();
-    let (_, [speed, _], _) = two_drives(&mut run);
-    run.act(Action::AddToMap(vec![speed]));
-    let band = run.app.map.last.bands[0].clone();
+    let (_, [speed, other], _) = two_drives(&mut run);
+    run.act(Action::AddToMap(vec![speed, other]));
+    let band = run.app.map.last.bands.iter().find(|b| b.key == speed).unwrap().clone();
     let (_, settings) = run.app.map.last.settings[0].clone();
     // It is level with the button of the path, and under the slider it is of.
-    assert!((band.shows.center().y - settings.center().y).abs() <= 1.0);
-    assert!((band.shows.center().x - band.track.center().x).abs() <= 1.0);
-    let said = |run: &mut Run| {
-        let pane = run.app.pane.last.items[0].rows[0].pane.unwrap();
-        run.hover(pane.lerp_inside(Vec2::new(0.2, 0.5)));
-        run.app.map.last.told.iter().filter(|(_, text)| text.starts_with("speed")).count()
-    };
-    assert_eq!(said(&mut run), 1);
-
-    run.click(band.shows.center());
-    assert!(run.app.geo.is_hidden(speed));
-    // It is still one of those on the map, and its slider where it was, to show it again.
-    assert_eq!(run.app.geo.on_map(), [speed]);
-    let hidden = run.app.map.last.bands[0].clone();
-    assert_eq!((hidden.track, hidden.shows), (band.track, band.shows));
-    assert_eq!(said(&mut run), 0, "nor is it said what it is at");
-    run.click(hidden.shows.center());
-    assert!(!run.app.geo.is_hidden(speed));
-    assert_eq!(said(&mut run), 1);
-    // Taken off and put on again it is seen, whatever it was.
-    run.click(band.shows.center());
-    run.act(Action::TakeOffMap(speed));
+    assert!((band.off.center().y - settings.center().y).abs() <= 1.0);
+    assert!((band.off.center().x - band.track.center().x).abs() <= 1.0);
+    run.click(band.off.center());
+    assert_eq!(run.app.geo.on_map(), [other]);
+    assert!(run.app.map.last.bands.iter().all(|b| b.key == other));
+    assert!(run.app.map.bands.steps(speed).is_empty());
+    // Its plot is still there, and it can be put on the map again.
+    assert!(run.app.pane.model.contains(speed));
     run.act(Action::AddToMap(vec![speed]));
-    assert!(!run.app.geo.is_hidden(speed));
+    assert_eq!(run.app.geo.on_map(), [other, speed]);
+}
+
+/// A file of a drive once around a circle in 60 s with a new position every `hold` samples of
+/// 100 a second, and a series that is at the time of each sample.
+fn held(name: &str, hold: usize) -> PathBuf {
+    let time: Vec<f64> = (0..6000).map(|i| f64::from(i) * 0.01).collect();
+    let angle = |i: usize| (i / hold * hold) as f64 * 0.01 / 60.0 * std::f64::consts::TAU;
+    let mut file = hdf5_pure::FileBuilder::new();
+    file.create_dataset("time").with_f64_data(&time);
+    let x: Vec<f64> = (0..6000).map(|i| 100.0 * angle(i).cos()).collect();
+    let y: Vec<f64> = (0..6000).map(|i| 100.0 * angle(i).sin()).collect();
+    for (name, values) in [("x_position", &x), ("y_position", &y), ("clock", &time)] {
+        file.create_dataset(name).with_f64_data(values);
+    }
+    let path = std::env::temp_dir().join(format!("multi-viewer {} {name}.h5", std::process::id()));
+    std::fs::write(&path, file.finish().unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn a_position_that_is_new_every_so_often_is_on_its_way_in_between() {
+    let mut run = Run::new();
+    let path = held("held", 100);
+    let file = run.app.open(path.clone());
+    run.settle();
+    let clock = run.series(file, None, "clock");
+    run.map_of(clock);
+    let of = run.place(clock, Kind::Plane);
+    run.act(Action::AddToMap(vec![clock]));
+    let track = run.app.geo.track(&of).unwrap().clone();
+    // It has its 60 positions, and the end of the last of them.
+    assert_eq!(track.len(), 61);
+    // From second to second it goes on as far as before: it stands nowhere, and jumps nowhere.
+    let far: Vec<f64> = (0..590).map(|i| track.distance_at(f64::from(i) * 0.1)).collect();
+    let each = far[10] - far[0];
+    for w in far.windows(2) {
+        assert!(near(w[1] - w[0], each / 10.0, 1e-6), "{w:?}");
+    }
+    // The band beside it has the colours of all of its samples where they were recorded, and not
+    // all of a second at the start of its way.
+    let steps = run.app.map.bands.steps(clock);
+    assert!(steps.len() > 300, "{}", steps.len());
+    // But for the last: nobody knows where it went after its last position.
+    for w in steps[..steps.len() - 1].windows(2) {
+        assert!((w[1].1 - w[0].1).abs() < 0.5, "{w:?}");
+    }
+    for ([x, y], clock) in &steps {
+        let angle = y.atan2(*x).rem_euclid(std::f64::consts::TAU);
+        let there = angle / std::f64::consts::TAU * 60.0;
+        let off = (there - clock).abs();
+        assert!(off < 0.5 || *clock > 58.9, "{x} {y} is where it was at {there}, not {clock}");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Where a made-up drive is at a time, in metres east and north: 12 m a second along a bend, but
+/// for a red light, before which it slows down for 5 s, and gets going as slowly after it.
+const RED: [f64; 2] = [40.0, 60.0];
+fn driven(t: f64) -> [f64; 2] {
+    let slower = (t - RED[0] + 5.0).clamp(0.0, 5.0);
+    let faster = (t - RED[1]).clamp(0.0, 5.0);
+    let evenly = t.min(RED[0] - 5.0) + (t - RED[1] - 5.0).max(0.0);
+    let far = 12.0 * (evenly + slower - slower * slower / 10.0 + faster * faster / 10.0);
+    let angle = far / 900.0;
+    [900.0 * angle.sin(), 900.0 * (1.0 - angle.cos())]
+}
+
+#[test]
+fn a_slow_receiver_beside_fast_channels_puts_what_happened_about_where_it_did() {
+    slow_receiver("held", false);
+}
+
+#[test]
+fn it_does_so_in_a_table_that_has_nothing_in_the_rows_between() {
+    slow_receiver("empty", true);
+}
+
+/// A drive that is written down so, and is about where it was at every time. The rows without a
+/// new position have the last one, or are `empty`.
+fn slow_receiver(name: &str, empty: bool) {
+    // 100 samples a second, and about one position a second: not evenly, some of them missing, the
+    // longitude three samples after the latitude, each to a centimetre. In a tunnel there is none.
+    const TUNNEL: [f64; 2] = [80.0, 95.0];
+    const PER_DEGREE: f64 = 111_194.9;
+    let (n, across) = (12_000, 54f64.to_radians().cos());
+    let mut fixes = Vec::new();
+    let mut t = 0.0;
+    for k in 0.. {
+        if t >= 120.0 {
+            break;
+        }
+        if k % 17 != 9 && !(TUNNEL[0]..TUNNEL[1]).contains(&t) {
+            fixes.push(t);
+        }
+        t += [1.0, 0.93, 1.08, 1.0, 0.97][k % 5];
+    }
+    let time: Vec<f64> = (0..n).map(|i| f64::from(i) * 0.01).collect();
+    let fix = |t: f64| fixes[fixes.partition_point(|at| *at <= t).max(1) - 1];
+    let to = |metres: f64, per: f64| (metres / per * 1e7).round() / 1e7;
+    let lat: Vec<f64> = time.iter().map(|&t| 54.0 + to(driven(fix(t))[1], PER_DEGREE)).collect();
+    let late = |t: f64| (t - 0.03).max(0.0);
+    let lon: Vec<f64> =
+        time.iter().map(|&t| 8.0 + to(driven(fix(late(t)))[0], PER_DEGREE * across)).collect();
+    // Of what is empty only the rows are left that have something new, never both of them.
+    let new = |values: Vec<f64>, late: f64| -> Vec<f64> {
+        let is = |i: usize| i == 0 || fix(time[i] - late) != fix(time[i - 1] - late);
+        let left = |(i, v): (usize, f64)| if !empty || is(i) { v } else { f64::NAN };
+        values.into_iter().enumerate().map(left).collect()
+    };
+    let (lat, lon) = (new(lat, 0.0), new(lon, 0.03));
+    let mut file = hdf5_pure::FileBuilder::new();
+    for (name, values) in
+        [("time", &time), ("latitude", &lat), ("longitude", &lon), ("clock", &time)]
+    {
+        file.create_dataset(name).with_f64_data(values);
+    }
+    let path =
+        std::env::temp_dir().join(format!("multi-viewer {} slow {name}.h5", std::process::id()));
+    std::fs::write(&path, file.finish().unwrap()).unwrap();
+
+    let mut run = Run::new();
+    let file = run.app.open(path.clone());
+    run.settle();
+    let clock = run.series(file, None, "clock");
+    run.map_of(clock);
+    let of = run.place(clock, Kind::LatLon);
+    run.act(Action::AddToMap(vec![clock]));
+    let track = run.app.geo.track(&of).unwrap().clone();
+    assert!(near(track.usual(), 1.0, 0.05), "{}", track.usual());
+    let at = |t: f64| {
+        let [lon, lat] = track.at(t).unwrap();
+        [(lon - 8.0) * PER_DEGREE * across, (lat - 54.0) * PER_DEGREE]
+    };
+    let apart = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    for i in 10..1180 {
+        let t = f64::from(i) * 0.1;
+        // Without a position in the tunnel nobody says anything about where it was there.
+        if empty && (TUNNEL[0] - 2.0..TUNNEL[1] + 2.0).contains(&t) {
+            continue;
+        }
+        // The way is 12 m a second, and in the tunnel a bend that the line cuts off.
+        let most = if (TUNNEL[0] - 1.0..TUNNEL[1] + 1.0).contains(&t) { 6.0 } else { 3.0 };
+        let off = apart(at(t), driven(t));
+        // Slowing down and getting going is not seen by the second.
+        let most = if (RED[0] - 6.0..RED[1] + 6.0).contains(&t) { 8.0 } else { most };
+        assert!(off < most, "at {t} it is {off} m from where it was");
+        // While it goes it is nowhere twice, and at the light it is where that is.
+        let goes = apart(driven(t), driven(t + 0.1)) > 0.5;
+        let far = apart(at(t), at(t + 0.1));
+        assert!(!goes || far > 0.4, "it stands at {t}");
+        let stands = (RED[0] + 2.0..RED[1] - 3.0).contains(&t);
+        assert!(!stands || far < 1e-6, "it goes at {t}");
+    }
+    // The band has each moment of the way where it was, but for the one that was at the light.
+    let steps = run.app.map.bands.steps(clock);
+    assert!(steps.len() > 100, "{}", steps.len());
+    let near_light = |t: f64| (RED[0] - 6.0..RED[1] + 6.0).contains(&t);
+    let long = |w: &&[([f64; 2], f64)]| w[1].1 - w[0].1 > 1.5 && !near_light(w[0].1);
+    let lost = |w: &&[([f64; 2], f64)]| empty && (TUNNEL[0] - 2.0..TUNNEL[1]).contains(&w[0].1);
+    let long: Vec<_> = steps.windows(2).filter(long).filter(|w| !lost(w)).collect();
+    assert!(long.is_empty(), "only the light takes long: {long:?}");
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A file of a way over the ground, `at` so many metres east and north at a part of it, in 200 s at
+/// 10 Hz, with a series that is at the time of each sample.
+fn over_ground(name: &str, at: impl Fn(f64) -> [f64; 2]) -> PathBuf {
+    let time: Vec<f64> = (0..2000).map(|i| f64::from(i) * 0.1).collect();
+    let way: Vec<[f64; 2]> = (0..2000).map(|i| at(f64::from(i) / 1999.0)).collect();
+    let lat: Vec<f64> = way.iter().map(|[_, y]| 54.0 + y / 111_194.9).collect();
+    let across = 111_194.9 * 54f64.to_radians().cos();
+    let lon: Vec<f64> = way.iter().map(|[x, _]| 8.0 + x / across).collect();
+    let mut file = hdf5_pure::FileBuilder::new();
+    for (name, values) in
+        [("time", &time), ("latitude", &lat), ("longitude", &lon), ("clock", &time)]
+    {
+        file.create_dataset(name).with_f64_data(values);
+    }
+    let path = std::env::temp_dir().join(format!("multi-viewer {} {name}.h5", std::process::id()));
+    std::fs::write(&path, file.finish().unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn nothing_of_a_path_is_under_the_wind_rose_once_all_of_it_is_shown() {
+    // Around a field, up into each corner of the map.
+    let around = |k: f64| match k * 4.0 {
+        s if s < 1.0 => [900.0 * s, 0.0],
+        s if s < 2.0 => [900.0, 600.0 * (s - 1.0)],
+        s if s < 3.0 => [900.0 * (3.0 - s), 600.0],
+        s => [0.0, 600.0 * (4.0 - s)],
+    };
+    let path = over_ground("field", around);
+    let mut run = Run::new();
+    let file = run.app.open(path.clone());
+    run.settle();
+    let clock = run.series(file, None, "clock");
+    run.map_of(clock);
+    let of = run.place(clock, Kind::LatLon);
+    let track = run.app.geo.track(&of).unwrap().clone();
+    let under = |run: &Run, wide: f32| {
+        let rose = run.app.map.last.rose.unwrap().rect.expand(wide);
+        let at = (0..=400).filter_map(|i| track.at(f64::from(i) * 199.9 / 400.0));
+        let all: Vec<Pos2> = at.filter_map(|place| run.app.map.on_screen(place)).collect();
+        assert!(all.iter().all(|at| run.app.map.last.pane.unwrap().contains(*at)));
+        all.iter().any(|at| rose.contains(*at))
+    };
+    assert!(!under(&run, 2.0), "as it is shown first");
+    // The band beside it is not under it either: that is so much farther out where it goes the
+    // other way round.
+    run.act(Action::AddToMap(vec![clock]));
+    assert!(!under(&run, 6.0), "with a series beside it");
+    let middle = run.app.map.last.pane.unwrap().center();
+    run.wheel(middle, 3.0);
+    assert!(run.app.map.on_screen(track.at(0.0).unwrap()).unwrap().distance(middle) > 400.0);
+    run.click(run.app.map.last.fit.unwrap().center());
+    assert!(!under(&run, 6.0), "after Fit");
+    run.click(run.app.map.last.rose.unwrap().letters[1].1.center());
+    assert!(!under(&run, 6.0), "with east up");
+    // So it is for a path alone, in its menu.
+    run.wheel(middle, 3.0);
+    run.click(run.app.map.last.legend[0].1.center());
+    run.click(item(&run, "Fit").center());
+    assert!(!under(&run, 6.0), "after Fit for the path");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_road_that_is_taken_there_and_back_is_one_with_the_marks_on_it() {
+    // There, and back some metres to the right of that, as far as a receiver is off.
+    let way = |k: f64| match k < 0.5 {
+        true => [1600.0 * k, 0.0],
+        false => [1600.0 * (1.0 - k), -2.0],
+    };
+    let path = over_ground("road", way);
+    let mut run = Run::new();
+    let file = run.app.open(path.clone());
+    run.settle();
+    let clock = run.series(file, None, "clock");
+    run.map_of(clock);
+    let of = run.place(clock, Kind::LatLon);
+    let track = run.app.geo.track(&of).unwrap().clone();
+    let pane = run.app.map.last.pane.unwrap();
+    run.wheel(pane.center(), 5.0);
+    let there = |run: &Run, t: f64| run.app.map.on_screen(track.at(t).unwrap()).unwrap();
+    let apart = there(&run, 150.0).y - there(&run, 50.0).y;
+    assert!((2.0..6.0).contains(&apart), "{apart}");
+    // Where the mark is once about a time is pointed at in the plots, and which it is.
+    let mark = |run: &mut Run, t: f64| {
+        let plot = run.app.pane.last.items[0].rows[0].pane.unwrap();
+        let [a, b] = run.window();
+        let x = plot.left() + ((t - a) / (b - a)) as f32 * plot.width();
+        run.hover(Pos2::new(x, plot.center().y));
+        let marks = &run.app.map.last.marks;
+        assert_eq!(marks.len(), 1, "at {t}");
+        assert!(run.app.map.last.pane.unwrap().contains(marks[0].1), "in view at {t}");
+        (marks[0].1, run.app.pane.last.cursors[0].x)
+    };
+    // The path alone is where it is said to be, both times.
+    for t in [45.0, 55.0, 145.0, 155.0] {
+        let (at, t) = mark(&mut run, t);
+        assert!(at.distance(there(&run, t)) < 1.5, "at {t}: {at} {}", there(&run, t));
+    }
+    // With a series beside it both have one line, that of the way there.
+    run.act(Action::AddToMap(vec![clock]));
+    for t in [45.0, 55.0, 145.0, 155.0] {
+        let (at, t) = mark(&mut run, t);
+        let line = there(&run, 50.0).y;
+        assert!((at.y - line).abs() < 0.1, "at {t}: {at} is not on {line}");
+        assert!((at.x - there(&run, t).x).abs() < 1.5);
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -1978,6 +2238,15 @@ fn a_flat_zoom_region_is_of_a_time_and_a_narrow_one_of_values() {
     for (to, marks) in [([200.0, 3.0], 2), ([3.0, 200.0], 2), ([200.0, 150.0], 4)] {
         run.hover(from + Vec2::from(to));
         assert_eq!(run.app.pane.last.band_marks.len(), marks, "{to:?}");
+        // Its corners are at a time and a value, but of one that is all of either only at the
+        // other, which is all that becomes of it.
+        let both = |says: &&String| says.contains(", ");
+        let says = &run.app.pane.last.band_says;
+        let corners = says.iter().filter(both).count();
+        assert_eq!(corners, if marks == 4 { 2 } else { 0 }, "{says:?}");
+        let times = says.iter().filter(|s| s.ends_with('s') || s.contains(':')).count();
+        assert_eq!(times > 0, to[0] > 100.0, "{says:?}");
+        assert!(says.len() >= 2, "{says:?}");
     }
     run.pointer(from + Vec2::new(200.0, 150.0), PointerButton::Secondary, false);
     run.settle();
@@ -2007,4 +2276,280 @@ fn lines_are_as_wide_as_the_settings_say() {
     run.app.set_settings(settings);
     run.settle();
     assert_eq!([a, b].map(|key| wide(&run, key) as f32), [4.0, 3.0]);
+}
+
+/// What was copied last: how large it is, and its pixels.
+fn copied(run: &Run) -> image::RgbaImage {
+    let board = run.app.export.board.lock().unwrap();
+    let Board::Own(Some(([w, h], bytes))) = &*board else { panic!("nothing was copied") };
+    image::RgbaImage::from_raw(*w as u32, *h as u32, bytes.clone()).unwrap()
+}
+
+/// What the menu over the map makes of it, picked there: what is to be copied goes nowhere else.
+fn copy_map(run: &mut Run) -> image::RgbaImage {
+    run.app.export.board = Arc::new(Mutex::new(Board::Own(None)));
+    run.click(run.app.map.last.export.unwrap().center());
+    run.click(item(run, "Copy Map").center());
+    run.settle();
+    copied(run)
+}
+
+/// How far a colour is from another.
+fn off(pixel: &image::Rgba<u8>, colour: egui::Color32) -> u8 {
+    let of = [colour.r(), colour.g(), colour.b()];
+    pixel.0.iter().zip(of).map(|(a, b)| a.abs_diff(b)).max().unwrap()
+}
+
+/// Whether something in this colour is within some pixels of a place.
+fn is_at(picture: &image::RgbaImage, at: Pos2, colour: egui::Color32) -> bool {
+    let near = |v: f32, most: u32| {
+        (v as u32).saturating_sub(3)..(v.max(0.0) as u32).saturating_add(4).min(most)
+    };
+    near(at.y, picture.height())
+        .any(|y| near(at.x, picture.width()).any(|x| off(picture.get_pixel(x, y), colour) < 40))
+}
+
+/// Some places all along what the plots show of a path, from the upper left corner of the map, but
+/// for those under the marks of where that begins and ends.
+fn along(run: &Run, path: &PathKey) -> Vec<Pos2> {
+    let track = run.app.geo.track(path).unwrap();
+    let ([a, b], [from, to]) = (track.times(), run.window());
+    let (a, b) = (a.max(from), b.min(to));
+    let pane = run.app.map.last.pane.unwrap();
+    let place = |i| run.app.map.on_screen(track.at(a + (b - a) * f64::from(i) / 60.0)?);
+    let marks: Vec<Pos2> = run.app.map.last.ends.iter().map(|end| end.mark).collect();
+    let bare = |at: &Pos2| marks.iter().all(|mark| mark.distance(*at) > 14.0);
+    let seen = (0..=60).filter_map(place).filter(|at| pane.shrink(8.0).contains(*at) && bare(at));
+    seen.map(|at| at - pane.min.to_vec2()).collect()
+}
+
+/// From the edge of a picture to what is in it.
+const EDGE: Vec2 = Vec2::splat(8.0);
+
+#[test]
+fn a_picture_of_the_map_is_what_is_on_the_screen() {
+    let folder = Folder::new("picture");
+    let mut run = Run::new();
+    run.app.keep_maps_in(&folder.0);
+    let file = run.open("decimal_degrees.mf4");
+    let speed = run.series(file, None, "VehicleSpeed");
+    run.map_of(speed);
+    let path = run.place(speed, Kind::LatLon);
+    run.act(Action::AddMap(fixtures().join("made_up.mbtiles"), false));
+    let button = run.app.map.last.export.unwrap();
+    assert!(button.left() >= run.app.map.last.rotate_fit.unwrap().right());
+    run.click(button.center());
+    let names: Vec<_> = run.app.map.last.menu.iter().map(|(name, _)| name.clone()).collect();
+    let boxes = ["Plots", "Background Map", "Scale and Wind Rose", "Legend"];
+    assert_eq!(names[..4], boxes);
+    assert_eq!(names[4..], ["Copy Map", "Save Map", "Export Map"]);
+    // Boxes are ticked one after the other: it stays open for that.
+    for name in ["Scale and Wind Rose", "Legend"] {
+        run.click(item(&run, name).center());
+    }
+    let choices = &run.app.settings.export;
+    assert!(!choices.map.scale && !choices.legend && choices.map.tiles && !choices.map.plots);
+    run.click(run.app.map.last.export.unwrap().center());
+
+    // As large as it is, each place of the path where it is on the screen, over the map.
+    let picture = copy_map(&mut run);
+    let pane = run.app.map.last.pane.unwrap();
+    let size = pane.size() + 2.0 * EDGE;
+    assert!((size.x - picture.width() as f32).abs() <= 1.0, "{size} {:?}", picture.dimensions());
+    assert!((size.y - picture.height() as f32).abs() <= 1.0, "{size} {:?}", picture.dimensions());
+    let places = along(&run, &path);
+    let colour = run.app.geo.colour(&path, run.app.dark);
+    assert!(places.len() > 30);
+    for at in &places {
+        assert!(is_at(&picture, *at + EDGE, colour), "{at}");
+    }
+    let ground = multi_viewer::carbon::tokens(run.app.dark).background;
+    let bare = |picture: &image::RgbaImage| {
+        picture.pixels().filter(|p| off(p, ground) < 2).count() as f32
+            / (picture.width() * picture.height()) as f32
+    };
+    assert!(bare(&picture) < 0.2, "{}", bare(&picture));
+    // Whom the map is of is said on it, whatever else is not.
+    let credit = run.app.map.last.credited.unwrap().translate(EDGE - pane.min.to_vec2());
+    let ink = multi_viewer::carbon::tokens(run.app.dark).text_secondary;
+    let written = |picture: &image::RgbaImage| {
+        let rows = credit.top() as u32..credit.bottom() as u32;
+        rows.flat_map(|y| (credit.left() as u32..credit.right() as u32).map(move |x| (x, y)))
+            .filter(|(x, y)| off(picture.get_pixel(*x, *y), ink) < 24)
+            .count()
+    };
+    assert!(written(&picture) > 30, "{}", written(&picture));
+
+    // Without the map there is the path alone, where it was.
+    run.app.settings.export.map.tiles = false;
+    let picture = copy_map(&mut run);
+    assert!(bare(&picture) > 0.9 && written(&picture) == 0);
+    assert!(places.iter().all(|at| is_at(&picture, *at + EDGE, colour)));
+    // And what says which path that is is somewhere in a corner.
+    run.app.settings.export.legend = true;
+    let with = copy_map(&mut run);
+    let other = with.enumerate_pixels().filter(|(x, y, p)| picture.get_pixel(*x, *y) != *p);
+    let at: Vec<Pos2> = other.map(|(x, y, _)| Pos2::new(x as f32, y as f32)).collect();
+    let rect = Rect::from_points(&at);
+    let size = Vec2::new(picture.width() as f32, picture.height() as f32);
+    assert!(rect.width() < 0.5 * size.x && rect.height() < 0.5 * size.y, "{rect}");
+    let left = [rect.left(), size.x - rect.right()].into_iter().fold(f32::MAX, f32::min);
+    let above = [rect.top(), size.y - rect.bottom()].into_iter().fold(f32::MAX, f32::min);
+    assert!(left <= 18.0 && above <= 18.0, "{rect} in {size}");
+    assert!(run.app.notices.iter().all(|n| !n.error), "{:?}", run.app.notices);
+}
+
+#[test]
+fn the_plots_are_below_the_map_in_its_picture_if_they_are_to_be() {
+    let mut run = Run::new();
+    // The second of them is over the first where they are the same way.
+    let (_, [speed, other], [_, path]) = two_drives(&mut run);
+    run.act(Action::AddToMap(vec![speed]));
+    run.app.settings.export.legend = false;
+    let alone = copy_map(&mut run);
+    run.click(run.app.map.last.export.unwrap().center());
+    run.click(item(&run, "Plots").center());
+    run.click(run.app.map.last.export.unwrap().center());
+    let both = copy_map(&mut run);
+    let stack = run.app.pane.drawn_size(None);
+    let more = both.height() as f32 - alone.height() as f32;
+    assert!((more - stack.y).abs() < 24.0, "{more} for plots {stack} high");
+    // The map is where it was, and as large.
+    let places = along(&run, &path);
+    let colour = run.app.geo.colour(&path, run.app.dark);
+    // It has all of the width, and the plots are wider: more is seen left of it and right of it.
+    let at = |picture: &image::RgbaImage| {
+        let by = Vec2::new((picture.width() as f32 - alone.width() as f32) / 2.0, 0.0);
+        places.iter().filter(|at| is_at(picture, **at + EDGE + by, colour)).count()
+    };
+    // All but some that something else is over.
+    for picture in [&alone, &both] {
+        assert!(at(picture) + 3 >= places.len(), "{} of {}", at(picture), places.len());
+    }
+    // One that is on no map is in the color of its line, below it.
+    let ink = run.app.colour_of(other).unwrap();
+    let rows = |picture: &image::RgbaImage| {
+        let of = picture.enumerate_pixels().filter(|(_, _, p)| off(p, ink) < 6);
+        of.map(|(_, y, _)| y).filter(|y| *y > alone.height()).count()
+    };
+    assert!(rows(&both) > 100, "{}", rows(&both));
+
+    // One that is minimised is not among them.
+    let items: Vec<_> = run.app.pane.model.items.iter().map(|i| i.id).collect();
+    for id in items {
+        run.app.pane.model.items.iter_mut().find(|i| i.id == id).unwrap().collapsed = true;
+    }
+    run.settle();
+    assert_eq!(copy_map(&mut run).height(), alone.height());
+}
+
+#[test]
+fn a_picture_can_have_all_of_every_path() {
+    let mut run = Run::new();
+    let (_, _, [path, other]) = two_drives(&mut run);
+    run.app.settings.export.legend = false;
+    // So near a place that is at no path that nothing else is seen.
+    let pane = run.app.map.last.pane.unwrap();
+    run.wheel(pane.lerp_inside(Vec2::new(0.02, 0.02)), 40.0);
+    let colours = [&path, &other].map(|p| run.app.geo.colour(p, true));
+    let count = |picture: &image::RgbaImage| {
+        colours.map(|c| picture.pixels().filter(|p| off(p, c) < 6).count())
+    };
+    run.app.export.board = Arc::new(Mutex::new(Board::Own(None)));
+    run.click(run.app.map.last.export.unwrap().center());
+    run.click(item(&run, "Export Map").center());
+    run.settle();
+    assert!(!run.app.settings.export.map.all);
+    let shot = |run: &mut Run, all: usize| {
+        let geom = run.app.chrome.export.clone().expect("the window");
+        run.click(geom.map.part[all].center());
+        run.settle();
+        let geom = run.app.chrome.export.clone().expect("the window");
+        run.click(geom.themes[1].center());
+        run.settle();
+        let copy = run.app.chrome.export.clone().unwrap().copy;
+        run.click(copy.center());
+        run.settle();
+        copied(run)
+    };
+    let seen = shot(&mut run, 0);
+    assert_eq!(count(&seen), [0, 0]);
+    let all = shot(&mut run, 1);
+    assert_eq!(all.dimensions(), (1920, 1080));
+    assert!(count(&all).iter().all(|n| *n > 1000), "{:?}", count(&all));
+}
+
+#[test]
+fn a_map_of_x_and_y_is_a_picture_with_its_axes() {
+    let mut run = Run::new();
+    let file = run.open("displacement.rsp");
+    let force = run.series(file, None, "Force_Z");
+    run.map_of(force);
+    let path = run.place(force, Kind::Plane);
+    run.app.settings.export.legend = false;
+    let picture = copy_map(&mut run);
+    let colour = run.app.geo.colour(&path, run.app.dark);
+    // Every place of it, as large as on the screen: only what is around the map can be moved.
+    let places = along(&run, &path);
+    let shifts = (0..120).flat_map(|x| (0..40).map(move |y| Vec2::new(x as f32, y as f32)));
+    let fits = |by: &Vec2| places.iter().all(|at| is_at(&picture, *at + *by, colour));
+    assert!(places.len() > 20 && shifts.into_iter().any(|by| fits(&by)));
+}
+
+#[test]
+fn a_map_that_cannot_be_read_any_more_is_said_instead_of_a_picture_without_it() {
+    let folder = Folder::new("picture gone");
+    let mut run = Run::new();
+    run.app.keep_maps_in(&folder.0);
+    let file = run.open("decimal_degrees.mf4");
+    let speed = run.series(file, None, "VehicleSpeed");
+    run.map_of(speed);
+    run.place(speed, Kind::LatLon);
+    run.act(Action::AddMap(fixtures().join("made_up.mbtiles"), true));
+    let map = run.app.shown_map().unwrap().path.clone();
+    std::fs::write(&map, "no map at all").unwrap();
+    run.app.export.board = Arc::new(Mutex::new(Board::Own(None)));
+    run.click(run.app.map.last.export.unwrap().center());
+    run.click(item(&run, "Copy Map").center());
+    run.settle();
+    assert!(matches!(&*run.app.export.board.lock().unwrap(), Board::Own(None)));
+    let notice = run.app.notices.last().unwrap();
+    assert!(notice.error && notice.text.starts_with("The map was not copied: the map made_up"));
+}
+
+#[test]
+fn a_picture_of_the_map_is_saved_as_what_its_ending_says() {
+    let folder = Folder::new("picture kinds");
+    let mut run = Run::new();
+    run.app.keep_maps_in(&folder.0);
+    let file = run.open("decimal_degrees.mf4");
+    let speed = run.series(file, None, "VehicleSpeed");
+    run.map_of(speed);
+    run.place(speed, Kind::LatLon);
+    run.act(Action::AddMap(fixtures().join("made_up_vector.mbtiles"), false));
+    run.act(Action::AddToMap(vec![speed]));
+    run.app.settings.export.map.plots = true;
+    let mut sizes = Vec::new();
+    for ending in ["png", "jpg", "svg", "pdf"] {
+        let path = folder.0.join(format!("map.{ending}"));
+        run.app.export.answer = Some(Some(path.clone()));
+        run.click(run.app.map.last.export.unwrap().center());
+        run.click(item(&run, "Save Map").center());
+        run.settle();
+        let notice = run.app.notices.last().expect("a word of it");
+        assert!(!notice.error && notice.text.contains(ending), "{}", notice.text);
+        let bytes = std::fs::read(&path).unwrap();
+        match ending {
+            "svg" => {
+                let text = String::from_utf8(bytes).unwrap();
+                // The map is an image, and what is on it are shapes.
+                assert_eq!(text.matches("<image ").count(), 1);
+                assert!(text.matches("<path ").count() > 100 && !text.contains("NaN"));
+            }
+            "pdf" => assert!(bytes.starts_with(b"%PDF-")),
+            _ => sizes.push(image::load_from_memory(&bytes).unwrap().to_rgb8().dimensions()),
+        }
+    }
+    let [(w, h), (x, y)] = sizes[..] else { panic!("{sizes:?}") };
+    assert!(w.abs_diff(x) <= 1 && h.abs_diff(y) <= 1, "{sizes:?}");
 }

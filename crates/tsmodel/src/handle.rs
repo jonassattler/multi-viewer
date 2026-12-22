@@ -341,7 +341,13 @@ impl DatasetHandle {
                         tb.len
                     )));
                 }
-                self.insert(Key::Time(id), Entry::Time(values.clone()));
+                // While it was read the user may have said that the time is another one. These are
+                // not the times to be found from then on.
+                let now = self.dataset.read().expect("dataset lock");
+                if now.time_base(id).is_some_and(|is| is.kind == tb.kind) {
+                    self.insert(Key::Time(id), Entry::Time(values.clone()));
+                }
+                drop(now);
                 Ok(TimeData::Explicit(values))
             }
         }

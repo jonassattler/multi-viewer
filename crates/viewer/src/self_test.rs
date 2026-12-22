@@ -2501,7 +2501,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.settle();
         let _ = std::fs::remove_dir_all(&folder);
     };
-    let added = pick(walk, source, "Add example scripts");
+    let added = pick(walk, source, "Add Example Scripts");
     if !matches!(answer, Some(Ok(_))) {
         let says = walk.app.post.last.says.clone().unwrap_or_default();
         walk.check(
@@ -3822,9 +3822,26 @@ fn aliases(walk: &mut Walk, a: SeriesKey) {
     walk.app.tree.search = "fr*left".into();
     walk.settle();
     let found = walk.app.tree.matches;
+    let tick = |walk: &mut Walk| {
+        let at = walk.app.tree.drawn.by_alias.map_or(Pos2::ZERO, |r| r.center());
+        walk.click(at, left);
+        walk.settle();
+    };
+    let more = walk.app.tree.drawn.options.map_or(Pos2::ZERO, |r| r.center());
+    walk.click(more, left);
+    walk.settle();
+    tick(walk);
+    let (off, by_name) = (!walk.app.settings.search_aliases, walk.app.tree.matches);
+    tick(walk);
+    let on = walk.app.settings.search_aliases;
+    walk.click(more, left);
     walk.app.tree.search.clear();
     walk.settle();
     walk.check(found == 1, &format!("a search finds a series by its alias: {found}"));
+    walk.check(
+        off && on && by_name == 0,
+        &format!("…unless the Additional Options have it not to: {by_name}"),
+    );
 
     // The dialog holds what there is, all of it selected, and leaves it when it is called off.
     pick(walk, Named::Series(a), "Set Alias…");

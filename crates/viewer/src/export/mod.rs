@@ -1,7 +1,8 @@
 //! Plots as pictures: copied, saved, and exported with a look of their own.
 //!
 //! The button left of a plot's options copies it, saves it, or opens the Export window ([`ui`]);
-//! the one over the plots opens that for all of them. A picture is laid out again at its size
+//! the one over the map does that for the map, alone or with the plots below it, and the one over
+//! the plots opens the window for all of them. A picture is laid out again at its size
 //! ([`picture`]) as a [`sheet`] of shapes, which is what each kind of file is written from. The
 //! copy and the file of the first two look as the plot does on the screen.
 //!
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::App;
 use crate::files::{Jobs, Msg, SeriesKey};
+use crate::geo::picture as geo;
 use crate::layout::ItemId;
 use crate::names::Name;
 
@@ -123,6 +125,8 @@ pub struct Choices {
     /// Of all plots: a file for each, and each with its name as its title.
     pub each: bool,
     pub titles: bool,
+    /// What is in a picture of the map.
+    pub map: geo::Choices,
 }
 
 impl Default for Choices {
@@ -141,6 +145,7 @@ impl Default for Choices {
             folder: String::new(),
             each: false,
             titles: true,
+            map: geo::Choices::default(),
         }
     }
 }
@@ -154,6 +159,7 @@ impl Choices {
         self.size = self.size.checked();
         self.wider = if self.wider.is_finite() { self.wider } else { 1.0 };
         self.wider = self.wider.clamp(*WIDER.start(), *WIDER.end());
+        self.map = self.map.checked();
         self
     }
 
@@ -166,10 +172,12 @@ impl Choices {
 
 // --- pages --------------------------------------------------------------------------------------
 
-/// One picture: which of a subject's plots are in it, how it looks, and what its file is called.
+/// One picture: which of a subject's plots are in it, what of its map is over them if that is in it
+/// too, how it looks, and what its file is called.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Page {
     pub plots: Range<usize>,
+    pub map: Option<geo::Choices>,
     pub look: Look,
     pub name: String,
 }
@@ -178,7 +186,8 @@ impl Page {
     /// Make it as high as its plots need it to be, if it is not.
     fn grown(mut self, subject: &Subject) -> Page {
         let titled = !self.look.title.text().trim().is_empty();
-        let least = picture::least_height(&subject.plots[self.plots.clone()], titled);
+        let map = self.map.map(|map| map.part());
+        let least = picture::least_height(&subject.plots[self.plots.clone()], map, titled);
         let least = (least * self.look.scale).ceil() as u32;
         self.look.pixels[1] = self.look.pixels[1].max(least);
         self
@@ -189,16 +198,16 @@ impl Page {
             let [w, h] = self.look.pixels;
             return Err(format!("{w} × {h} pixels are too many for a picture"));
         }
-        studio.draw(subject, &subject.plots[self.plots.clone()], &self.look)
+        studio.draw(subject, &subject.plots[self.plots.clone()], self.map, &self.look)
     }
 }
 
-/// How a picture that is copied or saved without the window looks: as on the screen, `pixels`
-/// large, with `ppp` of them a point.
-fn as_shown(app: &App, subject: &Subject, pixels: [u32; 2], ppp: f32) -> Page {
+/// How a picture that is copied or saved without the window looks: as on the screen, `size` large,
+/// with `ppp` pixels a point.
+fn as_shown(app: &App, size: egui::Vec2, ppp: f32) -> Look {
     let mark = &app.settings.watermark;
-    let look = Look {
-        pixels,
+    Look {
+        pixels: [size.x, size.y].map(|side| (side * ppp).round().max(1.0) as u32),
         scale: ppp,
         screen: ppp,
         extent: sheet::Extent::Pixels,
@@ -210,12 +219,11 @@ fn as_shown(app: &App, subject: &Subject, pixels: [u32; 2], ppp: f32) -> Page {
         transparent: false,
         grid: true,
         lines: app.settings.lines,
+        wider: 1.0,
         axes: AxisNames::Units,
         pins: true,
         watermark: mark.enabled.then(|| mark.clone()),
-    };
-    let name = subject.plots.first().map(|p| p.name(look.called).to_string()).unwrap_or_default();
-    Page { plots: 0..subject.plots.len(), look, name }.grown(subject)
+    }
 }
 
 // --- names of files -----------------------------------------------------------------------------
@@ -328,11 +336,17 @@ pub struct Export {
     /// What series are called in pictures, for those that were given another name.
     pub names: HashMap<SeriesKey, String>,
     /// What is being done besides previews, for the status bar.
-    pub doing: Option<&'static str>,
+    pub doing: Option<String>,
+    /// What that is a picture of: a plot, or the map.
+    noun: &'static str,
     /// What file dialogs are answered with instead of being shown, for the tests: a file or a
     /// folder, or None to call it off.
     pub answer: Option<Option<PathBuf>>,
 }
+
+/// What pictures are of, as it is said.
+const PLOT: &str = "plot";
+const MAP: &str = "map";
 
 impl Default for Export {
     fn default() -> Export {
@@ -342,6 +356,7 @@ impl Default for Export {
             window: None,
             names: HashMap::new(),
             doing: None,
+            noun: PLOT,
             answer: None,
         }
     }
@@ -397,6 +412,7 @@ struct Ask {
     start: Option<PathBuf>,
     /// The name that is suggested, without its ending; None to ask for a folder.
     name: Option<String>,
+    title: String,
     format: Format,
     answer: Option<Option<PathBuf>>,
 }
@@ -420,7 +436,7 @@ impl Ask {
             dialog = dialog.add_filter(kind.label(), kind.endings());
         }
         let name = format!("{name}.{}", self.format.endings()[0]);
-        dialog.set_title("Save Plot").set_file_name(name).save_file()
+        dialog.set_title(self.title).set_file_name(name).save_file()
     }
 }
 
@@ -481,10 +497,51 @@ impl App {
     /// A plot or a group as it is on the screen, with `ppp` pixels a point.
     fn shown_now(&self, item: ItemId, ppp: f32) -> (Arc<Subject>, Vec<Page>) {
         let subject = Arc::new(self.pane.subject(self, &[item]));
-        let size = self.pane.drawn_size(Some(item)) * ppp;
-        let pixels = [size.x, size.y].map(|side| side.round().max(1.0) as u32);
-        let page = as_shown(self, &subject, pixels, ppp);
+        let look = as_shown(self, self.pane.drawn_size(Some(item)), ppp);
+        let name = subject.plots.first().map(|p| p.name(look.called).to_string());
+        let (plots, name) = (0..subject.plots.len(), name.unwrap_or_default());
+        let page = Page { plots, map: None, look, name }.grown(&subject);
         (subject, vec![page])
+    }
+
+    /// The map as it is on the screen, and the plots below it if they are to be in its pictures.
+    /// None if there is nothing on it.
+    fn map_now(&self, ppp: f32) -> Option<(Arc<Subject>, Vec<Page>)> {
+        let mut map = self.settings.export.map;
+        map.all = false;
+        let subject = self.map_subject();
+        let chart = subject.map.as_ref()?;
+        let (size, share) = self.map_size(chart.size(), map.plots && !subject.plots.is_empty());
+        map.share = share;
+        let legend = self.settings.export.legend.then_some(Corner::Auto);
+        let look = Look { legend, ..as_shown(self, size, ppp) };
+        let plots = if map.plots { 0..subject.plots.len() } else { 0..0 };
+        let name = chart.name().to_string();
+        let page = Page { plots, map: Some(map.checked()), look, name }.grown(&subject);
+        Some((Arc::new(subject), vec![page]))
+    }
+
+    /// The map, and every plot below it but those that are minimised.
+    pub(crate) fn map_subject(&self) -> Subject {
+        let shown = self.pane.model.items.iter().filter(|i| !i.collapsed);
+        let items: Vec<ItemId> = shown.map(|i| i.id).collect();
+        let mut subject = self.pane.subject(self, &items);
+        subject.map = self.map.chart(self);
+        subject.loading |= self.geo.loading();
+        subject
+    }
+
+    /// How large a picture of the map is for the map to be as large in it as it is on the screen,
+    /// alone or with the plots below it; and how many percent of the height it has then.
+    pub(crate) fn map_size(&self, map: egui::Vec2, plots: bool) -> (egui::Vec2, u8) {
+        let alone = map + egui::Vec2::splat(2.0 * picture::MARGIN);
+        if !plots {
+            return (alone, geo::Choices::default().share);
+        }
+        let below = self.pane.drawn_size(None);
+        let high = map.y + below.y;
+        let size = egui::vec2(alone.x.max(below.x), alone.y + picture::UNDER_MAP + below.y);
+        (size, (map.y / high * 100.0).round() as u8)
     }
 
     fn order(&self, subject: Arc<Subject>, pages: Vec<Page>, keep: bool) -> Order {
@@ -497,8 +554,31 @@ impl App {
             return;
         }
         let (subject, pages) = self.shown_now(item, ppp);
-        self.export.doing = Some("Copying the plot…");
-        copy_job(&self.jobs, self.order(subject, pages, false), self.export.board.clone());
+        self.copy(PLOT, self.order(subject, pages, false));
+    }
+
+    /// The same of the map, with the plots below it if its pictures have them.
+    pub(crate) fn copy_map(&mut self, ppp: f32) {
+        let Some((subject, pages)) = self.map_now(ppp).filter(|_| self.export.doing.is_none())
+        else {
+            return;
+        };
+        self.copy(MAP, self.order(subject, pages, false));
+    }
+
+    fn copy(&mut self, noun: &'static str, order: Order) {
+        self.export.noun = noun;
+        self.export.doing = Some(format!("Copying the {noun}…"));
+        copy_job(&self.jobs, order, self.export.board.clone());
+    }
+
+    fn save(&mut self, noun: &'static str, order: Order, name: Option<String>, format: Format) {
+        self.export.noun = noun;
+        self.export.doing = Some(format!("Saving the {noun}…"));
+        let title = if noun == MAP { "Save Map" } else { "Save Plot" }.to_owned();
+        let start = self.settings.export.start();
+        let ask = Ask { start, name, title, format, answer: self.export.answer.clone() };
+        save_job(&self.jobs, order, ask);
     }
 
     /// Ask for a file, and save a picture of a plot as it is on the screen there.
@@ -507,19 +587,25 @@ impl App {
             return;
         }
         let (subject, pages) = self.shown_now(item, ppp);
-        self.export.doing = Some("Saving the plot…");
-        let ask = self.ask(pages.first().map(|p| file_name(&p.name)), Format::Png);
-        save_job(&self.jobs, self.order(subject, pages, false), ask);
+        let name = pages.first().map(|p| file_name(&p.name));
+        self.save(PLOT, self.order(subject, pages, false), name, Format::Png);
     }
 
-    fn ask(&self, name: Option<String>, format: Format) -> Ask {
-        let start = self.settings.export.start();
-        Ask { start, name, format, answer: self.export.answer.clone() }
+    /// The same of the map.
+    pub(crate) fn save_map(&mut self, ppp: f32) {
+        let Some((subject, pages)) = self.map_now(ppp).filter(|_| self.export.doing.is_none())
+        else {
+            return;
+        };
+        let name = pages.first().map(|p| file_name(&p.name));
+        self.save(MAP, self.order(subject, pages, false), name, Format::Png);
     }
 
     /// Take what a job did.
     pub(crate) fn exported(&mut self, done: Done) {
         let window = self.export.window.as_mut();
+        let noun = self.export.noun;
+        let named = if noun == MAP { "Map" } else { "Plot" };
         match done {
             Done::Preview { stamp, result } => {
                 if let Some(window) = window {
@@ -531,9 +617,9 @@ impl App {
                 match (window, result) {
                     (Some(window), result) => window.copied(result),
                     (None, Ok([w, h])) => {
-                        self.notify(format!("Plot copied, {w} × {h} pixels"), false);
+                        self.notify(format!("{named} copied, {w} × {h} pixels"), false);
                     }
-                    (None, Err(e)) => self.notify(format!("The plot was not copied: {e}"), true),
+                    (None, Err(e)) => self.notify(format!("The {noun} was not copied: {e}"), true),
                 }
             }
             Done::Saved(result) => {
@@ -550,7 +636,7 @@ impl App {
                     }
                     Err(e) => match window {
                         Some(window) => window.failed(e),
-                        None => self.notify(format!("The plot was not saved: {e}"), true),
+                        None => self.notify(format!("The {noun} was not saved: {e}"), true),
                     },
                 }
             }

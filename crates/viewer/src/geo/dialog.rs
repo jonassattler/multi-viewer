@@ -41,6 +41,8 @@ pub struct Edit {
 #[derive(Clone, PartialEq)]
 struct ListOf {
     generation: u64,
+    /// How often an alias changed.
+    aliases: u64,
     query: String,
     kind: Kind,
     axis: usize,
@@ -122,7 +124,8 @@ impl Edit {
         let fits = |s: &&tsmodel::SeriesInfo| {
             guess::possible(s)
                 && of.with.is_none_or(|time| s.time_base == time)
-                && (pattern.is_empty() || pattern.matches(&s.name))
+                && (pattern.is_empty()
+                    || app.finds(&pattern, SeriesKey { file, series: s.id }, &s.name))
         };
         let mut likely = guess::Likely::with(of.kind, app.terms.of(of.kind));
         let mut found: Vec<(u8, SeriesId)> = ds
@@ -193,7 +196,7 @@ pub fn editor(
         let ready = channels.is_some() && changed;
         let others = edit.others && others > 0;
         ui.horizontal(|ui| {
-            let set = ui.add_enabled(ready, Button::primary("Set position").size(Size::Xs));
+            let set = ui.add_enabled(ready, Button::primary("Set Position").size(Size::Xs));
             geom.set = Some((set.rect, ready));
             if set.clicked() {
                 app.act(Action::SetPosition(file, time, channels, others));
@@ -240,7 +243,7 @@ fn fields(ui: &mut Ui, app: &App, ds: &Dataset, file: FileId, edit: &mut Edit, g
                     geom.add[axis] = Some(add.rect);
                     let what = match kind {
                         Kind::LatLon => "such as whole degrees in one and the rest in another",
-                        Kind::Plane => "in metres, whatever the unit of each",
+                        Kind::Plane => "in meters, whatever the unit of each",
                     };
                     let hint = format!("Add another channel. Their values are added up, {what}");
                     if add.hint(hint).clicked() {
@@ -314,7 +317,8 @@ fn channel(
             edit.open = Some(me);
             search.request_focus();
         }
-        let of = ListOf { generation: app.generation, query: edit.query.clone(), kind, axis, with };
+        let (generation, aliases) = (app.generation, app.aliases.changes());
+        let of = ListOf { generation, aliases, query: edit.query.clone(), kind, axis, with };
         let list = edit.list(app, ds, file, of);
         if list.is_empty() {
             carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "No channel is called that")));

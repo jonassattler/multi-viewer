@@ -105,7 +105,9 @@ pub fn number(x: f64) -> String {
         let s = s.trim_end_matches('0').trim_end_matches('.');
         s.to_owned()
     } else {
-        format!("{x:.4e}")
+        let s = format!("{x:.4e}");
+        let (digits, exponent) = s.split_once('e').unwrap_or((&s, "0"));
+        format!("{}e{exponent}", trimmed(digits))
     }
 }
 
@@ -265,7 +267,7 @@ mod tests {
             (23236.0, "23236"),
             (999_999.9, "1000000"),
             (0.0, "0"),
-            (2.5e9, "2.5000e9"),
+            (2.5e9, "2.5e9"),
             (f64::NAN, "NaN"),
         ] {
             assert_eq!(reading(x), text);
@@ -296,7 +298,9 @@ mod tests {
         assert_eq!(number(12.5), "12.5");
         assert_eq!(number(0.001), "0.001");
         assert_eq!(number(-3.0), "-3");
-        assert_eq!(number(1.25e7), "1.2500e7");
+        assert_eq!(number(1.25e7), "1.25e7");
+        assert_eq!(number(-1e6), "-1e6");
+        assert_eq!(number(1.234_56e-7), "1.2346e-7");
         assert_eq!(bytes(512), "512 B");
         assert_eq!(bytes(3 * 1024 * 1024 / 2), "1.5 MiB");
     }

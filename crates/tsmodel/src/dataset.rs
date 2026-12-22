@@ -149,16 +149,20 @@ impl TimeBase {
 /// Value → text, for enumerations (MDF value-to-text conversions, DBC value tables).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ValueTable {
-    /// (low, high, text): a raw value in low..=high reads as text. low == high for a point.
+    /// (low, high, text): a raw value in low..=high reads as text. low == high for a point. One
+    /// that is the end of a range and the beginning of another is in the latter.
     pub entries: Vec<(f64, f64, String)>,
     pub default: Option<String>,
 }
 
 impl ValueTable {
     pub fn lookup(&self, raw: f64) -> Option<&str> {
+        let within = |&&(lo, hi, _): &&(f64, f64, String)| raw >= lo && (raw < hi || raw == lo);
+        let at_end = |&&(_, hi, _): &&(f64, f64, String)| raw == hi;
         self.entries
             .iter()
-            .find(|(lo, hi, _)| raw >= *lo && raw <= *hi)
+            .find(within)
+            .or_else(|| self.entries.iter().find(at_end))
             .map(|(_, _, t)| t.as_str())
             .or(self.default.as_deref())
     }
@@ -175,6 +179,8 @@ pub struct SeriesInfo {
     pub time_base: TimeBaseId,
     pub unit: Unit,
     pub comment: Option<String>,
+    /// Another name the file has for it, to be shown before its own.
+    pub alias: Option<String>,
     /// How raw file values became these values ("linear: 0.1 * x + 0", "DBC signal", …).
     pub conversion: Option<String>,
     pub value_table: Option<ValueTable>,
@@ -201,6 +207,7 @@ impl SeriesInfo {
             time_base,
             unit: Unit::none(),
             comment: None,
+            alias: None,
             conversion: None,
             value_table: None,
             parent: None,

@@ -584,7 +584,13 @@ fn atom_factor(sym: &str) -> Option<f64> {
         "C" => 1.0,
         "Ohm" => 1.0,
         "K" => 1.0,
-        "%" | "[ppth]" | "[ppm]" | "[ppb]" | "[pptr]" | "1" => 1.0,
+        "1" => 1.0,
+        // A part of one: what grows by 100 % in a second does so once.
+        "%" => 1e-2,
+        "[ppth]" => 1e-3,
+        "[ppm]" => 1e-6,
+        "[ppb]" => 1e-9,
+        "[pptr]" => 1e-12,
         _ => return None,
     };
     Some(f)
@@ -869,6 +875,8 @@ pub fn picker(
                             ui.label("/");
                             time_menu(ui, "time", t, geom.as_deref_mut().map(next));
                             ui.label("^2");
+                            // Or the button would seem to be of what is before it.
+                            ui.add_space(8.0);
                         }
                         carbon::radio_value(ui, mode, AccelMode::G, "g")
                             .hint("In multiples of standard gravity, 9.80665 m/s^2");
@@ -938,12 +946,10 @@ pub fn window(
     let mut answer = None;
     let modal = carbon::modal(ctx, "units", MODAL_W, |ui| {
         carbon::modal_body(ui, "Units", |ui| {
-            ui.label(
-                egui::RichText::new(
-                    "Series of these quantities are shown in the unit picked here. What a \
-                     series' own Convert to says goes first.",
-                )
-                .color(carbon::of(ui).text_secondary),
+            carbon::helper(
+                ui,
+                "Series of these quantities are shown in the unit picked here. What a series' own \
+                 Convert to says goes first.",
             );
             ui.add_space(8.0);
             table(ui, s, geom.as_deref_mut());
@@ -959,12 +965,7 @@ pub fn window(
             (g.discard, g.apply) = (discard.rect, apply.rect);
         }
     });
-    // Escape while one of its lists is open closes that list, not the dialog.
-    if answer.is_none()
-        && modal.is_top_modal
-        && !modal.any_popup_open
-        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-    {
+    if answer.is_none() && carbon::left(&modal) {
         answer = Some(false);
     }
     if let Some(g) = geom {
@@ -1176,12 +1177,7 @@ pub fn assign_ui(ui: &mut Ui, draft: &mut AssignDraft) -> egui::Response {
             }
             if let UnitPick::Custom { label, .. } = &mut draft.pick {
                 let width = ui.available_width().clamp(96.0, 150.0);
-                let edit = egui::TextEdit::singleline(label)
-                    .id_salt("assign unit")
-                    .hint_text("unit")
-                    .desired_width(width);
-                let r = ui.add_sized([width, 24.0], edit);
-                carbon::underline(ui, r.rect);
+                carbon::text_field(ui, label, "assign unit", "Unit", egui::vec2(width, 24.0));
             }
         }
     }
@@ -1323,6 +1319,14 @@ mod tests {
         assert_eq!(UnitPick::default().label(), "");
         assert_eq!(UnitPick::Custom { label: String::new(), factor: 2.5 }.label(), "×2.5");
         assert_eq!(UnitPick::Custom { label: " bar ".into(), factor: 2.5 }.label(), "bar");
+    }
+
+    #[test]
+    fn a_percent_is_a_hundredth() {
+        let hertz = UnitPick::Frequency(TimeUnit::S);
+        assert_eq!(convert_factor("%/s", &hertz), Some(0.01));
+        assert_eq!(convert_factor("%/min", &hertz), Some(0.01 / 60.0));
+        assert_eq!(base_factor("[ppm]"), Some(1e-6));
     }
 
     #[test]

@@ -50,6 +50,10 @@ struct Entry {
     len: u64,
 }
 
+/// How many records a group may lack for its series still to be shown, their samples invalid. A
+/// file cut short lacks some; a count that is nonsense would ask for more memory than there is.
+const MOST_MISSING: u64 = 1 << 28;
+
 pub struct MdfSource {
     mdf: Mdf,
     entries: Vec<Entry>,
@@ -618,6 +622,18 @@ impl MdfSource {
     fn channel(&self, e: &Entry) -> &mdf::Channel {
         &self.mdf.groups()[e.group].channels[e.channel]
     }
+
+    /// How many of the records `e`'s group claims are in the file.
+    fn held(&self, e: &Entry) -> Result<u64> {
+        let have = self.mdf.available(e.group).map_err(err)?.min(e.len);
+        if e.len - have > MOST_MISSING {
+            return Err(tsmodel::Error::Format(format!(
+                "the group claims {} records, the file holds {have}",
+                e.len
+            )));
+        }
+        Ok(have)
+    }
 }
 
 impl Source for MdfSource {
@@ -632,7 +648,7 @@ impl Source for MdfSource {
         check_range(&range, e.len)?;
         let n = (range.end - range.start) as usize;
         // Records the file claims but does not hold are padded, invalid.
-        let have = self.mdf.available(e.group).map_err(err)?.min(e.len);
+        let have = self.held(&e)?;
         let read = range.start.min(have)..range.end.min(have);
         let samples = self.mdf.read(e.group, e.channel, Some(read)).map_err(err)?;
         Ok(values(self.channel(&e), e.repr, samples, n))
@@ -654,6 +670,14 @@ impl Source for MdfSource {
             }
         }
         for (g, list) in by_group {
+            // The group's channels all have its records, so what holds for one holds for all.
+            if let Err(x) = self.held(&list[0].1) {
+                let what = x.to_string();
+                for (k, _) in list {
+                    out[k] = Some(Err(tsmodel::Error::Format(what.clone())));
+                }
+                continue;
+            }
             let channels: Vec<usize> = list.iter().map(|(_, e)| e.channel).collect();
             let results = self.mdf.read_many(g, &channels, None);
             for ((k, e), r) in list.into_iter().zip(results) {

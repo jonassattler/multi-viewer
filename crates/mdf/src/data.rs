@@ -90,7 +90,9 @@ impl Stream {
                 let zipped = slice(&src.file, offset, zlen, "compressed data block")?;
                 let data = Arc::new(inflate(zipped, zip, param, f.len)?);
                 let mut cache = src.cache.lock().map_err(|_| poisoned())?;
-                if data.len() <= ZCACHE_BUDGET / 4 {
+                // Another thread may have been unpacking the same block meanwhile: counted twice,
+                // its bytes would never be given back.
+                if data.len() <= ZCACHE_BUDGET / 4 && !cache.map.contains_key(&offset) {
                     cache.bytes += data.len();
                     cache.map.insert(offset, data.clone());
                     cache.order.push_back(offset);
@@ -571,6 +573,31 @@ mod tests {
         let mut want = records.clone();
         want.extend([100, 101]);
         assert_eq!(untranspose(&stored, 4), want);
+    }
+
+    #[test]
+    fn a_block_unpacked_by_many_threads_at_once_is_held_once() {
+        use std::io::Write;
+        let plain: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&plain).unwrap();
+        let zipped = z.finish().unwrap();
+        let mut s = Stream::default();
+        let zlen = zipped.len() as u64;
+        s.push(plain.len() as u64, FragKind::Zipped { offset: 0, zlen, zip: 0, param: 0 });
+        let src = Source::new(FileBytes::Owned(zipped));
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert_eq!(Reader::new(&s, &src).get(0, plain.len()).unwrap(), plain);
+                });
+            }
+        });
+        let cache = src.cache.lock().unwrap();
+        assert_eq!((cache.map.len(), cache.order.len()), (1, 1));
+        assert_eq!(cache.bytes, plain.len());
     }
 
     #[test]

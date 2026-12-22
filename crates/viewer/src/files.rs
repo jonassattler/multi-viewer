@@ -149,6 +149,8 @@ pub enum FileKind {
     Rpc3,
     Parquet,
     Hdf5,
+    /// CSV and TSV.
+    Csv,
     Other,
 }
 
@@ -159,6 +161,7 @@ impl FileKind {
             "RPC III" => FileKind::Rpc3,
             "Parquet" => FileKind::Parquet,
             "HDF5" => FileKind::Hdf5,
+            "CSV" | "TSV" => FileKind::Csv,
             _ => FileKind::Other,
         }
     }
@@ -720,7 +723,8 @@ pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
             Pick::Open => {
                 let formats = [
                     "mf4", "MF4", "mdf", "MDF", "dat", "rsp", "tim", "drv", "rpc", "rpc3",
-                    "parquet", "pq", "h5", "H5", "hdf5", "hdf", "he5", "nc", "mat",
+                    "parquet", "pq", "h5", "H5", "hdf5", "hdf", "he5", "nc", "mat", "csv", "CSV",
+                    "tsv", "TSV", "tab",
                 ];
                 let dialog = all(dialog.add_filter("Measurement files", &formats));
                 dialog.pick_files().unwrap_or_default()

@@ -206,6 +206,8 @@ pub fn apply_dbc(
     // the same parameter group sent by different ECUs is different data: kept apart.
     let mut found: BTreeMap<(usize, u64, usize, Option<u8>), Vec<u32>> = BTreeMap::new();
     let mut payloads = Vec::new();
+    // Which message an identifier is of: a log has millions of frames and few identifiers.
+    let mut messages: HashMap<(u32, bool), Option<usize>> = HashMap::new();
     for (fi, f) in frames.iter().enumerate() {
         let ids = handle.series(f.id)?;
         let ide = f.ide.map(|s| handle.series(s)).transpose()?;
@@ -218,7 +220,9 @@ pub fn apply_dbc(
             let extended = raw & 0x8000_0000 != 0
                 || ide.as_ref().and_then(|v| int_at(v, k)).is_some_and(|x| x != 0);
             let id = (raw & 0x1FFF_FFFF) as u32;
-            match db.find_index(id, extended, mode) {
+            let message =
+                messages.entry((id, extended)).or_insert_with(|| db.find_index(id, extended, mode));
+            match *message {
                 Some(m) => {
                     let b = bus.as_ref().and_then(|v| int_at(v, k)).unwrap_or(0);
                     let sa = (mode == Match::J1939 && extended).then_some((id & 0xFF) as u8);
