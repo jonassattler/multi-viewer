@@ -1,9 +1,9 @@
 """The viewer's side of the Python process that runs the user's post processing scripts.
 
-The viewer starts it as `python -c <this file> <scripts folder>` and keeps it running. Messages go
-both ways, each a line of JSON followed by arrays of float64, little endian, of the lengths its
-"arrays" lists: the viewer's come on stdin, this one's go to stdout. What a script prints goes to
-stderr, so that it never mixes with them.
+The viewer starts Python with the scripts folder as its argument, hands it this file on stdin and
+keeps it running. Messages go both ways, each a line of JSON followed by arrays of float64, little
+endian, of the lengths its "arrays" lists: the viewer's come on stdin after this file, this one's go
+to stdout. What a script prints goes to stderr, so that it never mixes with them.
 
 The viewer asks, one at a time:
   {"op": "describe"}        every script there is: its key, kind, name, description and settings,

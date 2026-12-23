@@ -24,6 +24,10 @@ use crate::text::quoted;
 
 /// What the process runs: it reads the scripts and answers the viewer.
 const HOST: &str = include_str!("host.py");
+/// What it is started with: it takes [`HOST`] from stdin, which is as many bytes as the last
+/// argument says. Windows has room for 32 767 characters on a command line, and the host is longer.
+const STARTER: &str = "import sys; exec(compile(open(0, 'rb', closefd=False)\
+                       .read(int(sys.argv.pop())), '<string>', 'exec'))";
 
 /// Lines of stderr kept.
 const STDERR_LINES: usize = 40;
@@ -378,6 +382,11 @@ pub struct Hello {
 
 // --- the process ---------------------------------------------------------------------------
 
+/// What Python is started with, for the scripts in `folder`.
+fn arguments(folder: &Path) -> [OsString; 4] {
+    ["-c".into(), STARTER.into(), folder.into(), HOST.len().to_string().into()]
+}
+
 /// Stops what Python does, from another thread: kills the process, which the next request
 /// starts again, and counts the stop, so that what was asked before it is not run.
 #[derive(Debug, Clone, Default)]
@@ -488,9 +497,7 @@ impl Python {
             interpreter(&self.config.python, cfg!(windows)).map_err(Failure::new)?;
         let mut command = Command::new(&exe);
         command
-            .arg("-c")
-            .arg(HOST)
-            .arg(&self.config.folder)
+            .args(arguments(&self.config.folder))
             // What is imported is compiled once and kept, or a script that needs scipy would take
             // seconds more after every start; and kept by the viewer, not in folders of the
             // user's, which may not even be written to.
@@ -534,8 +541,9 @@ impl Python {
         if self.stopper.stops() != stops {
             return Err(Failure::stopped());
         }
-        // Nothing is asked yet; a program that is no Python is not left waiting for more.
-        stdin.flush().map_err(|e| Failure::new(e.to_string()))?;
+        // Nothing is asked before it has answered this. One that ended and takes nothing any more
+        // is told by its answer, which is none, and by what it wrote to stderr.
+        let _ = stdin.write_all(HOST.as_bytes()).and_then(|()| stdin.flush());
         match read_message(&mut stdout) {
             Ok(Some(m)) if m.header.get("ok") == Some(&Value::Bool(true)) => {
                 let text = |key: &str| {
@@ -694,6 +702,13 @@ mod tests {
             assert!(failed.text.starts_with("there is no "), "{failed:?}");
             assert!(failed.text.contains(python), "{failed:?}");
         }
+    }
+
+    #[test]
+    fn python_is_started_with_a_line_that_windows_has_room_for() {
+        // Of the 32 767 characters most are left to the folder and to the path of Python.
+        let long: usize = arguments(Path::new("scripts")).iter().map(|a| a.len() + 3).sum();
+        assert!(long < 1000, "{long} characters");
     }
 
     #[test]

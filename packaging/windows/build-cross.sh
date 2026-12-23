@@ -16,7 +16,9 @@
 # Needs: rustup with the workspace's rust-version and the target installed
 # (rustup target add x86_64-pc-windows-msvc), cargo-xwin (cargo install
 # cargo-xwin), clang's clang-cl and llvm-rc (plotcore's C++ and the executable's
-# resources), and wine to run the self-test (set NO_WINE=1 to skip that).
+# resources), and wine to run the self-test (set NO_WINE=1 to skip that). The
+# self-test runs scripts only where there is a Python with numpy: unpack the
+# embeddable one of python.org and set WINEPATH to its folder (Z:\...).
 #
 # Usage (from the repository's root):
 #   packaging/windows/build-cross.sh <output-dir>

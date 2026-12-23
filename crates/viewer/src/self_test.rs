@@ -2473,6 +2473,17 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         None => String::new(),
     };
     walk.check(!said.is_empty(), &format!("…and it says which Python that is: {said}"));
+    // There may be no Python, or one without numpy. One that is there and does not start, or in
+    // which the viewer's own side fails, is a mistake of the viewer's.
+    let broken = match &answer {
+        Some(Err(f)) => {
+            !python.is_empty()
+                || f.text.contains("could not be started")
+                || f.detail.contains("<string>")
+        }
+        _ => false,
+    };
+    walk.check(!broken, "a Python that is there is started");
     if let Some(g) = walk.app.post.last.dialog {
         walk.click(g.apply.center(), left);
     }
