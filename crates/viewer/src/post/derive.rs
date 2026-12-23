@@ -5,15 +5,13 @@
 //! add a time series, an analysis or highlights made from it, each with the menu of its scripts. In
 //! the KPIs tab it is KPIs alone, and of a group or a file as well.
 
-use std::time::Duration;
-
 use egui::{vec2, Color32, CornerRadius, Id, Rect, RichText, Sense, Ui, UiBuilder, Vec2};
 use serde_json::Value;
 
-use super::ui::{field, field_name, none_of, range_field, script_menu, sentence, to_all, FIELD_W};
+use super::ui::{field, field_name, none_of, range_field, sentence, to_all, FIELD_W};
 use super::{Changed, MadeOf, Order, Range, Registry, Script, ScriptKind};
 use crate::app::{Action, App};
-use crate::carbon::{self, Button, Hint, Icon, Severity};
+use crate::carbon::{self, Button, Hint, Severity};
 use crate::names::Name;
 use crate::search::Pattern;
 
@@ -112,7 +110,8 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     let modal = carbon::modal(ctx, "derived menu", width, |ui| {
         carbon::modal_body(ui, "Derived Menu", |ui| {
             let of = app_ref.source_name(draft.source);
-            ui.label(of.job(&carbon::sans(carbon::BODY), carbon::of(ui).text_secondary));
+            let t = carbon::of(ui);
+            ui.label(of.job_on(&carbon::sans(carbon::BODY), t.text_secondary, t.layer_01));
             let (rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
             let left = rect.with_max_x(rect.left() + LIST_W);
@@ -326,148 +325,5 @@ fn set(settings: &mut Changed, name: &str, value: Value, default: &Value) {
         settings.remove(name);
     } else {
         settings.insert(name.to_owned(), value);
-    }
-}
-
-// --- what floats under a row -----------------------------------------------------------------
-
-/// How long the pointer rests on a row until what can be added under it is there.
-const REST: f64 = 0.3;
-
-/// The row the pointer is on in the tree, and since when it rests there.
-#[derive(Clone, Copy, Debug)]
-pub struct Rests {
-    key: MadeOf,
-    row: Rect,
-    since: f64,
-    /// Whether it floats.
-    open: bool,
-}
-
-/// What is added under a row of the tree, and is said there.
-fn offered(kind: ScriptKind, kpis: bool) -> &'static [(ScriptKind, &'static str)] {
-    const ALL: &[(ScriptKind, &str)] = &[
-        (ScriptKind::TimeSeries, "Add Derived Time Series"),
-        (ScriptKind::Analysis, "Add Derived Analysis"),
-        (ScriptKind::Highlight, "Add Highlights"),
-    ];
-    match kind {
-        // In the KPIs tab nothing else can be added.
-        ScriptKind::TimeSeries if kpis => &[(ScriptKind::Kpi, "Add KPIs")],
-        _ if kpis => &[],
-        ScriptKind::TimeSeries => ALL,
-        // It is not over time, and neither is what is made of it.
-        ScriptKind::Analysis => &ALL[1..],
-        ScriptKind::Highlight | ScriptKind::Kpi => &[],
-    }
-}
-
-/// In the Analysis tab, under the row of a series that the pointer rests on: what can be made of
-/// it. In the KPIs tab under that of a group or a file, too. `rows` are those in sight with what can
-/// be processed and where the checkbox of what is made from it would be, `list` where the tree is.
-pub fn float(ui: &Ui, app: &mut App, rows: &[(MadeOf, Rect, f32)], list: Rect) {
-    app.post.last.adds.clear();
-    let ctx = ui.ctx();
-    let now = ui.input(|i| i.time);
-    let still = ui.input(|i| i.pointer.velocity().length() < 40.0 && !i.pointer.any_down());
-    let menu_open = egui::Popup::is_any_open(ctx);
-    let id = Id::unique("add under a row");
-    // On which row it is, where nothing is over that.
-    let at = ui.input(|i| i.pointer.hover_pos()).filter(|p| list.contains(*p));
-    let on = at.filter(|p| ctx.layer_id_at(*p).is_none_or(|l| l == ui.layer_id()));
-    let on = on.and_then(|p| rows.iter().find(|(_, row, _)| row.contains(p)));
-    let floating = at.is_some_and(|p| {
-        ctx.layer_id_at(p).is_some_and(|l| l == egui::LayerId::new(egui::Order::Middle, id))
-    });
-    let was = app.tree.rests;
-    app.tree.rests = match (was, on) {
-        // In what floats, or in a menu of it, the row it is of stays. So it does while that is
-        // where it was: the list can be scrolled under it.
-        (Some(rests), _) if rests.open && (floating || menu_open) => {
-            rows.iter().any(|(key, row, _)| *key == rests.key && *row == rests.row).then_some(rests)
-        }
-        (Some(rests), Some((key, row, _))) if rests.key == *key && rests.row == *row => {
-            let since = if still || rests.open { rests.since } else { now };
-            Some(Rests { since, open: rests.open || now - since >= REST, ..rests })
-        }
-        (_, Some((key, row, _))) if !menu_open && ui.is_enabled() => {
-            Some(Rests { key: *key, row: *row, since: now, open: false })
-        }
-        _ => None,
-    };
-    let Some(rests) = app.tree.rests else { return };
-    if !rests.open {
-        ctx.request_repaint_after(Duration::from_secs_f64(REST));
-        return;
-    }
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !menu_open {
-        // Until the pointer is on another row.
-        app.tree.rests = Some(Rests { since: f64::INFINITY, open: false, ..rests });
-        return;
-    }
-    let Some(&(key, row, left)) = rows.iter().find(|(key, ..)| *key == rests.key) else { return };
-    let kind = key.series().map_or(ScriptKind::TimeSeries, |key| app.kind_of(key));
-    let kinds = offered(kind, app.on_kpis());
-    // Above it where there is no room below.
-    let height = row.height() * kinds.len() as f32;
-    let top = match row.bottom() + height > list.bottom() && row.top() - height >= list.top() {
-        true => row.top() - height,
-        false => row.bottom(),
-    };
-    let mut acts = Vec::new();
-    let (mut adds, mut items, mut says) = (Vec::new(), None, None);
-    let app_ref = &*app;
-    let mut want = false;
-    let area = egui::Area::new(id).order(egui::Order::Middle).constrain(false);
-    area.fixed_pos(egui::pos2(left - 8.0, top)).show(ctx, |ui| {
-        carbon::on_layer(ui);
-        let t = carbon::of(ui);
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let width = (row.right() - left + 8.0).max(60.0);
-        let all = Rect::from_min_size(ui.cursor().min, vec2(width, height));
-        ui.painter().add(ui.visuals().popup_shadow.as_shape(all, CornerRadius::ZERO));
-        ui.painter().rect_filled(all, CornerRadius::ZERO, t.layer_01);
-        for &(kind, name) in kinds {
-            let (rect, response) =
-                ui.allocate_exact_size(vec2(width, row.height()), Sense::click());
-            adds.push((kind, rect));
-            let open =
-                egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-            if response.hovered() || open {
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, t.layer_hover_01);
-            }
-            let ink = kind.colour(t);
-            let icon = Rect::from_min_size(
-                egui::pos2(rect.left() + 8.0, rect.center().y - 8.0),
-                Vec2::splat(16.0),
-            );
-            carbon::paint_icon(ui.painter(), icon, Icon::Add, ink);
-            let font = carbon::sans(carbon::BODY);
-            let name = Name::plain(name.to_owned());
-            let name = name.fitted(ui.ctx(), &font, rect.right() - icon.right() - 16.0);
-            let galley = ui.fonts_mut(|f| f.layout_job(name.job(&font, ink)));
-            let at = egui::pos2(icon.right() + 8.0, rect.center().y - galley.size().y / 2.0);
-            ui.painter().galley(at, galley, ink);
-            want |= response.clicked() && !open;
-            let kind = Some(kind);
-            let shown =
-                carbon::menu(&response).show(|ui| script_menu(ui, app_ref, key, kind, &mut acts));
-            if let Some(menu) = shown {
-                (items, says) = (Some(menu.inner.items), menu.inner.says);
-            }
-        }
-    });
-    if want {
-        app.want_scripts();
-    }
-    app.post.last.adds = adds;
-    if let Some(items) = items {
-        (app.post.last.items, app.post.last.says) = (items, says);
-    }
-    if acts.iter().any(|act| !matches!(act, Action::ToAll(_))) {
-        app.tree.rests = None;
-    }
-    for act in acts {
-        app.act(act);
     }
 }

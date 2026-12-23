@@ -36,9 +36,10 @@ const LEAST: f32 = 120.0;
 /// Donuts are no smaller and no larger than that. Beside one is what each part is of all.
 const DONUT: [f32; 2] = [112.0, 280.0];
 const SHARES: Vec2 = Vec2::new(48.0, 20.0);
-/// The ring of a donut is a quarter of its radius, and that much is between two parts, by the radius.
+/// The ring of a donut is a quarter of its radius, and that much is between two parts, by the radius
+/// and at the least.
 const RING: f32 = 0.25;
-const GAP: f32 = 0.00875;
+const GAP: [f32; 2] = [0.0125, 1.5];
 /// How much further out the part under the pointer goes.
 const OUT: f32 = 3.0;
 /// How large the figures in a donut are: no larger than the first, and by its radius the second.
@@ -130,35 +131,41 @@ impl Chart {
                 .collect()
             }
         };
-        let mut units: Vec<(&Unit, Vec<usize>)> = Vec::new();
-        for (c, column) in table.columns.iter().enumerate() {
-            match units.iter_mut().find(|(unit, _)| unit.label() == column.unit.label()) {
-                Some((_, columns)) => columns.push(c),
-                None => units.push((&column.unit, vec![c])),
+        // A column can have more than one: what is in each is in a panel of its own.
+        let mut units: Vec<&Unit> = Vec::new();
+        for (c, row) in
+            (0..table.columns.len()).flat_map(|c| table.rows.iter().map(move |r| (c, r)))
+        {
+            let there = units.iter().any(|unit| unit.label() == row.units[c].label());
+            if row.cells[c].is_some_and(f64::is_finite) && !there {
+                units.push(&row.units[c]);
             }
         }
-        let bit = |row: usize, column: usize| {
-            let value = table.rows[row].cells[column].filter(|v| v.is_finite())?;
+        let bit = |unit: &Unit, row: usize, column: usize| {
+            let of = &table.rows[row];
+            let is = of.units[column].label() == unit.label();
+            let value = of.cells[column].filter(|v| v.is_finite() && is)?;
             let part = if view.by == By::Row { column } else { row };
             Some(Bit { part, row, column, value })
         };
         let rows = 0..table.rows.len();
-        let panels = units.into_iter().map(|(unit, columns)| {
+        let columns = 0..table.columns.len();
+        let panels = units.into_iter().map(|unit| {
             let groups: Vec<Group> = match view.by {
                 By::Row => rows
                     .clone()
                     .map(|r| Group {
                         name: written(&table.rows[r].label),
                         of: of_row(r),
-                        bits: columns.iter().filter_map(|&c| bit(r, c)).collect(),
+                        bits: columns.clone().filter_map(|c| bit(unit, r, c)).collect(),
                     })
                     .collect(),
                 By::Kpi => columns
-                    .iter()
-                    .map(|&c| Group {
+                    .clone()
+                    .map(|c| Group {
                         name: Name::plain(table.columns[c].name.clone()),
                         of: of_column(c),
-                        bits: rows.clone().filter_map(|r| bit(r, c)).collect(),
+                        bits: rows.clone().filter_map(|r| bit(unit, r, c)).collect(),
                     })
                     .collect(),
             };
@@ -210,13 +217,14 @@ impl Chart {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
     Bar(Rect),
-    /// A part of a ring: the radius of its middle, how thick it is, and from which angle to which,
-    /// clockwise from the top.
+    /// A part of a ring: the radius of its middle, how thick it is, from which angle to which,
+    /// clockwise from the top, and how wide what is between it and the next is.
     Arc {
         centre: Pos2,
         radius: f32,
         width: f32,
         angles: [f32; 2],
+        gap: f32,
     },
 }
 
@@ -231,7 +239,7 @@ impl Place {
                 let more = Vec2::new(BETWEEN / 2.0, ((HIT - rect.height()) / 2.0).max(0.0));
                 rect.expand2(more).contains(p)
             }
-            Place::Arc { centre, radius, width, angles } => {
+            Place::Arc { centre, radius, width, angles, .. } => {
                 let to = p - centre;
                 let angle = to.x.atan2(-to.y).rem_euclid(std::f32::consts::TAU);
                 let near = (to.length() - radius).abs() <= width.max(HIT) / 2.0;
@@ -295,7 +303,8 @@ pub struct Laid {
     pub bits: Vec<(Place, Bit)>,
     pub rules: Vec<(Rule, [Pos2; 2])>,
     pub texts: Vec<Text>,
-    /// The colours in a legend, by the parts they are of, and all of the room of each.
+    /// The colours in a legend, by the parts they are of, and all of the room of each: as many as
+    /// it has texts, and in their order.
     pub keys: Vec<(usize, Rect, Rect)>,
     /// What a donut has in the place of its parts: the middle of a ring, and its radius.
     pub none: Vec<(Pos2, f32)>,
@@ -304,16 +313,19 @@ pub struct Laid {
 /// What is under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Over {
-    /// By its place in [`Laid::bits`].
-    Bit(usize),
+    Bit(Bit),
     /// What a text or a colour of the legend is of.
     Of(Mark),
 }
 
 impl Laid {
     pub fn over(&self, p: Pos2) -> Option<Over> {
-        if let Some(i) = self.bits.iter().position(|(place, _)| place.contains(p)) {
-            return Some(Over::Bit(i));
+        if let Some((_, bit)) = self.bits.iter().find(|(place, _)| place.contains(p)) {
+            return Some(Over::Bit(*bit));
+        }
+        // In a legend the colour is what is meant as much as its name.
+        if let Some(i) = self.keys.iter().position(|(_, _, whole)| whole.contains(p)) {
+            return Some(Over::Of(self.texts.get(i)?.of?));
         }
         let text = self.texts.iter().find(|text| text.of.is_some() && text.rect.contains(p));
         Some(Over::Of(text?.of?))
@@ -620,21 +632,19 @@ impl Chart {
             }
             say(&mut out, &value(total), shown(panel.unit.label()).as_ref());
             let turn = std::f32::consts::TAU;
-            // Between two parts there is to be a line at least.
-            let gap = (GAP * across / 2.0).max(1.0) / radius;
             let parts = group.bits.iter().filter(|b| b.value > 0.0).count();
             let mut from = 0.0;
             let mut last: Option<Rect> = None;
             for bit in group.bits.iter().filter(|b| b.value > 0.0) {
                 let share = (bit.value / total) as f32;
                 let to = from + share * turn;
-                // One that is hardly there is still seen.
-                let mut angles = [from, to];
-                if parts > 1 {
-                    let half = (gap / 2.0).min((to - from) * 0.3);
-                    angles = [from + half, to - half];
-                }
-                out.bits.push((Place::Arc { centre, radius, width, angles }, *bit));
+                let gap = match parts {
+                    1 => 0.0,
+                    // One that is hardly there is still seen.
+                    _ => (GAP[0] * across / 2.0).max(GAP[1]).min((to - from) * radius * 0.6),
+                };
+                let angles = [from, to];
+                out.bits.push((Place::Arc { centre, radius, width, angles, gap }, *bit));
                 let middle = (from + to) / 2.0;
                 from = to;
                 let at = on_ring(centre, across / 2.0 + 7.0, middle);
@@ -716,24 +726,45 @@ fn under_pointer(colour: Color32) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-fn arc(centre: Pos2, radius: f32, width: f32, [from, to]: [f32; 2], colour: Color32) -> Shape {
-    let stroke = Stroke::new(width, colour);
+/// A part of a ring as a thick line along its middle. What is between it and the next is as wide at
+/// the inside as at the outside: both are cut along the radius between them, and not each along its
+/// own, which would leave a wedge.
+fn arc(centre: Pos2, radius: f32, width: f32, angles: [f32; 2], gap: f32) -> (Vec<Pos2>, bool) {
+    let [from, to] = angles;
     let steps = ((to - from) / 0.05).ceil().max(1.0) as usize;
-    let whole = to - from >= std::f32::consts::TAU - 1e-4;
     let at = |i: usize| on_ring(centre, radius, from + (to - from) * i as f32 / steps as f32);
-    match whole {
-        true => Shape::closed_line((0..steps).map(at).collect(), stroke),
-        false => Shape::line((0..=steps).map(at).collect(), stroke),
+    if to - from >= std::f32::consts::TAU - 1e-4 {
+        return ((0..steps).map(at).collect(), true);
     }
+    // A line is cut square to the way it goes: right at its ends, square to that radius.
+    let long = (to - from) * radius - gap;
+    let straight = (long / 3.0).min(0.02 * width).max(0.0);
+    let on = |angle: f32, by: f32| {
+        on_ring(centre, radius, angle) + Vec2::new(angle.cos(), angle.sin()) * by
+    };
+    let half = gap / 2.0;
+    let near = (half + straight) / radius;
+    let between = |i: &usize| {
+        let angle = (to - from) * *i as f32 / steps as f32;
+        angle > near && to - from - angle > near
+    };
+    let mut points = vec![on(from, half), on(from, half + straight)];
+    points.extend((1..steps).filter(between).map(at));
+    points.extend([on(to, -half - straight), on(to, -half)]);
+    (points, false)
 }
 
 /// Paint what was laid out, its left top at `at`. `hot` is what is pointed at: a value, or a part of
-/// the legend.
+/// the legend. Either way the others step back from all that is in its colour.
 pub fn paint(p: &Painter, t: &Tokens, chart: &Chart, laid: &Laid, at: Pos2, hot: Option<Over>) {
     let by = at.to_vec2();
     let sight = p.clip_rect();
     let ppp = p.ctx().pixels_per_point();
     let theme = usize::from(t.dark);
+    let marked = hot.map(|over| match over {
+        Over::Bit(bit) => chart.parts[bit.part].of,
+        Over::Of(mark) => mark,
+    });
     // Not see-through: the grid is under them.
     let faint = |colour: Color32| t.background.lerp_to_gamma(colour, FAINT);
     let lines = |of: fn(Rule) -> bool| {
@@ -761,24 +792,29 @@ pub fn paint(p: &Painter, t: &Tokens, chart: &Chart, laid: &Laid, at: Pos2, hot:
     if chart.grid {
         lines(|rule| rule == Rule::Grid);
     }
-    for (i, (place, bit)) in laid.bits.iter().enumerate() {
+    for (place, bit) in &laid.bits {
         if !place.bounds().translate(by).intersects(sight) {
             continue;
         }
         let full = chart.parts[bit.part].colours[theme];
-        let is_hot = hot == Some(Over::Bit(i));
-        let colour = match hot {
+        let is_hot = hot == Some(Over::Bit(*bit));
+        let colour = match marked {
             _ if is_hot => under_pointer(full),
-            Some(Over::Of(mark)) if !mark.covers(bit.row, bit.column) => faint(full),
+            Some(mark) if !mark.covers(bit.row, bit.column) => faint(full),
             _ => full,
         };
         match *place {
             Place::Bar(rect) => {
                 _ = p.rect_filled(rect.translate(by), CornerRadius::ZERO, colour);
             }
-            Place::Arc { centre, radius, width, angles } => {
+            Place::Arc { centre, radius, width, angles, gap } => {
                 let out = if is_hot { OUT } else { 0.0 };
-                p.add(arc(centre + by, radius + out / 2.0, width + out, angles, colour));
+                let (radius, width) = (radius + out / 2.0, width + out);
+                let stroke = Stroke::new(width, colour);
+                p.add(match arc(centre + by, radius, width, angles, gap) {
+                    (points, true) => Shape::closed_line(points, stroke),
+                    (points, false) => Shape::line(points, stroke),
+                });
             }
         }
     }
@@ -788,15 +824,13 @@ pub fn paint(p: &Painter, t: &Tokens, chart: &Chart, laid: &Laid, at: Pos2, hot:
     lines(|rule| rule != Rule::Grid);
     for (part, key, _) in &laid.keys {
         let part = &chart.parts[*part];
-        let colour = match hot {
-            Some(Over::Of(mark)) if mark != part.of && same_kind(mark, part.of) => {
-                faint(part.colours[theme])
-            }
+        let colour = match marked {
+            Some(mark) if mark != part.of && same_kind(mark, part.of) => faint(part.colours[theme]),
             _ => part.colours[theme],
         };
         // A box with a line of the ground around the colour, and the focus around that.
         let key = key.translate(by).round_to_pixels(ppp);
-        if hot == Some(Over::Of(part.of)) {
+        if marked == Some(part.of) {
             p.rect_filled(key.expand(2.0), CornerRadius::same(3), t.interactive);
             p.rect_filled(key, CornerRadius::same(2), t.background);
         }
@@ -811,7 +845,7 @@ pub fn paint(p: &Painter, t: &Tokens, chart: &Chart, laid: &Laid, at: Pos2, hot:
             Ink::Primary => t.text_primary,
             Ink::Secondary => t.text_secondary,
         };
-        let is_hot = text.of.is_some() && hot == text.of.map(Over::Of);
+        let is_hot = text.of.is_some() && marked == text.of;
         let inks = if is_hot { [t.text_primary; 2] } else { [ink, t.text_helper] };
         let job = label_job(p.ctx(), &text.name, &text.font, f32::INFINITY, inks);
         let galley = p.ctx().fonts_mut(|f| f.layout_job(job));
@@ -902,6 +936,16 @@ pub(super) mod tests {
         assert_eq!(by_kpi.title(&by_kpi.panels[1]).text(), "[km/h]");
         assert_eq!(by_kpi.parts[2].colours, [Color32::from_gray(2), Color32::from_gray(102)]);
 
+        // One KPI in two units that do not convert is in both panels.
+        let rows: [Said; 2] = [("a", &[("Mean", 1.0, "bar")]), ("b", &[("Mean", 2.0, "km/h")])];
+        for by in By::ALL {
+            let view = view(Shown::Bars, by);
+            let two = Chart::of(&table(&rows, &view), &view, |_| [Color32::WHITE; 2]);
+            let units: Vec<&str> = two.panels.iter().map(|p| p.unit.label()).collect();
+            assert_eq!(units, ["bar", "km/h"], "{by:?}");
+            assert!(two.panels.iter().all(|p| p.groups.len() == 1 && p.groups[0].bits.len() == 1));
+        }
+
         // Relative to a row there are no units any more, and all of it is on one axis.
         let relative = Some(Reference::Row(1));
         let one = chart(&View { relative, ..view(Shown::Bars, By::Row) });
@@ -937,8 +981,8 @@ pub(super) mod tests {
             assert_eq!(text.font, font, "{}", text.whole.text());
         }
         // All of them are where they are found, one of nothing too.
-        for (i, (place, _)) in laid.bits.iter().enumerate() {
-            assert_eq!(laid.over(place.middle()), Some(Over::Bit(i)));
+        for (place, bit) in &laid.bits {
+            assert_eq!(laid.over(place.middle()), Some(Over::Bit(*bit)));
         }
         // With no room for them it is as wide as they need.
         let narrow = chart.lay(&ctx, &ruler, Vec2::new(60.0, 60.0));
@@ -991,8 +1035,8 @@ pub(super) mod tests {
         let says: Vec<&str> = laid.texts.iter().map(|text| text.whole.text()).collect();
         assert!(says.contains(&"40") && says.contains(&"75%") && says.contains(&"25%"), "{says:?}");
         assert!(says.contains(&"all are zero"), "{says:?}");
-        for (i, (place, _)) in laid.bits.iter().enumerate() {
-            assert_eq!(laid.over(place.middle()), Some(Over::Bit(i)));
+        for (place, bit) in &laid.bits {
+            assert_eq!(laid.over(place.middle()), Some(Over::Bit(*bit)));
         }
     }
 
@@ -1023,5 +1067,82 @@ pub(super) mod tests {
         assert_eq!(chart.legend(&ctx, 60.0).size.y, 2.0 * KEY_H);
         let of = Mark { row: None, column: Some(2) };
         assert_eq!(legend.over(legend.texts[1].rect.center()), Some(Over::Of(of)));
+        assert_eq!(legend.over(legend.keys[1].1.center()), Some(Over::Of(of)), "its colour");
+    }
+
+    /// The colours that were painted, by how much of each there is: of bars and of parts of a ring.
+    fn painted(chart: &Chart, laid: &Laid, hot: Option<Over>) -> Vec<Color32> {
+        let ctx = painter();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint(ui.painter(), carbon::tokens(false), chart, laid, Pos2::ZERO, hot);
+        });
+        let colour = |clipped: &egui::epaint::ClippedShape| match &clipped.shape {
+            Shape::Rect(r) => Some(r.fill),
+            Shape::Path(p) => match &p.stroke.color {
+                egui::epaint::ColorMode::Solid(c) => Some(*c),
+                egui::epaint::ColorMode::UV(_) => None,
+            },
+            _ => None,
+        };
+        let all = out.shapes.iter().filter_map(colour).collect();
+        out.drop_without_applying_deltas();
+        all
+    }
+
+    #[test]
+    fn a_colour_stands_out_by_any_of_what_is_in_it() {
+        let (ctx, ruler) = (painter(), crate::figure::base_figure());
+        for shown in [Shown::Bars, Shown::Donuts] {
+            let view = view(shown, By::Row);
+            let inks = [0x20, 0x60, 0xa0].map(Color32::from_gray);
+            let chart = Chart::of(&table(&RUNS, &view), &view, |i| [inks[i]; 2]);
+            let laid = chart.lay(&ctx, &ruler, Vec2::new(900.0, 700.0));
+            let legend = chart.legend(&ctx, 900.0);
+            let count = |all: &[Color32], ink: Color32| all.iter().filter(|c| **c == ink).count();
+            let plain = painted(&chart, &laid, None);
+            let of = |part| laid.bits.iter().filter(|(_, bit)| bit.part == part).count();
+            assert_eq!([0, 1, 2].map(|i| count(&plain, inks[i])), [0, 1, 2].map(of));
+            // By its bar or its part of a ring, that one is darker and the others in it stay; by its
+            // colour in the legend all of them do.
+            let bit = laid.bits.iter().find(|(_, bit)| bit.part == 0).unwrap().1;
+            let by_key = legend.over(legend.keys[0].1.center());
+            for (hot, darker) in [(Some(Over::Bit(bit)), 1), (by_key, 0)] {
+                let all = painted(&chart, &laid, hot);
+                assert_eq!([0, 1, 2].map(|i| count(&all, inks[i])), [of(0) - darker, 0, 0]);
+                assert_eq!(count(&all, under_pointer(inks[0])), darker);
+                // And so it does in the legend.
+                let keys = painted(&chart, &legend, hot);
+                assert_eq!([0, 1, 2].map(|i| count(&keys, inks[i])), [1, 0, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn parts_of_a_ring_are_as_far_apart_inside_as_outside() {
+        let centre = Pos2::new(300.0, 200.0);
+        let (radius, width, gap) = (70.0, 20.0, 2.0);
+        // The two corners at the end of a part and those at the beginning of the next one, as a
+        // line is cut: square to its last piece.
+        let ends = |angles: [f32; 2]| {
+            let (points, whole) = arc(centre, radius, width, angles, gap);
+            assert!(!whole);
+            let cut = |at: Pos2, next: Pos2| {
+                let across = (next - at).normalized().rot90() * width / 2.0;
+                let mut corners = [at + across, at - across];
+                corners.sort_by(|a, b| a.distance(centre).total_cmp(&b.distance(centre)));
+                corners
+            };
+            let n = points.len();
+            [cut(points[0], points[1]), cut(points[n - 1], points[n - 2])]
+        };
+        for middle in [0.3, 1.7, 3.0, 5.1] {
+            for long in [0.05, 0.4, 2.0] {
+                let ([_, a], [b, _]) =
+                    (ends([middle - long, middle]), ends([middle, middle + long]));
+                let [inside, outside] = [0, 1].map(|i| a[i].distance(b[i]));
+                assert!((inside - gap).abs() < 0.1, "{inside} at {middle}, {long}");
+                assert!((outside - gap).abs() < 0.1, "{outside} at {middle}, {long}");
+            }
+        }
     }
 }

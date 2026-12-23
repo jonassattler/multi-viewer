@@ -962,7 +962,7 @@ fn picture(ui: &mut Ui, window: &mut Window, geom: &mut Geom, height: f32) {
             let table = tables.get(n).map(|table| table.name.clone());
             let name = table.unwrap_or_else(|| plots[n].name(window.called));
             let name = Name::plain(format!("{}. ", n + 1)).and(&name);
-            name.job(&carbon::sans(carbon::BODY), Color32::PLACEHOLDER)
+            name.job_on(&carbon::sans(carbon::BODY), Color32::PLACEHOLDER, t.layer_01)
         };
         let mut shown = window.shown;
         Dropdown::new("export shown", called(shown)).width(width).height(FIELD).pad(16.0).show(

@@ -77,7 +77,7 @@ pub(super) fn label_job(
 /// The name of a column and its unit, cut to `room`.
 fn head_job(ctx: &Context, c: &table::Column, room: f32, inks: [Color32; 2]) -> LayoutJob {
     let font = carbon::semibold(carbon::BODY);
-    let unit = match c.unit.label() {
+    let unit = match c.unit() {
         "" => String::new(),
         unit => format!("[{}]", shown(unit)),
     };
@@ -88,6 +88,16 @@ fn head_job(ctx: &Context, c: &table::Column, room: f32, inks: [Color32; 2]) -> 
     let mut job = name.job(&font, inks[0]);
     if !unit.is_empty() {
         job.append(&unit, gap, TextFormat::simple(small, inks[1]));
+    }
+    job
+}
+
+/// A value, and after it the unit that is only of it.
+fn value_job(text: &str, unit: &str, font: &FontId, inks: [Color32; 2]) -> LayoutJob {
+    let mut job = plain(text, font, inks[0]);
+    if !unit.is_empty() {
+        let small = FontId::new(carbon::LABEL, font.family.clone());
+        job.append(&shown(unit), 4.0, TextFormat::simple(small, inks[1]));
     }
     job
 }
@@ -107,9 +117,20 @@ impl Widths {
             text.chars().map(|c| if c.is_ascii_digit() { 2 } else { 1 }).sum::<usize>()
         };
         let columns = table.columns.iter().enumerate().map(|(i, c)| {
-            let all = table.rows.iter().filter_map(|r| r.cells[i]).map(value);
-            let longest = all.max_by_key(size).unwrap_or_default();
-            let value = width(ctx, plain(&longest, &font, ink));
+            // By the unit beside them, if there is one.
+            let mut longest: Vec<(&str, String)> = Vec::new();
+            for (r, row) in table.rows.iter().enumerate() {
+                let Some(text) = row.cells[i].map(value) else { continue };
+                let unit = table.unit_beside(r, i);
+                match longest.iter_mut().find(|(of, _)| *of == unit) {
+                    Some((_, long)) if size(long) < size(&text) => *long = text,
+                    Some(_) => {}
+                    None => longest.push((unit, text)),
+                }
+            }
+            let wide =
+                |(unit, text): &(&str, String)| width(ctx, value_job(text, unit, &font, [ink; 2]));
+            let value = longest.iter().map(wide).fold(0.0, f32::max);
             // The name and the unit are each measured in whole pixels when they are fitted.
             let head = width(ctx, head_job(ctx, c, COLUMN[1], [ink; 2])) + 1.0 + SORT;
             ((value + PAD).max(head) + PAD).clamp(COLUMN[0], COLUMN[1])
@@ -306,7 +327,8 @@ pub fn paint(
                 Some(v) if stands_out || covered => (value(v), t.text_primary),
                 Some(v) => (value(v), t.text_secondary),
             };
-            let galley = lay(plain(&text, &set, ink));
+            let unit = table.unit_beside(r, c);
+            let galley = lay(value_job(&text, unit, &set, [ink, t.text_helper]));
             values.galley(Pos2::new(cell.left() + PAD, middle(cell, &galley)), galley, ink);
             if is_mark(Some(r), Some(c)) {
                 let edge = Stroke::new(2.0, t.post_kpi);

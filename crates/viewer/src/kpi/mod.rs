@@ -170,7 +170,7 @@ impl App {
                 }
             }
             // Tables have no axes.
-            Act::Link(..) | Act::XMode(..) | Act::Log(..) => {}
+            Act::Link(..) | Act::Arrange(..) | Act::Log(..) => {}
         }
     }
 

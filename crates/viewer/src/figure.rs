@@ -37,6 +37,8 @@ pub(crate) const RIGHT_GUTTER: f32 = 14.0;
 
 /// What a figure's gutters are taken to be before it has drawn.
 pub(crate) const GUTTERS: [f32; 2] = [NUMBERS_W + 18.0, RIGHT_GUTTER];
+/// The same above and below it.
+pub(crate) const FEET: [f32; 2] = [8.0, 40.0];
 
 /// The room for the numbers of a y axis, and the gap to the pane.
 pub(crate) const NUMBERS_W: f32 = 52.0;
@@ -77,7 +79,9 @@ pub(crate) struct Fig {
     pub view: PlotView,
     pub built: Option<Built>,
     pub lines: Vec<(SeriesKey, i32)>,
+    /// What is left and right of its pane, and what above and below it.
     pub gutters: Option<[f32; 2]>,
+    pub feet: Option<[f32; 2]>,
     pub fit: Option<[f64; 2]>,
     pub paint: Option<Paint>,
     /// What each line was dressed in.
@@ -98,6 +102,10 @@ pub(crate) struct Fig {
     pub axes: Option<Named>,
     pub whole: Option<[f64; 2]>,
     pub keeps: bool,
+    /// All of y that its own lines are at, and all of it that it is to have room for while it is
+    /// beside others on the same y.
+    pub whole_y: Option<[f64; 2]>,
+    pub level: Option<[f64; 2]>,
 }
 
 /// What a figure's x axis is called, and how its axes are.
@@ -401,6 +409,7 @@ pub(crate) fn new_fig(label: &str) -> Fig {
         built: None,
         lines: Vec::new(),
         gutters: None,
+        feet: None,
         fit: None,
         paint: None,
         colours: Vec::new(),
@@ -411,6 +420,8 @@ pub(crate) fn new_fig(label: &str) -> Fig {
         axes: None,
         whole: None,
         keeps: false,
+        whole_y: None,
+        level: None,
     }
 }
 

@@ -1,8 +1,10 @@
 //! The left panel: every opened file and its series, a search over them, and the boxes
 //! that put a series into the plot. A file with CAN frames has a DBC tag beside its name,
 //! green once a DBC decodes them. A series has an icon to process it with a script, and what
-//! scripts made of it ([`crate::post`]) is listed under it. A right click on a file or a series
-//! gives it an alias. Drawn as Carbon's tree view, extra small.
+//! scripts made of it ([`crate::post`]) is listed under it, or wherever it was dragged
+//! ([`crate::post::place`]). In the tabs of analyses and KPIs there is a line under the row the
+//! pointer rests on, for what can be made of that ([`crate::post::adds`]). A right click on a file
+//! or a series gives it an alias. Drawn as Carbon's tree view, extra small.
 //!
 //! The tree is flattened into rows, rebuilt only when what they depend on changes, and drawn
 //! with `show_rows`, so a file of tens of thousands of channels scrolls as fast as one of
@@ -21,10 +23,14 @@ use tsmodel::{Dataset, GroupId, GroupKind, SeriesId, SeriesInfo, Unit};
 use crate::app::{Action, App, Selection, SeriesData};
 use crate::carbon::{self, Button, Hint, Icon, Size};
 use crate::chrome;
+use crate::colourmap::Swatch;
 use crate::files::{FileId, OpenFile, SeriesKey, Status};
 use crate::layout::Dragged;
 use crate::names::{Aliases, Name, Named};
-use crate::post::{self, derive::Rests, Derived, MadeOf, Order, ScriptKind};
+use crate::plot_header::{paint_dragged, paint_target, Drag};
+use crate::post::adds::{Added, Adds, At, Seen};
+use crate::post::place::{Places, Spot};
+use crate::post::{self, Derived, MadeOf, Order, ScriptKind};
 use crate::search::Pattern;
 use crate::tab::Tab;
 use crate::text;
@@ -137,6 +143,41 @@ pub enum Row {
     },
 }
 
+impl Row {
+    /// What it is of, and scripts can make something of.
+    pub fn of(&self) -> Option<MadeOf> {
+        match self {
+            Row::File { file, .. } => Some(MadeOf::File(*file)),
+            Row::Group { file, group, .. } => Some(MadeOf::Group(*file, *group)),
+            Row::Series { key, .. } => Some((*key).into()),
+            Row::Empty { .. } => None,
+        }
+    }
+
+    /// How far in what is listed under it is.
+    fn depth_of_results(&self) -> usize {
+        match self {
+            Row::File { .. } | Row::Empty { .. } => 1,
+            Row::Group { depth, .. } | Row::Series { depth, .. } => depth + 1,
+        }
+    }
+
+    /// How far in the checkbox is of what was made from it.
+    pub fn left_of_results(&self) -> f32 {
+        indent(self.depth_of_results() - 1)
+    }
+}
+
+/// A result that is dragged by its row.
+#[derive(Clone, Debug)]
+pub struct Carried {
+    id: FileId,
+    /// Where in the tree it would go.
+    pub spot: Option<Spot>,
+    /// What is painted by the pointer; nothing where what it is dragged to in the tab does that.
+    label: Option<Drag>,
+}
+
 #[derive(Default)]
 pub struct TreeState {
     pub search: String,
@@ -154,8 +195,17 @@ pub struct TreeState {
     pub selectable: Vec<SeriesKey>,
     /// What waits until the user says yes, as it is so much.
     pub confirm: Option<Confirm>,
-    /// The row the pointer rests on, for what floats under it.
-    pub rests: Option<Rests>,
+    /// The rows with what can be added to them under them.
+    pub adds: Adds,
+    /// The result that is dragged by its row.
+    pub carried: Option<Carried>,
+    /// The results that are under something else than their source.
+    elsewhere: HashSet<FileId>,
+    /// How far the list is to be scrolled in the next frame, and how wide its rows are.
+    scroll_to: Option<f32>,
+    drawn_wide: Option<f32>,
+    /// What the pointer is on, or on what can be added to it.
+    lit: Option<MadeOf>,
     pub units: Vec<(String, usize)>,
     /// What `units` were counted for: the files' state and the units set by hand.
     units_for: Option<u64>,
@@ -264,34 +314,35 @@ impl TreeState {
         let searching = !pattern.is_empty() || self.filters.narrows();
         let f = &self.filters;
 
-        // What was made by scripts matches as a series does, and then keeps what it was made
-        // from in the list, matching or not. It is found by its name here and by its source's.
-        let mut roots: HashMap<FileId, FileId> = HashMap::new();
-        let mut marks: Vec<Marks> = Vec::new();
+        // What was made by scripts matches as a series does, and then keeps what it is under in
+        // the list, matching or not. It is found by its name here and by its source's.
+        let places = Places::of(files, results);
+        let elsewhere = |d: &&Derived| places.under(d.id) != Some(d.source);
+        let elsewhere: HashSet<FileId> = results.iter().filter(elsewhere).map(|d| d.id).collect();
+        let mut marks: HashMap<FileId, Marks> = HashMap::new();
         for d in results {
-            let root = roots.get(&d.source.file()).copied().unwrap_or(d.source.file());
-            roots.insert(d.id, root);
+            let up = |id: &FileId| places.under(*id).map(MadeOf::file);
+            let root = std::iter::successors(Some(d.id), up).last().unwrap_or(d.id);
             let s = &d.dataset.series[0];
             let unit = assigned.get(&d.key()).unwrap_or(&s.unit);
             let passes = f.file.is_none_or(|id| id == root)
                 && passes(f, &d.dataset, s, d.key(), unit, plotted, d.handle.is_some());
             let found = passes.then(|| {
                 let alias = aliases.of(Named::Series(d.key()));
-                Name::find(&pattern, alias, &d.label(), by_alias).or_else(|| {
+                Name::find(&pattern, alias, &listed_as(d, &elsewhere), by_alias).or_else(|| {
                     let whole = pattern.matches(&s.name) || besides(&pattern, f, s);
                     whole.then(Vec::new)
                 })
             });
-            marks.push(found.flatten());
+            marks.insert(d.id, found.flatten());
         }
-        self.matches = marks.iter().flatten().count();
+        self.matches = marks.values().flatten().count();
         let mut made = Made::new();
-        for (d, marks) in results.iter().zip(marks).rev() {
-            // From the last to the first: what is made from this one is in there by now.
-            if marks.is_some() || made.contains_key(&d.key().into()) {
-                made.entry(d.source).or_default().insert(0, (d.key(), marks));
-            }
+        let of_files: HashSet<MadeOf> = results.iter().filter_map(|d| places.under(d.id)).collect();
+        for of in of_files.into_iter().filter(|of| places.under(of.file()).is_none()) {
+            keep(&mut made, results, &places, &mut marks, of);
         }
+        self.elsewhere = elsewhere;
 
         // What matches, file by file.
         let mut found: Vec<(FileId, Hits)> = Vec::new();
@@ -528,6 +579,32 @@ fn count_units(
     units
 }
 
+/// What a result is called in its row: after its script, where it is under its source.
+fn listed_as(d: &Derived, elsewhere: &HashSet<FileId>) -> String {
+    match elsewhere.contains(&d.id) {
+        true => d.dataset.series[0].name.clone(),
+        false => d.label(),
+    }
+}
+
+/// Take in the results under something that matched, or have something under them that did.
+fn keep(
+    made: &mut Made,
+    results: &[Derived],
+    places: &Places,
+    marks: &mut HashMap<FileId, Marks>,
+    of: MadeOf,
+) {
+    for d in places.listed(results, of) {
+        let own = d.key().into();
+        keep(made, results, places, marks, own);
+        let marks = marks.remove(&d.id).flatten();
+        if marks.is_some() || made.contains_key(&own) {
+            made.entry(of).or_default().push((d.key(), marks));
+        }
+    }
+}
+
 /// What the rows of a file are made of.
 struct Listing<'a> {
     ds: &'a Dataset,
@@ -634,7 +711,7 @@ fn besides(pattern: &Pattern, f: &Filters, s: &SeriesInfo) -> bool {
 // --- drawing --------------------------------------------------------------------------------
 
 /// A row's height: Carbon's extra small tree node.
-const ROW_H: f32 = 24.0;
+pub(crate) const ROW_H: f32 = 24.0;
 /// What each level of the tree is indented by.
 const INDENT: f32 = 16.0;
 /// Between a series' name and its unit.
@@ -650,8 +727,12 @@ const CARET: f32 = 16.0 + 4.0;
 /// the checkboxes of the series right below it are in one column, and so are the icon of a
 /// group and the checkboxes in it.
 fn icon_rect(row: Rect, level: usize) -> Rect {
-    let x = row.left() + PAD + CARET + level as f32 * INDENT;
+    let x = row.left() + indent(level);
     Rect::from_min_size(egui::pos2(x, row.center().y - 8.0), Vec2::splat(16.0))
+}
+
+fn indent(level: usize) -> f32 {
+    PAD + CARET + level as f32 * INDENT
 }
 
 /// Where a row's name begins, after its icon.
@@ -730,38 +811,140 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     }
 
     let rows = std::mem::take(&mut app.tree.rows);
+    let mut adds = std::mem::take(&mut app.tree.adds);
     let list = ui.available_rect_before_wrap();
-    let mut under = Vec::new();
+    // As wide as the rows were, beside the scroll bar.
+    let wide = app.tree.drawn_wide.unwrap_or(list.width());
+    adds.refresh(ui, app, &rows, wide);
+    app.tree.lit = adds.lit();
+    let mut added = Added::default();
+    let mut seen: Vec<(usize, Rect)> = Vec::new();
     // Set out here too: the scroll area takes each row to be as tall as a row and this gap,
     // and laid out closer than that the last rows of a long list were out of its reach.
     ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical().auto_shrink(false).id_salt("tree rows").show_rows(
-        ui,
-        ROW_H,
-        rows.len(),
-        |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for row in &rows[range] {
-                let rect = draw_row(ui, app, row, ROW_H);
-                let (of, depth): (MadeOf, usize) = match row {
-                    Row::Series { key, depth, .. } => ((*key).into(), *depth),
-                    Row::Group { file, group, depth, .. } => {
-                        (MadeOf::Group(*file, *group), *depth + 1)
-                    }
-                    Row::File { file, .. } => (MadeOf::File(*file), 1),
-                    Row::Empty { .. } => continue,
-                };
-                under.push((of, rect, icon_rect(rect, depth).left()));
-            }
-        },
-    );
-    app.tree.rows = rows;
-    app.tree.drawn.rows = under.iter().map(|(of, rect, _)| (*of, *rect)).collect();
-    if app.on_a_page() || app.on_kpis() {
-        let kpis = app.on_kpis();
-        under.retain(|(of, ..)| (kpis || of.series().is_some()) && app.can_process(*of));
-        post::derive::float(ui, app, &under, list);
+    let mut area = egui::ScrollArea::vertical().auto_shrink(false).id_salt("tree rows");
+    if let Some(offset) = app.tree.scroll_to.take() {
+        area = area.vertical_scroll_offset(offset);
     }
+    let shown = area.show_rows(ui, ROW_H, adds.total(rows.len()), |ui, range| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for line in range {
+            let size = Vec2::new(ui.available_width(), ROW_H);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            match adds.at(line) {
+                At::Row(row) => {
+                    // What is said of a row is above it: right under it is what can be added.
+                    carbon::say_above(ui.ctx(), true);
+                    draw_row(ui, app, &rows[row], rect);
+                    carbon::say_above(ui.ctx(), false);
+                    seen.push((row, rect));
+                }
+                At::Adds(open, line) => {
+                    adds.show(ui, app, &rows, (open, line), rect, &mut added);
+                }
+            }
+        }
+    });
+    let inner = shown.inner_rect;
+    app.tree.drawn_wide = Some(inner.width());
+    app.tree.drawn.rows =
+        seen.iter().filter_map(|(row, rect)| Some((rows[*row].of()?, *rect))).collect();
+
+    let seen_of = Seen { offset: shown.state.clamped_offset().y, tall: inner.height() };
+    let pointer = ui.input(|i| i.pointer.latest_pos()).filter(|p| inner.contains(*p));
+    let top = |p: egui::Pos2| p.y - inner.top() + seen_of.offset;
+    let line = pointer.map(|p| (top(p) / ROW_H) as usize);
+    let line = line.filter(|line| *line < adds.total(rows.len()));
+    let free = |p: &egui::Pos2| ui.ctx().layer_id_at(*p).is_none_or(|layer| layer == ui.layer_id());
+    let on = line.filter(|_| pointer.as_ref().is_some_and(free));
+    let mut scroll_to = adds.follow(ui, app, &rows, inner.width(), on, seen_of);
+    if added.acts.iter().any(|act| !matches!(act, Action::ToAll(_))) {
+        scroll_to = adds.close(seen_of).or(scroll_to);
+    }
+    app.tree.scroll_to = scroll_to;
+    app.post.last.adds = added.adds;
+    if let Some((items, says)) = added.menu {
+        (app.post.last.items, app.post.last.says) = (items, says);
+    }
+    if added.wants {
+        app.want_scripts();
+    }
+    carry(ui, app, &rows, &seen, inner, seen_of.offset);
+    (app.tree.rows, app.tree.adds) = (rows, adds);
+    for act in added.acts {
+        app.act(act);
+    }
+}
+
+/// How near to the ends of the list what is dragged scrolls it, and how fast.
+const NEAR: f32 = 20.0;
+const SCROLLS: f32 = 300.0;
+/// The part of a row at its top and at its bottom where something is dropped beside it.
+const BESIDE: f32 = 0.3;
+
+/// Show where a result that is dragged would go in the list, and put it there once it is let go.
+fn carry(ui: &Ui, app: &mut App, rows: &[Row], seen: &[(usize, Rect)], list: Rect, offset: f32) {
+    let Some(mut carried) = app.tree.carried.take() else { return };
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return;
+    }
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    let over = pointer.filter(|p| list.contains(*p));
+    let on = over.and_then(|p| seen.iter().find(|(_, rect)| rect.contains(p)).map(|on| (p, on)));
+    let aim = on.and_then(|(p, &(row, rect))| {
+        let of = rows[row].of()?;
+        let part = (p.y - rect.top()) / rect.height();
+        // Beside a result; but under one that has some of its own there is the first of those.
+        let result = of.series().filter(|key| app.result(key.file).is_some());
+        let depth = |row: &Row| row.depth_of_results();
+        let has = rows.get(row + 1).is_some_and(|next| depth(next) > depth(&rows[row]));
+        let spot = match result {
+            Some(key) if part < BESIDE => Spot::Before(key.file),
+            Some(key) if part > 1.0 - BESIDE && !has => Spot::After(key.file),
+            _ => Spot::Into(of),
+        };
+        app.can_place(carried.id, spot).then_some((spot, row, rect))
+    });
+    carried.spot = aim.map(|(spot, ..)| spot);
+    let t = carbon::of(ui);
+    if let Some((spot, row, rect)) = aim {
+        let p = ui.painter().with_clip_rect(list);
+        let left = rect.left() + rows[row].left_of_results() - INDENT;
+        let line = Stroke::new(2.0, t.interactive);
+        match spot {
+            Spot::Into(_) => {
+                paint_target(&p, t, rect);
+            }
+            Spot::Before(_) => _ = p.hline(left..=rect.right(), rect.top(), line),
+            Spot::After(_) => _ = p.hline(left..=rect.right(), rect.bottom(), line),
+        }
+    }
+    if let Some(p) = pointer {
+        if let Some(label) = &carried.label {
+            let id = egui::Id::unique("tree drag");
+            let layer = egui::LayerId::new(egui::Order::Foreground, id);
+            paint_dragged(ui, &ui.ctx().layer_painter(layer), label, p);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NoDrop);
+        }
+        // At the ends of the list it goes on.
+        let by = match over.map(|p| (p.y - list.top(), list.bottom() - p.y)) {
+            Some((top, _)) if top < NEAR => -SCROLLS,
+            Some((_, bottom)) if bottom < NEAR => SCROLLS,
+            _ => 0.0,
+        };
+        if by != 0.0 {
+            let dt = ui.input(|i| i.stable_dt).min(0.1);
+            app.tree.scroll_to = Some((offset + by * dt).max(0.0));
+            ui.ctx().request_repaint();
+        }
+    }
+    if ui.input(|i| i.pointer.any_released() || !i.pointer.any_down()) {
+        if let Some(spot) = carried.spot {
+            app.act(Action::PlaceResult(carried.id, spot));
+        }
+        return;
+    }
+    app.tree.carried = Some(carried);
 }
 
 /// No files yet: Carbon's empty state, with the one thing to do.
@@ -1009,9 +1192,14 @@ fn warning(ui: &Ui, rect: Rect, right: f32) -> Rect {
     r
 }
 
-fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, row_h: f32) -> Rect {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click_and_drag());
+/// What egui knows the row of something by, wherever in the list it is.
+pub fn row_id(of: MadeOf) -> egui::Id {
+    egui::Id::unique(("tree row", of))
+}
+
+fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, rect: Rect) {
+    let id = row.of().map_or_else(|| ui.next_auto_id(), row_id);
+    let response = ui.interact(rect, id, Sense::click_and_drag());
     match row {
         Row::File { file, shown, total, open } => {
             file_row(ui, app, rect, &response, *file, *shown, *total, *open)
@@ -1037,7 +1225,6 @@ fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, row_h: f32) -> Rect {
             );
         }
     }
-    rect
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1056,7 +1243,8 @@ fn file_row(
     let Some(file) = app.file(id) else { return };
     let t = carbon::of(ui);
     let selected = app.selection == Selection::File(id);
-    row_background(ui, rect, selected, response.hovered());
+    let lit = response.hovered() || app.tree.lit == Some(MadeOf::File(id));
+    row_background(ui, rect, selected, lit);
     let h = rect.height();
     let arrow_rect = arrow_rect(badge_rect, rect);
     let x = after(badge_rect);
@@ -1230,7 +1418,8 @@ fn group_row(
     let Some(g) = ds.group(group) else { return };
     let t = carbon::of(ui);
     let selected = app.selection == Selection::Group(file, group);
-    row_background(ui, rect, selected, response.hovered());
+    let lit = response.hovered() || app.tree.lit == Some(MadeOf::Group(file, group));
+    row_background(ui, rect, selected, lit);
     // Without an icon, its name begins where that would be.
     let icon_rect = icon_rect(rect, depth);
     let arrow_rect = arrow_rect(icon_rect, rect);
@@ -1327,7 +1516,8 @@ fn series_row(
     let numbers = s.dtype.is_plottable();
     let plottable = app.fits_tab(key) || (marks && !kpis);
     let selected = app.selection == Selection::Series(key);
-    row_background(ui, rect, selected, response.hovered());
+    let lit = response.hovered() || app.tree.lit == Some(key.into());
+    row_background(ui, rect, selected, lit);
     let toggle = || match marks {
         true => Action::ShowHighlights(key.file, !plotted),
         false => Action::Toggle(key),
@@ -1395,14 +1585,14 @@ fn series_row(
             Some(_) => "Being made".to_owned(),
             None => "Waits for its turn".to_owned(),
         });
-        (d.label(), has_settings, waits, failure)
+        (listed_as(d, &app.tree.elsewhere), has_settings, waits, failure)
     });
     if made.is_some() {
         post::ui::remove_button(ui, app, button(), key.file);
     } else if has_kpis {
         remove_kpis_button(ui, app, button(), key.into());
     }
-    // On a page of the Analysis or the KPIs tab that floats under it.
+    // On a page of the Analysis or the KPIs tab that is in lines under it.
     if !marks && kind != ScriptKind::Kpi && !app.on_a_page() && !kpis {
         post::ui::function_button(ui, app, button(), key, numbers);
     }
@@ -1437,13 +1627,18 @@ fn series_row(
     }
 
     // The name with what the search matched highlighted, then the unit. What a script made is
-    // called after the script here, its source being the row above.
+    // called after the script here, its source being the row above, unless it was put elsewhere.
     let (name, ink) = match &made {
         Some((label, ..)) => (label.as_str(), kind.colour(t)),
         None => (s.name.as_str(), t.text_primary),
     };
     let (font, ink) = name_look(t, has_kpis, ink);
-    let name = Name::after(app.aliases.of(Named::Series(key)), name);
+    // There it is called after that as well, and what made it is in its colour.
+    let elsewhere = made.is_some() && app.tree.elsewhere.contains(&key.file);
+    let name = match elsewhere {
+        true => app.series_name(key),
+        false => Name::after(app.aliases.of(Named::Series(key)), name),
+    };
     let text_colour = if numbers { ink } else { t.text_disabled };
     app.post.last.names.push((key, egui::pos2(x, rect.center().y), text_colour));
     // The unit shown is the one in force: the file's, or the one assigned to it here. It stays
@@ -1467,9 +1662,14 @@ fn series_row(
         }
     };
     let (name, hits) = name.fitted_marked(ui.ctx(), hits, &font, (room - unit_w).max(10.0));
-    let mut job = name.marked(&hits, TextFormat::simple(font, text_colour), |found| {
-        (found.color, found.background) = (ink, t.highlight);
-    });
+    let mark = |found: &mut TextFormat| (found.color, found.background) = (ink, t.highlight);
+    let mut job = match elsewhere && !has_kpis {
+        true => {
+            let format = TextFormat::simple(font, t.text_primary);
+            name.marked_on(&hits, format, t.background, mark)
+        }
+        false => name.marked(&hits, TextFormat::simple(font, text_colour), mark),
+    };
     if !unit.is_empty() {
         let format = TextFormat::simple(carbon::sans(carbon::LABEL), t.text_secondary);
         job.append(&unit, UNIT_GAP, format);
@@ -1487,8 +1687,22 @@ fn series_row(
     } else if response.clicked() {
         app.act(Action::Select(Selection::Series(key)));
     }
-    if response.drag_started() && plottable && !marks {
-        app.start_drag(Dragged::Series(key), app.legend(key), app.swatch(key));
+    if response.drag_started() {
+        // To where it can be in the tab that is open; and what a script made anywhere in the tree.
+        let onto_page = (plottable && !marks) || (kpis && kind == ScriptKind::Kpi);
+        let (what, label) = (Dragged::Series(key), app.legend(key));
+        let colour = match app.result(key.file).filter(|_| kpis) {
+            Some(d) => Some(Swatch::One(app.row_colours(d)[usize::from(app.dark)])),
+            None => app.swatch(key),
+        };
+        if made.is_some() {
+            let drag = || Drag { what, label: label.clone(), colour };
+            let label = (!onto_page).then(drag);
+            app.tree.carried = Some(Carried { id: key.file, spot: None, label });
+        }
+        if onto_page {
+            app.start_drag(what, label, colour);
+        }
     }
     row_menu(app, response, key.into());
     if !response.dragged() {
@@ -1526,6 +1740,15 @@ fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf) {
                 ui.close();
             }
         }
+        if let Some(d) = app.result(source.file()).filter(|d| app.is_elsewhere(d.id)) {
+            let (id, of) = (d.id, d.source);
+            let item = carbon::menu_item(ui, MOVE_BACK);
+            app.tree.drawn.menu.push((MOVE_BACK.to_owned(), item.rect));
+            if item.hint("List it under what it was made from again").clicked() {
+                app.act(Action::PlaceResult(id, Spot::Into(of)));
+                ui.close();
+            }
+        }
         if has_kpis {
             let item = carbon::menu_danger_item(ui, REMOVE_KPIS);
             app.tree.drawn.menu.push((REMOVE_KPIS.to_owned(), item.rect));
@@ -1539,6 +1762,9 @@ fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf) {
         }
     });
 }
+
+/// What lists a result under its source again, in its menu.
+pub const MOVE_BACK: &str = "Move Back to Its Source";
 
 /// What removes the KPIs of something, in its menu.
 pub const REMOVE_KPIS: &str = "Remove KPIs";
@@ -1678,7 +1904,7 @@ fn series_tooltip(
     failure: Option<&post::Failure>,
 ) {
     let t = carbon::of(ui);
-    ui.label(name.job(&carbon::semibold(carbon::BODY), t.text_primary));
+    ui.label(name.job_on(&carbon::semibold(carbon::BODY), t.text_primary, t.layer_01));
     let mut path = Vec::new();
     let mut g = s.group;
     while let Some(id) = g {

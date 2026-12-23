@@ -35,21 +35,76 @@ impl GroupMode {
             GroupMode::Shared => "All plots in one window, each against a y axis of its own",
         }
     }
+}
 
-    /// The same of their x axis, in the Analysis tab.
-    pub fn x_label(self) -> &'static str {
-        match self {
-            GroupMode::Separate => "Separate X Axis",
-            GroupMode::Same => "Same X Axis",
-            GroupMode::Shared => "Shared X Axis",
+/// How the plots of a group in the Analysis tab are to one another, and which of their axes they
+/// have in common. An axis that is not common is each plot's own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Arrangement {
+    /// One below the other, with a y each: along x they are moved and zoomed together,
+    #[default]
+    Stacked,
+    /// or each by itself.
+    StackedOwnX,
+    /// Side by side, with the same y: along x each is moved and zoomed by itself,
+    Beside,
+    /// or all together.
+    BesideCommonX,
+    /// In one window, on the same axes,
+    Together,
+    /// or with one of them each, or both.
+    TogetherOwnY,
+    TogetherOwnX,
+    TogetherOwnXY,
+}
+
+impl Arrangement {
+    pub const ALL: [Arrangement; 8] = [
+        Arrangement::Stacked,
+        Arrangement::StackedOwnX,
+        Arrangement::Beside,
+        Arrangement::BesideCommonX,
+        Arrangement::Together,
+        Arrangement::TogetherOwnY,
+        Arrangement::TogetherOwnX,
+        Arrangement::TogetherOwnXY,
+    ];
+
+    /// The one that is like that of plots over time.
+    pub fn like(mode: GroupMode) -> Arrangement {
+        match mode {
+            GroupMode::Separate => Arrangement::Stacked,
+            GroupMode::Same => Arrangement::Together,
+            GroupMode::Shared => Arrangement::TogetherOwnY,
         }
     }
 
-    pub fn x_hint(self) -> &'static str {
+    /// Whether all lines are in one window.
+    pub fn in_one(self) -> bool {
+        use Arrangement::{Together, TogetherOwnX, TogetherOwnXY, TogetherOwnY};
+        matches!(self, Together | TogetherOwnY | TogetherOwnX | TogetherOwnXY)
+    }
+
+    pub fn side_by_side(self) -> bool {
+        matches!(self, Arrangement::Beside | Arrangement::BesideCommonX)
+    }
+
+    pub fn common_x(self) -> bool {
+        use Arrangement::{BesideCommonX, Stacked, Together, TogetherOwnY};
+        matches!(self, Stacked | BesideCommonX | Together | TogetherOwnY)
+    }
+
+    pub fn common_y(self) -> bool {
+        self.side_by_side() || matches!(self, Arrangement::Together | Arrangement::TogetherOwnX)
+    }
+
+    /// The nearest to it for plots that are over nothing in common: with an x each.
+    #[must_use]
+    pub fn apart(self) -> Arrangement {
         match self {
-            GroupMode::Separate => "Every plot in a band of its own, moved and zoomed by itself",
-            GroupMode::Same => "All plots against one x axis",
-            GroupMode::Shared => "All plots in one window, each against an x axis of its own",
+            Arrangement::BesideCommonX => Arrangement::Beside,
+            _ if self.common_x() => Arrangement::StackedOwnX,
+            _ => self,
         }
     }
 }
@@ -58,10 +113,9 @@ impl GroupMode {
 pub struct Item {
     pub id: ItemId,
     pub members: Vec<SeriesKey>,
+    /// How a group over time is drawn, and how one in the Analysis tab.
     pub mode: GroupMode,
-    /// The same of their x axis. Over time there is one for all; in the Analysis tab
-    /// [`Item::can`] says what goes with what.
-    pub x_mode: GroupMode,
+    pub arrangement: Arrangement,
     /// Whether an axis, x or y, is logarithmic, where that was said and not left to the script.
     pub log: [Option<bool>; 2],
     /// Only its header is shown.
@@ -70,36 +124,8 @@ pub struct Item {
 
 impl Item {
     pub fn new(id: ItemId, members: Vec<SeriesKey>) -> Item {
-        let (mode, x_mode) = (GroupMode::default(), GroupMode::Same);
-        Item { id, members, mode, x_mode, log: [None; 2], collapsed: false }
-    }
-
-    /// Whether plots can have these axes, y and x: an x axis each in one window is only where
-    /// there is one window, and an x that is moved by itself only where there are several.
-    pub fn can(mode: GroupMode, x_mode: GroupMode) -> bool {
-        match x_mode {
-            GroupMode::Same => true,
-            GroupMode::Shared => mode != GroupMode::Separate,
-            GroupMode::Separate => mode == GroupMode::Separate,
-        }
-    }
-
-    /// Set how its y axes are; the x axes are one if they cannot be as they were.
-    pub fn set_mode(&mut self, mode: GroupMode) {
-        self.mode = mode;
-        if !Item::can(mode, self.x_mode) {
-            self.x_mode = GroupMode::Same;
-        }
-    }
-
-    /// Set how its x axes are. Each by itself needs a band for every plot.
-    pub fn set_x_mode(&mut self, x_mode: GroupMode) {
-        if x_mode == GroupMode::Separate {
-            self.mode = GroupMode::Separate;
-        }
-        if Item::can(self.mode, x_mode) {
-            self.x_mode = x_mode;
-        }
+        let (mode, arrangement) = (GroupMode::default(), Arrangement::default());
+        Item { id, members, mode, arrangement, log: [None; 2], collapsed: false }
     }
 
     pub fn is_group(&self) -> bool {
@@ -364,21 +390,19 @@ mod tests {
     }
 
     #[test]
-    fn the_axes_of_a_group_go_together() {
-        use GroupMode::{Same, Separate, Shared};
-        let mut item = Item::new(1, vec![key(0), key(1)]);
-        let mut set = |of: &dyn Fn(&mut Item)| {
-            of(&mut item);
-            assert!(Item::can(item.mode, item.x_mode));
-            (item.mode, item.x_mode)
-        };
-        assert_eq!(set(&|_| ()), (Separate, Same));
-        assert_eq!(set(&|i| i.set_x_mode(Shared)), (Separate, Same), "there is no one window");
-        assert_eq!(set(&|i| i.set_mode(Shared)), (Shared, Same));
-        assert_eq!(set(&|i| i.set_x_mode(Shared)), (Shared, Shared));
-        assert_eq!(set(&|i| i.set_mode(Same)), (Same, Shared));
-        assert_eq!(set(&|i| i.set_x_mode(Separate)), (Separate, Separate));
-        assert_eq!(set(&|i| i.set_mode(Same)), (Same, Same));
+    fn plots_over_nothing_in_common_have_an_x_each() {
+        use Arrangement::{Beside, BesideCommonX, Stacked, StackedOwnX, Together, TogetherOwnXY};
+        for of in Arrangement::ALL {
+            let apart = of.apart();
+            assert!(!apart.common_x(), "{of:?}");
+            assert_eq!(apart.apart(), apart);
+            assert_eq!(apart == of, !of.common_x());
+            assert!(!(of.in_one() && of.side_by_side()));
+        }
+        assert_eq!(Stacked.apart(), StackedOwnX);
+        assert_eq!(Together.apart(), StackedOwnX, "not on top of one another unless one says so");
+        assert_eq!(BesideCommonX.apart(), Beside);
+        assert_eq!(TogetherOwnXY.apart(), TogetherOwnXY);
     }
 
     #[test]

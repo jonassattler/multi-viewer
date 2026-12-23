@@ -175,7 +175,8 @@ fn title(ui: &mut Ui, app: &mut App, name: &Name) -> egui::Response {
     let room = row.with_max_x((button.left() - 8.0).max(row.left() + 40.0));
     let shown = name.fitted(ui.ctx(), &font, room.width());
     let cut = shown != *name;
-    let shown = shown.job(&font, egui::Color32::PLACEHOLDER);
+    let ground = carbon::of(ui).background;
+    let shown = shown.job_on(&font, egui::Color32::PLACEHOLDER, ground);
     let middle = egui::Layout::left_to_right(egui::Align::Center);
     let mut at = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(middle));
     let label = at.add(egui::Label::new(shown).extend());

@@ -13,6 +13,7 @@ use super::asked::{is_in, Asked, File};
 use super::made::{
     self, blank, nothing, time_unit, unit_text, Analysis, Highlight, Kpi, Made, Output,
 };
+use super::place::Placed;
 use super::python::{Config, Nobody, Python, Stopper};
 use super::{said, spoken, Changed, Failure, Input, Kind, Registry, Script, ScriptKind};
 use crate::app::{App, SeriesData};
@@ -117,6 +118,8 @@ pub struct Derived {
     pub dataset: Arc<Dataset>,
     pub output: Output,
     pub failure: Option<Failure>,
+    /// Where it is in the tree, if it was dragged there.
+    pub placed: Placed,
     /// Whether highlights are shown, and whether on every plot over time.
     pub shown: bool,
     pub attach: bool,
@@ -588,6 +591,7 @@ impl App {
             dataset: Arc::new(blank),
             output: Output::Series,
             failure: None,
+            placed: Placed::default(),
             shown: true,
             attach: script.attach && input == Input::Series,
             version: String::new(),

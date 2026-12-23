@@ -13,7 +13,7 @@ use crate::post::{Analysis, ScriptKind, Shape};
 use crate::units;
 
 /// An axis of a plot as it is shown.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Along {
     /// What it is of, `Frequency`, where the script says so.
     pub label: String,

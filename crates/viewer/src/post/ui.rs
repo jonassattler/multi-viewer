@@ -49,7 +49,7 @@ pub struct Last {
     /// The status line's Stop.
     pub stop: Option<Rect>,
     pub dialog: Option<Geom>,
-    /// What floats under a row of the tree in the Analysis tab, and the Derived Menu.
+    /// What can be added to the row of the tree the pointer is on, and the Derived Menu.
     pub adds: Vec<(ScriptKind, Rect)>,
     pub derive: Option<super::derive::Geom>,
 }

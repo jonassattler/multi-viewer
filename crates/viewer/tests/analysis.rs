@@ -16,7 +16,8 @@ use multi_viewer::app::{Action, App, Selection, SeriesData};
 use multi_viewer::export::Board;
 use multi_viewer::figure::RowId;
 use multi_viewer::files::{FileId, SeriesKey, Status};
-use multi_viewer::layout::{Dragged, GroupMode, ItemId};
+use multi_viewer::layout::{Arrangement, Dragged, GroupMode, ItemId};
+use multi_viewer::post::place::Spot;
 use multi_viewer::post::{self, Order, PostSettings, Range, ScriptKind, Span};
 use multi_viewer::settings::Settings;
 use multi_viewer::tab::Tab;
@@ -215,6 +216,12 @@ impl Rig {
         (*rect, name)
     }
 
+    /// Where what is said of a series is, with the pointer on its row.
+    fn tip(&self, key: SeriesKey) -> Option<Rect> {
+        let id = egui::Tooltip::tooltip_id(multi_viewer::tree::row_id(key.into()), 0);
+        self.ctx.memory(|m| m.area_rect(id))
+    }
+
     /// The items of the page that is open, by their members, from left to right and from the top.
     fn items(&self) -> Vec<Vec<SeriesKey>> {
         let page = self.app.analysis.pages.active();
@@ -247,7 +254,12 @@ impl Rig {
     fn header(&self, key: SeriesKey) -> Pos2 {
         let id = self.item_of(key);
         let it = self.app.analysis.last.items.iter().find(|it| it.id == id).expect("a plot");
-        Pos2::new(it.options.left() - 10.0, it.header.center().y)
+        // Where nothing is on it: before the first button.
+        Pos2::new(it.export.left() - 12.0, it.header.center().y)
+    }
+
+    fn arranged(&self, key: SeriesKey) -> Arrangement {
+        self.app.analysis.pages.item(self.item_of(key)).expect("a plot of it").arrangement
     }
 
     fn active(&self) -> PageId {
@@ -265,10 +277,25 @@ impl Rig {
         item.unwrap_or_else(|| panic!("{name} is not in {menu:?}")).1.center()
     }
 
-    fn caption(&self, key: SeriesKey) -> &str {
-        let row = self.row_of(key);
-        let mut captions = self.app.analysis.last.captions.iter();
-        &captions.find(|(of, ..)| *of == row).expect("a caption").1
+    /// What the name of a series in a legend says of the script that made it.
+    fn made_by(&self, key: SeriesKey) -> String {
+        let name = self.app.legend(key);
+        let mut of_scripts = name.of_scripts();
+        let (says, kind) = of_scripts.next().expect("a script made it");
+        assert_eq!(kind, ScriptKind::Analysis);
+        says.to_owned()
+    }
+
+    /// Zoom to a rectangle, which is drawn with the right button.
+    fn zoom_to(&mut self, from: Pos2, to: Pos2) {
+        self.hover(from);
+        self.button(from, PointerButton::Secondary, true);
+        for i in 1..=6 {
+            let at = from + (to - from) * i as f32 / 6.0;
+            self.frame_with(vec![Event::PointerMoved(at)], Modifiers::NONE);
+        }
+        self.button(to, PointerButton::Secondary, false);
+        self.settle();
     }
 
     /// Turn the wheel over a place, which zooms along x.
@@ -292,8 +319,8 @@ fn same(a: [f64; 4], b: [f64; 4]) -> bool {
 }
 
 #[test]
-fn what_can_be_made_of_a_series_floats_under_its_row() {
-    let Some(mut rig) = Rig::new("float") else { return };
+fn what_can_be_made_of_a_series_is_in_a_line_under_its_row() {
+    let Some(mut rig) = Rig::new("add") else { return };
     let key = rig.series(0);
     let (tick, _) = rig.row(key);
     let (next, _) = rig.row(rig.series(1));
@@ -305,10 +332,19 @@ fn what_can_be_made_of_a_series_floats_under_its_row() {
     let kinds: Vec<ScriptKind> = adds.iter().map(|(kind, _)| *kind).collect();
     use ScriptKind::{Analysis, Highlight, TimeSeries};
     assert_eq!(kinds, [TimeSeries, Analysis, Highlight]);
-    // Below it, one level further in than it is; and nothing in the list has moved.
+    // Side by side right below it, one level further in than it is; what follows is moved down.
     assert!(adds[0].1.top() >= tick.bottom() && adds[0].1.left() > tick.left());
     assert!(adds[0].1.left() < tick.left() + 24.0, "{adds:?} of {tick:?}");
-    assert_eq!(rig.row(rig.series(1)).0, next);
+    let tall = adds[0].1.height();
+    assert!(adds.iter().all(|(_, rect)| rect.y_range() == adds[0].1.y_range()), "{adds:?}");
+    assert_eq!(rig.row(key).0, tick);
+    assert_eq!(rig.row(rig.series(1)).0, next.translate(Vec2::new(0.0, tall)));
+    // What is said of the series is above it, and hides nothing of that.
+    let row = post_row(&rig, key);
+    rig.time += 1.0;
+    rig.frames(3);
+    let tip = rig.tip(key).expect("a tooltip");
+    assert!(tip.bottom() <= row.top() && tip.height() > 40.0, "{tip:?} of {row:?}");
     // The icon with which it is done in the other tabs is not there.
     assert!(rig.app.post.last.functions.is_empty());
 
@@ -321,7 +357,7 @@ fn what_can_be_made_of_a_series_floats_under_its_row() {
     rig.click(count.center());
     let result = rig.app.post.results.last().expect("a result").key();
     assert_eq!(rig.items(), [vec![result]]);
-    assert_eq!(rig.caption(result), "Count");
+    assert_eq!(rig.made_by(result), "Count");
     assert!(rig.app.post.last.adds.is_empty(), "it is gone once something is picked");
 
     // Of what an analysis made no time series are made.
@@ -340,6 +376,116 @@ fn what_can_be_made_of_a_series_floats_under_its_row() {
     rig.time += 0.4;
     rig.frames(2);
     assert!(rig.app.post.last.adds.is_empty() && !rig.app.post.last.functions.is_empty());
+}
+
+#[test]
+fn what_the_pointer_is_on_in_the_list_stays_there() {
+    let Some(mut rig) = Rig::new("stay") else { return };
+    let (a, b) = (rig.series(0), rig.series(1));
+    let at = |rig: &Rig, key| rig.row(key).0.right_center() + Vec2::new(40.0, 0.0);
+    let rest = |rig: &mut Rig, p| {
+        rig.hover(p);
+        rig.time += 0.4;
+        rig.frames(3);
+    };
+    let (first, second) = (rig.row(a).0, rig.row(b).0);
+    let over_a = at(&rig, a);
+    rest(&mut rig, over_a);
+    // On to the next one, which is further down by now: it does not go from under the pointer when
+    // that rests there, and has the same under it.
+    let there = at(&rig, b);
+    let tall = there.y - second.center().y;
+    assert!(tall > 0.0);
+    rest(&mut rig, there);
+    assert_eq!(at(&rig, b), there);
+    let adds = rig.app.post.last.adds.clone();
+    assert_eq!(adds.len(), 3);
+    assert!(adds[0].1.top() >= there.y && adds[0].1.top() < there.y + tall, "{adds:?}");
+    // Back up, the one below has none any more.
+    rest(&mut rig, over_a);
+    assert_eq!(rig.row(b).0.center().y, second.center().y + tall);
+    assert_eq!(rig.app.post.last.adds[0].1.top(), first.center().y + tall / 2.0);
+    // And beside the list all is as it was.
+    rig.hover(Pos2::new(700.0, 500.0));
+    assert_eq!((rig.row(a).0, rig.row(b).0), (first, second));
+    assert!(rig.app.post.last.adds.is_empty());
+}
+
+#[test]
+fn a_result_is_dragged_anywhere_in_the_list() {
+    let Some(mut rig) = Rig::new("place") else { return };
+    let (a, b) = (rig.series(0), rig.series(1));
+    let [one, two, three] =
+        ["analysis/count", "analysis/spectrum", "timeseries/clip"].map(|s| rig.run(a, s));
+    // The rows from the first series on: what is in them, and what is written there.
+    let list = |rig: &Rig| {
+        let rows = rig.app.tree.drawn.series.iter();
+        rows.map(|(key, _, name)| (*key, name.clone())).collect::<Vec<_>>()
+    };
+    let order = |rig: &Rig| list(rig).into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+    assert_eq!(order(&rig)[..5], [a, one, two, three, b]);
+    let row = |rig: &Rig, key: SeriesKey| post_row(rig, key);
+    let away = Pos2::new(700.0, 880.0);
+
+    // Before another, and after one.
+    let (from, to) = (row(&rig, three).center(), row(&rig, one).center_top());
+    rig.drag(from, to + Vec2::new(0.0, 3.0));
+    rig.hover(away);
+    assert_eq!(order(&rig)[..5], [a, three, one, two, b]);
+    let (from, to) = (row(&rig, three).center(), row(&rig, one).center_bottom());
+    rig.drag(from, to - Vec2::new(0.0, 3.0));
+    rig.hover(away);
+    assert_eq!(order(&rig)[..5], [a, one, three, two, b]);
+
+    // Under another series: it says there what it is of, and is still made from that.
+    let (from, to) = (row(&rig, one).center(), row(&rig, b).center());
+    rig.drag_to(from, to);
+    assert_eq!(rig.app.tree.carried.as_ref().and_then(|c| c.spot), Some(Spot::Into(b.into())));
+    rig.button(to, PointerButton::Primary, false);
+    rig.hover(away);
+    assert_eq!(order(&rig)[..5], [a, three, two, b, one]);
+    let name = |rig: &Rig, key| list(rig).into_iter().find(|(of, _)| *of == key).unwrap().1;
+    let source = rig.app.info(a).unwrap().name.clone();
+    assert!(name(&rig, one).starts_with(&format!("{source} › Count")), "{}", name(&rig, one));
+    assert!(name(&rig, two).starts_with("Spectrum"));
+    assert_eq!(rig.app.result(one.file).unwrap().source, a.into());
+    // It was not plotted by that, nor taken off the page.
+    assert_eq!(rig.items().len(), 3);
+
+    // Under another result; but that not under it then, nor it under itself.
+    let (from, to) = (row(&rig, two).center(), row(&rig, one).center());
+    rig.drag(from, to);
+    rig.hover(away);
+    assert_eq!(order(&rig)[..5], [a, three, b, one, two]);
+    let (from, to) = (row(&rig, one).center(), row(&rig, two).center());
+    rig.drag_to(from, to);
+    assert_eq!(rig.app.tree.carried.as_ref().unwrap().spot, None);
+    rig.button(to, PointerButton::Primary, false);
+    rig.hover(away);
+    assert_eq!(order(&rig)[..5], [a, three, b, one, two]);
+
+    // Its menu has it back where it was made; and one whose place is gone is there by itself.
+    rig.click_right(row(&rig, one).center());
+    let menu = rig.app.tree.drawn.menu.clone();
+    let back = menu.iter().find(|(name, _)| name == multi_viewer::tree::MOVE_BACK).unwrap().1;
+    rig.click(back.center());
+    rig.hover(away);
+    assert_eq!(order(&rig)[..5], [a, three, one, two, b]);
+    rig.act(Action::RemoveResult(one.file));
+    assert_eq!(order(&rig)[..4], [a, three, two, b]);
+    assert!(name(&rig, two).starts_with("Spectrum"));
+
+    // Onto a plot it goes as ever.
+    rig.act(Action::Toggle(three));
+    let (from, onto) = (row(&rig, three).center(), rig.rect(two).center());
+    rig.drag(from, onto);
+    assert!(rig.items().contains(&vec![two, three]), "{:?}", rig.items());
+}
+
+/// All of the row of a series in the tree.
+fn post_row(rig: &Rig, key: SeriesKey) -> Rect {
+    let mut rows = rig.app.tree.drawn.rows.iter();
+    rows.find(|(of, _)| *of == key.into()).expect("a row of the tree").1
 }
 
 #[test]
@@ -455,11 +601,11 @@ fn a_plot_is_dropped_beside_another_on_it_or_on_a_tab() {
     rig.drag(rig.header(c), rig.rect(b).center());
     assert_eq!(rig.items(), [vec![b, c], vec![a]]);
     let id = rig.item_of(b);
-    assert_eq!(rig.app.analysis.pages.item(id).unwrap().x_mode, GroupMode::Same);
+    assert_eq!(rig.arranged(b), Arrangement::Stacked);
     let count = rig.run(a, "analysis/count");
     rig.drag(rig.header(count), rig.rect(b).center());
     let item = rig.app.analysis.pages.item(id).unwrap().clone();
-    assert_eq!((item.members.len(), item.x_mode), (3, GroupMode::Separate));
+    assert_eq!((item.members.len(), item.arrangement), (3, Arrangement::StackedOwnX));
     assert_eq!(rows_of(&rig.app, &item).len(), 3, "a band for each");
 
     // On the name of a tab it goes there; held there, that opens.
@@ -512,6 +658,50 @@ fn a_page_is_divided_by_hand_and_evened_out() {
     assert!(rig.rect(b).width() >= 219.0, "{}", rig.rect(b).width());
     rig.click(rig.app.analysis.last.bar.equalize.center());
     assert!((rig.rect(a).width() - even).abs() < 2.0);
+}
+
+#[test]
+fn a_click_moves_and_resizes_nothing() {
+    let Some(mut rig) = Rig::new("click") else { return };
+    let (a, b, c) = (rig.series(0), rig.series(1), rig.series(2));
+    let d = rig.run(a, "analysis/count");
+    rig.act(Action::RemoveAll);
+    rig.act(Action::PlotGroup(vec![a, b], GroupMode::Same));
+    let page = rig.active();
+    rig.page(Act::Put(Dragged::Series(c), page, Place::Edge(Side::Right)));
+    let place = Place::Beside(rig.item_of(c), Side::Bottom);
+    rig.page(Act::Put(Dragged::Series(d), page, place));
+    let (items, rects) = (rig.items(), [a, c, d].map(|key| rig.rect(key)));
+    let still = |rig: &Rig, what: &str| {
+        assert_eq!(rig.items(), items, "{what}");
+        assert_eq!([a, c, d].map(|key| rig.rect(key)), rects, "{what}");
+    };
+    // Whatever is clicked of a header, at the edge of the page and at that of a plot.
+    let id = rig.item_of(a);
+    let it = rig.app.analysis.last.items.iter().find(|it| it.id == id).unwrap().clone();
+    for (what, rect) in [("export", it.export), ("options", it.options)] {
+        for at in [rect.center_top() + Vec2::new(0.0, 1.0), rect.center()] {
+            rig.click(at);
+            still(&rig, what);
+            rig.key(egui::Key::Escape);
+        }
+    }
+    rig.click(it.header.left_top() + Vec2::new(it.header.width() / 2.0, 1.0));
+    still(&rig, "the header itself");
+    // Nor is a line between two of them drawn to the pointer by a click on it.
+    for n in 0..2 {
+        let line = rig.app.analysis.last.dividers[n].rect;
+        for at in [line.min + Vec2::splat(1.0), line.max - Vec2::splat(1.0)] {
+            rig.click(at);
+            still(&rig, "a divider");
+        }
+    }
+    // What is on a header is no handle, however far the pointer goes with it.
+    rig.drag_to(it.options.center(), it.options.center() + Vec2::new(40.0, 200.0));
+    assert!(rig.app.analysis.hand.drag.is_none());
+    rig.button(it.options.center() + Vec2::new(40.0, 200.0), PointerButton::Primary, false);
+    rig.settle();
+    still(&rig, "a button that is dragged");
 }
 
 #[test]
@@ -623,29 +813,26 @@ fn a_group_has_its_axes_as_they_are_asked_for() {
     let id = rig.item_of(p);
     let bands = |rig: &Rig| rows_of(&rig.app, rig.app.analysis.pages.item(id).unwrap()).len();
     assert_eq!(bands(&rig), 1);
-    let modes = |rig: &Rig| {
-        let item = rig.app.analysis.pages.item(id).unwrap();
-        (item.mode, item.x_mode)
-    };
-    // Each with an x of its own needs a band of its own.
-    rig.page(Act::XMode(id, GroupMode::Separate));
-    assert_eq!((modes(&rig), bands(&rig)), ((GroupMode::Separate, GroupMode::Separate), 2));
+    // A figure each, or one for all.
+    for of in Arrangement::ALL {
+        rig.page(Act::Arrange(id, of));
+        assert_eq!((rig.arranged(p), bands(&rig)), (of, if of.in_one() { 1 } else { 2 }));
+    }
     rig.act(Action::SetMode(id, GroupMode::Same));
-    assert_eq!((modes(&rig), bands(&rig)), ((GroupMode::Same, GroupMode::Same), 1));
+    assert_eq!((rig.arranged(p), bands(&rig)), (Arrangement::Together, 1));
     // What is over values in another unit is on no common axis with them.
     assert_ne!(rig.app.unit_of(a), rig.app.unit_of(b));
     rig.act(Action::RemoveAll);
     rig.act(Action::PlotGroup(vec![p, other], GroupMode::Same));
-    let apart = rig.app.analysis.pages.item(rig.item_of(other)).unwrap();
-    assert_eq!((apart.members.len(), apart.x_mode), (2, GroupMode::Separate));
+    assert_eq!(rig.items(), [vec![p, other]]);
+    assert_eq!(rig.arranged(other), Arrangement::StackedOwnX);
     rig.act(Action::RemoveAll);
     rig.act(Action::PlotGroup(vec![p, q], GroupMode::Same));
     let id = rig.item_of(p);
-    let modes = |rig: &Rig| rig.app.analysis.pages.item(id).unwrap().x_mode;
     // A heat map has a band in any case.
     let page = rig.active();
     rig.page(Act::Put(Dragged::Series(grid), page, Place::Join(id)));
-    assert_eq!(modes(&rig), GroupMode::Separate, "it is over time, they are over values");
+    assert_eq!(rig.arranged(p), Arrangement::StackedOwnX, "it is over time, they over values");
     rig.act(Action::Ungroup(id));
     assert_eq!(rig.items().len(), 3);
     // A logarithmic axis is one of the plot's own.
@@ -672,12 +859,10 @@ fn plots_over_different_things_can_be_in_one_window() {
     rig.act(Action::RemoveAll);
     rig.act(Action::PlotGroup(vec![a, count, spectrum], GroupMode::Shared));
     let id = rig.item_of(a);
-    let x_mode = |rig: &Rig| rig.app.analysis.pages.item(id).unwrap().x_mode;
-    assert_eq!(x_mode(&rig), GroupMode::Separate, "they are over nothing in common");
+    assert_eq!(rig.arranged(a), Arrangement::StackedOwnX, "they are over nothing in common");
     // Out of three bands into one window, in which each has its own x axis.
-    rig.act(Action::SetMode(id, GroupMode::Shared));
-    rig.page(Act::XMode(id, GroupMode::Shared));
-    assert_eq!((x_mode(&rig), rig.app.analysis.last.rows().count()), (GroupMode::Shared, 1));
+    rig.page(Act::Arrange(id, Arrangement::TogetherOwnXY));
+    assert_eq!(rig.app.analysis.last.rows().count(), 1);
     let row = rig.row_of(a);
     let lines = |rig: &Rig| -> Vec<(bool, [f64; 2])> {
         let scene = rig.app.analysis.scene(row).expect("drawn");
@@ -739,9 +924,124 @@ fn plots_over_different_things_can_be_in_one_window() {
     );
     let x = low + f64::from((at - pane.left()) / pane.width()) * (high - low);
     assert!((x - here.x).abs() < 0.01 * (high - low), "{} is at {x}", here.x);
-    // With a band each there is no window to be in together.
-    rig.act(Action::SetMode(id, GroupMode::Separate));
-    assert_eq!((x_mode(&rig), rig.app.analysis.last.rows().count()), (GroupMode::Same, 3 + 1));
+    rig.page(Act::Arrange(id, Arrangement::StackedOwnX));
+    assert_eq!(rig.app.analysis.last.rows().count(), 3 + 1);
+}
+
+#[test]
+fn plots_side_by_side_have_the_same_y_and_an_x_each() {
+    let Some(mut rig) = Rig::new("beside") else { return };
+    let (a, b) = (rig.series(0), rig.series(1));
+    let (p, q) = (rig.run(a, "analysis/histogram"), rig.run(b, "analysis/histogram"));
+    rig.act(Action::RemoveAll);
+    rig.act(Action::PlotGroup(vec![p, q], GroupMode::Separate));
+    let id = rig.item_of(p);
+    let y = |rig: &Rig, key| [rig.view(key)[2], rig.view(key)[3]];
+    let x = |rig: &Rig, key| [rig.view(key)[0], rig.view(key)[1]];
+    let near = |a: [f64; 2], b: [f64; 2]| {
+        let air = (a[1] - a[0]).abs() * 1e-6;
+        (a[0] - b[0]).abs() <= air && (a[1] - b[1]).abs() <= air
+    };
+    let stacked = [x(&rig, p), x(&rig, q)];
+    let own = [y(&rig, p), y(&rig, q)];
+    rig.page(Act::Arrange(id, Arrangement::Beside));
+    // At one height, as wide as one another, and with their axes in one line.
+    let (left, right) = (rig.pane(p), rig.pane(q));
+    assert!(left.right() < right.left(), "{left:?} {right:?}");
+    assert!((left.top() - right.top()).abs() < 0.6 && (left.bottom() - right.bottom()).abs() < 0.6);
+    assert!((left.width() - right.width()).abs() < 1.0);
+    assert!(left.height() > 0.7 * rig.rect(p).height());
+    // Each over all its own, and both up to what the higher of them needs.
+    assert!(near(x(&rig, p), stacked[0]) && near(x(&rig, q), stacked[1]));
+    let whole = y(&rig, p);
+    assert!(near(whole, y(&rig, q)), "{whole:?} {:?}", y(&rig, q));
+    let high = own[0][1].max(own[1][1]);
+    assert!(whole[1] >= high * 0.999 && whole[1] < high * 1.1, "{whole:?} of {own:?}");
+    // Along x one is zoomed alone, and neither changes along y.
+    rig.zoom(rig.pane(p).center());
+    assert!(!near(x(&rig, p), stacked[0]) && near(x(&rig, q), stacked[1]));
+    assert!(near(y(&rig, p), whole) && near(y(&rig, q), whole));
+    // Along y both are, whichever it is done in.
+    for (hand, other) in [(p, q), (q, p)] {
+        let pane = rig.pane(hand);
+        let at = |x: f32, y: f32| pane.min + pane.size() * Vec2::new(x, y);
+        let before = x(&rig, other);
+        rig.zoom_to(at(0.2, 0.3), at(0.7, 0.8));
+        let shown = y(&rig, hand);
+        assert!(shown[1] - shown[0] < 0.6 * (whole[1] - whole[0]), "{shown:?} of {whole:?}");
+        assert!(near(shown, y(&rig, other)), "{shown:?} {:?}", y(&rig, other));
+        assert!(near(x(&rig, other), before));
+        rig.double_click(rig.pane(hand).center());
+        assert!(near(y(&rig, p), whole) && near(y(&rig, q), whole), "{:?}", y(&rig, p));
+    }
+    // With a common x they are over the same, and zoomed together.
+    rig.page(Act::Arrange(id, Arrangement::BesideCommonX));
+    let all = x(&rig, p);
+    assert!(near(all, x(&rig, q)));
+    assert!(all[0] <= stacked[0][0].min(stacked[1][0]) + 1e-9);
+    assert!(all[1] >= stacked[0][1].max(stacked[1][1]) - 1e-9);
+    rig.zoom(rig.pane(q).center());
+    assert!(!near(x(&rig, q), all) && near(x(&rig, p), x(&rig, q)));
+    // And one below the other again each has the y it needs.
+    rig.page(Act::Arrange(id, Arrangement::StackedOwnX));
+    assert!(near(y(&rig, p), own[0]) && near(y(&rig, q), own[1]));
+    assert!(rig.pane(p).bottom() < rig.pane(q).top());
+}
+
+#[test]
+fn how_a_group_is_arranged_is_picked_from_one_list() {
+    let Some(mut rig) = Rig::new("arrange") else { return };
+    let (a, b) = (rig.series(0), rig.series(1));
+    let (p, q) = (rig.run(a, "analysis/histogram"), rig.run(b, "analysis/histogram"));
+    let grids = [a, b].map(|key| rig.run(key, "analysis/spectrogram"));
+    rig.act(Action::RemoveAll);
+    rig.act(Action::PlotGroup(vec![p, q], GroupMode::Separate));
+    let field = |rig: &Rig, key| {
+        let id = rig.item_of(key);
+        let mut items = rig.app.analysis.last.items.iter();
+        items.find(|it| it.id == id).and_then(|it| it.mode).expect("the list")
+    };
+    let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+    for (name, of) in [
+        ("Side by Side, Own X", Arrangement::Beside),
+        ("One Plot, Own X and Y", Arrangement::TogetherOwnXY),
+        ("Stacked, Common X", Arrangement::Stacked),
+    ] {
+        rig.click(field(&rig, p).center());
+        // All of it is there at once, none over another.
+        let listed = rig.app.analysis.last.menu.clone();
+        assert_eq!(listed.len(), Arrangement::ALL.len(), "{listed:?}");
+        assert!(listed.iter().all(|(_, rect)| window.contains_rect(*rect)), "{listed:?}");
+        let pairs = listed.windows(2);
+        assert!(pairs.into_iter().all(|two| two[0].1.bottom() <= two[1].1.top()));
+        rig.click(rig.menu(name));
+        assert_eq!(rig.arranged(p), of);
+        assert!(rig.app.analysis.last.menu.is_empty(), "it is closed");
+    }
+    // The field does not drag its plot, however it is pressed.
+    let items = rig.items();
+    let from = field(&rig, p).center();
+    rig.drag(from, from + Vec2::new(-200.0, 300.0));
+    assert_eq!((rig.items(), rig.arranged(p)), (items, Arrangement::Stacked));
+    // Heat maps are not put on top of one another.
+    rig.act(Action::RemoveAll);
+    rig.act(Action::PlotGroup(grids.to_vec(), GroupMode::Separate));
+    rig.click(field(&rig, grids[0]).center());
+    rig.click(rig.menu("One Plot, Common Axes"));
+    assert_eq!(rig.arranged(grids[0]), Arrangement::Stacked);
+    if rig.app.analysis.last.menu.is_empty() {
+        rig.click(field(&rig, grids[0]).center());
+    }
+    rig.click(rig.menu("Side by Side, Common X"));
+    assert_eq!(rig.arranged(grids[0]), Arrangement::BesideCommonX);
+    // A picture of them has them side by side as well, at one height.
+    let file = rig.folder.join("beside.svg");
+    rig.app.export.answer = Some(Some(file.clone()));
+    rig.act(Action::SavePlot(rig.item_of(grids[0])));
+    let there = images(&std::fs::read_to_string(&file).unwrap());
+    let [[x, y, w, h], [x2, y2, w2, h2]] = there[..] else { panic!("{there:?}") };
+    assert!(x + w < x2 && (y - y2).abs() < 1.0, "{there:?}");
+    assert!((w - w2).abs() < 2.0 && (h - h2).abs() < 1.0, "{there:?}");
 }
 
 /// The attributes of the images in an SVG that say where they are: x, y, width and height.
@@ -802,11 +1102,11 @@ fn a_page_is_a_picture_with_its_plots_where_they_are() {
 }
 
 #[test]
-fn a_plot_says_what_made_it_and_of_which_times() {
-    let Some(mut rig) = Rig::new("caption") else { return };
+fn a_chip_says_what_made_its_series_and_of_which_times() {
+    let Some(mut rig) = Rig::new("chip") else { return };
     let a = rig.series(0);
     rig.act(Action::Plot(a));
-    assert!(rig.app.analysis.last.captions.is_empty(), "nothing made what a file has");
+    assert_eq!(rig.app.legend(a).of_scripts().count(), 0, "nothing made what a file has");
     let order = Order {
         settings: [("bins".to_owned(), json!(8))].into(),
         range: Range::Window,
@@ -819,13 +1119,16 @@ fn a_plot_says_what_made_it_and_of_which_times() {
     rig.zoom(pane.center());
     rig.act(Action::AddOrder(order));
     let result = rig.app.post.results[0].key();
-    let says = rig.caption(result).to_owned();
+    assert_eq!(rig.made_by(result), "Count (bins = 8, time window)");
+    let says = rig.app.result(result.file).unwrap().caption(false);
     assert!(says.starts_with("Count (bins = 8, ") && says.contains(" – "), "{says}");
-    // A click on it selects the result, whose settings are at the right.
-    let row = rig.row_of(result);
-    let at = rig.app.analysis.last.captions.iter().find(|c| c.0 == row).unwrap().2;
-    rig.click(at.left_center() + Vec2::new(10.0, 0.0));
+    // A click on it selects the result, whose settings are at the right. Under its figure there is
+    // nothing: that goes down to where the plot ends.
+    let it = rig.app.analysis.last.items.iter().find(|it| it.chips[0].0 == result);
+    let it = it.unwrap().clone();
+    rig.click(it.chips[0].1.center());
     assert_eq!(rig.app.selection, Selection::Series(result));
+    assert!((it.rows[0].column.bottom() - it.rect.bottom()).abs() < 0.5, "{it:?}");
 }
 
 #[test]
@@ -843,9 +1146,42 @@ fn a_histogram_says_its_bin_and_a_heat_map_its_cell() {
     let said = rig.app.analysis.last.cursors.clone();
     assert_eq!(said.len(), 1);
     assert!(said[0].boxes[0].lines[0].text.contains(": "), "{:?}", said[0]);
+    // One over the same time and frequency says what it is at the same place, beside it as well as in
+    // a group with it; none does that is over something else.
+    let b = rig.series(1);
+    let second = rig.run(b, "analysis/spectrogram");
+    let count = rig.run(a, "analysis/count");
+    rig.act(Action::MultiCursor(true));
+    for grouped in [false, true] {
+        if grouped {
+            rig.act(Action::RemoveAll);
+            rig.act(Action::PlotGroup(vec![grid, second], GroupMode::Same));
+        }
+        let pane = rig.pane(grid);
+        rig.hover(pane.min + pane.size() * Vec2::new(0.3, 0.7));
+        let said = rig.app.analysis.last.cursors.clone();
+        assert_eq!(said.len(), 2, "{grouped}: {said:?}");
+        assert_eq!((said[0].key, said[1].key), (grid, second));
+        assert_eq!(said[0].x, said[1].x);
+        let y = |i: usize| said[i].boxes[0].lines[0].text.split(": ").next().unwrap().to_owned();
+        assert_eq!(y(0), y(1));
+        let share = |i: usize, key| {
+            let pane = rig.pane(key);
+            (said[i].at - pane.min) / pane.size()
+        };
+        assert!((share(0, grid) - share(1, second)).length() < 0.01, "{said:?}");
+        // And the other way round.
+        let pane = rig.pane(second);
+        rig.hover(pane.min + pane.size() * Vec2::new(0.6, 0.2));
+        assert_eq!(rig.app.analysis.last.cursors.len(), 2);
+    }
+    assert!(rig.app.analysis.last.cursors.iter().all(|said| said.key != count));
+    rig.act(Action::MultiCursor(false));
+    rig.hover(rig.pane(grid).center());
+    assert_eq!(rig.app.analysis.last.cursors.len(), 1);
+
     // With Multi Cursor those over the same say what they are at there.
     rig.act(Action::RemoveAll);
-    let b = rig.series(1);
     rig.act(Action::PlotAll(vec![a, b]));
     rig.act(Action::MultiCursor(false));
     rig.hover(rig.pane(a).center());
@@ -868,5 +1204,5 @@ fn only_what_is_seen_somewhere_is_made() {
     assert_eq!(runs(&rig), before, "it is on no page");
     rig.act(Action::Plot(count));
     assert_eq!(runs(&rig), before + 1);
-    assert!(rig.caption(count).contains("bins = 6"));
+    assert!(rig.made_by(count).contains("bins = 6"));
 }

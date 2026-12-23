@@ -5,6 +5,7 @@
 //! is how something is dragged on it, and [`tabs`] is the bar over it, with a tab for each. The KPIs
 //! tab ([`crate::kpi`]) has pages too, and shares all of these but the plots.
 
+pub mod arrange;
 pub mod axes;
 pub mod carry;
 pub mod layout;
@@ -15,7 +16,7 @@ use egui::Vec2;
 
 use crate::app::App;
 use crate::files::SeriesKey;
-use crate::layout::{Dragged, GroupMode, Item, ItemId};
+use crate::layout::{Arrangement, Dragged, GroupMode, Item, ItemId};
 use layout::{Holds, Page, PageId, Pages, Place};
 pub use pane::AnalysisState;
 
@@ -32,7 +33,7 @@ pub enum Act {
     /// Whether plots over the same x move together.
     Link(PageId, bool),
     Put(Dragged, PageId, Place),
-    XMode(ItemId, GroupMode),
+    Arrange(ItemId, Arrangement),
     /// Whether an axis, x or y, is logarithmic.
     Log(ItemId, usize, bool),
 }
@@ -84,9 +85,17 @@ impl App {
         label: crate::names::Name,
         colour: Option<crate::colourmap::Swatch>,
     ) {
+        let drag = crate::plot_header::Drag { what, label, colour };
         match self.on_a_page() {
-            true => self.analysis.hand.take(crate::plot_header::Drag { what, label, colour }),
-            false => self.pane.start_drag(what, label, colour),
+            _ if self.on_kpis() => {
+                // It is in one table at a time, from which it is taken.
+                let Dragged::Series(key) = what else { return };
+                let table = self.kpi.pages.all.iter().find_map(|page| page.item_of(key));
+                let what = table.map_or(what, |id| Dragged::Member(id, key));
+                self.kpi.hand.take(crate::plot_header::Drag { what, ..drag });
+            }
+            true => self.analysis.hand.take(drag),
+            false => self.pane.start_drag(drag.what, drag.label, drag.colour),
         }
     }
 
@@ -122,7 +131,7 @@ impl App {
         let keys: Vec<SeriesKey> = keys.iter().copied().filter(|&k| self.drawable(k)).collect();
         let room = self.analysis.room().unwrap_or(ROOM);
         if let Some(id) = self.analysis.pages.add_group(&keys, room) {
-            self.analysis.pages.set_mode(id, mode);
+            self.analysis.pages.arrange(id, Arrangement::like(mode));
             self.tell_x_apart(id);
         }
     }
@@ -132,8 +141,9 @@ impl App {
         let Some(item) = self.analysis.pages.item(id) else { return };
         let mut over = item.members.iter().map(|&key| self.x_axis(key));
         let same = over.next().is_none_or(|first| over.all(|x| x.goes_with(&first)));
-        if !same && item.x_mode == GroupMode::Same {
-            self.analysis.pages.set_x_mode(id, GroupMode::Separate);
+        let apart = item.arrangement.apart();
+        if !same {
+            self.analysis.pages.arrange(id, apart);
         }
     }
 
@@ -180,7 +190,7 @@ impl App {
                     Err(why) => self.notify(why.says(Holds::Plots), false),
                 }
             }
-            Act::XMode(id, mode) => pages.set_x_mode(id, mode),
+            Act::Arrange(id, arrangement) => pages.arrange(id, arrangement),
             Act::Log(id, axis, yes) => {
                 if let Some(item) = pages.item_mut(id) {
                     item.log[axis] = Some(yes);

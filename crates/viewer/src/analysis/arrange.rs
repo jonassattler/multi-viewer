@@ -1,0 +1,419 @@
+//! The list in the header of a group that says how its plots are to one another, and which axes they
+//! have in common: a small drawing of each way, in the colours of the plots, with what it is called
+//! and what it is good for.
+
+use egui::epaint::Mesh;
+use egui::text::LayoutJob;
+use egui::{vec2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, UiBuilder, Vec2};
+
+use crate::app::App;
+use crate::carbon::{self, Dropdown, Hint};
+use crate::layout::{Arrangement, Item};
+use crate::plot_header::seen_on;
+
+/// The drawing in the list, and the one in the header.
+const DRAWING: Vec2 = vec2(72.0, 44.0);
+const SMALL: Vec2 = vec2(28.0, 16.0);
+/// Between that and what is written beside it.
+const BESIDE: f32 = 8.0;
+/// An entry of the list, and a heading in it.
+const ENTRY_H: f32 = 56.0;
+const HEADING_H: f32 = 28.0;
+const FOOT_H: f32 = 32.0;
+const PAD: f32 = 16.0;
+/// Around the text in the header.
+const FIELD_PAD: f32 = 8.0;
+
+/// The parts of the list, each with what is in it.
+const PARTS: [(&str, &[Arrangement]); 3] = [
+    ("Stacked, One Below the Other", &[Arrangement::Stacked, Arrangement::StackedOwnX]),
+    ("Side by Side", &[Arrangement::Beside, Arrangement::BesideCommonX]),
+    (
+        "In One Plot",
+        &[
+            Arrangement::Together,
+            Arrangement::TogetherOwnY,
+            Arrangement::TogetherOwnX,
+            Arrangement::TogetherOwnXY,
+        ],
+    ),
+];
+
+const FOOT: &str = "An axis in the color of a plot is its own, a gray one is common to all";
+
+/// What the header says of it.
+pub fn label(of: Arrangement) -> &'static str {
+    match of {
+        Arrangement::Stacked => "Stacked, Common X",
+        Arrangement::StackedOwnX => "Stacked, Own X",
+        Arrangement::Beside => "Side by Side, Own X",
+        Arrangement::BesideCommonX => "Side by Side, Common X",
+        Arrangement::Together => "One Plot, Common Axes",
+        Arrangement::TogetherOwnY => "One Plot, Own Y",
+        Arrangement::TogetherOwnX => "One Plot, Own X",
+        Arrangement::TogetherOwnXY => "One Plot, Own X and Y",
+    }
+}
+
+/// What it is called in its part of the list, and what one gets.
+fn says(of: Arrangement) -> [&'static str; 2] {
+    match of {
+        Arrangement::Stacked => ["Common X Axis", "One X scale, zoomed and moved together"],
+        Arrangement::StackedOwnX => ["Own X Axes", "Each has its own X scale, zoomed by itself"],
+        Arrangement::Beside => {
+            ["Common Y Axis, Own X Axes", "Heights compare directly, each has its own X scale"]
+        }
+        Arrangement::BesideCommonX => {
+            ["Common X and Y Axes", "The same scales in all, zoomed and moved together"]
+        }
+        Arrangement::Together => ["Common X and Y Axes", "All lines share the same scales"],
+        Arrangement::TogetherOwnY => ["Common X Axis, Own Y Axes", "Each line has its own Y scale"],
+        Arrangement::TogetherOwnX => ["Common Y Axis, Own X Axes", "Each line has its own X scale"],
+        Arrangement::TogetherOwnXY => ["Own X and Y Axes", "Each line fills the whole plot"],
+    }
+}
+
+/// What is special about it for these plots, instead of what one gets anyway; and whether they
+/// cannot be arranged like that.
+fn special(app: &App, item: &Item, of: Arrangement) -> Option<(&'static str, bool)> {
+    let lines = item.members.iter().filter(|&&key| !app.is_grid(key)).count();
+    if of.in_one() && lines < 2 {
+        return Some(("Only for lines: heat maps would hide one another", true));
+    }
+    let same = |axis: &dyn Fn(crate::files::SeriesKey) -> super::axes::Along| {
+        let mut all = item.members.iter().map(|&key| axis(key));
+        all.next().is_none_or(|first| all.all(|other| other.goes_with(&first)))
+    };
+    if of.side_by_side() && !same(&|key| app.y_axis(key)) {
+        return Some(("Only values in the same unit have a common Y axis", false));
+    }
+    if of.common_x() && !same(&|key| app.x_axis(key)) {
+        return Some(("The same numbers along X, though they are in different units", false));
+    }
+    if of.in_one() && of.common_y() && !same(&|key| app.y_axis(key)) {
+        return Some(("The same numbers along Y, though they are in different units", false));
+    }
+    None
+}
+
+/// The colours a drawing is in: those of two plots, and of the axes they have in common.
+#[derive(Clone, Copy)]
+struct Inks {
+    lines: [Color32; 2],
+    common: Color32,
+}
+
+impl Inks {
+    /// Those of the first two of a group that have one, and that can be told apart on `ground`.
+    fn of(app: &App, item: &Item, ground: Color32, common: Color32) -> Inks {
+        let own = item.members.iter().filter(|&&key| !app.is_grid(key));
+        let own = own.filter_map(|&key| app.colour_of(key));
+        let others = app.colour_choices().into_iter().map(|(.., colour)| colour);
+        let mut lines: Vec<Color32> = Vec::new();
+        for ink in own.chain(others).map(|ink| seen_on(ink, ground, common)) {
+            if ink != common && !lines.contains(&ink) {
+                lines.push(ink);
+            }
+        }
+        let at = |i: usize| lines.get(i).copied().unwrap_or(common);
+        Inks { lines: [at(0), at(1)], common }
+    }
+
+    fn all(ink: Color32) -> Inks {
+        Inks { lines: [ink; 2], common: ink }
+    }
+}
+
+/// How high the line of a plot is along a pane, each from 0 to 1. On a common axis each has its part
+/// of it, and on one of its own it has all.
+fn height(line: usize, x: f32, of: Arrangement) -> f32 {
+    let bell = |middle: f32, wide: f32| (-((x - middle) / wide).powi(2)).exp();
+    let y = match (line, of.common_x()) {
+        (0, true) => bell(0.3, 0.13),
+        (0, false) => bell(0.42, 0.24),
+        (_, true) => bell(0.62, 0.11) * 0.65 + bell(0.8, 0.09),
+        (_, false) => bell(0.32, 0.17) * 0.65 + bell(0.74, 0.15),
+    };
+    y * if line == 1 && of.common_y() { 0.5 } else { 0.88 }
+}
+
+/// Where the numbers of an axis would be: on a common one at the same places for all.
+fn ticks(line: Option<usize>) -> &'static [f32] {
+    match line {
+        None => &[0.2, 0.5, 0.8],
+        Some(0) => &[0.3, 0.7],
+        Some(_) => &[0.14, 0.38, 0.62, 0.86],
+    }
+}
+
+/// Draw what plots that are arranged like that look like. In a small drawing there are no ticks.
+fn draw(p: &Painter, rect: Rect, of: Arrangement, inks: Inks) {
+    let large = rect.height() > 30.0;
+    let ppp = p.pixels_per_point();
+    let snap = |v: f32| ((v * ppp).round() + 0.5) / ppp;
+    let (tick, apart) = if large { (2.5, 5.0) } else { (0.0, 2.0) };
+    let axis_ink = |own: bool, line: usize| if own { inks.lines[line] } else { inks.common };
+    // An axis along a side of a pane, so many steps out from it.
+    let axis = |pane: Rect, down: bool, out: f32, line: Option<usize>| {
+        let stroke = Stroke::new(1.0, line.map_or(inks.common, |line| axis_ink(true, line)));
+        if down {
+            let x = snap(pane.left() - out);
+            p.vline(x, pane.top()..=pane.bottom() + if out > 0.0 { 0.0 } else { 0.5 }, stroke);
+            for at in ticks(line).iter().filter(|_| large) {
+                p.hline(x - tick..=x, snap(pane.bottom() - at * pane.height()), stroke);
+            }
+        } else {
+            let y = snap(pane.bottom() + out);
+            p.hline(pane.left()..=pane.right(), y, stroke);
+            for at in ticks(line).iter().filter(|_| large) {
+                p.vline(snap(pane.left() + at * pane.width()), y..=y + tick, stroke);
+            }
+        }
+    };
+    let line = |pane: Rect, line: usize| {
+        const STEPS: usize = 32;
+        let at = |i: usize| {
+            let x = i as f32 / STEPS as f32;
+            let y = height(line, x, of);
+            Pos2::new(pane.left() + x * pane.width(), pane.bottom() - y * pane.height())
+        };
+        let ink = inks.lines[line];
+        let mut under = Mesh::default();
+        for i in 0..=STEPS {
+            under.colored_vertex(at(i), ink.gamma_multiply(0.18));
+            under.colored_vertex(Pos2::new(at(i).x, pane.bottom()), ink.gamma_multiply(0.18));
+        }
+        for i in 0..STEPS as u32 {
+            under.add_triangle(2 * i, 2 * i + 1, 2 * i + 2);
+            under.add_triangle(2 * i + 1, 2 * i + 2, 2 * i + 3);
+        }
+        p.add(Shape::mesh(under));
+        let stroke = Stroke::new(if large { 1.5 } else { 1.0 }, ink);
+        p.add(Shape::line((0..=STEPS).map(at).collect(), stroke));
+    };
+    let own = |yes: bool, line: usize| (!yes).then_some(line);
+    if of.in_one() {
+        // Room for the axes: one or two of them at the left, and below.
+        let left = tick + if of.common_y() { 0.0 } else { tick + apart };
+        let below = tick + if of.common_x() { 0.0 } else { tick + apart };
+        let pane =
+            Rect::from_min_max(rect.min + vec2(left + 0.5, 0.0), rect.max - vec2(0.0, below + 1.0));
+        (0..2).for_each(|i| line(pane, i));
+        for (down, common) in [(true, of.common_y()), (false, of.common_x())] {
+            axis(pane, down, 0.0, own(common, 0));
+            if !common {
+                axis(pane, down, tick + apart, Some(1));
+            }
+        }
+        return;
+    }
+    let gap = if large { 7.0 } else { 4.0 };
+    let half = match of.side_by_side() {
+        true => vec2((rect.width() - gap) / 2.0, rect.height()),
+        false => vec2(rect.width(), (rect.height() - gap) / 2.0),
+    };
+    let step = if of.side_by_side() { vec2(half.x + gap, 0.0) } else { vec2(0.0, half.y + gap) };
+    for i in 0..2 {
+        let room = Rect::from_min_size(rect.min + step * i as f32, half);
+        let pane =
+            Rect::from_min_max(room.min + vec2(tick + 0.5, 0.0), room.max - vec2(0.0, tick + 1.0));
+        line(pane, i);
+        axis(pane, true, 0.0, own(of.common_y(), i));
+        axis(pane, false, 0.0, own(of.common_x(), i));
+    }
+}
+
+/// How wide the field is: with what is picked in words, for the longest of them, or without.
+pub fn width(ui: &Ui, words: bool) -> f32 {
+    let widest = |of: &Arrangement| Dropdown::inline_width(ui, label(*of), 0.0, carbon::LABEL);
+    let text = match words {
+        true => Arrangement::ALL.iter().map(widest).fold(0.0, f32::max) + BESIDE,
+        false => Dropdown::inline_width(ui, "", 0.0, carbon::LABEL),
+    };
+    FIELD_PAD + SMALL.x + text + FIELD_PAD
+}
+
+/// The field in the header of a group, and its list while that is open; what was picked in it.
+/// Where the entries are goes into `seen`, by their labels.
+pub fn field(
+    ui: &mut Ui,
+    app: &App,
+    item: &Item,
+    rect: Rect,
+    words: bool,
+    seen: &mut Vec<(String, Rect)>,
+) -> Option<Arrangement> {
+    let t = carbon::of(ui);
+    let now = item.arrangement;
+    let mut says_now = LayoutJob::default();
+    if words {
+        // The ink is the field's.
+        let format = egui::TextFormat::simple(carbon::sans(carbon::LABEL), Color32::PLACEHOLDER);
+        says_now.append(label(now), SMALL.x + BESIDE, format);
+    }
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("arranged", item.id)));
+    let mut picked = None;
+    let tall: f32 = PARTS.iter().map(|(_, all)| HEADING_H + all.len() as f32 * ENTRY_H).sum();
+    // Where there is more room, below the field or above it.
+    let window = ui.ctx().content_rect();
+    let most = (window.bottom() - rect.bottom()).max(rect.top() - window.top()) - 8.0;
+    let size = vec2(list_width(&ui), (tall + FOOT_H).min(most));
+    let shown = Dropdown::new(("arrangement", item.id), says_now)
+        .inline()
+        .width(rect.width())
+        .height(rect.height())
+        .pad(FIELD_PAD)
+        .font(carbon::LABEL)
+        .list(size)
+        .show(&mut ui, |ui| {
+            carbon::on_layer(ui);
+            for (part, all) in PARTS {
+                heading(ui, part);
+                for &of in all {
+                    let special = special(app, item, of);
+                    let entry = entry(ui, app, item, of, of == now, special);
+                    seen.push((label(of).to_owned(), entry.rect));
+                    if entry.clicked() && of != now {
+                        picked = Some(of);
+                    }
+                }
+            }
+            let (foot, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), FOOT_H), Sense::hover());
+            let ink = carbon::of(ui).text_helper;
+            text(
+                ui.painter(),
+                foot.left() + PAD,
+                foot.center().y,
+                FOOT,
+                carbon::sans(carbon::LABEL),
+                ink,
+            );
+        });
+    let at = Pos2::new(rect.left() + FIELD_PAD, rect.center().y - SMALL.y / 2.0);
+    let inks = Inks::of(app, item, t.layer_01, t.icon_secondary);
+    draw(ui.painter(), Rect::from_min_size(at, SMALL), now, inks);
+    let [name, what] = says(now);
+    shown.hint(format!(
+        "How the plots of this group are arranged.\n{}: {name}. {what}",
+        part_of(now)
+    ));
+    picked
+}
+
+fn part_of(of: Arrangement) -> &'static str {
+    PARTS.iter().find(|(_, all)| all.contains(&of)).map_or("", |(part, _)| part)
+}
+
+/// The list is as wide as the longest it says.
+fn list_width(ui: &Ui) -> f32 {
+    let wide = |text: &str| {
+        let font = carbon::sans(carbon::LABEL);
+        ui.painter().layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().x
+    };
+    let special = "The same numbers along X, though they are in different units";
+    let texts = Arrangement::ALL.iter().map(|of| wide(says(*of)[1])).chain([wide(special)]);
+    let entries = PAD + DRAWING.x + PAD + texts.fold(0.0, f32::max) + PAD + 16.0 + PAD;
+    entries.max(PAD + wide(FOOT) + PAD).ceil()
+}
+
+fn text(p: &Painter, left: f32, middle: f32, says: &str, font: FontId, ink: Color32) {
+    let size = font.size;
+    let galley = p.layout_no_wrap(says.to_owned(), font, ink);
+    carbon::paint_centred(p, left, middle, galley, size, ink);
+}
+
+fn heading(ui: &mut Ui, says: &str) {
+    let t = carbon::of(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADING_H), Sense::hover());
+    let font = carbon::semibold(carbon::LABEL);
+    text(ui.painter(), rect.left() + PAD, rect.center().y + 2.0, says, font, t.text_secondary);
+}
+
+fn entry(
+    ui: &mut Ui,
+    app: &App,
+    item: &Item,
+    of: Arrangement,
+    picked: bool,
+    special: Option<(&str, bool)>,
+) -> egui::Response {
+    let t = carbon::of(ui);
+    let cannot = special.is_some_and(|(_, cannot)| cannot);
+    let size = vec2(ui.available_width(), ENTRY_H);
+    let sense = if cannot { Sense::hover() } else { Sense::click() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hot = response.hovered() && !cannot;
+    let ground = match (picked, hot) {
+        (true, true) => t.layer_selected_hover_01,
+        (true, false) => t.layer_selected_01,
+        (false, true) => t.layer_hover_01,
+        (false, false) => t.layer_01,
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, egui::CornerRadius::ZERO, ground);
+    let drawing = Rect::from_min_size(
+        Pos2::new(rect.left() + PAD, rect.center().y - DRAWING.y / 2.0),
+        DRAWING,
+    );
+    let inks = match cannot {
+        true => Inks::all(t.icon_disabled),
+        false => Inks::of(app, item, ground, t.icon_secondary),
+    };
+    draw(p, drawing, of, inks);
+    let [name, what] = says(of);
+    let what = special.map_or(what, |(says, _)| says);
+    let [first, second] = match cannot {
+        true => [t.text_disabled, t.text_secondary],
+        false => [t.text_primary, t.text_secondary],
+    };
+    let (left, middle) = (drawing.right() + PAD, rect.center().y);
+    text(p, left, middle - 9.0, name, carbon::sans(carbon::BODY), first);
+    text(p, left, middle + 10.0, what, carbon::sans(carbon::LABEL), second);
+    if picked {
+        let at = Pos2::new(rect.right() - PAD - 8.0, middle);
+        let at = Rect::from_center_size(at, Vec2::splat(16.0));
+        carbon::paint_icon(p, at, carbon::Icon::Checkmark, t.icon_primary);
+    }
+    if response.has_focus() {
+        carbon::focus_ring(p, t, rect, false);
+    }
+    let enabled = ui.is_enabled() && !cannot;
+    response.widget_info(|| {
+        let says = format!("{}: {name}. {what}", part_of(of));
+        egui::WidgetInfo::selected(egui::accesskit::Role::ListBoxOption, enabled, picked, says)
+    });
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_arrangement_is_in_the_list_once() {
+        let listed: Vec<Arrangement> =
+            PARTS.iter().flat_map(|(_, all)| all.iter().copied()).collect();
+        assert_eq!(listed, Arrangement::ALL);
+        for of in Arrangement::ALL {
+            let named = part_of(of).split([',', ' ']).next().unwrap();
+            assert_eq!(of.in_one(), part_of(of) == "In One Plot");
+            assert_eq!(of.side_by_side(), named == "Side");
+            // What an axis is called is what it is.
+            let [name, _] = says(of);
+            let common = name.split("Own").next().unwrap();
+            assert_eq!(common.contains('X'), of.common_x(), "{name}");
+            assert!(!common.contains('Y') || of.common_y(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_line_with_axes_of_its_own_fills_them() {
+        let most =
+            |line, of| (0..=100).map(|i| height(line, i as f32 / 100.0, of)).fold(0.0, f32::max);
+        for of in Arrangement::ALL {
+            assert!((0.8..=1.0).contains(&most(0, of)), "{of:?}");
+            assert_eq!(most(1, of) < 0.6, of.common_y(), "{of:?}");
+        }
+    }
+}

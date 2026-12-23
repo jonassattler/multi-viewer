@@ -18,6 +18,8 @@ use crate::plot_header::{paint_dragged, paint_target, Drag};
 
 /// How near to the edge of a page something is dropped to be beside all of it.
 const EDGE: f32 = 16.0;
+/// How far something is moved at the least for it to be put anywhere.
+const MOVED: f32 = 6.0;
 /// The part of a plot at each of its sides where something is dropped beside it.
 const QUARTER: f32 = 0.25;
 /// How long something is held over the name of a tab until that opens, in seconds.
@@ -36,6 +38,8 @@ pub struct Aim {
 pub struct Hand {
     pub drag: Option<Drag>,
     pub aim: Option<Aim>,
+    /// Whether it was moved away from where it was taken.
+    moved: bool,
     /// The tab something is held over, and since when.
     over_tab: Option<(PageId, f64)>,
 }
@@ -68,8 +72,14 @@ pub fn dividers(ui: &Ui, pages: &mut Pages, dividers: &[Divider], area: Rect) {
             false => _ = ui.painter().vline(c.x, r.y_range(), line),
         }
         // By where the pointer is and not by how far it went, or it would run ahead of the
-        // line while that is held back by what is too small.
+        // line while that is held back by what is too small. And as far from the line as it was
+        // pressed, or the line would jump under it by a mere click.
+        let pressed = ui.input(|i| i.pointer.press_origin()).filter(|_| response.drag_started());
+        if let Some(p) = pressed {
+            ui.data_mut(|d| d.insert_temp(id, p - c));
+        }
         if let Some(p) = response.interact_pointer_pos().filter(|_| response.dragged()) {
+            let p = p - ui.data(|d| d.get_temp::<Vec2>(id)).unwrap_or_default();
             let by = if divider.down { p.y - c.y } else { p.x - c.x };
             pages.active_mut().move_divider(divider, by, area);
             ui.ctx().request_repaint();
@@ -160,6 +170,13 @@ impl Hand {
             return;
         }
         let pointer = ui.input(|i| i.pointer.latest_pos());
+        // Held for long it is dragged, too: let go where it was pressed, it stays where it is.
+        let pressed = ui.input(|i| i.pointer.press_origin());
+        self.moved |= pointer.zip(pressed).is_some_and(|(p, from)| p.distance(from) > MOVED);
+        if !self.moved {
+            self.drag = (!ui.input(|i| i.pointer.any_released())).then_some(drag);
+            return;
+        }
         self.aim = pointer.and_then(|p| room.aim_at(p, drag.what, refuse));
         // Held over a tab, that opens: what is dragged can then be put where it is to be.
         let on_tab = pointer.and_then(|p| {

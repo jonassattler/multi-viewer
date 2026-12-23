@@ -528,7 +528,8 @@ impl Laid<'_> {
         let t = carbon::tokens(self.look.dark);
         let (sans, mono) = (carbon::sans(carbon::LABEL), carbon::mono(carbon::LABEL));
         let set = |name: &Name, room: f32| {
-            p.layout_job(name.fitted(p.ctx(), &sans, room).job(&sans, t.text_primary))
+            let name = name.fitted(p.ctx(), &sans, room);
+            p.layout_job(name.job_on(&sans, t.text_primary, t.background))
         };
         let mut all = Vec::new();
         for (path, shown) in self.chart.paths.iter().zip(&self.shown) {

@@ -12,10 +12,12 @@
 //!
 //! Python is started when the scripts are first asked for, not before.
 
+pub mod adds;
 pub mod asked;
 pub mod derive;
 pub mod derived;
 pub mod made;
+pub mod place;
 pub mod python;
 pub mod source;
 pub mod ui;
@@ -31,7 +33,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tsmodel::SeriesId;
 
-use crate::carbon::{Icon, Tokens};
+use crate::carbon::{self, Icon, Tokens};
+use crate::colourmap::contrast;
 use crate::files::FileId;
 use crate::text::quoted;
 pub use derived::{Derived, MadeOf, Order, Range};
@@ -95,6 +98,24 @@ impl ScriptKind {
             ScriptKind::Highlight => t.post_highlight,
             ScriptKind::Kpi => t.post_kpi,
         }
+    }
+
+    /// The same on any ground: the first of its tones that can be read there, or else the one that
+    /// is read the best.
+    pub fn ink_on(self, ground: egui::Color32) -> egui::Color32 {
+        const LEAST: f32 = 4.5;
+        let themes = [false, true].map(carbon::tokens);
+        let tags = themes.map(|t| match self {
+            ScriptKind::TimeSeries => t.tag_blue,
+            ScriptKind::Analysis => t.tag_magenta,
+            ScriptKind::Highlight => t.tag_teal,
+            ScriptKind::Kpi => t.tag_purple,
+        });
+        let tones = themes.map(|t| self.colour(t)).into_iter().chain(tags.map(|tag| tag.text));
+        let tones: Vec<_> = tones.map(|ink| (ink, contrast(ink, ground))).collect();
+        let first = tones.iter().find(|(_, reads)| *reads >= LEAST);
+        let best = || tones.iter().max_by(|a, b| a.1.total_cmp(&b.1));
+        first.or_else(best).expect("it has tones").0
     }
 }
 

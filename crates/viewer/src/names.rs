@@ -14,7 +14,7 @@ use tsmodel::SeriesInfo;
 use crate::app::App;
 use crate::carbon;
 use crate::files::{FileId, OpenFile, SeriesKey};
-use crate::post::MadeOf;
+use crate::post::{MadeOf, ScriptKind};
 use crate::search::Pattern;
 use crate::text;
 use crate::units;
@@ -24,23 +24,38 @@ const APART: &str = " • ";
 /// Between a file, the groups in it, and a series of those.
 pub(crate) const WITHIN: &str = " › ";
 
-/// A text in which some is an alias, and in italics wherever it is shown.
+/// A text in which some is an alias, and in italics wherever it is shown; and some is what a script
+/// is called, in the colour of what that makes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Name {
     text: String,
     /// Which of its bytes are, in order.
     aliases: Vec<Range<usize>>,
+    /// Which of them say what a script made, and what that is.
+    made: Vec<(Range<usize>, ScriptKind)>,
 }
 
 impl Name {
     pub fn plain(text: impl Into<String>) -> Name {
-        Name { text: text.into(), aliases: Vec::new() }
+        Name { text: text.into(), ..Name::default() }
     }
 
     pub fn alias(text: impl Into<String>) -> Name {
         let text = text.into();
         let all = 0..text.len();
-        Name { aliases: if text.is_empty() { Vec::new() } else { vec![all] }, text }
+        let aliases = if text.is_empty() { Vec::new() } else { vec![all] };
+        Name { aliases, text, made: Vec::new() }
+    }
+
+    /// The same as what a script made: all of it.
+    #[must_use]
+    pub fn made(self, kind: ScriptKind) -> Name {
+        Name { made: vec![(0..self.text.len(), kind)], ..self }
+    }
+
+    /// What of it says what a script made.
+    pub fn of_scripts(&self) -> impl Iterator<Item = (&str, ScriptKind)> {
+        self.made.iter().map(|(range, kind)| (&self.text[range.clone()], *kind))
     }
 
     /// A name after its alias, if it has one.
@@ -100,6 +115,7 @@ impl Name {
         let at = self.text.len();
         self.text.push_str(&next.text);
         self.aliases.extend(next.aliases.iter().map(|a| a.start + at..a.end + at));
+        self.made.extend(next.made.iter().map(|(a, kind)| (a.start + at..a.end + at, *kind)));
         self
     }
 
@@ -125,6 +141,12 @@ impl Name {
         self.marked(&[], TextFormat::simple(font.clone(), ink), |_| {})
     }
 
+    /// The same on `ground`, and what a script made in the colour of that, as far as it can be read
+    /// there.
+    pub fn job_on(&self, font: &FontId, ink: Color32, ground: Color32) -> LayoutJob {
+        self.set(&[], TextFormat::simple(font.clone(), ink), Some(ground), |_| {})
+    }
+
     /// Set as `format` says, the ranges `marks` of it as `mark` changes that.
     pub fn marked(
         &self,
@@ -132,9 +154,32 @@ impl Name {
         format: TextFormat,
         mark: impl Fn(&mut TextFormat),
     ) -> LayoutJob {
-        // Where one of the two begins or ends.
+        self.set(marks, format, None, mark)
+    }
+
+    /// The same on `ground`, as [`Name::job_on`] has it.
+    pub fn marked_on(
+        &self,
+        marks: &[Range<usize>],
+        format: TextFormat,
+        ground: Color32,
+        mark: impl Fn(&mut TextFormat),
+    ) -> LayoutJob {
+        self.set(marks, format, Some(ground), mark)
+    }
+
+    fn set(
+        &self,
+        marks: &[Range<usize>],
+        format: TextFormat,
+        ground: Option<Color32>,
+        mark: impl Fn(&mut TextFormat),
+    ) -> LayoutJob {
+        // Where one of them begins or ends.
+        let made = || self.made.iter().filter(|_| ground.is_some());
         let mut cuts: Vec<usize> = [0, self.text.len()].into();
-        cuts.extend(self.aliases.iter().chain(marks).flat_map(|r| [r.start, r.end]));
+        let all = self.aliases.iter().chain(marks).chain(made().map(|(r, _)| r));
+        cuts.extend(all.flat_map(|r| [r.start, r.end]));
         cuts.sort_unstable();
         cuts.dedup();
         let within = |ranges: &[Range<usize>], at: usize| ranges.iter().any(|r| r.contains(&at));
@@ -148,6 +193,10 @@ impl Name {
             let mut format = format.clone();
             if within(&self.aliases, part[0]) {
                 format.font_id = carbon::italic(&format.font_id);
+            }
+            let kind = made().find(|(r, _)| r.contains(&part[0])).map(|(_, kind)| *kind);
+            if let Some((kind, ground)) = kind.zip(ground) {
+                format.color = kind.ink_on(ground);
             }
             if within(marks, part[0]) {
                 mark(&mut format);
@@ -167,7 +216,8 @@ impl Name {
         self.fitted_marked(ctx, &[], font, room).0
     }
 
-    /// It cut in the middle to fit `room`, and where the ranges `marks` of it are then.
+    /// It cut in the middle to fit `room`, and where the ranges `marks` of it are then. What a script
+    /// made of something keeps what says so, as long as there is some room for what it was made of.
     pub fn fitted_marked(
         &self,
         ctx: &Context,
@@ -178,11 +228,26 @@ impl Name {
         let cut = |gap: &Range<usize>| Name {
             text: text::without(&self.text, gap),
             aliases: text::moved(&self.aliases, gap),
+            made: self
+                .made
+                .iter()
+                .flat_map(|(r, kind)| {
+                    text::moved(std::slice::from_ref(r), gap).into_iter().map(|r| (r, *kind))
+                })
+                .collect(),
         };
-        let gap = text::gap_to_fit(&self.text, room, |gap| match gap {
+        let wide = |gap: Option<&Range<usize>>| match gap {
             Some(gap) => cut(gap).width(ctx, font),
             None => self.width(ctx, font),
+        };
+        const SOME: usize = 5;
+        let source = self.made.last().map_or("", |(made, _)| &self.text[..made.start]);
+        let source = source.strip_suffix(WITHIN).unwrap_or(source);
+        let of_source = text::gap_to_fit(source, room, wide).filter(|gap| {
+            let left = source[..gap.start].chars().count() + source[gap.end..].chars().count();
+            left >= SOME && wide(Some(gap)) <= room
         });
+        let gap = of_source.or_else(|| text::gap_to_fit(&self.text, room, wide));
         match gap {
             Some(gap) => (cut(&gap), text::moved(marks, &gap)),
             None => (self.clone(), marks.to_vec()),
@@ -387,6 +452,14 @@ impl Parts {
 
 // --- what there is ------------------------------------------------------------------------------
 
+/// What stands after the name of a source: what a script of this kind made of it.
+fn made_after(rest: &str, kind: ScriptKind) -> Name {
+    match rest.strip_prefix(WITHIN) {
+        Some(says) => Name::plain(WITHIN).and(&Name::plain(says).made(kind)),
+        None => Name::plain(rest),
+    }
+}
+
 impl App {
     /// A file's name, after its alias.
     pub fn file_name(&self, id: FileId) -> Name {
@@ -409,8 +482,37 @@ impl App {
 
     /// A series' name, after its alias.
     pub fn series_name(&self, key: SeriesKey) -> Name {
+        self.after_alias(key, self.own_name(key))
+    }
+
+    /// The name a series has: of what a script made, what that is after its source.
+    fn own_name(&self, key: SeriesKey) -> Name {
         let name = self.info(key).map_or("", |s| s.name.as_str());
-        Name::after(self.aliases.of(Named::Series(key)), name)
+        let Some(d) = self.result(key.file) else { return Name::plain(name) };
+        let source = match d.source {
+            MadeOf::Series(source) => self.own_name(source),
+            other => Name::plain(self.plain_name(other)),
+        };
+        match name.strip_prefix(source.text()) {
+            Some(rest) => source.and(&made_after(rest, d.kind)),
+            None => Name::plain(name),
+        }
+    }
+
+    /// The alias of a series, in the colour of what a script made if it is that.
+    fn alias_of(&self, key: SeriesKey) -> Option<Name> {
+        let alias = Name::alias(self.aliases.of(Named::Series(key))?);
+        Some(match self.result(key.file) {
+            Some(d) => alias.made(d.kind),
+            None => alias,
+        })
+    }
+
+    fn after_alias(&self, key: SeriesKey, name: Name) -> Name {
+        match self.alias_of(key) {
+            Some(alias) => alias.with(APART).and(&name),
+            None => name,
+        }
     }
 
     /// What a script is run on, after its alias. A group has none.
@@ -427,11 +529,10 @@ impl App {
     pub fn label(&self, key: SeriesKey) -> Name {
         let Some(info) = self.info(key) else { return Name::default() };
         let name = match self.groups_before(key) {
-            Some(groups) => format!("{groups}{WITHIN}{}", info.name),
-            None => info.name.clone(),
+            Some(groups) => Name::plain(groups).with(WITHIN).and(&self.own_name(key)),
+            None => self.own_name(key),
         };
-        let name = Name::after(self.aliases.of(Named::Series(key)), &name);
-        name.with(&units::in_brackets(info.unit.label()))
+        self.after_alias(key, name).with(&units::in_brackets(info.unit.label()))
     }
 
     /// What a plot's legend calls a series, as Options says.
@@ -445,11 +546,10 @@ impl App {
         let file = self.root(key.file);
         let name = Name::plain(self.file(file).map_or_else(String::new, OpenFile::name));
         let alias = self.aliases.of(Named::File(file)).map_or_else(|| name.clone(), Name::alias);
-        let series = Name::plain(self.info(key).map_or("", |s| s.name.as_str()));
         Parts {
             file: [name, alias],
             groups: self.groups_before(key).map(str::to_owned),
-            series: [series, self.short_name(key)],
+            series: [self.own_name(key), self.short_name(key)],
             unit: unit.to_owned(),
         }
     }
@@ -457,16 +557,16 @@ impl App {
     /// A series' alias, or its name if it has none: what a script made of a series with an alias
     /// is called after that.
     fn short_name(&self, key: SeriesKey) -> Name {
-        if let Some(alias) = self.aliases.of(Named::Series(key)) {
-            return Name::alias(alias);
+        if let Some(alias) = self.alias_of(key) {
+            return alias;
         }
         let name = self.info(key).map_or("", |s| s.name.as_str());
-        let source = self.result(key.file).and_then(|d| d.source.series());
-        let of_source = source.and_then(|source| {
+        let of_source = self.result(key.file).and_then(|d| {
+            let source = d.source.series()?;
             let rest = name.strip_prefix(self.info(source)?.name.as_str())?;
-            Some(self.short_name(source).with(rest))
+            Some(self.short_name(source).and(&made_after(rest, d.kind)))
         });
-        of_source.unwrap_or_else(|| Name::plain(name))
+        of_source.unwrap_or_else(|| self.own_name(key))
     }
 }
 
@@ -557,6 +657,44 @@ mod tests {
     }
 
     #[test]
+    fn what_a_script_made_is_in_its_colour_wherever_it_can_be_read() {
+        let kind = ScriptKind::Analysis;
+        let name = Name::after(Some("axle"), "speed").and(&made_after(" › Spectrogram", kind));
+        assert_eq!(name, "axle • speed › Spectrogram");
+        assert_eq!(name.of_scripts().collect::<Vec<_>>(), [("Spectrogram", kind)]);
+        let ground = Color32::from_gray(0xe0);
+        let job = name.job_on(&carbon::sans(13.0), Color32::BLACK, ground);
+        let last = job.sections.last().unwrap();
+        assert_eq!(&job.text[last.byte_range.start.0..], "Spectrogram");
+        assert_eq!(last.format.color, kind.ink_on(ground));
+        assert!(job.sections[..2].iter().all(|s| s.format.color == Color32::BLACK));
+        // Where it is only cut, and not on a ground, it is as the rest of it.
+        let plain = name.job(&carbon::sans(13.0), Color32::BLACK);
+        assert!(plain.sections.iter().all(|s| s.format.color == Color32::BLACK));
+
+        for t in [carbon::tokens(false), carbon::tokens(true)] {
+            let grounds = [
+                t.background,
+                t.background_inverse,
+                t.layer_01,
+                t.layer_02,
+                t.layer_hover_01,
+                t.layer_selected_inverse,
+                t.tag_gray.background,
+            ];
+            for kind in ScriptKind::ALL {
+                for ground in grounds {
+                    let contrast = crate::colourmap::contrast(kind.ink_on(ground), ground);
+                    assert!(contrast >= 4.5, "{kind:?} on {ground:?}: {contrast}");
+                }
+                // Under the pointer it is a little less.
+                let hover = t.tag_gray.hover;
+                assert!(crate::colourmap::contrast(kind.ink_on(hover), hover) >= 4.0);
+            }
+        }
+    }
+
+    #[test]
     fn a_name_that_is_cut_keeps_its_italics() {
         let ctx = Context::default();
         carbon::install(&ctx);
@@ -573,6 +711,30 @@ mod tests {
         let alias = slanted(&cut);
         assert!(alias.len() == 1 && alias[0].starts_with("The front"), "{alias:?}");
         assert!(cut.text().ends_with("_left") && !alias[0].contains("left"), "{cut}");
+    }
+
+    #[test]
+    fn a_name_that_is_cut_keeps_what_made_it() {
+        let ctx = Context::default();
+        carbon::install(&ctx);
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
+        }
+        let font = carbon::sans(13.0);
+        let name =
+            Name::plain("Acceleration Front").and(&made_after(" › Count", ScriptKind::Analysis));
+        let whole = name.width(&ctx, &font);
+        assert_eq!(name.fitted(&ctx, &font, whole + 1.0), name);
+        let cut = name.fitted(&ctx, &font, whole * 0.75);
+        assert!(cut.width(&ctx, &font) <= whole * 0.75);
+        assert!(cut.text().starts_with("Ac") && cut.text().ends_with(" › Count"), "{cut}");
+        assert_eq!(cut.of_scripts().collect::<Vec<_>>(), [("Count", ScriptKind::Analysis)]);
+        // Where next to nothing would be left of the rest, it is cut as any other.
+        let cut = name.fitted(&ctx, &font, whole * 0.4);
+        assert!(
+            cut.width(&ctx, &font) <= whole * 0.4 && !cut.text().ends_with(" › Count"),
+            "{cut}"
+        );
     }
 
     #[test]

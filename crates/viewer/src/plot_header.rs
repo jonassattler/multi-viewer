@@ -2,12 +2,12 @@
 //! and the menus of both, which a right click on the plot opens too.
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
-    UiBuilder, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
+    Ui, UiBuilder, Vec2,
 };
 
 use crate::analysis::layout::is_here;
-use crate::analysis::Act;
+use crate::analysis::{arrange, Act};
 use crate::app::{Action, App, LineColour, Selection};
 use crate::carbon::{self, Dropdown, Hint, Icon};
 use crate::chrome;
@@ -39,6 +39,18 @@ pub(crate) const BUTTONS_APART: f32 = 20.0;
 /// The button that is the end of a group's chip, its icon in the middle of it.
 pub(crate) const DETACH_W: f32 = 26.0;
 
+/// A bar that something is dragged by: once the pointer moved, and not by a mere press, which would
+/// drop it right where it is, and that can be beside another. What stands on it is drawn after it.
+pub(crate) fn grip(ui: &Ui, bar: Rect, id: Id) -> Response {
+    ui.interact(bar, id, Sense::CLICK | Sense::DRAG).on_hover_cursor(CursorIcon::Grab)
+}
+
+/// Keep what is in `rect` on such a bar from dragging it: a button takes clicks alone, and the bar
+/// under it would take the rest of what a hand does there, and give it its cursor. Before those.
+pub(crate) fn not_dragged(ui: &Ui, rect: Rect, id: Id) {
+    ui.interact(rect, id.with("not dragged"), Sense::CLICK | Sense::DRAG);
+}
+
 /// A plot or group as drawn.
 #[derive(Clone, Debug)]
 pub struct ItemRects {
@@ -63,7 +75,7 @@ pub struct ItemRects {
     /// What is outlined of it in the colour of a path on the map.
     pub outlines: Vec<(Rect, Color32)>,
     /// How a group's y axes are, and where they are its own its x axes.
-    pub modes: Vec<Rect>,
+    pub mode: Option<Rect>,
 }
 
 impl ItemRects {
@@ -90,7 +102,7 @@ impl ItemRects {
             detach: Vec::new(),
             rows,
             outlines: Vec::new(),
-            modes: Vec::new(),
+            mode: None,
         }
     }
 }
@@ -243,8 +255,7 @@ pub(crate) fn options_button(
     });
 }
 
-/// How the axes of a plot or a group in the Analysis tab are: linear or logarithmic, and those of
-/// a group its plots' own or common ones.
+/// How the axes of a plot or a group in the Analysis tab are: linear or logarithmic.
 fn axes_options(
     ui: &mut Ui,
     app: &App,
@@ -263,37 +274,10 @@ fn axes_options(
                     acts.push(Action::Page(Act::Log(item.id, axis, log)));
                 }
             }
-            if !item.is_group() {
-                return;
-            }
-            carbon::menu_divider(ui);
-            for mode in GroupMode::ALL {
-                let (text, hint, is) = match axis {
-                    0 => (mode.x_label(), mode.x_hint(), mode == item.x_mode),
-                    _ => (mode.label(), mode.hint(), mode == item.mode),
-                };
-                let can = axis == 1 || can_have(item, mode);
-                let row = ui.add_enabled_ui(can, |ui| carbon::menu_radio(ui, text, is)).inner;
-                seen.push((text.to_owned(), row.rect));
-                if row.hint(hint).hint_disabled(NO_SHARED_X).clicked() && !is {
-                    acts.push(match axis {
-                        0 => Action::Page(Act::XMode(item.id, mode)),
-                        _ => Action::SetMode(item.id, mode),
-                    });
-                }
-            }
         });
         seen.push((name.to_owned(), of.rect));
     }
 }
-
-/// Whether the x axes of a group can be made that way as its y axes are: each by itself always
-/// can, as it gives every plot a band.
-fn can_have(item: &Item, x_mode: GroupMode) -> bool {
-    x_mode == GroupMode::Separate || Item::can(item.mode, x_mode)
-}
-
-const NO_SHARED_X: &str = "The plots have a band each. Give them the Same or a Shared Y Axis first";
 
 /// One series' Plot Options: its colour, then how its line and its samples are drawn. Where the
 /// items of the colour are goes into `seen`.
@@ -371,7 +355,8 @@ pub(crate) fn group_options(
 
 /// A name as an item of a menu is set.
 pub(crate) fn in_menu(ui: &Ui, name: &Name) -> egui::text::LayoutJob {
-    name.job(&egui::TextStyle::Button.resolve(ui.style()), Color32::PLACEHOLDER)
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    name.job_on(&font, Color32::PLACEHOLDER, carbon::of(ui).layer_01)
 }
 
 /// What a plot's menu can do with the cursors that stay: the sample that was clicked on, if one
@@ -488,11 +473,9 @@ pub(crate) fn header(
     if item.collapsed || here {
         // Its figures are gone, and the grip beside them with them: the header is it. In the
         // Analysis tab it is always, as the plots need the width.
-        let rest = ui.interact(header, Id::unique(("header", item.id)), Sense::drag());
-        if rest.drag_started() {
+        if grip(ui, header, Id::unique(("header", item.id))).drag_started() {
             held.drag_item(app, item);
         }
-        rest.on_hover_cursor(CursorIcon::Grab);
     }
     // From the right: remove, minimise, and, apart from them, the options and the export.
     let button = |right: f32| {
@@ -504,6 +487,10 @@ pub(crate) fn header(
     let close = button(header.right());
     let collapse = if here { Rect::NOTHING } else { button(close.left() - BUTTON_GAP) };
     let options = button(if here { close } else { collapse }.left() - BUTTONS_APART);
+    let export = button(options.left() - BUTTON_GAP);
+    let map = button(export.left() - BUTTON_GAP);
+    let first = if app.tab == Tab::Geospatial { map } else { export };
+    not_dragged(ui, header.with_min_x(first.left()), Id::unique(("buttons of", item.id)));
     let group = item.is_group();
     let hint = if group { "Remove the group and its plots" } else { "Remove the plot" };
     let x = chrome::close_button(ui, close, Id::unique(("remove item", item.id)), hint);
@@ -527,71 +514,56 @@ pub(crate) fn header(
         }
     }
     options_button(ui, app, item, options, acts, held.menu);
-    let export = button(options.left() - BUTTON_GAP);
     export_button(ui, item, export, acts, held.menu);
     (it.export, it.options, it.collapse, it.close) = (export, options, collapse, close);
-    let map = button(export.left() - BUTTON_GAP);
     it.map = map_button(ui, app, item, map, acts).then_some(map);
     let right = it.map.unwrap_or(export).left() - 8.0;
     if group {
-        // The way the group is drawn, at the right of its chips: Carbon's inline dropdowns, as
-        // wide as the longest of what they can be at.
+        // The way the group is drawn, at the right of its chips: Carbon's inline dropdown, as wide as
+        // the longest of what it can be at.
         const PAD: f32 = 8.0;
-        let width = |label: fn(GroupMode) -> &'static str| {
-            let widths = GroupMode::ALL.iter();
-            let widths = widths.map(|m| Dropdown::inline_width(ui, label(*m), PAD, carbon::LABEL));
-            widths.fold(0.0, f32::max)
+        let words = right - header.left() - arrange::width(ui, true)
+            >= 60.0 + 90.0 * item.members.len().min(2) as f32;
+        let width = match here {
+            true => arrange::width(ui, words),
+            false => {
+                let widths = GroupMode::ALL.iter();
+                let widths =
+                    widths.map(|m| Dropdown::inline_width(ui, m.label(), PAD, carbon::LABEL));
+                widths.fold(0.0, f32::max)
+            }
         };
-        // Over time there is one x axis for all. In the Analysis tab they have the room to be
-        // there, both or none: they are among the options as well.
-        let mut widths = vec![width(GroupMode::label)];
-        if here {
-            widths.push(width(GroupMode::x_label));
-            let left = right - header.left() - widths.iter().sum::<f32>();
-            if left < 60.0 + 90.0 * item.members.len().min(2) as f32 {
-                widths.clear();
-            }
-        }
-        let all: f32 = widths.iter().map(|w| w + 8.0).sum();
         let least = header.left() + 60.0;
-        let mut end = chips(held, ui, app, item, it, (right - all).max(least), acts);
-        for (axis, width) in widths.into_iter().enumerate() {
-            let combo = Rect::from_center_size(
-                Pos2::new(end + 8.0 + width / 2.0, header.center().y),
-                Vec2::new(width, BUTTON_W),
-            );
-            end = combo.right();
-            let id = ("mode", axis, item.id);
-            let mut cui = ui.new_child(UiBuilder::new().max_rect(combo).id_salt(id));
-            let now = if axis == 0 { item.mode } else { item.x_mode };
-            let says = |m: GroupMode| match axis {
-                0 => (m.label(), m.hint()),
-                _ => (m.x_label(), m.x_hint()),
-            };
-            let mut mode = now;
-            let shown = Dropdown::new(id, says(now).0)
-                .inline()
-                .width(width)
-                .height(BUTTON_W)
-                .pad(PAD)
-                .font(carbon::LABEL)
-                .show(&mut cui, |ui| {
-                    for m in GroupMode::ALL {
-                        let can = axis == 0 || can_have(item, m);
-                        let option = |ui: &mut Ui| carbon::option(ui, &mut mode, m, says(m).0);
-                        let option = ui.add_enabled_ui(can, option).inner;
-                        held.menu.push((says(m).0.to_owned(), option.rect));
-                        option.hint(says(m).1).hint_disabled(NO_SHARED_X);
-                    }
-                });
-            it.modes.push(shown.rect);
-            shown.hint(says(now).1);
-            if mode != now {
-                acts.push(match axis {
-                    0 => Action::SetMode(item.id, mode),
-                    _ => Action::Page(Act::XMode(item.id, mode)),
-                });
-            }
+        let end = chips(held, ui, app, item, it, (right - width - 8.0).max(least), acts);
+        let combo = Rect::from_center_size(
+            Pos2::new(end + 8.0 + width / 2.0, header.center().y),
+            Vec2::new(width, BUTTON_W),
+        );
+        not_dragged(ui, combo, Id::unique(("mode of", item.id)));
+        it.mode = Some(combo);
+        if here {
+            let picked = arrange::field(ui, app, item, combo, words, held.menu);
+            acts.extend(picked.map(|of| Action::Page(Act::Arrange(item.id, of))));
+            return;
+        }
+        let mut cui = ui.new_child(UiBuilder::new().max_rect(combo).id_salt(("mode", item.id)));
+        let mut mode = item.mode;
+        let shown = Dropdown::new(("mode", item.id), mode.label())
+            .inline()
+            .width(width)
+            .height(BUTTON_W)
+            .pad(PAD)
+            .font(carbon::LABEL)
+            .show(&mut cui, |ui| {
+                for m in GroupMode::ALL {
+                    let option = carbon::option(ui, &mut mode, m, m.label());
+                    held.menu.push((m.label().to_owned(), option.rect));
+                    option.hint(m.hint());
+                }
+            });
+        shown.hint(item.mode.hint());
+        if mode != item.mode {
+            acts.push(Action::SetMode(item.id, mode));
         }
     } else {
         let end = chips(held, ui, app, item, it, right, acts);
@@ -616,6 +588,10 @@ pub(crate) fn header(
     }
 }
 
+/// Between two chips, and what one is not made narrower than.
+const CHIP_GAP: f32 = 4.0;
+const LEAST_CHIP: f32 = 90.0;
+
 /// The chips of an item's series from the header's left, up to `right`: Carbon's tags,
 /// the selected one inverted. Drag one to move it (a plot alone, or out of its group),
 /// click it to select its series. A group's end in an icon that takes the plot out of the
@@ -636,33 +612,49 @@ fn chips(
     let mut x = row.left() + 4.0;
     let n = item.members.len();
     let group = item.is_group();
-    // Room for "+N" when not all fit.
+    // What is in one besides its name: the grip, what it is on the map by while there is one to be
+    // seen, the colour, a warning, and the end, which is the button or the tag's padding.
+    let end_w = if group { 4.0 + DETACH_W } else { 10.0 };
+    let sign_w = |key| if app.mapped_path(key).is_some() { 12.0 + 4.0 } else { 0.0 };
+    let unclear = |key: SeriesKey| {
+        let base = app.info(key).map(|info| info.time_base);
+        let base = app.dataset(key.file).zip(base).and_then(|(d, base)| d.time_base(base));
+        base.is_some_and(|t| t.confidence.needs_attention())
+    };
+    let warn_w = |key| if unclear(key) { 4.0 + 12.0 } else { 0.0 };
+    let fixed = |key| 6.0 + 12.0 + 4.0 + sign_w(key) + 8.0 + 6.0 + end_w + warn_w(key);
+    // Room for "+N" when not all fit. One that needs less than its part leaves it to the others.
     let more_w = if n > 1 { 30.0 } else { 0.0 };
-    let max_w = ((right - x - more_w) / n as f32).clamp(90.0, 320.0);
+    let room = right - x - CHIP_GAP * n.saturating_sub(1) as f32;
+    let max_w = if n as f32 * LEAST_CHIP < room {
+        let need = |&key: &SeriesKey| app.legend(key).width(ui.ctx(), &font) + fixed(key);
+        part_of(item.members.iter().map(need).collect(), room).clamp(LEAST_CHIP, 320.0)
+    } else {
+        LEAST_CHIP
+    };
+    let made = |key: SeriesKey| {
+        let d = app.result(key.file)?;
+        let alias = app.aliases.of(Named::Series(key)).map(Name::alias);
+        Some(alias.unwrap_or_else(|| Name::plain(&d.name)).made(d.kind))
+    };
     for (index, &key) in item.members.iter().enumerate() {
-        let Some(info) = app.info(key) else { continue };
-        // What it is on the map by, while there is one to be seen.
+        if app.info(key).is_none() {
+            continue;
+        }
         let on_map = app.mapped_path(key);
-        let sign_w = if on_map.is_some() { 12.0 + 4.0 } else { 0.0 };
-        // The grip, that, the colour, and the end: the button, or the tag's padding.
-        let end_w = if group { 4.0 + DETACH_W } else { 10.0 };
-        let fixed = 6.0 + 12.0 + 4.0 + sign_w + 8.0 + 6.0 + end_w;
         let (name, whole) = (app.legend(key), app.label(key));
-        let unclear = app
-            .dataset(key.file)
-            .and_then(|d| d.time_base(info.time_base))
-            .is_some_and(|t| t.confidence.needs_attention());
-        let warn_w = if unclear { 4.0 + 12.0 } else { 0.0 };
-        let room = (max_w - fixed - warn_w).max(24.0);
+        let (sign_w, fixed, unclear) = (sign_w(key), fixed(key), unclear(key));
+        let room = (max_w - fixed).max(24.0);
         let mut shown = name.fitted(ui.ctx(), &font, room);
         // Cut to so little, what was made of one series would all be called the same: what made it
-        // says more then than what it was made of.
-        if let Some(d) = app.result(key.file).filter(|_| shown.to_string() != name.to_string()) {
-            let alias = app.aliases.of(Named::Series(key)).map(Name::alias);
-            shown = alias.unwrap_or_else(|| Name::plain(&d.name)).fitted(ui.ctx(), &font, room);
+        // says more then than what it was made of, unless that has made others here as well.
+        if let Some(by) = made(key).filter(|_| shown.to_string() != name.to_string()) {
+            let mut others = item.members.iter().filter(|&&other| other != key);
+            if !others.any(|&other| made(other).is_some_and(|m| m.to_string() == by.to_string())) {
+                shown = by.fitted(ui.ctx(), &font, room);
+            }
         }
-        let galley = ui.fonts_mut(|f| f.layout_job(shown.job(&font, Color32::PLACEHOLDER)));
-        let w = galley.size().x + fixed + warn_w;
+        let w = shown.width(ui.ctx(), &font) + fixed;
         let last = index + 1 == n;
         if x + w > right - if last { 0.0 } else { more_w } {
             let hidden: Vec<Name> = item.members[index..].iter().map(|&k| app.label(k)).collect();
@@ -683,7 +675,7 @@ fn chips(
         }
         let chip =
             Rect::from_min_size(Pos2::new(x, row.top() + 2.0), Vec2::new(w, row.height() - 4.0));
-        x += w + 4.0;
+        x += w + CHIP_GAP;
         let response =
             ui.interact(chip, Id::unique(("chip", item.id, key)), Sense::click_and_drag());
         let selected = app.selection == Selection::Series(key);
@@ -701,6 +693,8 @@ fn chips(
             (if hot { t.tag_gray.hover } else { t.tag_gray.background }, t.tag_gray.text)
         };
         carbon::paint_tag(ui.painter(), chip, fill);
+        // What a script made is in the colour of that, on this ground.
+        let galley = ui.fonts_mut(|f| f.layout_job(shown.job_on(&font, ink, fill)));
         // grip, colour, name, warning, close
         let cy = chip.center().y;
         let grip =
@@ -720,7 +714,10 @@ fn chips(
         let text_x = dot + 8.0 + 6.0;
         let name_w = galley.size().x;
         carbon::paint_centred(ui.painter(), text_x, cy, galley, carbon::LABEL, ink);
-        let mut hint = whole.clone().with(
+        // The times it is of, where that is not all there is.
+        let made = app.result(key.file).filter(|d| d.window().is_some());
+        let made = made.map(|d| format!("\n{}", d.caption(app.settings.only_seconds)));
+        let mut hint = whole.clone().with(&made.unwrap_or_default()).with(
             "\nClick to transform it or see its details; right click for its Plot \
              Settings and Post Processing",
         );
@@ -776,7 +773,21 @@ fn chips(
             response.on_hover_cursor(CursorIcon::Grab).hint(hint);
         }
     }
-    x - 4.0
+    x - CHIP_GAP
+}
+
+/// How wide each of some can be at the most, so that all of them have room: those that need less
+/// leave the rest to the others.
+fn part_of(mut needs: Vec<f32>, room: f32) -> f32 {
+    needs.sort_by(f32::total_cmp);
+    let (mut left, mut n) = (room, needs.len());
+    for need in needs {
+        if need * n as f32 > left {
+            return left / n as f32;
+        }
+        (left, n) = (left - need, n - 1);
+    }
+    f32::INFINITY
 }
 
 /// What a header writes into: what begins to be dragged by it, and for the tests where the items
@@ -837,7 +848,7 @@ pub(crate) fn paint_target(p: &egui::Painter, t: &carbon::Tokens, rect: Rect) {
 /// What is dragged, as a Carbon popover by the pointer at `p`.
 pub(crate) fn paint_dragged(ui: &Ui, painter: &egui::Painter, drag: &Drag, p: Pos2) {
     let t = carbon::of(ui);
-    let label = drag.label.job(&carbon::sans(carbon::BODY), t.text_primary);
+    let label = drag.label.job_on(&carbon::sans(carbon::BODY), t.text_primary, t.layer_01);
     let galley = ui.fonts_mut(|f| f.layout_job(label));
     let at = p + Vec2::new(14.0, 10.0);
     let dot = if drag.colour.is_some() { 16.0 } else { 0.0 };
@@ -848,4 +859,17 @@ pub(crate) fn paint_dragged(ui: &Ui, painter: &egui::Painter, drag: &Drag, p: Po
         swatch.dot(painter, Pos2::new(r.left() + 16.0, r.center().y), 4.0);
     }
     painter.galley(Pos2::new(r.left() + 12.0 + dot, r.top() + 6.0), galley, t.text_primary);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::part_of;
+
+    #[test]
+    fn what_a_chip_does_not_need_the_others_have() {
+        assert_eq!(part_of(vec![100.0, 200.0], 300.0), f32::INFINITY);
+        assert_eq!(part_of(vec![200.0, 200.0], 300.0), 150.0);
+        assert_eq!(part_of(vec![300.0, 100.0], 300.0), 200.0);
+        assert_eq!(part_of(vec![300.0, 50.0, 400.0], 250.0), 100.0);
+    }
 }

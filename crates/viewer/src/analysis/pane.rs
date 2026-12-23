@@ -10,8 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use egui::text::LayoutJob;
-use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
+use egui::{CornerRadius, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use plotcore::Figure;
 use plotcore_egui::Strokes;
 
@@ -20,27 +19,28 @@ use super::carry::{self, Hand, Room};
 use super::layout::{Divider, Page, PageId, Pages, LEAST};
 use super::tabs::{self, Bar};
 use crate::app::{Action, App, Selection, SeriesData};
-use crate::carbon::{self, Hint};
+use crate::carbon;
 use crate::controls::{self, Axes, Snap};
 use crate::cursor::{Line, Note};
 use crate::export::picture::{Across, LineLook, Plot as Pictured, Row as PicturedRow, Subject};
 use crate::figure::{
     boxes_in, build_cost, crossed, fit_shown, free_axes, hairs, in_time, line_of, make, new_fig,
-    overlay, paint_band_marks, paint_marks, recipe, same_window, say, series_at, show_x, signature,
-    time_in, told_at, view_of, x_between, Dress, Fig, LineRecipe, Look, Made, Makers, Named, OwnX,
-    Paint, RowId, RowRects, Said, Samples, Told, BUILD_BUDGET_NS, GUTTERS, INLINE_NS,
+    overlay, paint_band_marks, paint_marks, recipe, reset_along, same_window, say, series_at,
+    show_x, signature, time_in, told_at, view_of, x_between, Dress, Fig, LineRecipe, Look, Made,
+    Makers, Named, OwnX, Paint, RowId, RowRects, Said, Samples, Told, BUILD_BUDGET_NS, FEET,
+    GUTTERS, INLINE_NS,
 };
 use crate::files::{FileId, SeriesKey};
 use crate::highlights;
 use crate::layout::{GroupMode, Item, ItemId};
 use crate::names::Name;
-use crate::pane::{in_line, settled, Ink, BAR_GAP, BAR_H, GROUP_EDGE, HEADER_H, MARGIN, ROW_GAP};
+use crate::pane::{
+    at_one_height, in_line, settled, shares, Ink, BAR_GAP, BAR_H, GROUP_EDGE, HEADER_H, MARGIN,
+    ROW_GAP,
+};
 use crate::plot_header::{self, plot_menu, Held, ItemRects};
-use crate::post::{ScriptKind, Shape};
+use crate::post::Shape;
 use crate::text;
-
-/// The line under a figure that says what made it.
-const CAPTION_H: f32 = 20.0;
 
 /// Which plots have one window along x.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -56,6 +56,9 @@ enum Moves {
 /// What is along an x axis -- [`super::axes::Along::quantity`] -- and whether that is logarithmic.
 type Scale = ((bool, String), bool);
 
+/// What figures side by side have in common along y: the group they are in, and the same of y.
+type Level = (ItemId, Scale);
+
 /// One figure of a page: the series in it, and on what axes they are.
 struct Plot {
     row: RowId,
@@ -64,6 +67,8 @@ struct Plot {
     moves: Moves,
     /// What its x axis is of; with one for each line, what that of the first is of.
     over: Scale,
+    /// What it has in common with others beside it.
+    level: Option<Level>,
     axes: Named,
 }
 
@@ -92,8 +97,6 @@ pub struct Geometry {
     pub area: Rect,
     pub bar: tabs::Rects,
     pub items: Vec<ItemRects>,
-    /// What is said under each figure, and where.
-    pub captions: Vec<(RowId, String, Rect)>,
     pub dividers: Vec<Divider>,
     /// The cursors: that of the plot under the pointer, then with Multi Cursor the others'.
     pub cursors: Vec<Said>,
@@ -111,7 +114,6 @@ impl Default for Geometry {
             area: Rect::NOTHING,
             bar: tabs::Rects::default(),
             items: Vec::new(),
-            captions: Vec::new(),
             dividers: Vec::new(),
             cursors: Vec::new(),
             menu: Vec::new(),
@@ -134,6 +136,9 @@ pub struct AnalysisState {
     figs: HashMap<RowId, Fig>,
     /// The part of x that is shown, where that is not all of it.
     windows: HashMap<Moves, [f64; 2]>,
+    /// The same of the y of those side by side; and all there is of it.
+    levels: HashMap<Level, [f64; 2]>,
+    whole_levels: HashMap<Level, [f64; 2]>,
     /// What is dragged, if something is.
     pub hand: Hand,
     pub last: Geometry,
@@ -153,10 +158,35 @@ pub fn rows_of(app: &App, item: &Item) -> Vec<(RowId, Vec<SeriesKey>)> {
     if !item.is_group() {
         return vec![(row(None), item.members.clone())];
     }
-    let apart = |key: &SeriesKey| item.mode == GroupMode::Separate || app.is_grid(*key);
+    let apart = |key: &SeriesKey| !item.arrangement.in_one() || app.is_grid(*key);
     let (apart, together): (Vec<_>, Vec<_>) = item.members.iter().copied().partition(apart);
     let first = (!together.is_empty()).then(|| (row(None), together));
     first.into_iter().chain(apart.into_iter().map(|key| (row(Some(key)), vec![key]))).collect()
+}
+
+/// The air plotcore leaves at each end of an axis that is fitted, as a share of what is on it.
+const AIR: f64 = 0.05;
+
+/// A range of an axis with so much of it more at each end, on the scale of the axis.
+fn widened([a, b]: [f64; 2], log: bool, by: f64) -> [f64; 2] {
+    let (from, to) = if log { (a.ln(), b.ln()) } else { (a, b) };
+    let more = (to - from) * by;
+    let out = [from - more, to + more];
+    if log {
+        out.map(f64::exp)
+    } else {
+        out
+    }
+}
+
+/// What an axis shows that is fitted to a range.
+fn aired(range: [f64; 2], log: bool) -> [f64; 2] {
+    widened(range, log, AIR)
+}
+
+/// The range an axis is fitted to that shows this.
+fn bare(shown: [f64; 2], log: bool) -> [f64; 2] {
+    widened(shown, log, -AIR / (1.0 + 2.0 * AIR))
 }
 
 /// What an axis is called that several series are on: as each of them has it, or else their unit,
@@ -176,17 +206,30 @@ fn common(mut all: impl Iterator<Item = (String, String)>) -> String {
 }
 
 fn plots_of(app: &App, page: &Page, item: &Item) -> Vec<Plot> {
+    let of = item.arrangement;
+    // What is said of an axis for all of them holds for each; and else what its own scripts say.
+    let logs = app.logs_of(item);
+    let first = item.members.first().map(|&key| app.x_axis(key)).unwrap_or_default();
+    // A page has a window for what is over the same, and a group one for all that is in it: where
+    // that is not over the same, too, if that is what was asked for.
+    let same = item.members.iter().all(|&key| app.x_axis(key).goes_with(&first));
     let plot = |(row, members): (RowId, Vec<SeriesKey>)| {
         let along: Vec<_> = members.iter().map(|&key| app.x_axis(key)).collect();
-        let log = app.logs(item, &members);
+        let own = app.logs(item, &members);
+        let y = app.y_axis(members[0]);
+        let beside = |key: &&SeriesKey| app.y_axis(**key).goes_with(&y);
+        let leveled =
+            item.is_group() && of.side_by_side() && item.members.iter().filter(beside).count() > 1;
+        let log =
+            [if of.common_x() { logs[0] } else { own[0] }, if leveled { logs[1] } else { own[1] }];
         let over = (along[0].quantity(), log[0]);
         // An x axis each, in one window: what that shows is a part of each of them.
-        let each = item.x_mode == GroupMode::Shared && members.len() > 1;
-        let alone = each || (item.is_group() && item.x_mode == GroupMode::Separate);
-        let moves = match (alone, page.linked) {
+        let each = of.in_one() && !of.common_x() && members.len() > 1;
+        let alone = item.is_group() && !of.common_x();
+        let moves = match (alone, page.linked && same) {
             (true, _) => Moves::Alone(row),
             (false, true) => Moves::Page(page.id, over.clone()),
-            (false, false) => Moves::Group(item.id, over.clone()),
+            (false, false) => Moves::Group(item.id, (first.quantity(), log[0])),
         };
         // Written as a clock, a time says itself what it is in.
         let as_clock = |time: bool| time && !app.settings.only_seconds;
@@ -210,27 +253,18 @@ fn plots_of(app: &App, page: &Page, item: &Item) -> Vec<Plot> {
         };
         Plot {
             row,
-            shared: (members.len() > 1).then_some(item.mode),
+            shared: (members.len() > 1).then_some(match of.common_y() {
+                true => GroupMode::Same,
+                false => GroupMode::Shared,
+            }),
             moves,
             over,
+            level: leveled.then(|| (item.id, (y.quantity(), log[1]))),
             axes: Named { x: called(clock, x), log, clock, time, own },
             members,
         }
     };
     rows_of(app, item).into_iter().map(plot).collect()
-}
-
-/// What made the series of a figure, each once: what it says, of what category, and which it is.
-fn made_by(app: &App, members: &[SeriesKey]) -> Vec<(String, ScriptKind, SeriesKey)> {
-    let mut out: Vec<(String, ScriptKind, SeriesKey)> = Vec::new();
-    for &key in members {
-        let Some(d) = app.result(key.file) else { continue };
-        let says = d.caption(app.settings.only_seconds);
-        if out.iter().all(|(other, ..)| *other != says) {
-            out.push((says, d.kind, key));
-        }
-    }
-    out
 }
 
 impl AnalysisState {
@@ -294,6 +328,7 @@ impl AnalysisState {
             Moves::Group(item, _) => !items.contains(item),
             Moves::Page(page, _) => *page != id,
         });
+        self.levels.retain(|(item, _), _| !items.contains(item));
         for (_, fig) in self.figs.iter_mut().filter(|(row, _)| items.contains(&row.item)) {
             let _ = fig.view.figure.reset_view();
             free_axes(fig);
@@ -322,7 +357,8 @@ impl AnalysisState {
             .map(|item| {
                 let rows = plots_of(app, page, item).into_iter();
                 let rows = rows.map(|plot| self.pictured(app, plot, &offsets)).collect();
-                Pictured { item: item.id, rows }
+                let beside = item.is_group() && item.arrangement.side_by_side();
+                Pictured { item: item.id, rows, beside }
             })
             .collect();
         Subject {
@@ -347,9 +383,6 @@ impl AnalysisState {
         let marked = |key| fig.is_some_and(|f| f.marked.contains_key(&key));
         let look = |l: &LineRecipe| LineLook::of(app, l.key, &l.unit, marked(l.key));
         let view = fig.map(|f| f.view.figure.view());
-        let colours =
-            |kind: ScriptKind| [false, true].map(|dark| kind.colour(carbon::tokens(dark)));
-        let made_by = made_by(app, &members).into_iter();
         PicturedRow {
             id: row,
             built: signature(app, &members, shared, offsets),
@@ -364,7 +397,6 @@ impl AnalysisState {
                 whole: fig.and_then(|f| f.fit),
                 shown: view.map(|v| [v[0], v[1]]),
             }),
-            made_by: made_by.map(|(says, kind, _)| (says, colours(kind))).collect(),
             loading: members
                 .iter()
                 .any(|key| matches!(app.data.get(key), Some(SeriesData::Loading) | None)),
@@ -407,9 +439,10 @@ impl AnalysisState {
             .collect();
         self.make_figures(ui, app, &plots, &offsets);
         self.show_windows(app, &plots);
+        self.show_levels(&plots);
 
         let (rects, dividers) = page.lay(area);
-        let mut items = self.places(app, &plots, &rects);
+        let mut items = self.places(&plots, &rects);
         self.show_items(ui, app, &plots, &mut items, &offsets, acts);
         let cursors = self.cursors(ui, app, &plots, &items, &offsets);
         plot_header::copied(ui, &items, acts);
@@ -515,12 +548,17 @@ impl AnalysisState {
                 let f = &mut fig.view.figure;
                 let _ = f.set_number("fitXLow", f64::NAN);
                 let _ = f.set_number("fitXHigh", f64::NAN);
+                let _ = f.set_number("fitYLow", f64::NAN);
+                let _ = f.set_number("fitYHigh", f64::NAN);
                 // Only a view that is set has plotcore look at how far the lines go now.
                 let _ = f.set_view(0.0, 1.0, 0.0, 1.0);
                 let _ = f.reset_view();
-                let [x0, x1, ..] = f.view();
-                fig.whole = Some([x0, x1]).filter(|w| w[0].is_finite() && w[1] > w[0]);
-                fig.fit = None;
+                let [x0, x1, y0, y1] = f.view();
+                let real = |w: &[f64; 2]| w[0].is_finite() && w[1] > w[0];
+                fig.whole = Some([x0, x1]).filter(real);
+                let log = f.get_bool("yLog").unwrap_or(false);
+                fig.whole_y = Some([y0, y1]).filter(real).map(|w| bare(w, log));
+                (fig.fit, fig.level) = (None, None);
                 fig.own.clear();
             }
             let colours: Vec<Dress> =
@@ -578,8 +616,9 @@ impl AnalysisState {
             if !same_window([v[0], v[1]], shown) {
                 let pointed = self.last.pointed == Some(plot.row);
                 // A heat map is looked at whole, or where it was zoomed to: there is nothing in it
-                // to fit its y to.
+                // to fit its y to. And the y of some side by side is not one's own.
                 let keep = pointed
+                    || plot.level.is_some()
                     || !app.settings.auto_fit_other
                     || plot.members.iter().any(|&key| app.is_grid(key));
                 show_x(f, shown, keep);
@@ -587,39 +626,60 @@ impl AnalysisState {
         }
     }
 
-    /// Where the plots of a page are, each in the room it has: its header, its figures and what is
-    /// said under them. Those one below the other have their panes in line.
-    fn places(
-        &mut self,
-        app: &App,
-        plots: &[(Item, Vec<Plot>)],
-        rects: &[(ItemId, Rect)],
-    ) -> Vec<ItemRects> {
-        self.last.captions.clear();
+    /// Have figures side by side show the same of y: all that any of them is at, or what a hand made
+    /// of that in one of them.
+    fn show_levels(&mut self, plots: &[(Item, Vec<Plot>)]) {
+        let all = || plots.iter().flat_map(|(_, plots)| plots);
+        self.whole_levels.clear();
+        for plot in all() {
+            let own = self.figs.get(&plot.row).and_then(|fig| fig.whole_y);
+            let Some((level, [a, b])) = plot.level.clone().zip(own) else { continue };
+            let whole = self.whole_levels.entry(level).or_insert([a, b]);
+            *whole = [whole[0].min(a), whole[1].max(b)];
+        }
+        for plot in all() {
+            let Some(fig) = self.figs.get_mut(&plot.row) else { continue };
+            let whole = plot.level.as_ref().and_then(|level| self.whole_levels.get(level)).copied();
+            let f = &mut fig.view.figure;
+            if fig.level != whole {
+                // plotcore shows no more than there is: it is told what there is besides.
+                let [low, high] = whole.unwrap_or([f64::NAN; 2]);
+                let _ = f.set_number("fitYLow", low);
+                let _ = f.set_number("fitYHigh", high);
+                // Only a view that is set has plotcore look at that.
+                let [x0, x1, y0, y1] = f.view();
+                let _ = f.set_view(x0, x1, y0, y1);
+                reset_along(f, Axes::Y);
+                fig.level = whole;
+            }
+            let hand = plot.level.as_ref().and_then(|level| self.levels.get(level)).copied();
+            let log = plot.axes.log[1];
+            let Some(shown) = hand.or(whole.map(|w| aired(w, log))) else { continue };
+            let v = f.view();
+            if !same_window([v[2], v[3]], shown) {
+                let _ = f.set_view(v[0], v[1], shown[0], shown[1]);
+            }
+        }
+    }
+
+    /// Where the plots of a page are, each in the room it has: its header, and its figures. Those one
+    /// below the other have their panes in line, and so have those side by side in a group.
+    fn places(&self, plots: &[(Item, Vec<Plot>)], rects: &[(ItemId, Rect)]) -> Vec<ItemRects> {
         let mut out = Vec::with_capacity(plots.len());
         for ((item, plots), (_, rect)) in plots.iter().zip(rects) {
             let edge = if item.is_group() { GROUP_EDGE } else { 0.0 };
             let inner = rect.shrink2(Vec2::new(0.0, edge));
             let header = inner.with_max_y(inner.top() + HEADER_H);
-            let captions: Vec<bool> =
-                plots.iter().map(|p| !made_by(app, &p.members).is_empty()).collect();
-            let said = captions.iter().filter(|c| **c).count() as f32 * CAPTION_H;
-            let gaps = ROW_GAP * plots.len().saturating_sub(1) as f32;
-            let free = (inner.height() - HEADER_H - said - gaps).max(0.0);
-            let tall = free / plots.len().max(1) as f32;
-            let mut y = header.bottom();
-            let mut rows = Vec::with_capacity(plots.len());
-            for (plot, caption) in plots.iter().zip(captions) {
-                let column = Rect::from_x_y_ranges(inner.x_range(), y..=y + tall);
-                y += tall;
-                if caption {
-                    let line = Rect::from_x_y_ranges(inner.x_range(), y..=y + CAPTION_H);
-                    self.last.captions.push((plot.row, String::new(), line));
-                    y += CAPTION_H;
-                }
-                y += ROW_GAP;
-                rows.push(RowRects { id: plot.row, column, figure: column, pane: None });
-            }
+            let room = inner.with_min_y(header.bottom());
+            let row = |(plot, column): (&Plot, Rect)| RowRects {
+                id: plot.row,
+                column,
+                figure: column,
+                pane: None,
+            };
+            let beside = item.is_group() && item.arrangement.side_by_side();
+            let rows = plots.iter().zip(shares(room, plots.len(), ROW_GAP, beside));
+            let rows = rows.map(row).collect();
             out.push(ItemRects::new(item.id, *rect, header, Rect::NOTHING, rows));
         }
         let mut rows: Vec<&mut RowRects> = out.iter_mut().flat_map(|it| &mut it.rows).collect();
@@ -627,6 +687,17 @@ impl AnalysisState {
         let own = |i: usize| self.figs.get(&ids[i]).and_then(|f| f.gutters).unwrap_or(GUTTERS);
         for (row, figure) in rows.iter_mut().zip(in_line(&columns, own)) {
             row.figure = figure;
+        }
+        for ((item, _), it) in plots.iter().zip(&mut out) {
+            if item.is_group() && item.arrangement.side_by_side() {
+                let feet = |row: &RowRects| self.figs.get(&row.id).and_then(|f| f.feet);
+                let feet: Vec<_> = it.rows.iter().map(|r| feet(r).unwrap_or(FEET)).collect();
+                let figures: Vec<Rect> = it.rows.iter().map(|row| row.figure).collect();
+                let level = at_one_height(&figures, |i| feet[i]);
+                for (row, figure) in it.rows.iter_mut().zip(level) {
+                    row.figure = figure;
+                }
+            }
         }
         out
     }
@@ -655,6 +726,7 @@ impl AnalysisState {
         let upright = dragging && ui.input(|i| controls.axes(i.modifiers)) == Axes::Y;
         let double = double_click(ui);
         let mut moved: Option<Moved> = None;
+        let mut raised: Option<(Level, Option<[f64; 2]>)> = None;
         let mut regauged = false;
         self.last.pointed = None;
         for ((item, plots), it) in plots.iter().zip(items) {
@@ -712,8 +784,15 @@ impl AnalysisState {
                 }
                 if fig.view.changed() || reset.is_some() {
                     ui.ctx().request_repaint();
-                    let now = fig.view.figure.view();
-                    let now = [now[0], now[1]];
+                    let [x0, x1, y0, y1] = fig.view.figure.view();
+                    if let Some(level) = &plot.level {
+                        if reset == Some(Axes::Both) {
+                            raised = Some((level.clone(), None));
+                        } else if !same_window([y0, y1], [v[2], v[3]]) {
+                            raised = Some((level.clone(), Some([y0, y1])));
+                        }
+                    }
+                    let now = [x0, x1];
                     if !same_window(now, [v[0], v[1]]) {
                         let (moves, from) = (plot.moves.clone(), [v[0], v[1]]);
                         moved = Some(Moved { moves, from, to: now, log: plot.over.1 });
@@ -751,6 +830,12 @@ impl AnalysisState {
                         fig.gutters = Some(now);
                         regauged = true;
                     }
+                    let now = [a.y as f32, (scene.height - a.y - a.height) as f32];
+                    if fig.feet.replace(now).is_none_or(|was| {
+                        (was[0] - now[0]).abs() > 0.25 || (was[1] - now[1]).abs() > 0.25
+                    }) {
+                        regauged |= plot.level.is_some();
+                    }
                     row.pane = Some(Rect::from_min_size(
                         row.figure.min + Vec2::new(a.x as f32, a.y as f32),
                         Vec2::new(a.width as f32, a.height as f32),
@@ -769,10 +854,23 @@ impl AnalysisState {
                     let marks = controls.band_marks(ui.input(|i| i.modifiers), band, region);
                     paint_band_marks(ui, row.pane.unwrap_or(row.figure), &marks);
                 }
-                self.caption(ui, app, plot, row, acts);
             }
         }
         if regauged {
+            ui.ctx().request_repaint();
+        }
+        if let Some((level, to)) = raised {
+            let whole = self.whole_levels.get(&level).map(|&w| aired(w, level.1 .1));
+            let all = |[low, high]: &[f64; 2]| {
+                whole.is_some_and(|[a, b]| {
+                    let air = (b - a) * 1e-9;
+                    *low <= a + air && *high >= b - air
+                })
+            };
+            match to.filter(|to| !all(to)) {
+                Some(to) => _ = self.levels.insert(level, to),
+                None => _ = self.levels.remove(&level),
+            }
             ui.ctx().request_repaint();
         }
         if let Some(Moved { moves, from, to, log }) = moved {
@@ -796,46 +894,11 @@ impl AnalysisState {
         theirs.filter_map(|p| self.figs.get(&p.row)?.fit).next()
     }
 
-    /// What made what is in a figure, under it: in line with its pane, and cut to its width. A click
-    /// selects the result.
-    fn caption(&mut self, ui: &Ui, app: &App, plot: &Plot, row: &RowRects, acts: &mut Vec<Action>) {
-        let captions = &mut self.last.captions;
-        let Some((_, says, rect)) = captions.iter_mut().find(|(of, ..)| *of == row.id) else {
-            return;
-        };
-        let (t, font) = (carbon::of(ui), carbon::sans(carbon::LABEL));
-        let left = row.pane.map_or(row.figure.left() + GUTTERS[0], |pane| pane.left());
-        *rect = rect.with_min_x(left.min(rect.right()));
-        let all = made_by(app, &plot.members);
-        let mut job = LayoutJob::default();
-        for (i, (text, kind, _)) in all.iter().enumerate() {
-            let format = |ink| egui::TextFormat::simple(font.clone(), ink);
-            if i > 0 {
-                job.append("  ·  ", 0.0, format(t.text_secondary));
-            }
-            job.append(text, 0.0, format(kind.colour(t)));
-        }
-        *says = job.text.clone();
-        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
-        let galley = ui.fonts_mut(|f| f.layout_job(job));
-        let (cut, size) = (galley.elided, galley.size());
-        let at = Pos2::new(rect.left(), rect.center().y - size.y / 2.0);
-        ui.painter().galley(at, galley, Color32::PLACEHOLDER);
-        let there = rect.with_max_x(rect.left() + size.x);
-        let id = Id::unique(("caption", row.id.item, row.id.member));
-        let response = ui.interact(there, id, Sense::click());
-        if let (true, Some((.., key))) = (response.clicked(), all.first()) {
-            acts.push(Action::Select(Selection::Series(*key)));
-        }
-        let what = if cut { format!("{says}\n") } else { String::new() };
-        response.hint(format!("{what}Click to select it and set its settings at the right"));
-    }
-
     // --- cursors ---------------------------------------------------------------------------------
 
     /// What the plots say of what is under the pointer: of a line the sample, of a histogram the
     /// bin and of a heat map the cell; with Multi Cursor those over the same x say what they are at
-    /// there.
+    /// there, and heat maps over the same x and y what they are at the same place.
     fn cursors(
         &mut self,
         ui: &Ui,
@@ -864,6 +927,9 @@ impl AnalysisState {
         let Some(fig) = self.figs.get_mut(&row.id) else { return said };
         let Some(first) = under(app, fig, plot, row, pointer, offsets) else { return said };
         let (key, x, _) = first;
+        // A heat map says of a place on it, and not of all that is at an x.
+        let reading = fig.view.last_scene().and_then(|scene| scene.reading.as_ref());
+        let y = reading.filter(|_| app.is_grid(key)).map(|r| (app.y_axis(key), r.y));
         let mut told = vec![first];
         let lines = fig.lines.clone();
         let from = lines.iter().find(|(of, _)| *of == key).map(|(_, line)| *line);
@@ -885,7 +951,8 @@ impl AnalysisState {
         }
         let written = |key, x| x_text(app, fig, key, x);
         said.extend(say(ui, &written, row, pane, &[(told, cross)], Some(pointer), &[]));
-        let over = plot.over(app, key);
+        // Whether one of them is logarithmic does not matter: an x is the same in both.
+        let (over, _) = plot.over(app, key);
         for &(other, row, pane) in all.iter().filter(|_| multi) {
             if other.row == plot.row {
                 continue;
@@ -894,8 +961,15 @@ impl AnalysisState {
             let lines = fig.lines.clone();
             let told: Vec<Told> = lines
                 .into_iter()
-                .filter(|(k, _)| other.over(app, *k) == over)
-                .filter_map(|(k, line)| at_x(app, fig, k, line, x, row.figure.min, offsets))
+                .filter(|(k, _)| other.over(app, *k).0 == over)
+                .filter_map(|(k, line)| match app.is_grid(k) {
+                    true => {
+                        let (_, y) = y.as_ref().filter(|(of, _)| app.y_axis(k).goes_with(of))?;
+                        in_cell(app, fig, k, line, [x, *y], row.figure.min, offsets)
+                    }
+                    false => at_x(app, fig, k, line, x, row.figure.min, offsets),
+                })
+                .filter(|(.., note)| pane.expand(1.0).contains(note.at))
                 .collect();
             let chosen = match app.selection {
                 Selection::Series(key) => Some(key),
@@ -1005,16 +1079,70 @@ fn under(
     let (key, line) = *fig.lines.iter().find(|(_, line)| *line == reading.line)?;
     let at = corner + Vec2::new(reading.px as f32, reading.py as f32);
     if app.is_grid(key) {
-        // The value there, and of what.
-        let mut says = value_line(app, key, reading.value);
-        let y = along_text(app, reading.y, &app.y_axis(key).unit);
-        says.text = format!("{y}: {}", says.text);
-        return Some((key, reading.x, Note { at, line: says }));
+        let line = cell_line(app, key, reading.y, reading.value);
+        return Some((key, reading.x, Note { at, line }));
     }
     if !app.is_line(key) {
         return at_x(app, fig, key, line, reading.x, corner, offsets);
     }
     Some((key, reading.x, Note { at, line: value_line(app, key, reading.y) }))
+}
+
+/// What a heat map says of a cell: the value there, and of what.
+fn cell_line(app: &App, key: SeriesKey, y: f64, value: f64) -> Line {
+    let mut says = value_line(app, key, value);
+    says.text = format!("{}: {}", along_text(app, y, &app.y_axis(key).unit), says.text);
+    says
+}
+
+/// Which of a heat map's cells along an axis a place is in, by what those are at: each goes half way
+/// to the next, as the axis has it. None beside all of them.
+fn cell_at(nodes: impl Iterator<Item = f64>, log: bool, at: f64) -> Option<usize> {
+    let place = |v: f64| if log { v.log10() } else { v };
+    let shown = |(_, v): &(usize, f64)| !log || *v > 0.0;
+    let nodes: Vec<(usize, f64)> =
+        nodes.enumerate().filter(shown).map(|(i, v)| (i, place(v))).collect();
+    let at = place(at);
+    // The nearest of them, and how far the cells at the two ends go: as far as to the next one.
+    let last = nodes.len().checked_sub(1)?;
+    let next = nodes.partition_point(|(_, v)| *v <= at);
+    let off = |i: usize| (at - nodes[i].1).abs();
+    let i = match next {
+        0 => 0,
+        n if n > last || off(n - 1) < off(n) => n - 1,
+        n => n,
+    };
+    let step = |a: usize, b: usize| (nodes[b].1 - nodes[a].1) / 2.0;
+    let reach = match (last, i) {
+        (0, _) => 0.5,
+        (_, 0) => step(0, 1),
+        (_, i) => step(i - 1, i),
+    };
+    ((1..=last).contains(&next) || off(i) <= reach).then_some(nodes[i].0)
+}
+
+/// What a heat map of a figure says at a place on it: the cell that is in.
+fn in_cell(
+    app: &App,
+    fig: &mut Fig,
+    key: SeriesKey,
+    line: i32,
+    [x, y]: [f64; 2],
+    corner: Pos2,
+    offsets: &HashMap<FileId, f64>,
+) -> Option<Told> {
+    let over = app.over(key)?;
+    let Shape::Grid { x: across, y: up, .. } = &over.analysis.shape else { return None };
+    let [log_x, log_y] = fig.axes.as_ref().map_or([false; 2], |axes| axes.log);
+    let shift = app.time_shift(key, offsets);
+    let (own_x, own_y) = (|v: &f64| v * over.x + shift, |v: &f64| v * over.y);
+    let i = cell_at(across.iter().map(own_x), log_x, x)?;
+    let j = cell_at(up.iter().map(own_y), log_y, y)?;
+    let value = app.shows(key).value(app.samples_of(key)?.y_at(j * across.len() + i));
+    let (x, y) = (own_x(&across[i]), own_y(&up[j]));
+    let at = fig.view.figure.pixel_at(x, y, Some(line))?;
+    let at = corner + Vec2::new(at[0] as f32, at[1] as f32);
+    Some((key, x, Note { at, line: cell_line(app, key, y, value) }))
 }
 
 /// What a series of a figure says at a place along x: the sample nearest to it, or the bin it is
@@ -1051,5 +1179,26 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     app.geo.last.map = None;
     for act in acts {
         app.act(act);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_is_in_the_cell_it_is_the_nearest_to() {
+        let at = |nodes: &[f64], log, at| cell_at(nodes.iter().copied(), log, at);
+        let nodes = [0.0, 1.0, 3.0];
+        let places = [-0.6, -0.4, 0.4, 0.6, 1.9, 2.1, 3.9, 4.1];
+        let cells = places.map(|v| at(&nodes, false, v));
+        assert_eq!(cells, [None, Some(0), Some(0), Some(1), Some(1), Some(2), Some(2), None]);
+        // On a logarithmic axis half way is the geometric middle, and there is no zero.
+        let nodes = [0.0, 1.0, 100.0];
+        let cells = [0.2, 9.0, 11.0, 900.0, 1100.0].map(|v| at(&nodes, true, v));
+        assert_eq!(cells, [Some(1), Some(1), Some(2), Some(2), None]);
+        // One alone, and none.
+        assert_eq!([2.4, 2.6].map(|v| at(&[2.0], false, v)), [Some(0), None]);
+        assert_eq!(at(&[], false, 0.0), None);
     }
 }

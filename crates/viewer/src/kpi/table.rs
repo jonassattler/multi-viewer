@@ -3,7 +3,7 @@
 //! a column or to a row.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use egui::Color32;
@@ -13,7 +13,7 @@ use crate::files::FileId;
 use crate::names::{Name, WITHIN};
 use crate::post::Kpi;
 use crate::text;
-use crate::units::{factor_between, in_brackets, quotient};
+use crate::units::{factor_between, in_brackets, quotient, shown};
 
 // --- how a table is shown --------------------------------------------------------------------------
 
@@ -142,18 +142,12 @@ pub fn columns<'a>(all: impl IntoIterator<Item = &'a [Kpi]>) -> Vec<Kpi> {
 }
 
 /// Whether two sets of KPIs go into one table: they have the same names, or one has some of the
-/// other's and none besides; and what both have is in units that convert. What has no value is in
-/// any unit.
+/// other's and none besides. Whatever they are in: a column that has more than one unit has them
+/// beside its values.
 pub fn fits(a: &[Kpi], b: &[Kpi]) -> bool {
     let (few, many) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    let there: HashMap<&str, &Kpi> = many.iter().map(|k| (k.name.as_str(), k)).collect();
-    few.iter().all(|k| {
-        let converts = |other: &&Kpi| {
-            let empty = k.value.is_none() || other.value.is_none();
-            empty || factor_between(&k.unit, &other.unit).is_some()
-        };
-        there.get(k.name.as_str()).is_some_and(converts)
-    })
+    let there: HashSet<&str> = many.iter().map(|k| k.name.as_str()).collect();
+    few.iter().all(|k| there.contains(k.name.as_str()))
 }
 
 // --- labels ----------------------------------------------------------------------------------------
@@ -292,14 +286,20 @@ pub struct Given {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
     pub name: String,
-    /// The unit its values are shown in.
-    pub unit: Unit,
+    /// The unit all of its values are shown in. None where they are in different ones, that do not
+    /// convert: each says its own then.
+    pub unit: Option<Unit>,
 }
 
 impl Column {
     /// What is over its values: its name, and its unit in brackets.
     pub fn label(&self) -> String {
-        format!("{}{}", self.name, in_brackets(self.unit.label()))
+        format!("{}{}", self.name, in_brackets(self.unit()))
+    }
+
+    /// Its unit as it is over its values, if there is one to be there.
+    pub fn unit(&self) -> &str {
+        self.unit.as_ref().map_or("", Unit::label)
     }
 }
 
@@ -310,6 +310,8 @@ pub struct Row {
     pub path: Path,
     /// A value for each column: None where it is empty, and NaN where it cannot be said.
     pub cells: Vec<Option<f64>>,
+    /// The unit of each of those.
+    pub units: Vec<Unit>,
     pub state: State,
     pub colours: [Color32; 2],
     /// Whether there is a result, though all of it may be empty.
@@ -362,34 +364,51 @@ impl Table {
         let there = columns(given.iter().filter_map(|row| row.kpis.as_deref()));
         let at: HashMap<&str, usize> =
             there.iter().enumerate().map(|(i, k)| (k.name.as_str(), i)).collect();
-        let (columns, by): (Vec<Column>, Vec<f64>) = there
-            .iter()
-            .map(|k| {
-                let (unit, by) = unit(&k.unit);
-                (Column { name: k.name.clone(), unit }, by)
-            })
-            .unzip();
+        // The units each column has: that of the first value, and any that does not convert to one
+        // that is there already. How that is shown, and what is multiplied by for it.
+        let in_one = |of: &Unit| {
+            let (shown, by) = unit(of);
+            (of.clone(), shown, by)
+        };
+        let mut units: Vec<Vec<(Unit, Unit, f64)>> =
+            there.iter().map(|k| vec![in_one(&k.unit)]).collect();
         let paths: Vec<&Path> = given.iter().map(|row| &row.path).collect();
         let (labels, corner) = labels(&paths, view.hide);
         let rows = given.iter().zip(labels).map(|(row, label)| {
             let mut cells = vec![None; there.len()];
+            let mut own: Vec<Unit> = units.iter().map(|all| all[0].1.clone()).collect();
             for kpi in row.kpis.iter().flat_map(|all| all.iter()) {
+                let Some(v) = kpi.value else { continue };
                 let i = at[kpi.name.as_str()];
-                let into = factor_between(&kpi.unit, &there[i].unit);
-                // One whose unit does not convert is moved to another table before it is drawn.
-                cells[i] = kpi.value.map(|v| into.map_or(f64::NAN, |into| v * into * by[i]));
+                let converts = |(of, ..): &(Unit, Unit, f64)| factor_between(&kpi.unit, of);
+                let (into, k) = units[i]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(k, of)| Some((converts(of)?, k)))
+                    .unwrap_or_else(|| {
+                        units[i].push(in_one(&kpi.unit));
+                        (1.0, units[i].len() - 1)
+                    });
+                let (_, shown, by) = &units[i][k];
+                (cells[i], own[i]) = (Some(v * into * by), shown.clone());
             }
             Row {
                 id: row.id,
                 label,
                 path: row.path.clone(),
                 cells,
+                units: own,
                 state: row.state.clone(),
                 colours: row.colours,
                 there: row.kpis.is_some(),
             }
         });
         let rows = rows.collect();
+        let columns = there.iter().zip(&units).map(|(k, units)| {
+            let unit = (units.len() == 1).then(|| units[0].1.clone());
+            Column { name: k.name.clone(), unit }
+        });
+        let columns = columns.collect();
         let mut table = Table { columns, rows, corner, mark: None, relative_to: None };
         if let Some(to) = &view.relative {
             table.relate(to, percent);
@@ -421,33 +440,57 @@ impl Table {
         let Some((row, column)) = mark else { return };
         self.relative_to = Some(self.called(row, column));
         self.mark = Some(Mark { row, column });
-        // The unit of the values in each column, and what they are multiplied by for it. A value
-        // over one in the same unit has none.
-        let units: Vec<(Unit, f64)> = self
-            .columns
-            .iter()
-            .map(|c| {
-                let by = column.map_or(&c.unit, |column| &self.columns[column].unit);
-                match factor_between(&c.unit, by) {
-                    Some(into) => {
-                        let (unit, times) = one(percent);
-                        (unit, into * times)
-                    }
-                    None => (quotient(&c.unit, by), 1.0),
-                }
-            })
-            .collect();
-        let before: Vec<Vec<Option<f64>>> = self.rows.iter().map(|r| r.cells.clone()).collect();
-        for (r, cells) in self.rows.iter_mut().enumerate() {
-            for (c, cell) in cells.cells.iter_mut().enumerate() {
-                let by = before[row.unwrap_or(r)][column.unwrap_or(c)];
-                let by = by.filter(|v| *v != 0.0).unwrap_or(f64::NAN);
-                *cell = cell.map(|v| v / by * units[c].1);
+        // The unit of a value over another, and what it is multiplied by for it: one over one in the
+        // same unit has none.
+        let over = |of: &Unit, by: &Unit| match factor_between(of, by) {
+            Some(into) => {
+                let (unit, times) = one(percent);
+                (unit, into * times)
+            }
+            None => (quotient(of, by), 1.0),
+        };
+        let before: Vec<(Vec<Option<f64>>, Vec<Unit>)> =
+            self.rows.iter().map(|r| (r.cells.clone(), r.units.clone())).collect();
+        for (r, to) in self.rows.iter_mut().enumerate() {
+            let (values, units) = &before[row.unwrap_or(r)];
+            for (c, cell) in to.cells.iter_mut().enumerate() {
+                let at = column.unwrap_or(c);
+                let by = values[at].filter(|v| *v != 0.0).unwrap_or(f64::NAN);
+                let (unit, times) = over(&to.units[c], &units[at]);
+                *cell = cell.map(|v| v / by * times);
+                to.units[c] = unit;
             }
         }
-        for (column, (unit, _)) in self.columns.iter_mut().zip(units) {
-            column.unit = unit;
+        // One unit for a column where all that is a number in it has the same.
+        for (c, column) in self.columns.iter_mut().enumerate() {
+            let is = |row: &&Row| row.cells[c].is_some_and(|v| !v.is_nan());
+            let any = self.rows.iter().any(|row| is(&row));
+            let mut all = self.rows.iter().filter(|row| !any || is(row)).map(|row| &row.units[c]);
+            let first = all.next();
+            let same = |first: &&Unit| all.all(|unit| unit.label() == first.label());
+            column.unit = first.filter(same).cloned();
         }
+    }
+
+    /// The unit that stands beside a value: where its column has more than one.
+    pub fn unit_beside(&self, row: usize, column: usize) -> &str {
+        let row = &self.rows[row];
+        let is =
+            self.columns[column].unit.is_none() && row.cells[column].is_some_and(|v| !v.is_nan());
+        if is {
+            row.units[column].label()
+        } else {
+            ""
+        }
+    }
+
+    /// A value as it stands in it, with its unit where that is beside it. None where it is empty.
+    pub fn said(&self, row: usize, column: usize) -> Option<String> {
+        let value = value(self.rows[row].cells[column]?);
+        Some(match self.unit_beside(row, column) {
+            "" => value,
+            unit => format!("{value} {}", shown(unit)),
+        })
     }
 
     /// What a value, a column or a row is called where it is said what all is relative to.
@@ -456,7 +499,7 @@ impl Table {
         match (row, column) {
             (Some((r, row)), Some(c)) => {
                 let value = self.rows[r].cells[c].map_or_else(|| "empty".to_owned(), value);
-                let unit = in_brackets(self.columns[c].unit.label());
+                let unit = in_brackets(self.rows[r].units[c].label());
                 Name::plain(format!("{} of ", self.columns[c].name))
                     .and(&row)
                     .with(&format!(": {value}{unit}"))
@@ -467,7 +510,8 @@ impl Table {
         }
     }
 
-    /// Put the rows in order; those with nothing there are the last, whichever way.
+    /// Put the rows in order; those with nothing there are the last, whichever way. Values in
+    /// different units are not more or less than one another: each unit is in order by itself.
     fn sort(&mut self, sorted: &Sorted) {
         let mut order: Vec<usize> = (0..self.rows.len()).collect();
         let turned = |o: Ordering| if sorted.down { o.reverse() } else { o };
@@ -479,8 +523,13 @@ impl Table {
             Key::Column(name) => {
                 let Some(c) = self.column(name) else { return };
                 let of = |r: usize| self.rows[r].cells[c].filter(|v| !v.is_nan());
+                let unit = |r: usize| self.rows[r].units[c].label();
+                let rank = |r: usize| (0..r).find(|&k| of(k).is_some() && unit(k) == unit(r));
+                let rank: Vec<usize> = order.iter().map(|&r| rank(r).unwrap_or(r)).collect();
                 order.sort_by(|&a, &b| match (of(a), of(b)) {
-                    (Some(a), Some(b)) => turned(a.total_cmp(&b)),
+                    (Some(x), Some(y)) => {
+                        rank[a].cmp(&rank[b]).then_with(|| turned(x.total_cmp(&y)))
+                    }
                     (a, b) => b.is_some().cmp(&a.is_some()),
                 });
             }
@@ -563,12 +612,6 @@ mod tests {
 
     #[test]
     fn a_column_has_one_unit_that_the_others_convert_to() {
-        let speed = |unit: &str| [kpi("Speed", 36.0, unit)];
-        assert!(fits(&speed("km/h"), &speed("m/s")));
-        assert!(!fits(&speed("km/h"), &speed("bar")) && !fits(&speed("km/h"), &speed("")));
-        assert!(fits(&speed("laps"), &speed("laps")), "nobody knows it, but it is the same");
-        assert!(fits(&speed("km/h"), &[kpi("Speed", None, "")]), "nothing is in any unit");
-
         let t = table(&runs(), &View::default());
         assert_eq!(heads(&t), ["Rate [/min]", "Speed [km/h]", "Way [km]"]);
         assert!(close(&t.rows[0].cells, &[Some(100.0), Some(10.0), None]));
@@ -585,6 +628,51 @@ mod tests {
         let t = Table::of(runs(), &View::default(), knots, false);
         assert_eq!(t.columns[1].label(), "Speed [m/s]");
         assert!(close(&[t.rows[0].cells[1], t.rows[1].cells[1]], &[Some(10.0 / 3.6), Some(5.0)]));
+    }
+
+    #[test]
+    fn units_that_do_not_convert_are_beside_the_values() {
+        let of = |id, name: &str, v: Option<f64>, unit: &str| {
+            row(id, &format!("{name}/s/Run"), &[kpi("Mean", v, unit), kpi("n", 1.0, "")])
+        };
+        let rows = [
+            of(1, "a", Some(36.0), "km/h"),
+            of(2, "b", Some(2.0), "bar"),
+            of(3, "c", Some(5.0), "m/s"),
+            of(4, "d", None, "laps"),
+            of(5, "e", Some(100.0), "kPa"),
+        ];
+        let [a, b] = [0, 1].map(|i| rows[i].kpis.clone().unwrap());
+        assert!(fits(&a, &b), "they are called the same");
+        let t = table(&rows, &View::default());
+        assert_eq!(heads(&t), ["Mean", "n"]);
+        // What converts to one that is there is in that.
+        let said = |t: &Table, c: usize| {
+            let all = (0..t.rows.len()).map(|r| t.said(r, c).unwrap_or_default());
+            all.collect::<Vec<_>>()
+        };
+        assert_eq!(said(&t, 0), ["36 km/h", "2 bar", "18 km/h", "", "1 bar"]);
+        assert_eq!(said(&t, 1), ["1"; 5], "the others are as they were");
+        // Those of a unit are in order among themselves, whichever way.
+        let mut view = View::default();
+        view.sort(Key::Column("Mean".into()));
+        assert_eq!(said(&table(&rows, &view), 0), ["18 km/h", "36 km/h", "1 bar", "2 bar", ""]);
+        view.sort(Key::Column("Mean".into()));
+        assert_eq!(said(&table(&rows, &view), 0), ["36 km/h", "18 km/h", "2 bar", "1 bar", ""]);
+        // Relative to one, those in its unit have none, and the others one of both.
+        let to = |to: Reference| View { relative: Some(to), ..View::default() };
+        let t = table(&rows, &to(Reference::Value(1, "Mean".into())));
+        assert_eq!(*t.relative_to.as_ref().unwrap(), "Mean of a: 36 [km/h]");
+        assert_eq!([t.unit_beside(0, 0), t.unit_beside(2, 0)], [""; 2]);
+        assert!(t.unit_beside(1, 0).starts_with("bar/"), "{}", t.unit_beside(1, 0));
+        // To its own column each is one, and there is nothing to say beside them any more.
+        let t = table(&rows, &to(Reference::Column("Mean".into())));
+        assert_eq!(said(&t, 0), ["1", "1", "1", "", "1"]);
+        // Where those that are left are all in one, that is over them again.
+        assert_eq!(
+            heads(&table(&[rows[0].clone(), rows[2].clone()], &View::default()))[0],
+            "Mean [km/h]"
+        );
     }
 
     #[test]

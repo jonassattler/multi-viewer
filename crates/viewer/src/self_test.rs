@@ -2812,10 +2812,13 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.check(false, "…and a spectrum picked there is made");
         return;
     };
-    let said = walk.app.analysis.last.captions.first().map(|(_, text, _)| text.clone());
+    let plotted =
+        walk.app.analysis.last.items.iter().any(|it| it.chips.iter().any(|c| c.0 == spectrum));
+    let name = walk.app.legend(spectrum);
+    let says: Vec<_> = name.of_scripts().collect();
     walk.check(
-        said.as_deref() == Some("Spectrum"),
-        &format!("…and a spectrum picked there is plotted, with its name below: {said:?}"),
+        plotted && says == [("Spectrum", crate::post::ScriptKind::Analysis)],
+        &format!("…and a spectrum picked there is plotted, with its name in its color: {says:?}"),
     );
 
     // The Derived Menu: nothing is made before Add.
@@ -2916,8 +2919,9 @@ fn kpis(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     }
     // The other one is in a unit that does not convert into that of the first.
     walk.act(Action::AddResult(other.into(), "kpi/statistics".into()));
-    let tables = walk.app.kpi.last.tables.len();
-    walk.check(tables == 2, "KPIs in a unit that does not convert have a table of their own");
+    let tables = walk.app.kpi.last.tables.clone();
+    let one = tables.len() == 1 && tables[0].heads[0].0 == "Minimum";
+    walk.check(one, "KPIs in a unit that does not convert are in the same table, with their units");
     if let Some(id) = walk.app.post.results.last().map(|d| d.id) {
         walk.act(Action::RemoveResult(id));
     }

@@ -69,6 +69,8 @@ pub struct Subject {
 pub struct Plot {
     pub item: ItemId,
     pub rows: Vec<Row>,
+    /// Its figures are side by side, and not one below the other.
+    pub beside: bool,
 }
 
 impl Plot {
@@ -96,8 +98,6 @@ pub struct Row {
     pub(crate) groups: Vec<Group>,
     /// Its own x axis, if it is not the time that all of them are over.
     pub(crate) across: Option<Across>,
-    /// What made what is in it, each on a light ground and on a dark one: said under it.
-    pub made_by: Vec<(String, [Color32; 2])>,
     pub loading: bool,
 }
 
@@ -264,8 +264,6 @@ pub(super) const UNDER_MAP: f32 = 16.0;
 /// The title, and what is under it.
 const TITLE: f32 = 16.0;
 const TITLE_GAP: f32 = 8.0;
-/// What made a figure, under it.
-const MADE_BY: f32 = 18.0;
 /// The numbers of an x axis, and its name.
 const FOOT: f32 = 40.0;
 
@@ -287,8 +285,12 @@ pub fn least_height(
             const LARGE: f32 = 10_000.0;
             let room = Rect::from_min_size(Pos2::ZERO, Vec2::splat(LARGE));
             let needs = |(plot, cell): (&Plot, Rect)| {
-                let own = plot.rows.iter().map(|r| r.least() + r.under() + r.feet()).sum::<f32>();
-                (own + gaps(plot.rows.len())) * LARGE / cell.height()
+                let own = plot.rows.iter().map(|r| r.least() + r.feet());
+                let own = match plot.beside {
+                    true => own.fold(0.0, f32::max),
+                    false => own.sum::<f32>() + gaps(plot.rows.len()),
+                };
+                own * LARGE / cell.height()
             };
             cells(plots, page, room).into_iter().map(needs).fold(0.0, f32::max)
         }
@@ -313,15 +315,6 @@ impl Row {
     /// How high its x axes are, one below the other.
     fn feet(&self) -> f32 {
         FOOT * self.across.as_ref().map_or(1, |of| of.axes.own.len().max(1)) as f32
-    }
-
-    /// How high it is what is said under it.
-    fn under(&self) -> f32 {
-        if self.made_by.is_empty() {
-            0.0
-        } else {
-            MADE_BY
-        }
     }
 }
 
@@ -524,7 +517,6 @@ impl Studio {
                 if let Some(corner) = look.legend {
                     one.paint_legend(&p, look, corner, boxes);
                 }
-                one.paint_made_by(&p, look);
             }
         });
         sheet.take(output.shapes.clone(), &mut self.fonts);
@@ -695,23 +687,29 @@ impl Studio {
         room: Rect,
         look: &Look,
     ) -> Result<Vec<Placed<'a>>, String> {
-        let (mut rows, mut columns) = (Vec::new(), Vec::new());
+        let (mut rows, mut columns, mut beside) = (Vec::new(), Vec::new(), Vec::new());
         for (plot, cell) in cells(plots, page, room) {
-            let gaps = GAP * plot.rows.len().saturating_sub(1) as f32;
-            let said: f32 = plot.rows.iter().map(Row::under).sum();
-            let tall = (cell.height() - gaps - said).max(1.0) / plot.rows.len().max(1) as f32;
-            let mut y = cell.top();
-            for row in &plot.rows {
-                rows.push(row);
-                columns.push(Rect::from_x_y_ranges(cell.x_range(), y..=y + tall));
-                y += tall + row.under() + GAP;
+            let first = rows.len();
+            rows.extend(&plot.rows);
+            columns.extend(pane::shares(cell, plot.rows.len(), GAP, plot.beside));
+            if plot.beside {
+                beside.push(first..rows.len());
             }
         }
         let rects = |gutters: &[Gutters]| {
-            pane::in_line(&columns, |i| {
+            let mut rects = pane::in_line(&columns, |i| {
                 let [left, right, ..] = gutters[i].0;
                 [left, right]
-            })
+            });
+            for some in &beside {
+                let feet = |i: usize| {
+                    let [.., above, below] = gutters[some.start + i].0;
+                    [above, below]
+                };
+                let level = pane::at_one_height(&rects[some.clone()], feet);
+                rects.splice(some.clone(), level);
+            }
+            rects
         };
         self.settle(&rows, look, rects)
     }
@@ -876,26 +874,6 @@ impl Placed<'_> {
         out
     }
 
-    /// Say under it what made what is in it, in line with its pane.
-    fn paint_made_by(&self, p: &egui::Painter, look: &Look) {
-        let mut job = egui::text::LayoutJob::default();
-        for (i, (text, colours)) in self.row.made_by.iter().enumerate() {
-            let format = |ink| egui::TextFormat::simple(carbon::sans(carbon::LABEL), ink);
-            if i > 0 {
-                job.append("  ·  ", 0.0, format(carbon::tokens(look.dark).text_secondary));
-            }
-            job.append(text, 0.0, format(colours[usize::from(look.dark)]));
-        }
-        if job.is_empty() {
-            return;
-        }
-        let left = self.pane().left();
-        job.wrap = egui::text::TextWrapping::truncate_at_width(self.rect.right() - left);
-        let text = p.layout_job(job);
-        let y = self.rect.bottom() + (MADE_BY - text.size().y) / 2.0;
-        p.galley(pos2(left, y), text, Color32::PLACEHOLDER);
-    }
-
     /// Paint its legend into a corner of its pane, off the `boxes` in it if it can choose.
     fn paint_legend(&self, p: &egui::Painter, look: &Look, corner: Corner, boxes: &Boxes) {
         let pane = self.pane();
@@ -985,8 +963,8 @@ struct Entry<'a> {
 impl<'a> Legend<'a> {
     fn of(p: &egui::Painter, row: &'a Row, look: &Look, pane: Vec2) -> Option<Legend<'a>> {
         let font = carbon::sans(carbon::LABEL);
-        let ink = carbon::tokens(look.dark).text_primary;
-        let set = |name: Name| p.layout_job(name.job(&font, ink));
+        let t = carbon::tokens(look.dark);
+        let set = |name: Name| p.layout_job(name.job_on(&font, t.text_primary, t.background));
         let around = LEGEND_SWATCH + LEGEND_PAD;
         // As much of the pane as it may take: all its width, if that is little.
         let whole = pane - Vec2::splat(2.0 * LEGEND_GAP);

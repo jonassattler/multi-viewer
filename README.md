@@ -201,9 +201,17 @@ colour and with an icon that say what it is:
 | Purple | KPIs, in the tables of the *KPIs* tab |
 | Teal | Highlights, drawn on what they were made from |
 
-In the *Analysis* tab, rest the pointer on a series and the ways to go on appear below it. *Open
-Derived Menu*, with a right click, has all scripts that take the series, with their settings and an
-alias set before anything is made. An analysis can be made of the whole series or, with *Range* set to
+In the same colors is what a script made in the name of a series, wherever that is written: on a
+plot, in a menu, in a legend or a picture. The hint of a plot's name says of which times it is.
+
+Drag what a script made to have it anywhere in the list: before or after another, or under another
+series, a group or a file. That changes where it is listed, and not what it is made from. *Move Back
+to Its Source*, with a right click, undoes it.
+
+In the *Analysis* tab, rest the pointer on a series and a line opens under it with what can be
+added: a time series, an analysis or highlights. What is below moves down for it. *Open Derived
+Menu*, with a right click, has all scripts that take the series, with their settings and an alias
+set before anything is made. An analysis can be made of the whole series or, with *Range* set to
 *Time Window*, of the times the *Time Series* tab shows, and it is made again when those change.
 
 - **Tabs.** *+* adds one, a double click on its name renames it, and dragging it moves it.
@@ -211,26 +219,31 @@ alias set before anything is made. An analysis can be made of the whole series o
   Onto the middle of one it joins it in a group, onto the edge of the whole tab it is beside
   all of them, and onto the name of another tab it moves there. What is between two plots can be
   dragged, too.
-- **Groups** have a choice for the x axis besides that for the y axis: the same for all, one each in one
-  plot, or a plot each. Plots over different things, such as a spectrum and a histogram, can so be in
-  one.
+- **Groups** have one list for how their plots are arranged, with a drawing of each way. An axis in the
+  color of a plot is its own there, and a gray one is common to all.
+  - *Stacked*, one below the other: with a common x axis, zoomed and moved together, or an own one each.
+  - *Side by Side*, with a common y axis: two histograms compare by their heights, each over an x
+    axis of its own, or both over a common one. What is in different units keeps a y axis each.
+  - *In One Plot*: on common axes, or with an own x axis, an own y axis or both for each line. Plots
+    over different things, such as a spectrum and a histogram, can so be in one. Heat maps cannot.
+- ***Multi Cursor*** says the values of all plots at the place of the pointer, and those of heat maps over
+  the same x and y at the same place in each.
 - ***Linked Zoom*** moves the plots together whose x is the same.
 - **The settings of a plot** make its axes logarithmic, or linear.
 - ***Export*** at the right of the tabs copies or saves the whole tab as one picture.
 
-Below each plot is what made it, with those of its settings that are not as the script has them.
-
 ### KPIs
 
-In the *KPIs* tab, rest the pointer on a series, a group or a file and *Add KPIs* appears below it,
-with the scripts that take that. With *Add to All* the same KPIs are made of every series of that name
-in all open files, of all groups beside a group, or of all files. What has KPIs has its name in purple
-in the list, with an × that removes them.
+In the *KPIs* tab, rest the pointer on a series, a group or a file and a line with *+ KPIs* opens
+under it, with the scripts that take that. With *Add to All* the same KPIs are made of every series
+of that name in all open files, of all groups beside a group, or of all files. What has KPIs has its
+name in purple in the list, with an × that removes them.
 
 - **Tables.** Every result is a row, and every KPI a column. Results with the same KPIs, or with some
-  of those of the others, are in one table; what a row has no value for is empty. Others, and those
-  whose units do not convert into one another, have a table of their own. A row is dragged into
-  another table by its label, or beside one, and tables are dragged and put on tabs as plots are.
+  of those of the others, are in one table; what a row has no value for is empty. Others have a table
+  of their own. Where units do not convert into one another, they are beside the values instead of
+  in the header. A row is dragged into another table by its label, or beside one, and tables are
+  dragged by their bar and put on tabs as plots are.
 - ***Hide Repeating*** leaves out of the labels what all rows have in common. An … stands where
   something is missing, and the header says what it is.
 - ***Relative to This*,** with a right click on a value, a column or a row, divides everything by that:

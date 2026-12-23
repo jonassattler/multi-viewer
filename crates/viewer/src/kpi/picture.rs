@@ -13,6 +13,7 @@ use crate::analysis::layout::Page;
 use crate::carbon::{self, Tokens};
 use crate::layout::ItemId;
 use crate::names::Name;
+use crate::units::shown;
 
 /// What everything is relative to, over a table.
 const RELATIVE_H: f32 = 24.0;
@@ -148,20 +149,32 @@ pub(crate) fn needs(tables: &[Drawn], page: Option<&Page>, room: Vec2) -> Vec2 {
 // --- as text ---------------------------------------------------------------------------------------
 
 /// The names of the columns with their units, and under them the rows with where each is from: all of
-/// that, whatever the labels leave out. Values are as they are shown, but to the last digit.
+/// that, whatever the labels leave out. Values are as they are shown, but to the last digit. Where
+/// those of a column are in different units, these are in a column of their own after it, for the
+/// values to stay numbers.
 fn lines(table: &Table) -> Vec<Vec<String>> {
-    let columns = table.columns.iter().map(|c| c.label());
+    let columns = table.columns.iter().flat_map(|c| {
+        let units = c.unit.is_none().then(|| format!("{} (Unit)", c.name));
+        std::iter::once(c.label()).chain(units)
+    });
     let head = std::iter::once("Path".to_owned()).chain(columns).collect();
-    let row = |row: &super::table::Row| {
-        let cells = row.cells.iter().map(|cell| match cell {
-            None => String::new(),
-            Some(v) if v.is_nan() => "NaN".to_owned(),
-            Some(v) => format!("{v}"),
+    let line = |(r, row): (usize, &super::table::Row)| {
+        let cells = row.cells.iter().enumerate().flat_map(|(c, cell)| {
+            let value = match cell {
+                None => String::new(),
+                Some(v) if v.is_nan() => "NaN".to_owned(),
+                Some(v) => format!("{v}"),
+            };
+            let unit = table.columns[c].unit.is_none().then(|| shown(table.unit_beside(r, c)));
+            std::iter::once(value).chain(unit)
         });
         std::iter::once(whole(&row.path).to_string()).chain(cells).collect()
     };
-    let there = table.rows.iter().filter(|row| !matches!(row.state, State::Failed(_)) || row.there);
-    std::iter::once(head).chain(there.map(row)).collect()
+    let there = |(_, row): &(usize, &super::table::Row)| {
+        !matches!(row.state, State::Failed(_)) || row.there
+    };
+    let rows = table.rows.iter().enumerate().filter(there).map(line);
+    std::iter::once(head).chain(rows).collect()
 }
 
 /// As a spreadsheet takes it from the clipboard.
@@ -220,6 +233,14 @@ mod tests {
             "Path,Speed [km/h],\"a, \"\"b\"\"\"\n\
              run 1 › Run,0.3333333333333333,\n\
              \"run, 2 › Run\",0.3333333333333333,\n"
+        );
+        // Values in different units stay numbers.
+        let bar = [kpi("Speed", Some(2.0), "bar")];
+        let given = vec![row(1, "a", &first[..1], State::Ready), row(2, "b", &bar, State::Ready)];
+        let table = Table::of(given, &View::default(), |unit| (unit.clone(), 1.0), false);
+        assert_eq!(
+            csv(&table),
+            "Path,Speed,Speed (Unit)\na › Run,0.3333333333333333,km/h\nb › Run,2,bar\n"
         );
     }
 }

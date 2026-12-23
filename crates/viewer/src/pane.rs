@@ -521,11 +521,10 @@ impl PaneState {
                 weight: self.weight(item, id),
                 groups: app.highlights_on(&members, true, offsets),
                 across: None,
-                made_by: Vec::new(),
                 loading,
             }
         });
-        Plot { item: item.id, rows: rows.collect() }
+        Plot { item: item.id, rows: rows.collect(), beside: false }
     }
 
     fn weight(&self, item: &Item, row: RowId) -> f32 {
@@ -557,6 +556,26 @@ pub(crate) fn in_line(rooms: &[Rect], gutters: impl Fn(usize) -> [f32; 2]) -> Ve
         Rect::from_x_y_ranges(across, room.y_range())
     };
     rooms.iter().enumerate().map(place).collect()
+}
+
+/// So many equal parts of a room, one below the other or side by side.
+pub(crate) fn shares(room: Rect, n: usize, gap: f32, beside: bool) -> Vec<Rect> {
+    let n = n.max(1);
+    let gaps = gap * (n - 1) as f32;
+    let one = match beside {
+        true => Vec2::new((room.width() - gaps).max(0.0) / n as f32, room.height()),
+        false => Vec2::new(room.width(), (room.height() - gaps).max(0.0) / n as f32),
+    };
+    let step = if beside { Vec2::new(one.x + gap, 0.0) } else { Vec2::new(0.0, one.y + gap) };
+    (0..n).map(|i| Rect::from_min_size(room.min + step * i as f32, one)).collect()
+}
+
+/// Figures side by side in these rooms with their panes as high as one another, and at one height.
+pub(crate) fn at_one_height(rooms: &[Rect], feet: impl Fn(usize) -> [f32; 2]) -> Vec<Rect> {
+    let turned =
+        |r: &Rect| Rect::from_min_max(Pos2::new(r.min.y, r.min.x), Pos2::new(r.max.y, r.max.x));
+    let rooms: Vec<Rect> = rooms.iter().map(turned).collect();
+    in_line(&rooms, feet).iter().map(turned).collect()
 }
 
 /// The whole x range of what is plotted, shifts included; with nothing plotted, of what is on the

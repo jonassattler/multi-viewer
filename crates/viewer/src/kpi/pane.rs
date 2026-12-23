@@ -8,9 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use egui::{
-    CornerRadius, CursorIcon, Id, Pos2, Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2,
-};
+use egui::{CornerRadius, Id, Pos2, Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2};
 use plotcore::Figure;
 use tsmodel::Unit;
 
@@ -421,12 +419,10 @@ impl KpiState {
         let line = |n: usize| bar.translate(Vec2::new(0.0, n as f32 * TOP_H));
         let all = bar.union(line(usize::from(fits.lists_below) + usize::from(fits.below)));
         ui.painter().rect_filled(all, CornerRadius::ZERO, t.layer_01);
-        let grab = ui.interact(bar, Id::unique(("table header", item.id)), Sense::DRAG);
-        if grab.drag_started() {
+        if plot_header::grip(ui, bar, Id::unique(("table header", item.id))).drag_started() {
             let (what, label) = (Dragged::Item(item.id), called.clone());
             self.hand.take(Drag { what, label, colour: None });
         }
-        grab.on_hover_cursor(CursorIcon::Grab);
 
         // The title is above the text of the first column, and what it is dragged by before it.
         let cy = bar.center().y;
@@ -456,18 +452,22 @@ impl KpiState {
             out.relative = Some((to.to_string(), close));
         }
         out.close = bar.with_min_x(bar.right() - TOP_H);
+        out.export = out.close.translate(Vec2::new(-TOP_H, 0.0));
+        // From the first of what stands there on.
+        let right = out.export.left() - BUTTON_GAP;
+        let wide = if fits.named { named } else { BOX };
+        let at = bar.with_max_x(right).with_min_x(right - wide);
+        let wide = if fits.lists_below { 0.0 } else { APART + lists[0] + lists[1] };
+        let taken = bar.with_min_x(at.left() - wide);
+        plot_header::not_dragged(ui, taken, Id::unique(("set for table", item.id)));
         let id = Id::unique(("remove table", item.id));
         if chrome::close_button(ui, out.close, id, "Remove the table and its KPIs").clicked() {
             acts.push(Action::RemoveItem(item.id));
         }
 
-        out.export = out.close.translate(Vec2::new(-TOP_H, 0.0));
         self.export(ui, item, view.shown, out.export, acts);
         let menu = &mut self.last.menu;
         let is_named = fits.named;
-        let right = out.export.left() - BUTTON_GAP;
-        let wide = if is_named { named } else { BOX };
-        let at = bar.with_max_x(right).with_min_x(right - wide);
         let mut right = match fits.lists_below {
             // What they say is under the title.
             true => bar.left() + paint::PAD - PAD + lists[0] + lists[1],
@@ -684,8 +684,12 @@ impl KpiState {
             let to = Reference::Column(column.name.clone());
             let menu = &mut self.last.menu;
             carbon::context_menu(&response).show(|ui| relative_item(ui, view, to, menu));
+            let units = match column.unit {
+                Some(_) => "",
+                None => "\nIts values are in different units, each beside its own",
+            };
             response.hint(format!(
-                "{}\nClick to sort by it, right click to have every row relative to it",
+                "{}{units}\nClick to sort by it, right click to have every row relative to it",
                 column.label()
             ));
         }
@@ -722,10 +726,7 @@ impl KpiState {
             for c in frame.columns() {
                 let rect = frame.cell(r, c).intersect(values);
                 if !rect.is_negative() {
-                    let text = match row.cells[c] {
-                        Some(v) => super::table::value(v),
-                        None => String::new(),
-                    };
+                    let text = table.said(r, c).unwrap_or_default();
                     out.cells.push((row.id, table.columns[c].name.clone(), text, rect));
                 }
             }
@@ -799,8 +800,10 @@ impl KpiState {
         }
         let mut rows: Vec<(usize, Response)> = Vec::new();
         for (room, laid, at, _) in &parts {
-            for text in &laid.texts {
-                let rect = text.rect.expand(2.0).translate(at.to_vec2()).intersect(*room);
+            for (i, text) in laid.texts.iter().enumerate() {
+                // In the legend with the colour before it.
+                let rect = laid.keys.get(i).map_or(text.rect.expand(2.0), |(_, _, whole)| *whole);
+                let rect = rect.translate(at.to_vec2()).intersect(*room);
                 let Some(mark) = text.of.filter(|_| rect.is_positive()) else { continue };
                 match mark {
                     Mark { row: Some(r), .. } => {
@@ -845,10 +848,7 @@ impl KpiState {
 
         for ((response, over), (_, laid, at, _)) in on.into_iter().zip(&parts) {
             let of = over.map(|over| match over {
-                Over::Bit(i) => {
-                    let bit = laid.bits[i].1;
-                    Mark { row: Some(bit.row), column: Some(bit.column) }
-                }
+                Over::Bit(bit) => Mark { row: Some(bit.row), column: Some(bit.column) },
                 Over::Of(mark) => mark,
             });
             if response.secondary_clicked() {
@@ -877,10 +877,11 @@ impl KpiState {
                 Some(mark @ Mark { row: None, column: Some(c) }) => {
                     let name = table.columns[c].label();
                     let p = response.hover_pos().unwrap_or_default() - at.to_vec2();
-                    let text = laid
-                        .texts
-                        .iter()
-                        .find(|text| text.of == Some(mark) && text.rect.expand(8.0).contains(p));
+                    let near = |text: &&charts::Text| {
+                        let more = text.rect.expand(8.0).contains(p) || !laid.keys.is_empty();
+                        text.of == Some(mark) && more
+                    };
+                    let text = laid.texts.iter().find(near);
                     let rect = text.map_or(response.rect, |text| text.rect.translate(at.to_vec2()));
                     carbon::only_at(&response, rect)
                         .hint(format!("{name}\nRight click to have every row relative to it"));
@@ -965,7 +966,7 @@ fn tip(chart: &Chart, table: &Table, by: By, (r, c): (usize, usize), dark: bool)
     let (row, column) = (&table.rows[r], &table.columns[c]);
     let line = |label: &str, value: Name| TipLine { label: label.to_owned(), value, colour: None };
     let value = row.cells[c].unwrap_or_default();
-    let said = format!("{}{}", text::number(value), value_unit(&column.unit));
+    let said = format!("{}{}", text::number(value), value_unit(&row.units[c]));
     let of_row = line("Row", whole(&row.path));
     let of_kpi = line("KPI", Name::plain(column.name.clone()));
     let (first, mut last) = if by == By::Row { (of_row, of_kpi) } else { (of_kpi, of_row) };
@@ -988,7 +989,7 @@ fn tip(chart: &Chart, table: &Table, by: By, (r, c): (usize, usize), dark: bool)
 fn told(table: &Table, r: usize, c: usize) -> Name {
     let (row, column) = (&table.rows[r], &table.columns[c]);
     let value = row.cells[c].map_or_else(|| "empty".to_owned(), text::number);
-    let unit = value_unit(&column.unit);
+    let unit = value_unit(&row.units[c]);
     Name::plain(format!("{} of ", column.name))
         .and(&whole(&row.path))
         .with(&format!("\n{value}{unit}"))
@@ -1149,7 +1150,9 @@ fn relative_tag(ui: &mut Ui, id: ItemId, at: Pos2, room: f32, to: &Name) -> (Rec
         let name = Id::unique(("relative to", id));
         ui.interact(rect.with_max_x(close.left()), name, Sense::hover()).hint(to.clone());
     }
-    let response = ui.interact(close, Id::unique(("not relative", id)), Sense::click());
+    let button = Id::unique(("not relative", id));
+    plot_header::not_dragged(ui, close, button);
+    let response = ui.interact(close, button, Sense::click());
     if response.hovered() {
         carbon::paint_tag(ui.painter(), close, tag.hover);
     }

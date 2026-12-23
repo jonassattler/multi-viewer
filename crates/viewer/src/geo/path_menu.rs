@@ -82,8 +82,7 @@ pub fn show(
         carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "On the Map")));
         for key in those {
             let name = app.label(key);
-            let font = egui::TextStyle::Button.resolve(ui.style());
-            let text = name.job(&font, Color32::PLACEHOLDER);
+            let text = crate::plot_header::in_menu(ui, &name);
             let item = carbon::submenu(ui, text, app.map_swatch(key), |ui| {
                 of_series(ui, app, key, &mut acts, seen);
             });
@@ -210,7 +209,7 @@ fn add(
             let Some(ds) = app.dataset(key.file) else { return };
             let name = dialog::said(app, ds, key.file, key.series);
             let font = carbon::sans(carbon::BODY);
-            let mut job = name.job(&font, Color32::PLACEHOLDER);
+            let mut job = name.job_on(&font, Color32::PLACEHOLDER, carbon::of(ui).layer_01);
             // The dot of its plot is where its name would begin.
             let dot = app.swatch(key).filter(|_| app.pane.model.contains(key));
             if let (Some(_), Some(first)) = (dot, job.sections.first_mut()) {

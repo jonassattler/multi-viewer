@@ -166,6 +166,8 @@ pub enum Action {
     AddResult(MadeOf, String),
     /// The same with its settings set.
     AddOrder(post::Order),
+    /// List a result somewhere else in the tree.
+    PlaceResult(FileId, post::place::Spot),
     /// Several of them, once it is said that so many are meant.
     AddOrders(Vec<post::Order>),
     /// Whether KPIs are made of all that is like what they are asked of.
@@ -1243,7 +1245,9 @@ impl App {
             Action::RemoveItem(id) if is_here(id) => self.analysis.pages.remove_item(id),
             Action::Ungroup(id) if is_here(id) => self.ungroup_here(id),
             Action::Detach(id, key) if is_here(id) => self.detach_here(id, key),
-            Action::SetMode(id, mode) if is_here(id) => self.analysis.pages.set_mode(id, mode),
+            Action::SetMode(id, mode) if is_here(id) => {
+                self.analysis.pages.arrange(id, crate::layout::Arrangement::like(mode));
+            }
             Action::RemoveItem(id) => self.pane.model.remove_item(id),
             Action::Ungroup(id) => self.pane.model.ungroup(id),
             Action::Detach(id, key) => {
@@ -1383,6 +1387,7 @@ impl App {
             Action::AddResult(source, script) => {
                 self.apply(Action::AddOrder(Order::new(source, &script)));
             }
+            Action::PlaceResult(id, spot) => self.place_result(id, spot),
             Action::AddOrder(order) => {
                 let source = order.source;
                 let Some(key) = self.add_result(order) else { return };
@@ -1524,6 +1529,11 @@ impl App {
                 Tab::TimeSeries | Tab::Geospatial => crate::pane::show(ui, self),
             }
         });
+
+        // What is dragged goes into the tree, whatever the tab says that it is not over.
+        if self.tree.carried.as_ref().is_some_and(|carried| carried.spot.is_some()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
 
         // Options ▸ Units Menu: the table of quantities, a dialog over everything else.
         self.chrome.units = None;

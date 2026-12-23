@@ -1583,6 +1583,7 @@ pub struct Dropdown {
     font: f32,
     inline: bool,
     in_menu: bool,
+    list: Option<Vec2>,
 }
 
 impl Dropdown {
@@ -1600,6 +1601,7 @@ impl Dropdown {
             font: BODY,
             inline: false,
             in_menu: false,
+            list: None,
         }
     }
 
@@ -1634,6 +1636,13 @@ impl Dropdown {
     /// One in a [`menu`] or a [`submenu`], which stay open while its list is, and after.
     pub fn in_menu(mut self) -> Dropdown {
         self.in_menu = true;
+        self
+    }
+
+    /// A list of another width than the field, for entries that show more than a name; and how high
+    /// it is at the most.
+    pub fn list(mut self, size: Vec2) -> Dropdown {
+        self.list = Some(size);
         self
     }
 
@@ -1696,7 +1705,8 @@ impl Dropdown {
         response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, enabled, selected));
         let (pad, font, height) = (self.pad, self.font, self.height.max(24.0));
         let frame = egui::Frame::new().fill(t.layer_01).shadow(ui.visuals().popup_shadow);
-        let popup = egui::Popup::menu(&response).frame(frame).gap(0.0).width(rect.width());
+        let width = self.list.map_or(rect.width(), |size| size.x);
+        let popup = egui::Popup::menu(&response).frame(frame).gap(0.0).width(width);
         // egui keeps one menu open at a time, which is the one this is in. A list in that is
         // open by itself, and for the menu a submenu of it: a click on an entry is not one
         // beside the menu, which would close it.
@@ -1706,9 +1716,12 @@ impl Dropdown {
             ui.spacing_mut().interact_size.y = height;
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.style_mut().text_styles.insert(TextStyle::Button, sans(font));
-            let most = ui.spacing().combo_height;
-            egui::ScrollArea::vertical().max_height(most).show(ui, |ui| {
-                ui.set_min_width(rect.width());
+            let most = self.list.map_or(ui.spacing().combo_height, |size| size.y);
+            // egui gives a list some 400 at first, and it would stay at that.
+            let least = self.list.map_or(64.0, |size| size.y);
+            let area = egui::ScrollArea::vertical().max_height(most).min_scrolled_height(least);
+            area.show(ui, |ui| {
+                ui.set_min_width(width);
                 list(ui);
             });
         });
@@ -1804,7 +1817,27 @@ pub trait Hint: Sized {
     fn hint_ui(self, add: impl FnOnce(&mut Ui)) -> Self;
 }
 
-fn tooltip(ctx: &Context, mut tip: egui::Tooltip<'_>, text: &Name) {
+fn hints_above() -> Id {
+    Id::unique("hints are above")
+}
+
+/// Whether what is hinted at from here on is said above it, for what is under it to stay in sight.
+/// Beside it where there is no room for that.
+pub fn say_above(ctx: &Context, yes: bool) {
+    ctx.data_mut(|d| d.insert_temp(hints_above(), yes));
+}
+
+fn placed(mut tip: egui::Tooltip<'_>) -> egui::Tooltip<'_> {
+    const ELSE: [egui::RectAlign; 3] =
+        [egui::RectAlign::TOP_END, egui::RectAlign::RIGHT_START, egui::RectAlign::RIGHT_END];
+    if tip.popup.ctx().data(|d| d.get_temp(hints_above())) == Some(true) {
+        tip.popup = tip.popup.align(egui::RectAlign::TOP_START).align_alternatives(&ELSE);
+    }
+    tip
+}
+
+fn tooltip(ctx: &Context, tip: egui::Tooltip<'_>, text: &Name) {
+    let mut tip = placed(tip);
     let t = if ctx.theme() == Theme::Dark { &G100 } else { &WHITE };
     let frame = egui::Frame::new()
         .fill(t.background_inverse)
@@ -1813,7 +1846,8 @@ fn tooltip(ctx: &Context, mut tip: egui::Tooltip<'_>, text: &Name) {
     tip.popup = tip.popup.frame(frame);
     tip.show(|ui| {
         ui.set_max_width(ui.spacing().tooltip_width - 32.0);
-        ui.label(text.job(&TextStyle::Body.resolve(ui.style()), t.text_inverse));
+        let font = TextStyle::Body.resolve(ui.style());
+        ui.label(text.job_on(&font, t.text_inverse, t.background_inverse));
     });
 }
 
@@ -1857,7 +1891,8 @@ pub fn chart_tooltip(ui: &Ui, id: Id, lines: &[TipLine]) -> Option<Rect> {
     let shown = tip.show(|ui| {
         let font = condensed(LABEL);
         let set = |line: &TipLine| {
-            let value = line.value.fitted(ui.ctx(), &font, MOST).job(&font, t.text_primary);
+            let value = line.value.fitted(ui.ctx(), &font, MOST);
+            let value = value.job_on(&font, t.text_primary, t.layer_02);
             let value = ui.fonts_mut(|f| f.layout_job(value));
             let p = ui.painter();
             (p.layout_no_wrap(line.label.clone(), font.clone(), t.text_primary), value)
@@ -1919,7 +1954,8 @@ impl Hint for Response {
     }
 
     fn hint_ui(self, add: impl FnOnce(&mut Ui)) -> Response {
-        self.on_hover_ui(add)
+        placed(egui::Tooltip::for_enabled(&self)).show(add);
+        self
     }
 }
 

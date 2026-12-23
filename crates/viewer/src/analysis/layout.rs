@@ -9,7 +9,7 @@
 use egui::{Pos2, Rect, Vec2};
 
 use crate::files::{FileId, SeriesKey};
-use crate::layout::{Dragged, GroupMode, Item, ItemId};
+use crate::layout::{Arrangement, Dragged, Item, ItemId};
 
 pub type PageId = u64;
 
@@ -790,15 +790,9 @@ impl Pages {
         Ok(())
     }
 
-    pub fn set_mode(&mut self, id: ItemId, mode: GroupMode) {
+    pub fn arrange(&mut self, id: ItemId, arrangement: Arrangement) {
         if let Some(item) = self.item_mut(id) {
-            item.set_mode(mode);
-        }
-    }
-
-    pub fn set_x_mode(&mut self, id: ItemId, mode: GroupMode) {
-        if let Some(item) = self.item_mut(id) {
-            item.set_x_mode(mode);
+            item.arrangement = arrangement;
         }
     }
 }

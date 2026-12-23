@@ -503,7 +503,7 @@ impl Told {
                 let name = v.name.fitted(p.ctx(), &sans, NAME_W);
                 lines.push((Some(s.key.clone()), format!("{} {}", name.text(), v.says)));
                 signs.push(Sign::Value(v.ink));
-                let mut job = name.job(&sans, ink);
+                let mut job = name.job_on(&sans, ink, t.layer_01);
                 let mono = egui::TextFormat::simple(font.clone(), t.text_primary);
                 job.append(&v.says, 8.0, mono);
                 galleys.push(p.layout_job(job));
@@ -1526,8 +1526,8 @@ impl MapState {
         let before = 6.0 + 12.0 + 4.0 + 8.0 + 6.0;
         let most = (room.height() - before - PAD).max(0.0);
         let name = app.legend(key).fitted(ui.ctx(), &font, most);
-        let galley = ui.fonts_mut(|f| f.layout_job(name.job(&font, Color32::PLACEHOLDER)));
-        let high = (before + galley.size().x.ceil() + PAD).min(room.height());
+        let wide = name.width(ui.ctx(), &font);
+        let high = (before + wide.ceil() + PAD).min(room.height());
         let rect = room.with_min_y(room.bottom() - high);
         let response = ui.interact(rect, Id::unique(("map chip", key)), Sense::click_and_drag());
         let selected = app.selection == Selection::Series(key);
@@ -1548,9 +1548,10 @@ impl MapState {
             swatch.upright_dot(p, Pos2::new(x, grip.top() - 4.0 - 4.0), 4.0);
         }
         if most >= 16.0 {
+            let galley = ui.fonts_mut(|f| f.layout_job(name.job_on(&font, ink, fill)));
             let at = Pos2::new(x - galley.size().y / 2.0, rect.bottom() - before);
             let name = egui::epaint::TextShape::new(at.round(), galley, ink);
-            p.add(name.with_override_text_color(ink).with_angle(-std::f32::consts::FRAC_PI_2));
+            p.add(name.with_angle(-std::f32::consts::FRAC_PI_2));
         }
         if response.clicked() {
             app.act(Action::Select(Selection::Series(key)));

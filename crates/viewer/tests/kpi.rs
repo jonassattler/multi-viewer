@@ -78,6 +78,8 @@ struct Rig {
     time: f64,
     /// What text was copied last.
     text: Option<String>,
+    /// How the pointer looks after the last frame.
+    cursor: egui::CursorIcon,
 }
 
 impl Drop for Rig {
@@ -114,7 +116,15 @@ impl Rig {
         app.set_settings(Settings { post, ..Settings::default() });
         let file = app.open(data("hdf5/runs.h5"));
         let ctx = egui::Context::default();
-        let mut rig = Rig { ctx, app, folder, file, time: 1.0, text: None };
+        let mut rig = Rig {
+            ctx,
+            app,
+            folder,
+            file,
+            time: 1.0,
+            text: None,
+            cursor: egui::CursorIcon::Default,
+        };
         rig.settle();
         rig.app.want_scripts();
         rig.act(Action::ShowTab(Tab::Kpi));
@@ -137,6 +147,7 @@ impl Rig {
                 self.text = Some(text.clone());
             }
         }
+        self.cursor = output.platform_output.cursor_icon;
         output.drop_without_applying_deltas();
     }
 
@@ -304,7 +315,7 @@ fn key(id: FileId) -> SeriesKey {
 
 #[test]
 fn kpis_are_added_under_a_row_and_nothing_is_ticked() {
-    let Some(mut rig) = Rig::new("float") else { return };
+    let Some(mut rig) = Rig::new("add") else { return };
     let odd = rig.series("run_1", "odd");
     let run = MadeOf::Group(rig.file, rig.group("run_1"));
     for (of, script) in [(odd.into(), "Range"), (run, "Whole"), (MadeOf::File(rig.file), "Whole")] {
@@ -364,10 +375,25 @@ fn results_with_the_same_kpis_or_some_of_them_are_in_one_table() {
     // In the unit of the first, and empty where it has none.
     assert_eq!(rig.cell(0, c, "Low").0, rig.cell(0, a, "Low").0);
     assert_eq!(rig.row_values(0, c)[1..], ["", ""]);
-    // One with other KPIs has a table of its own, and one whose unit does not convert.
+    // One with other KPIs has a table of its own.
     let d = rig.run(one, "other");
+    // One that has them in a unit that does not convert goes with the others: the units are in the
+    // table then, beside the values, and no longer over them.
     let e = rig.run(one, "seconds");
+    assert_eq!(rig.tables().len(), 2);
+    let at = |rig: &Rig, id| rig.tables().iter().position(|rows| rows.contains(&id)).unwrap();
+    let both = at(&rig, a);
+    assert_eq!(rig.tables()[both], [a, b, c, e]);
+    let heads = rig.heads(both);
+    assert!(heads.contains(&"Low") && !heads.contains(&"Low [km]"), "{heads:?}");
+    assert!(rig.cell(both, a, "Low").0.ends_with(" km"), "{}", rig.cell(both, a, "Low").0);
+    assert!(rig.cell(both, e, "Low").0.ends_with(" s"), "{}", rig.cell(both, e, "Low").0);
+    // Dragged out of it, it has one of its own, and both say their unit over the values again.
+    let rect = rig.table(both).rect;
+    rig.drag(rig.label(both, e).1, rect.center_bottom() - Vec2::new(0.0, 24.0));
     assert_eq!(rig.tables().len(), 3);
+    assert!(rig.heads(at(&rig, a)).contains(&"Low [km]"));
+    assert!(rig.heads(at(&rig, e)).contains(&"Low [s]"));
     // One that failed is there, and says so.
     let f = rig.run(one, "fails");
     let table = rig.tables().iter().position(|rows| rows.contains(&f)).unwrap();
@@ -516,6 +542,39 @@ fn rows_and_tables_are_dragged() {
     rig.act(Action::Page(Act::Close(page)));
     assert!(rig.app.result(d).is_none() && rig.app.result(a).is_some());
     assert_eq!(rig.tables().len(), 2);
+}
+
+#[test]
+fn a_table_is_dragged_by_its_bar_but_not_by_what_is_on_it() {
+    let Some(mut rig) = Rig::new("bar") else { return };
+    let a = rig.run(rig.series("run_1", "odd"), "range");
+    let b = rig.run(rig.series("run_1", "odd"), "other");
+    rig.click_right(rig.label(0, a).1);
+    rig.click(rig.menu(RELATIVE));
+    let (tables, rects) = (rig.tables(), [0, 1].map(|n| rig.table(n).rect));
+    assert_eq!(tables, [vec![a], vec![b]]);
+    let table = rig.table(0).clone();
+    let not = table.relative.as_ref().expect("a tag").1;
+    let controls = [table.shown, table.hide, table.export, table.close, not];
+    for rect in controls {
+        rig.hover(rect.center());
+        assert_ne!(rig.cursor, egui::CursorIcon::Grab, "{rect:?}");
+        rig.drag_to(rect.center(), rect.center() + Vec2::new(-30.0, 300.0));
+        assert!(rig.app.kpi.hand.drag.is_none(), "{rect:?}");
+        rig.button(rect.center() + Vec2::new(-30.0, 300.0), PointerButton::Primary, false);
+        rig.settle();
+        assert_eq!(rig.tables(), tables, "{rect:?}");
+    }
+    // A click on one, right at the edge of the page, leaves the tables where they are.
+    rig.click(table.export.center_top() + Vec2::new(0.0, 1.0));
+    rig.click(Pos2::new(700.0, 880.0));
+    assert_eq!((rig.tables(), [0, 1].map(|n| rig.table(n).rect)), (tables, rects));
+    // Beside them it is what the table is dragged by.
+    let free = Pos2::new(table.header.left() + 8.0, table.header.center().y);
+    rig.hover(free);
+    assert_eq!(rig.cursor, egui::CursorIcon::Grab);
+    rig.drag_to(free, free + Vec2::new(60.0, 200.0));
+    assert!(rig.app.kpi.hand.drag.is_some());
 }
 
 #[test]
