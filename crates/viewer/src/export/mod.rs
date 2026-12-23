@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use resvg::tiny_skia::Pixmap;
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::layout::is_here;
 use crate::app::App;
 use crate::files::{Jobs, Msg, SeriesKey};
 use crate::geo::picture as geo;
@@ -117,6 +118,7 @@ pub struct Choices {
     pub grid: bool,
     pub axes: bool,
     pub pins: bool,
+    pub highlights: bool,
     /// As how many times as wide as on the screen the lines are.
     pub wider: f32,
     pub format: Format,
@@ -140,6 +142,7 @@ impl Default for Choices {
             grid: true,
             axes: true,
             pins: true,
+            highlights: true,
             wider: 1.0,
             format: Format::default(),
             folder: String::new(),
@@ -187,7 +190,8 @@ impl Page {
     fn grown(mut self, subject: &Subject) -> Page {
         let titled = !self.look.title.text().trim().is_empty();
         let map = self.map.map(|map| map.part());
-        let least = picture::least_height(&subject.plots[self.plots.clone()], map, titled);
+        let (plots, page) = (&subject.plots[self.plots.clone()], subject.page.as_ref());
+        let least = picture::least_height(plots, page, map, titled);
         let least = (least * self.look.scale).ceil() as u32;
         self.look.pixels[1] = self.look.pixels[1].max(least);
         self
@@ -222,6 +226,7 @@ fn as_shown(app: &App, size: egui::Vec2, ppp: f32) -> Look {
         wider: 1.0,
         axes: AxisNames::Units,
         pins: true,
+        highlights: true,
         watermark: mark.enabled.then(|| mark.clone()),
     }
 }
@@ -337,7 +342,7 @@ pub struct Export {
     pub names: HashMap<SeriesKey, String>,
     /// What is being done besides previews, for the status bar.
     pub doing: Option<String>,
-    /// What that is a picture of: a plot, or the map.
+    /// What that is a picture of: a plot, the map, or a tab.
     noun: &'static str,
     /// What file dialogs are answered with instead of being shown, for the tests: a file or a
     /// folder, or None to call it off.
@@ -347,6 +352,8 @@ pub struct Export {
 /// What pictures are of, as it is said.
 const PLOT: &str = "plot";
 const MAP: &str = "map";
+/// All plots of a page of the Analysis tab.
+const TAB: &str = "tab";
 
 impl Default for Export {
     fn default() -> Export {
@@ -496,12 +503,50 @@ fn preview_job(jobs: &Jobs, order: Order, size: [u32; 2], stamp: u64) {
 impl App {
     /// A plot or a group as it is on the screen, with `ppp` pixels a point.
     fn shown_now(&self, item: ItemId, ppp: f32) -> (Arc<Subject>, Vec<Page>) {
-        let subject = Arc::new(self.pane.subject(self, &[item]));
-        let look = as_shown(self, self.pane.drawn_size(Some(item)), ppp);
+        let subject = self.subject_of(&[item]);
+        let look = as_shown(self, self.drawn_size(&subject), ppp);
         let name = subject.plots.first().map(|p| p.name(look.called).to_string());
-        let (plots, name) = (0..subject.plots.len(), name.unwrap_or_default());
-        let page = Page { plots, map: None, look, name }.grown(&subject);
-        (subject, vec![page])
+        self.one_page(subject, look, name.unwrap_or_default())
+    }
+
+    /// All plots of the tab of the Analysis that is open, the same way. None if there are none.
+    fn page_now(&self, ppp: f32) -> Option<(Arc<Subject>, Vec<Page>)> {
+        let subject = self.page_subject();
+        let look = as_shown(self, self.drawn_size(&subject), ppp);
+        let name = self.analysis.pages.active().name.clone();
+        (!subject.plots.is_empty()).then(|| self.one_page(subject, look, name))
+    }
+
+    fn one_page(&self, subject: Subject, look: Look, name: String) -> (Arc<Subject>, Vec<Page>) {
+        let page = Page { plots: 0..subject.plots.len(), map: None, look, name }.grown(&subject);
+        (Arc::new(subject), vec![page])
+    }
+
+    /// What there is to draw of some items, which are on one tab: over time, or on a page.
+    pub(crate) fn subject_of(&self, items: &[ItemId]) -> Subject {
+        match items.first().is_some_and(|&id| is_here(id)) {
+            true => self.analysis.subject(self, items),
+            false => self.pane.subject(self, items),
+        }
+    }
+
+    /// All there is on the page of the Analysis tab that is open.
+    pub(crate) fn page_subject(&self) -> Subject {
+        let page = self.analysis.pages.active();
+        let items: Vec<ItemId> = page.items().into_iter().map(|item| item.id).collect();
+        self.analysis.subject(self, &items)
+    }
+
+    /// How large what a subject is of is on the screen: a page, or one plot of it or over time.
+    pub(crate) fn drawn_size(&self, subject: &Subject) -> egui::Vec2 {
+        match (&subject.page, &subject.plots[..]) {
+            (Some(_), all) => self.analysis.drawn_size(match all {
+                [one] => Some(one.item),
+                _ => None,
+            }),
+            (None, [one]) => self.pane.drawn_size(Some(one.item)),
+            (None, _) => self.pane.drawn_size(None),
+        }
     }
 
     /// The map as it is on the screen, and the plots below it if they are to be in its pictures.
@@ -575,7 +620,7 @@ impl App {
     fn save(&mut self, noun: &'static str, order: Order, name: Option<String>, format: Format) {
         self.export.noun = noun;
         self.export.doing = Some(format!("Saving the {noun}…"));
-        let title = if noun == MAP { "Save Map" } else { "Save Plot" }.to_owned();
+        let title = format!("Save {}", capital(noun));
         let start = self.settings.export.start();
         let ask = Ask { start, name, title, format, answer: self.export.answer.clone() };
         save_job(&self.jobs, order, ask);
@@ -589,6 +634,25 @@ impl App {
         let (subject, pages) = self.shown_now(item, ppp);
         let name = pages.first().map(|p| file_name(&p.name));
         self.save(PLOT, self.order(subject, pages, false), name, Format::Png);
+    }
+
+    /// Put a picture of all plots of the tab that is open on the clipboard.
+    pub(crate) fn copy_all(&mut self, ppp: f32) {
+        let Some((subject, pages)) = self.page_now(ppp).filter(|_| self.export.doing.is_none())
+        else {
+            return;
+        };
+        self.copy(TAB, self.order(subject, pages, false));
+    }
+
+    /// Ask for a file, and save one there.
+    pub(crate) fn save_all(&mut self, ppp: f32) {
+        let Some((subject, pages)) = self.page_now(ppp).filter(|_| self.export.doing.is_none())
+        else {
+            return;
+        };
+        let name = pages.first().map(|p| file_name(&p.name));
+        self.save(TAB, self.order(subject, pages, false), name, Format::Png);
     }
 
     /// The same of the map.
@@ -605,7 +669,7 @@ impl App {
     pub(crate) fn exported(&mut self, done: Done) {
         let window = self.export.window.as_mut();
         let noun = self.export.noun;
-        let named = if noun == MAP { "Map" } else { "Plot" };
+        let named = capital(noun);
         match done {
             Done::Preview { stamp, result } => {
                 if let Some(window) = window {
@@ -641,6 +705,15 @@ impl App {
                 }
             }
         }
+    }
+}
+
+/// What pictures are of, as it begins what is said.
+fn capital(noun: &str) -> &'static str {
+    match noun {
+        MAP => "Map",
+        TAB => "Tab",
+        _ => "Plot",
     }
 }
 

@@ -389,7 +389,7 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         let title = title.interact(egui::Sense::click());
         let mut acts = Vec::new();
         carbon::context_menu(&title).show(|ui| {
-            crate::pane::plot_options(ui, app, key, &mut acts, &mut Vec::new());
+            crate::plot_header::plot_options(ui, app, key, &mut acts, &mut Vec::new());
         });
         for act in acts {
             app.act(act);
@@ -515,7 +515,7 @@ fn unit_issue(ui: &mut Ui, app: &mut App, key: SeriesKey) {
 /// Why a script made nothing: the error, where in the script it was raised, and another try.
 fn script_issue(ui: &mut Ui, app: &mut App, id: FileId, failure: &Failure) {
     carbon::notification(ui, Severity::Error, |ui| {
-        ui.label(RichText::new("The script made no series").font(carbon::semibold(VALUE)));
+        ui.label(RichText::new("The script made nothing").font(carbon::semibold(VALUE)));
         ui.add(egui::Label::new(&failure.text).wrap());
     });
     if !failure.detail.is_empty() {

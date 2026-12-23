@@ -35,6 +35,23 @@ impl GroupMode {
             GroupMode::Shared => "All plots in one window, each against a y axis of its own",
         }
     }
+
+    /// The same of their x axis, in the Analysis tab.
+    pub fn x_label(self) -> &'static str {
+        match self {
+            GroupMode::Separate => "Separate X Axis",
+            GroupMode::Same => "Same X Axis",
+            GroupMode::Shared => "Shared X Axis",
+        }
+    }
+
+    pub fn x_hint(self) -> &'static str {
+        match self {
+            GroupMode::Separate => "Every plot in a band of its own, moved and zoomed by itself",
+            GroupMode::Same => "All plots against one x axis",
+            GroupMode::Shared => "All plots in one window, each against an x axis of its own",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,11 +59,49 @@ pub struct Item {
     pub id: ItemId,
     pub members: Vec<SeriesKey>,
     pub mode: GroupMode,
+    /// The same of their x axis. Over time there is one for all; in the Analysis tab
+    /// [`Item::can`] says what goes with what.
+    pub x_mode: GroupMode,
+    /// Whether an axis, x or y, is logarithmic, where that was said and not left to the script.
+    pub log: [Option<bool>; 2],
     /// Only its header is shown.
     pub collapsed: bool,
 }
 
 impl Item {
+    pub fn new(id: ItemId, members: Vec<SeriesKey>) -> Item {
+        let (mode, x_mode) = (GroupMode::default(), GroupMode::Same);
+        Item { id, members, mode, x_mode, log: [None; 2], collapsed: false }
+    }
+
+    /// Whether plots can have these axes, y and x: an x axis each in one window is only where
+    /// there is one window, and an x that is moved by itself only where there are several.
+    pub fn can(mode: GroupMode, x_mode: GroupMode) -> bool {
+        match x_mode {
+            GroupMode::Same => true,
+            GroupMode::Shared => mode != GroupMode::Separate,
+            GroupMode::Separate => mode == GroupMode::Separate,
+        }
+    }
+
+    /// Set how its y axes are; the x axes are one if they cannot be as they were.
+    pub fn set_mode(&mut self, mode: GroupMode) {
+        self.mode = mode;
+        if !Item::can(mode, self.x_mode) {
+            self.x_mode = GroupMode::Same;
+        }
+    }
+
+    /// Set how its x axes are. Each by itself needs a band for every plot.
+    pub fn set_x_mode(&mut self, x_mode: GroupMode) {
+        if x_mode == GroupMode::Separate {
+            self.mode = GroupMode::Separate;
+        }
+        if Item::can(self.mode, x_mode) {
+            self.x_mode = x_mode;
+        }
+    }
+
     pub fn is_group(&self) -> bool {
         self.members.len() > 1
     }
@@ -114,7 +169,7 @@ impl Pane {
 
     fn new_item(&mut self, members: Vec<SeriesKey>) -> Item {
         self.next += 1;
-        Item { id: self.next, members, mode: GroupMode::default(), collapsed: false }
+        Item::new(self.next, members)
     }
 
     /// Plot a series at the bottom; the item it is in.
@@ -190,12 +245,7 @@ impl Pane {
             // The first plot keeps the group's id, so its figure carries on.
             let item = if first {
                 first = false;
-                Item {
-                    id: group.id,
-                    members: vec![key],
-                    mode: GroupMode::default(),
-                    collapsed: group.collapsed,
-                }
+                Item { collapsed: group.collapsed, ..Item::new(group.id, vec![key]) }
             } else {
                 self.new_item(vec![key])
             };
@@ -311,6 +361,24 @@ mod tests {
             p.add(key(i));
         }
         p
+    }
+
+    #[test]
+    fn the_axes_of_a_group_go_together() {
+        use GroupMode::{Same, Separate, Shared};
+        let mut item = Item::new(1, vec![key(0), key(1)]);
+        let mut set = |of: &dyn Fn(&mut Item)| {
+            of(&mut item);
+            assert!(Item::can(item.mode, item.x_mode));
+            (item.mode, item.x_mode)
+        };
+        assert_eq!(set(&|_| ()), (Separate, Same));
+        assert_eq!(set(&|i| i.set_x_mode(Shared)), (Separate, Same), "there is no one window");
+        assert_eq!(set(&|i| i.set_mode(Shared)), (Shared, Same));
+        assert_eq!(set(&|i| i.set_x_mode(Shared)), (Shared, Shared));
+        assert_eq!(set(&|i| i.set_mode(Same)), (Same, Shared));
+        assert_eq!(set(&|i| i.set_x_mode(Separate)), (Separate, Separate));
+        assert_eq!(set(&|i| i.set_mode(Same)), (Same, Same));
     }
 
     #[test]

@@ -75,10 +75,21 @@ pub struct Tokens {
     /// Not a Carbon token: warning text, which Carbon has none for. IBM's Yellow 60 on
     /// white, where its Yellow 30 cannot be read; Yellow 30 on Gray 100.
     pub text_warning: Color32,
-    /// Not a Carbon token: post processing, its icon and the names of what it makes. IBM's
-    /// Teal 70 on white and Teal 30 on Gray 100, the first of the teals on either that can
+    /// Not Carbon tokens: the icons of the four categories of scripts, and the names of what they
+    /// make. Time series are IBM's Blue 70 on white and Blue 30 on Gray 100, analyses the
+    /// magentas and highlights the teals of the same grades: the first of each on either that can
     /// still be read on a row that is selected.
-    pub post_process: Color32,
+    pub post_series: Color32,
+    pub post_analysis: Color32,
+    pub post_highlight: Color32,
+    /// The label of a highlight on a plot: Carbon's tag in teal.
+    pub highlight_tag: Color32,
+    pub highlight_tag_ink: Color32,
+    /// Key figures are Purple 80 and Purple 40, a grade darker than the others: Purple 70 and
+    /// Purple 30 cannot be told from the blues without red or green. Red would be an error's.
+    pub post_kpi: Color32,
+    /// …on a row that is selected and under the pointer.
+    pub post_kpi_selected: Color32,
     pub link_primary: Color32,
     pub link_primary_hover: Color32,
     pub icon_primary: Color32,
@@ -171,7 +182,13 @@ pub const WHITE: Tokens = Tokens {
     text_error: hex(0xda1e28),
     text_inverse: hex(0xffffff),
     text_warning: hex(0x8e6a00),
-    post_process: hex(0x005d5d),
+    post_series: hex(0x0043ce),
+    post_analysis: hex(0x9f1853),
+    post_highlight: hex(0x005d5d),
+    highlight_tag: hex(0x9ef0f0),
+    highlight_tag_ink: hex(0x004144),
+    post_kpi: hex(0x491d8b),
+    post_kpi_selected: hex(0x491d8b),
     link_primary: hex(0x0f62fe),
     link_primary_hover: hex(0x0043ce),
     icon_primary: hex(0x161616),
@@ -243,7 +260,13 @@ pub const G100: Tokens = Tokens {
     text_error: hex(0xff8389),
     text_inverse: hex(0x161616),
     text_warning: hex(0xf1c21b),
-    post_process: hex(0x3ddbd9),
+    post_series: hex(0xa6c8ff),
+    post_analysis: hex(0xffafd2),
+    post_highlight: hex(0x3ddbd9),
+    highlight_tag: hex(0x005d5d),
+    highlight_tag_ink: hex(0x9ef0f0),
+    post_kpi: hex(0xbe95ff),
+    post_kpi_selected: hex(0xd4bbff),
     link_primary: hex(0x78a9ff),
     link_primary_hover: hex(0xa6c8ff),
     icon_primary: hex(0xf4f4f4),
@@ -303,9 +326,10 @@ pub mod header {
     pub const TEXT_HOVER: Color32 = hex(0xf4f4f4);
     pub const FOCUS: Color32 = hex(0xffffff);
     pub const ACCENT: Color32 = hex(0x4589ff);
-    /// The icons of the tabs: Blue 50 and Green 40.
+    /// The icons of the tabs: Blue 50, Green 40 and Magenta 40.
     pub const TIME_SERIES: Color32 = ACCENT;
     pub const GEOSPATIAL: Color32 = hex(0x42be65);
+    pub const ANALYSIS: Color32 = hex(0xff7eb6);
     /// The close button's ground under the pointer, and pressed: `button-danger`.
     pub const DANGER: Color32 = hex(0xda1e28);
     pub const DANGER_ACTIVE: Color32 = hex(0x750e13);
@@ -351,7 +375,7 @@ pub const CATEGORICAL: [[Color32; 14]; 2] = [
 
 /// The colours of paths on the map, for a light ground and a dark one, out of the same families:
 /// each on its ground is told from the one before it and the one after it by those who do not see
-/// red or green too. None is the teal of what is made by post processing.
+/// red or green too. None is the teal of the highlights.
 pub const PATHS: [[Color32; 5]; 2] = [
     [hex(0x24a148), hex(0x8a3ffc), hex(0xeb6200), hex(0x0072c3), hex(0xd02670)],
     [hex(0x24a148), hex(0xa56eff), hex(0xeb6200), hex(0x1192e8), hex(0xee5396)],
@@ -611,6 +635,8 @@ pub enum Icon {
     ArrowsHorizontal,
     CaretDown,
     CaretRight,
+    /// Bars side by side over two axes: what an analysis makes.
+    ChartHistogram,
     /// A line over two axes.
     ChartLine,
     Checkmark,
@@ -623,6 +649,8 @@ pub enum Icon {
     /// An arrow up out of a tray.
     Export,
     FitToScreen,
+    /// What marks a place: highlights.
+    Flag,
     FolderOpen,
     /// A function of x: post processing.
     FunctionMath,
@@ -631,6 +659,8 @@ pub enum Icon {
     InformationFilled,
     /// An arrow out of a box: what takes something out to stand on its own.
     Launch,
+    /// Two links of a chain: what moves together.
+    Link,
     /// A pin over a map.
     Map,
     /// A line, upright, level, up and down to the right: which way lines run.
@@ -639,6 +669,8 @@ pub enum Icon {
     LineRising,
     LineFalling,
     Maximize,
+    /// A gauge: a key figure.
+    Meter,
     /// The mouse's arrow. Not one of Carbon's.
     Pointer,
     RotateFit,
@@ -667,7 +699,11 @@ impl Icon {
     fn svg(self) -> &'static [u8] {
         match self {
             Icon::Add => icon!("add"),
+            Icon::ChartHistogram => icon!("chart--histogram"),
             Icon::ChartLine => icon!("chart--line"),
+            Icon::Flag => icon!("flag"),
+            Icon::Link => icon!("link"),
+            Icon::Meter => icon!("meter"),
             Icon::Map => icon!("map"),
             Icon::ArrowsHorizontal => icon!("arrows--horizontal"),
             Icon::CaretDown => icon!("caret--down"),
@@ -1712,6 +1748,13 @@ fn tooltip(ctx: &Context, mut tip: egui::Tooltip<'_>, text: &Name) {
     });
 }
 
+/// One that is there now, at the pointer: for what is painted and is no widget.
+pub fn hint_at_pointer(ui: &Ui, id: egui::Id, text: &Name) {
+    let tip =
+        egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), id, egui::PopupAnchor::Pointer);
+    tooltip(ui.ctx(), tip.gap(12.0), text);
+}
+
 impl Hint for Response {
     fn hint(self, text: impl Into<Name>) -> Response {
         let name = text.into();
@@ -1751,6 +1794,8 @@ enum Lead {
     Dot(Swatch),
     /// Room for an icon, which is put there by who asked for it.
     Icon,
+    /// Nothing, and at its end room for the checkmark of what is picked.
+    Pick,
 }
 
 /// An item of a Carbon menu, as wide as the menu: `lead`, then its text, and a caret if it
@@ -1763,11 +1808,12 @@ fn menu_row(ui: &mut Ui, text: impl Into<WidgetText>, lead: Lead, submenu: bool)
     let whole = Some(TextWrapMode::Extend);
     let galley = text.into_galley(ui, whole, f32::INFINITY, TextStyle::Button);
     let dot = match lead {
-        Lead::Nothing => 0.0,
+        Lead::Nothing | Lead::Pick => 0.0,
         Lead::Dot(_) => 8.0 + 8.0,
         Lead::Icon => 16.0 + 8.0,
     };
-    let natural = pad + dot + galley.size().x + if submenu { 8.0 + 16.0 } else { 0.0 } + pad;
+    let mark = if submenu || matches!(lead, Lead::Pick) { 8.0 + 16.0 } else { 0.0 };
+    let natural = pad + dot + galley.size().x + mark + pad;
     let size = vec2(across(ui, natural.max(MENU_LEAST)), MENU_ROW);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
@@ -1833,6 +1879,17 @@ pub fn menu_icon_item(
 /// the one that is picked.
 pub fn menu_colour(ui: &mut Ui, name: &str, colour: Color32, picked: bool) -> Response {
     let response = menu_row(ui, name, Lead::Dot(colour.into()), false);
+    if picked && ui.is_rect_visible(response.rect) {
+        let at = Pos2::new(response.rect.right() - 16.0, response.rect.center().y);
+        let at = Rect::from_center_size(at, Vec2::splat(16.0));
+        paint_icon(&painter(ui), at, Icon::Checkmark, of(ui).icon_primary);
+    }
+    response
+}
+
+/// One of several to choose from in a Carbon menu: a checkmark at the end of the one it is at.
+pub fn menu_radio(ui: &mut Ui, text: &str, picked: bool) -> Response {
+    let response = menu_row(ui, text, Lead::Pick, false);
     if picked && ui.is_rect_visible(response.rect) {
         let at = Pos2::new(response.rect.right() - 16.0, response.rect.center().y);
         let at = Rect::from_center_size(at, Vec2::splat(16.0));
@@ -2535,6 +2592,7 @@ mod tests {
             Icon::ArrowsHorizontal,
             Icon::CaretDown,
             Icon::CaretRight,
+            Icon::ChartHistogram,
             Icon::ChartLine,
             Icon::Checkmark,
             Icon::CheckmarkFilled,
@@ -2545,17 +2603,20 @@ mod tests {
             Icon::ErrorFilled,
             Icon::Export,
             Icon::FitToScreen,
+            Icon::Flag,
             Icon::FolderOpen,
             Icon::FunctionMath,
             Icon::HorizontalView,
             Icon::InformationFilled,
             Icon::Launch,
+            Icon::Link,
             Icon::LineVertical,
             Icon::LineHorizontal,
             Icon::LineRising,
             Icon::LineFalling,
             Icon::Map,
             Icon::Maximize,
+            Icon::Meter,
             Icon::Pointer,
             Icon::Popup,
             Icon::Reset,
@@ -2703,13 +2764,26 @@ mod tests {
                 t.layer_selected_hover_01,
             ];
             for ground in grounds {
-                let c = contrast(t.post_process, ground);
-                assert!(c >= 4.5, "{:?} on {ground:?}: {c:.2}", t.post_process);
+                let kpi = match ground == t.layer_selected_hover_01 {
+                    true => t.post_kpi_selected,
+                    false => t.post_kpi,
+                };
+                for ink in [t.post_series, t.post_analysis, t.post_highlight, kpi] {
+                    let c = contrast(ink, ground);
+                    assert!(c >= 4.5, "{ink:?} on {ground:?}: {c:.2}");
+                }
             }
         }
-        // The teal next to each cannot.
-        assert!(contrast(hex(0x007d79), WHITE.layer_selected_hover_01) < 4.5);
-        assert!(contrast(hex(0x08bdba), G100.layer_selected_hover_01) < 4.5);
+        for t in [&WHITE, &G100] {
+            assert!(contrast(t.highlight_tag_ink, t.highlight_tag) >= 4.5);
+        }
+        // The grade next to each cannot.
+        for next in [0x0f62fe, 0xd02670, 0x007d79] {
+            assert!(contrast(hex(next), WHITE.layer_selected_hover_01) < 4.5);
+        }
+        for next in [0x78a9ff, 0xff7eb6, 0x08bdba] {
+            assert!(contrast(hex(next), G100.layer_selected_hover_01) < 4.5);
+        }
     }
 
     #[test]

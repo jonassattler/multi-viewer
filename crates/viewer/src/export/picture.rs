@@ -10,23 +10,32 @@
 //! In a picture are the plots, and over them the map if it is one of that ([`geo`]), and nothing
 //! around them: no names over them, which their legend has,
 //! and no buttons. Several of them, the plots of a group drawn apart or all there are, are one
-//! below the other on one time axis, which is numbered once, at the foot.
+//! below the other on one time axis, which is numbered once, at the foot. Those of a page of the
+//! Analysis tab are where they are on that, each on an x axis of its own, with what made it under
+//! it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use egui::epaint::{PathShape, PathStroke};
 use egui::{pos2, vec2, Align2, Color32, Context, FontId, Pos2, RawInput, Rect, Shape, Vec2};
-use plotcore::{Axis, Figure, Scene, SceneRequest, TextRole, FORM_BARS, FORM_RUNS};
+use plotcore::{
+    Axis, Figure, Scene, SceneRequest, TextRole, FORM_AREAS, FORM_BARS, FORM_IMAGE, FORM_RUNS,
+};
 
 use super::sheet::{bar, in_the_colours, Extent, Fonts, Sheet, What};
+use crate::analysis::layout;
+use crate::app::App;
 use crate::carbon;
 use crate::colourmap::{Scale, Swatch};
 use crate::cursor::{self, Note};
+use crate::figure::{self, Built, Dress, Named, OwnX, Paint, Pin, Recipe, RowId, Told};
 use crate::files::SeriesKey;
 use crate::geo::picture::{self as geo, Chart};
+use crate::highlights::{self, Group};
 use crate::layout::ItemId;
 use crate::names::{self, Name};
-use crate::pane::{self, Built, Dress, Paint, Pin, Recipe, RowId, Told};
+use crate::pane;
 use crate::settings::{LineMode, LineWidths};
 use crate::style::{self, LineStyle};
 use crate::text;
@@ -39,6 +48,8 @@ pub struct Subject {
     pub plots: Vec<Plot>,
     /// The map over them, where it is that which a picture was asked of.
     pub map: Option<Chart>,
+    /// The page of the Analysis tab they are on, by which each has its place.
+    pub page: Option<layout::Page>,
     /// The time window the plots show, and all there is of time.
     pub x: Option<[f64; 2]>,
     pub whole: Option<[f64; 2]>,
@@ -78,7 +89,21 @@ pub struct Row {
     pub own: HashMap<SeriesKey, [f64; 2]>,
     /// Its share of the height.
     pub weight: f32,
+    /// The highlights on it.
+    pub(crate) groups: Vec<Group>,
+    /// Its own x axis, if it is not the time that all of them are over.
+    pub(crate) across: Option<Across>,
+    /// What made what is in it, each on a light ground and on a dark one: said under it.
+    pub made_by: Vec<(String, [Color32; 2])>,
     pub loading: bool,
+}
+
+/// The x axis of a figure of the Analysis tab: what it is, all there is of it, and what is seen.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Across {
+    pub axes: Named,
+    pub whole: Option<[f64; 2]>,
+    pub shown: Option<[f64; 2]>,
 }
 
 pub struct LineLook {
@@ -88,12 +113,26 @@ pub struct LineLook {
     pub colours: [Color32; 2],
     /// The colours of its values as they are drawn, if it is drawn in a colour map.
     pub scale: Option<Scale>,
+    /// What the colours of a heat map say.
+    pub map: Option<String>,
     pub style: LineStyle,
     /// Its samples are marked in the window.
     pub marked: bool,
 }
 
 impl LineLook {
+    /// How a series is drawn, by the unit it is shown in, and whether its samples are marked now.
+    pub fn of(app: &App, key: SeriesKey, unit: &str, marked: bool) -> LineLook {
+        LineLook {
+            parts: app.parts(key, unit),
+            colours: [false, true].map(|dark| app.colour_in(key, dark)),
+            scale: app.plot_scale(key),
+            map: app.is_grid(key).then(|| app.value_axis(key).name()),
+            style: app.style(key),
+            marked,
+        }
+    }
+
     /// What stands for it beside its name, on a light ground or a dark one.
     pub fn swatch(&self, dark: bool) -> Swatch {
         let one = Swatch::One(self.colours[usize::from(dark)]);
@@ -110,6 +149,12 @@ impl Subject {
     /// Every series there is, with its name and colour, from top to bottom.
     pub fn series(&self) -> impl Iterator<Item = (SeriesKey, &LineLook)> {
         self.plots.iter().flat_map(|p| &p.rows).flat_map(Row::series)
+    }
+
+    /// Whether something is highlighted in what is drawn.
+    pub fn highlighted(&self) -> bool {
+        self.plots.iter().flat_map(|p| &p.rows).any(|row| !row.groups.is_empty())
+            || self.map.as_ref().is_some_and(Chart::highlighted)
     }
 
     /// Whether a cursor is pinned in what is drawn.
@@ -183,6 +228,8 @@ pub struct Look {
     /// What the axes are named, if they are: the time as well as the unit of the values.
     pub axes: AxisNames,
     pub pins: bool,
+    /// What highlight scripts found.
+    pub highlights: bool,
     pub watermark: Option<Watermark>,
 }
 
@@ -205,16 +252,35 @@ pub(super) const UNDER_MAP: f32 = 16.0;
 /// The title, and what is under it.
 const TITLE: f32 = 16.0;
 const TITLE_GAP: f32 = 8.0;
+/// What made a figure, under it.
+const MADE_BY: f32 = 18.0;
+/// The numbers of an x axis, and its name.
+const FOOT: f32 = 40.0;
 
-/// How high a picture has to be at the least, in units, with some plots in it, and a map over them
-/// that has so much of the height.
-pub fn least_height(plots: &[Plot], map: Option<f32>, title: bool) -> f32 {
-    // The foot: the numbers of the time, and its name.
-    const FOOT: f32 = 40.0;
+/// How high a picture has to be at the least, in units, with some plots in it -- some of a page, if
+/// they are on one -- and a map over them that has so much of the height.
+pub fn least_height(
+    plots: &[Plot],
+    page: Option<&layout::Page>,
+    map: Option<f32>,
+    title: bool,
+) -> f32 {
     let rows: Vec<&Row> = plots.iter().flat_map(|p| &p.rows).collect();
-    let gaps = GAP * rows.len().saturating_sub(1) as f32;
+    let gaps = |n: usize| GAP * n.saturating_sub(1) as f32;
     let head = if title { TITLE + TITLE_GAP + 4.0 } else { 0.0 } + 2.0 * MARGIN;
-    let plots = rows.iter().map(|r| r.least()).sum::<f32>() + gaps + FOOT;
+    let plots = match page {
+        None => rows.iter().map(|r| r.least()).sum::<f32>() + gaps(rows.len()) + FOOT,
+        Some(page) => {
+            // Large enough for every plot to have its share: how much of the height that is.
+            const LARGE: f32 = 10_000.0;
+            let room = Rect::from_min_size(Pos2::ZERO, Vec2::splat(LARGE));
+            let needs = |(plot, cell): (&Plot, Rect)| {
+                let own = plot.rows.iter().map(|r| r.least() + r.under() + r.feet()).sum::<f32>();
+                (own + gaps(plot.rows.len())) * LARGE / cell.height()
+            };
+            cells(plots, page, room).into_iter().map(needs).fold(0.0, f32::max)
+        }
+    };
     head + match map {
         None => plots,
         Some(_) if rows.is_empty() => geo::LEAST,
@@ -231,6 +297,33 @@ impl Row {
     fn least(&self) -> f32 {
         PANE_MIN[usize::from(self.recipe.shared.is_some())]
     }
+
+    /// How high its x axes are, one below the other.
+    fn feet(&self) -> f32 {
+        FOOT * self.across.as_ref().map_or(1, |of| of.axes.own.len().max(1)) as f32
+    }
+
+    /// How high it is what is said under it.
+    fn under(&self) -> f32 {
+        if self.made_by.is_empty() {
+            0.0
+        } else {
+            MADE_BY
+        }
+    }
+}
+
+/// Where the plots of a page are in `room`: as on the page, or in all of it if there is one alone.
+fn cells<'a>(plots: &'a [Plot], page: &layout::Page, room: Rect) -> Vec<(&'a Plot, Rect)> {
+    if let [one] = plots {
+        return vec![(one, room)];
+    }
+    let (cells, _) = page.lay(room);
+    let of = |plot: &'a Plot| {
+        let (_, rect) = cells.iter().find(|(id, _)| *id == plot.item)?;
+        Some((plot, *rect))
+    };
+    plots.iter().filter_map(of).collect()
 }
 
 // --- the drawing --------------------------------------------------------------------------------
@@ -359,10 +452,13 @@ impl Studio {
         if let Some((pane, image)) = map.as_mut().and_then(|m| Some((m.pane, m.ground.take()?))) {
             sheet.push(What::Image(pane, Arc::new(image), 1.0), None);
         }
-        let placed = self.place(&rows, room, look)?;
+        let placed = match &subject.page {
+            Some(page) => self.place_on(page, plots, room, look)?,
+            None => self.place(&rows, room, look)?,
+        };
 
         let (figures, ctx, kit) = (&mut self.figures, &self.ctx, &mut self.map);
-        let fonts: [FontId; TextRole::ALL.len()] = TextRole::ALL.map(pane::font_of);
+        let fonts: [FontId; TextRole::ALL.len()] = TextRole::ALL.map(figure::font_of);
         let mut once = true;
         let output = ctx.run_ui(input(sheet.rect().size()), |ui| {
             // egui may ask for a frame twice.
@@ -383,15 +479,24 @@ impl Studio {
             }
             for one in &placed {
                 let Some(kept) = figures.get_mut(&one.row.id) else { continue };
-                let mut lines = lines_of(&one.scene, one.rect.min);
+                // The heat maps first: they are under every line, and hide the grid.
+                let of_maps = one.scene.lines.iter().filter_map(|l| l.image.as_ref());
+                let mut lines: Vec<Shape> =
+                    of_maps.map(|image| sheet.image(image, one.rect.min)).collect();
+                lines.extend(lines_of(&one.scene, one.rect.min));
                 lines.extend(one.marks(kept, look));
                 plotcore_egui::paint_frame(&p, one.rect.min.to_vec2(), &one.scene, &fonts, &lines);
             }
-            let boxes = paint_pins(&p, &placed, figures, subject, look);
+            let mut boxes = paint_pins(&p, &placed, figures, subject, look);
+            for (one, boxes) in placed.iter().zip(&mut boxes) {
+                let from = one.rect.min.to_vec2();
+                boxes.labels = highlights::labels(&one.scene).map(|r| r.translate(from)).collect();
+            }
             for (one, boxes) in placed.iter().zip(&boxes) {
                 if let Some(corner) = look.legend {
                     one.paint_legend(&p, look, corner, boxes);
                 }
+                one.paint_made_by(&p, look);
             }
         });
         sheet.take(output.shapes.clone(), &mut self.fonts);
@@ -406,38 +511,54 @@ impl Studio {
     /// A row's figure as the picture is to have it, made if it is not there.
     fn dress(&mut self, subject: &Subject, row: &Row, look: &Look, last: bool) {
         if self.figures.get(&row.id).is_none_or(|k| k.built != row.built) {
-            let mut figure = pane::base_figure();
-            let lines = pane::make(&mut figure, &row.recipe);
+            let mut figure = figure::base_figure();
+            let lines = figure::make(&mut figure, &row.recipe);
             measure_with(&mut figure, &self.ctx);
             self.figures.insert(row.id, Kept { built: row.built.clone(), figure, lines });
         }
         let Some(Kept { figure: f, lines, .. }) = self.figures.get_mut(&row.id) else { return };
         let ground = carbon::tokens(look.dark).background;
-        let Subject { drawing, clock, .. } = *subject;
+        let Subject { drawing, mut clock, .. } = *subject;
+        let (mut whole, mut shown, mut timed) = (subject.whole, subject.x, None);
+        if let Some(of) = &row.across {
+            (whole, shown, clock, timed) = (of.whole, of.shown, of.axes.clock, of.axes.timed());
+        }
         Paint { dark: look.dark, drawing, clock, ground, pane: ground, crosshair: false }.apply(f);
         let _ = f.set_text("grid", if look.grid { "loose" } else { "none" });
         let _ = f.set_style("lineWidth", f64::from(look.lines.one));
-        // The time is numbered once, under the last of them.
-        let _ = f.set_bool("xAxis", last);
-        let _ = f.set_text("xLabel", if look.axes == AxisNames::All { "Time" } else { "" });
-        for ((_, line), of) in lines.iter().zip(&row.looks) {
-            let colour = pane::rgba(of.colours[usize::from(look.dark)], 1.0);
-            let scale = of.scale.clone();
-            let width = look.lines.of(scale.is_some());
-            let dress = Dress { colour: Some(colour), scale, width, dark: look.dark };
-            dress.put_on(f, *line);
-        }
         // The names of the axes, each in its own way: see `make`.
         let units = look.axes != AxisNames::None;
-        let common = row.recipe.common_unit().filter(|_| units).unwrap_or_default();
+        match &row.across {
+            // Each has its own, called as on the page.
+            Some(Across { axes, .. }) if units => axes.apply(f, lines),
+            Some(Across { axes, .. }) => {
+                let own = axes.own.iter().map(|x| OwnX { x: String::new(), ..x.clone() }).collect();
+                Named { x: String::new(), own, ..axes.clone() }.apply(f, lines);
+            }
+            None => {
+                let name = if look.axes == AxisNames::All { "Time" } else { "" };
+                let _ = f.set_text("xLabel", name);
+            }
+        }
+        // The time is numbered once, under the last of them.
+        let _ = f.set_bool("xAxis", last || row.across.is_some());
+        for ((_, line), of) in lines.iter().zip(&row.looks) {
+            let colour = figure::rgba(of.colours[usize::from(look.dark)], 1.0);
+            let scale = of.scale.clone();
+            let width = look.lines.of(scale.is_some());
+            let map = of.map.as_ref().map(|name| if units { name.clone() } else { String::new() });
+            let dress = Dress { colour: Some(colour), scale, width, dark: look.dark, map };
+            dress.put_on(f, *line);
+        }
+        let common = row.recipe.common_name().filter(|_| units).unwrap_or_default();
         let _ = f.set_text("yLabel", common);
         for ((_, line), of) in lines.iter().zip(&row.recipe.lines) {
             if row.recipe.shared.is_some() {
-                let _ = f.set_line_text(*line, "axisLabel", if units { &of.unit } else { "" });
+                let _ = f.set_line_text(*line, "axisLabel", if units { &of.axis } else { "" });
             }
         }
         // The view last: what it is fitted to is there now.
-        let [lo, hi] = subject.whole.unwrap_or([f64::NAN, f64::NAN]);
+        let [lo, hi] = whole.unwrap_or([f64::NAN, f64::NAN]);
         let _ = f.set_number("fitXLow", lo);
         let _ = f.set_number("fitXHigh", hi);
         for (_, line) in lines.iter() {
@@ -445,13 +566,15 @@ impl Studio {
             let _ = f.set_line_number(*line, "shift", 0.0);
         }
         let _ = f.reset_view();
-        if let Some([a, b]) = subject.x {
+        if let Some([a, b]) = shown {
             let _ = f.set_x_view(a, b);
             if let Some([lo, hi]) = row.y {
                 let _ = f.set_view(a, b, lo, hi);
             }
         }
-        pane::own_axes(f, lines, &row.own);
+        figure::own_axes(f, lines, &row.own);
+        let groups: &[_] = if look.highlights { &row.groups } else { &[] };
+        highlights::put_on(f, lines, groups, timed, look.dark);
     }
 
     /// Lay the figures out in `room`, one below the other, their panes as wide as one another and
@@ -481,8 +604,47 @@ impl Studio {
             };
             panes.into_iter().zip(gutters).map(place).collect()
         };
-        // What is around a pane goes by its numbers, and they by how large it is: some turns, and
-        // it holds still.
+        self.settle(rows, look, rects)
+    }
+
+    /// Lay the figures out where they are on their page, those one below the other with their panes
+    /// in line.
+    fn place_on<'a>(
+        &mut self,
+        page: &layout::Page,
+        plots: &'a [Plot],
+        room: Rect,
+        look: &Look,
+    ) -> Result<Vec<Placed<'a>>, String> {
+        let (mut rows, mut columns) = (Vec::new(), Vec::new());
+        for (plot, cell) in cells(plots, page, room) {
+            let gaps = GAP * plot.rows.len().saturating_sub(1) as f32;
+            let said: f32 = plot.rows.iter().map(Row::under).sum();
+            let tall = (cell.height() - gaps - said).max(1.0) / plot.rows.len().max(1) as f32;
+            let mut y = cell.top();
+            for row in &plot.rows {
+                rows.push(row);
+                columns.push(Rect::from_x_y_ranges(cell.x_range(), y..=y + tall));
+                y += tall + row.under() + GAP;
+            }
+        }
+        let rects = |gutters: &[Gutters]| {
+            pane::in_line(&columns, |i| {
+                let [left, right, ..] = gutters[i].0;
+                [left, right]
+            })
+        };
+        self.settle(&rows, look, rects)
+    }
+
+    /// The figures where `rects` has them by what is around their panes. That goes by their
+    /// numbers, and they by how large it is: some turns, and it holds still.
+    fn settle<'a>(
+        &mut self,
+        rows: &[&'a Row],
+        look: &Look,
+        rects: impl Fn(&[Gutters]) -> Vec<Rect>,
+    ) -> Result<Vec<Placed<'a>>, String> {
         let mut gutters = vec![Gutters([70.0, 14.0, 8.0, 8.0]); rows.len()];
         for _ in 0..4 {
             let placed = rects(&gutters);
@@ -498,7 +660,7 @@ impl Studio {
         }
         let mut out = Vec::with_capacity(rows.len());
         for (row, rect) in rows.iter().zip(rects(&gutters)) {
-            let scene = self.scene(row, rect.size(), look.scale, FORM_RUNS | FORM_BARS)?;
+            let scene = self.scene(row, rect.size(), look.scale, FORMS)?;
             out.push(Placed { row, rect, scene });
         }
         Ok(out)
@@ -515,17 +677,21 @@ impl Studio {
     }
 }
 
+/// What a picture is made of: the lines as they are, and what is filled and coloured in.
+const FORMS: i32 = FORM_RUNS | FORM_BARS | FORM_AREAS | FORM_IMAGE;
+
 /// Tell a figure how large a text is: as the painter sets it.
 pub(crate) fn measure_with(figure: &mut Figure, ctx: &Context) {
     let [wide, tall, high] = [(); 3].map(|()| ctx.clone());
     let width = move |text: &str, role: TextRole| {
-        let galley = wide
-            .fonts_mut(|f| f.layout_no_wrap(text.to_owned(), pane::font_of(role), Color32::WHITE));
+        let galley = wide.fonts_mut(|f| {
+            f.layout_no_wrap(text.to_owned(), figure::font_of(role), Color32::WHITE)
+        });
         f64::from(galley.size().x)
     };
     let height =
-        move |role: TextRole| f64::from(tall.fonts_mut(|f| f.row_height(&pane::font_of(role))));
-    let digits = move |role: TextRole| plotcore_egui::digit_height(&high, &pane::font_of(role));
+        move |role: TextRole| f64::from(tall.fonts_mut(|f| f.row_height(&figure::font_of(role))));
+    let digits = move |role: TextRole| plotcore_egui::digit_height(&high, &figure::font_of(role));
     let _ = figure.set_text_measure_digits(Box::new(width), Box::new(height), Box::new(digits));
 }
 
@@ -575,6 +741,19 @@ pub(crate) fn within(rect: Rect, a: Pos2, b: Pos2) -> f32 {
 pub(crate) fn lines_of(scene: &Scene, min: Pos2) -> Vec<Shape> {
     let at = |p: &[f64; 2]| min + vec2(p[0] as f32, p[1] as f32);
     let mut out = Vec::new();
+    // What is filled is under every line.
+    for line in scene.lines.iter().filter(|line| line.fill.alpha > 0.0) {
+        let fill = plotcore_egui::colour(line.fill);
+        for ring in &line.rings {
+            let points = ring.iter().map(at).collect();
+            out.push(Shape::Path(PathShape {
+                points,
+                closed: true,
+                fill,
+                stroke: PathStroke::NONE,
+            }));
+        }
+    }
     for line in &scene.lines {
         let ink = plotcore_egui::colour(line.colour);
         let stroke = plotcore_egui::stroke_of(line, min.to_vec2());
@@ -605,17 +784,37 @@ impl Placed<'_> {
             self.row.looks.iter().zip(&self.row.recipe.lines).zip(lines)
         {
             let LineLook { style, colours, marked, .. } = of;
-            let samples = recipe.samples();
-            let at = pane::marked(figure, *line, samples, style.marks, width, *marked);
+            let Some(samples) = recipe.samples() else { continue };
+            let at = figure::marked(figure, *line, samples, style.marks, width, *marked);
             let ink = colours[usize::from(look.dark)];
-            let drawn = pane::line_in(&self.scene, *line).filter(|l| !l.shades.is_empty());
+            let drawn = figure::line_in(&self.scene, *line).filter(|l| !l.shades.is_empty());
             let radius = style::mark_radius(look.lines.of(drawn.is_some()));
             for v in at.into_iter().flatten() {
-                let ink = drawn.map_or(ink, |l| pane::colour_on(l, v));
+                let ink = drawn.map_or(ink, |l| figure::colour_on(l, v));
                 out.extend(style::mark(self.rect.min + v, style.shape, radius, ink));
             }
         }
         out
+    }
+
+    /// Say under it what made what is in it, in line with its pane.
+    fn paint_made_by(&self, p: &egui::Painter, look: &Look) {
+        let mut job = egui::text::LayoutJob::default();
+        for (i, (text, colours)) in self.row.made_by.iter().enumerate() {
+            let format = |ink| egui::TextFormat::simple(carbon::sans(carbon::LABEL), ink);
+            if i > 0 {
+                job.append("  ·  ", 0.0, format(carbon::tokens(look.dark).text_secondary));
+            }
+            job.append(text, 0.0, format(colours[usize::from(look.dark)]));
+        }
+        if job.is_empty() {
+            return;
+        }
+        let left = self.pane().left();
+        job.wrap = egui::text::TextWrapping::truncate_at_width(self.rect.right() - left);
+        let text = p.layout_job(job);
+        let y = self.rect.bottom() + (MADE_BY - text.size().y) / 2.0;
+        p.galley(pos2(left, y), text, Color32::PLACEHOLDER);
     }
 
     /// Paint its legend into a corner of its pane, off the `boxes` in it if it can choose.
@@ -626,7 +825,7 @@ impl Placed<'_> {
         };
         let hides = |corner: Corner| {
             let rect = corner.place(pane, size, LEGEND_GAP);
-            let boxes = boxes.values.iter().chain(&boxes.times);
+            let boxes = boxes.values.iter().chain(&boxes.times).chain(&boxes.labels);
             let boxes = boxes.map(|b| b.intersect(rect)).filter(|b| b.is_positive());
             let lines = hidden(&self.scene, rect.translate(-self.rect.min.to_vec2()));
             lines + boxes.map(|b| b.area()).sum::<f32>()
@@ -750,11 +949,12 @@ impl<'a> Legend<'a> {
 
 // --- pinned cursors -----------------------------------------------------------------------------
 
-/// What the pinned cursors say in a plot, and where.
+/// What the pinned cursors say in a plot, and where; and where the labels of its highlights are.
 #[derive(Clone, Default)]
 struct Boxes {
     values: Vec<Rect>,
     times: Vec<Rect>,
+    labels: Vec<Rect>,
 }
 
 /// A pinned cursor in one plot: its samples there, the one its crosshair is on, and the time of
@@ -785,14 +985,14 @@ fn crossings(
         let says = |key: SeriesKey, y: f64| {
             let i = of(key);
             let unit = i.filter(|_| subject.units).map_or("", |i| &recipe.lines[i].unit);
-            pane::line_of(i.map(|i| looks[i].colour_at(y, look.dark)), y, unit)
+            figure::line_of(i.map(|i| looks[i].colour_at(y, look.dark)), y, unit)
         };
         let wanted = lines.iter().filter(|(k, _)| pin.everywhere || *k == pin.key);
         let sampled: Vec<_> = wanted
-            .filter_map(|&(k, line)| Some((k, line, recipe.lines[of(k)?].samples())))
+            .filter_map(|&(k, line)| Some((k, line, recipe.lines[of(k)?].samples()?)))
             .collect();
-        let told = pane::told_at(figure, sampled, pin.time, None, one.rect.min, &says);
-        let Some(cross) = pane::crossed(&told, pin.time, 0.0, Some(pin.key)) else { continue };
+        let told = figure::told_at(figure, sampled, pin.time, None, one.rect.min, &says);
+        let Some(cross) = figure::crossed(&told, pin.time, 0.0, Some(pin.key)) else { continue };
         let [x0, x1, ..] = figure.view();
         let x = told[cross].1;
         let time = figure.axis_text(Axis::X, x, x0, x1);
@@ -823,7 +1023,7 @@ fn paint_pins(
     for Crossing { plot, told, cross, .. } in &all {
         let (pane, chrome) = (placed[*plot].pane(), &placed[*plot].scene.chrome);
         let inside = p.with_clip_rect(pane);
-        cursor::crosshair(&inside, pane, told[*cross].2.at, pane::hairs_of(chrome));
+        cursor::crosshair(&inside, pane, told[*cross].2.at, figure::hairs_of(chrome));
     }
     for (plot, (one, boxes)) in placed.iter().zip(&mut boxes).enumerate() {
         let last = plot + 1 == placed.len();

@@ -362,6 +362,8 @@ pub struct Ground {
     /// What is around the bands and between them: neither the darkest of their colours is like it
     /// nor the lightest, as either is like the ground of a theme.
     pub edge: Color32,
+    /// What is around a stretch of a path that is highlighted.
+    pub highlight: Color32,
     /// There is a map under them that has colours of its own: what is faint lets it through.
     pub on_map: bool,
     /// As how many times as wide as on the screen everything is.
@@ -376,6 +378,7 @@ impl Ground {
         Ground {
             colour: t.background,
             edge: t.border_subtle_01,
+            highlight: t.post_highlight,
             on_map,
             wider: 1.0,
             outlines: false,
@@ -2111,6 +2114,7 @@ mod tests {
             colour: Color32::WHITE,
             offset: 0.0,
             window: [100.0, 400.0],
+            groups: Vec::new(),
             bands: vec![band],
         }];
         let clip = Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0));

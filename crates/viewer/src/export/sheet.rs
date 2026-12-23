@@ -17,7 +17,7 @@ use egui::epaint::{ClippedShape, ColorMode, PathShape, PathStroke, RectShape, Te
 use egui::text::LayoutSection;
 use egui::{
     pos2, vec2, Color32, ColorImage, CornerRadius, FontFamily, Pos2, Rangef, Rect, Shape,
-    StrokeKind, Vec2,
+    StrokeKind, TextureId, Vec2,
 };
 use resvg::tiny_skia::{self, Path, PathBuilder, PathSegment, Pixmap, Transform};
 use resvg::usvg;
@@ -121,6 +121,8 @@ pub struct Sheet {
     /// What is behind it, if anything.
     pub ground: Option<Color32>,
     pub drawn: Vec<Drawn>,
+    /// The images that are painted on it, by the number that a shape has for its texture.
+    images: Vec<Arc<ColorImage>>,
 }
 
 /// The fonts a sheet's letters are taken from, kept from one sheet to the next.
@@ -137,7 +139,8 @@ impl Fonts {
 
 impl Sheet {
     pub fn new(pixels: [u32; 2], scale: f32, extent: Extent) -> Sheet {
-        Sheet { pixels, scale, extent, title: String::new(), ground: None, drawn: Vec::new() }
+        let (title, drawn, images) = (String::new(), Vec::new(), Vec::new());
+        Sheet { pixels, scale, extent, title, ground: None, drawn, images }
     }
 
     /// All of it, in its units.
@@ -177,6 +180,19 @@ impl Sheet {
         // What is all inside of it needs no clip, nor does the sheet's own edge cut anything.
         let clip = clip.filter(|c| !c.contains_rect(reach.intersect(self.rect())));
         self.drawn.push(Drawn { what, clip });
+    }
+
+    /// An image of a scene that begins at `min` as a shape, to be painted where it is among the
+    /// others: there is no texture of it, but the sheet knows it when it takes what was painted.
+    pub fn image(&mut self, image: &plotcore::Image, min: Pos2) -> Shape {
+        let at = &image.rect;
+        let [x, y, w, h] = [at.x, at.y, at.width, at.height].map(|v| v as f32);
+        let texture = TextureId::User(self.images.len() as u64);
+        let size = [image.width, image.height];
+        self.images.push(Arc::new(ColorImage::from_rgba_premultiplied(size, &image.rgba)));
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        let rect = Rect::from_min_size(min + vec2(x, y), vec2(w, h));
+        Shape::image(texture, rect, whole, Color32::WHITE)
     }
 
     /// Take what was painted.
@@ -249,7 +265,14 @@ impl Sheet {
                 let paint = self.paint_of(&p.stroke, clip);
                 self.line(path, p.stroke.width, paint, clip);
             }
-            Shape::Mesh(m) => self.ramp(m, clip),
+            Shape::Mesh(m) => match m.texture_id {
+                TextureId::User(n) => {
+                    let Some(image) = self.images.get(n as usize) else { return };
+                    let what = What::Image(m.calc_bounds(), image.clone(), 1.0);
+                    self.push(what, Some(clip));
+                }
+                TextureId::Managed(_) => self.ramp(m, clip),
+            },
             Shape::Rect(r) => self.rectangle(r, clip),
             Shape::Text(t) => self.text(t, clip, fonts),
             // Nothing a plot is made of.

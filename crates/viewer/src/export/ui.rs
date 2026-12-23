@@ -10,7 +10,7 @@ use std::sync::Arc;
 use egui::{pos2, vec2, Color32, Context, Mesh, Rect, RichText, Sense, Ui, Vec2};
 
 use super::size::{self, Ratio, Size, Unit};
-use super::{file_name, preview_job, MAP, PLOT};
+use super::{file_name, preview_job, MAP, PLOT, TAB};
 use super::{AxisNames, Choices, Corner, Format, Look, Page, Subject};
 use crate::app::App;
 use crate::carbon::{self, Button, Dropdown, Hint as _, Severity};
@@ -28,7 +28,10 @@ use crate::watermark::Watermark;
 pub enum Of {
     /// A plot or a group.
     Plot(ItemId),
+    /// All plots over time.
     All,
+    /// All plots of the tab of the Analysis that is open.
+    Page,
     /// The map, alone or with the plots below it.
     Map,
 }
@@ -100,6 +103,7 @@ pub struct Geom {
     pub more: Rect,
     /// The boxes under More Options: grid, axis names, pinned cursors, transparent.
     pub options: [Rect; 4],
+    pub highlights: Rect,
     pub map: MapGeom,
     /// The entries of the list that is open.
     pub list: Vec<(String, Rect)>,
@@ -146,6 +150,7 @@ impl Default for Geom {
             format: none,
             more: none,
             options: [none; 4],
+            highlights: none,
             map: MapGeom::default(),
             list: Vec::new(),
             preview: none,
@@ -159,7 +164,8 @@ impl Default for Geom {
 impl Window {
     /// Whether a file is written for each plot.
     fn each(&self) -> bool {
-        self.of == Of::All && self.choices.each && self.subject.plots.len() > 1
+        let several = matches!(self.of, Of::All | Of::Page) && self.subject.plots.len() > 1;
+        several && self.choices.each
     }
 
     /// Whether there are plots in it.
@@ -177,7 +183,7 @@ impl Window {
 
     /// The `n`th picture.
     pub fn page(&self, n: usize) -> Page {
-        let Choices { size, dark, transparent, grid, wider, pins, .. } = self.choices;
+        let Choices { size, dark, transparent, grid, wider, pins, highlights, .. } = self.choices;
         let each = self.each();
         let plots = match (each, self.plots()) {
             (true, _) => n..n + 1,
@@ -187,6 +193,10 @@ impl Window {
         let map = self.subject.map.as_ref().filter(|_| self.of == Of::Map);
         let name = match (map, &self.subject.plots[plots.clone()]) {
             (Some(map), _) => map.name(),
+            (None, _) if self.of == Of::Page && !each => {
+                let page = self.subject.page.as_ref();
+                Name::plain(page.map_or("", |page| page.name.as_str()))
+            }
             (None, [one]) => one.name(self.called),
             (None, all) => Name::plain(format!("{} plots", all.len())),
         };
@@ -212,6 +222,7 @@ impl Window {
             wider,
             axes: if self.choices.axes { AxisNames::All } else { AxisNames::None },
             pins,
+            highlights,
             watermark: self.watermark.then(|| self.mark.clone()),
         };
         // A file is called what its picture is, if that has a title.
@@ -261,8 +272,7 @@ impl App {
                 let there = !subject.plots.is_empty();
                 [false, true].map(|plots| self.map_size(map.size(), plots && there).0)
             }
-            (Of::Plot(item), _) => [self.pane.drawn_size(Some(item)); 2],
-            _ => [self.pane.drawn_size(None); 2],
+            _ => [self.drawn_size(&subject); 2],
         };
         let pixels = |side: f32| (side * self.pixels_per_point).round().max(1.0) as u32;
         let screen = drawn.map(|size| [size.x, size.y].map(pixels));
@@ -285,18 +295,19 @@ impl App {
         });
     }
 
-    /// All there is to draw: of every plot, also those on other pages, but for those that are
-    /// minimised.
+    /// All there is to draw: over time of every plot, also those on other pages of the stack, but
+    /// for those that are minimised.
     fn export_subject(&self, of: Of) -> Subject {
         let items: Vec<ItemId> = match of {
             Of::Map => return self.map_subject(),
+            Of::Page => return self.page_subject(),
             Of::Plot(item) => vec![item],
             Of::All => {
                 let all = self.pane.model.items.iter();
                 all.filter(|i| !i.collapsed).map(|i| i.id).collect()
             }
         };
-        self.pane.subject(self, &items)
+        self.subject_of(&items)
     }
 
     /// Close it, and let go of what was made for its pictures.
@@ -349,7 +360,11 @@ pub fn dialog(ctx: &Context, app: &mut App) {
             let pages: Vec<Page> = (0..window.count()).map(|n| window.page(n)).collect();
             let name = (!window.each()).then(|| file_name(&pages[0].name));
             let order = app.order(window.subject.clone(), pages, true);
-            let noun = if window.of == Of::Map { MAP } else { PLOT };
+            let noun = match window.of {
+                Of::Map => MAP,
+                Of::Page if !window.each() => TAB,
+                _ => PLOT,
+            };
             match doing {
                 Answer::Copy => app.copy(noun, order),
                 _ => app.save(noun, order, name, window.choices.format),
@@ -407,6 +422,8 @@ fn show(ctx: &Context, window: &mut Window, busy: bool, geom: &mut Geom) -> Opti
     let heading = match window.of {
         Of::Plot(_) => "Export Plot".to_owned(),
         Of::Map => "Export Map".to_owned(),
+        Of::Page if many == 1 => "Export Tab: 1 plot".to_owned(),
+        Of::Page => format!("Export Tab: {many} plots"),
         Of::All if many == 1 => "Export All: 1 plot".to_owned(),
         Of::All => format!("Export All: {many} plots"),
     };
@@ -473,14 +490,17 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
         map_of(ui, window, width, geom);
         ui.add_space(4.0);
     }
-    if window.of == Of::All && window.subject.plots.len() > 1 {
+    if matches!(window.of, Of::All | Of::Page) && window.subject.plots.len() > 1 {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
             let each = &mut window.choices.each;
             let one = carbon::radio_value(ui, each, false, "One picture");
             let all = carbon::radio_value(ui, each, true, "One file each");
             geom.each = [one.rect, all.rect];
-            one.hint("All plots below one another, on one time axis");
+            one.hint(match window.of {
+                Of::Page => "All plots where they are on the tab",
+                _ => "All plots below one another, on one time axis",
+            });
             all.hint("A file for every plot, in a folder, numbered and with the plot's name");
         });
         ui.add_space(4.0);
@@ -570,6 +590,17 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
             let value = if pinned { &mut choices.pins } else { &mut none };
             carbon::checkbox(ui, value, "Pinned Cursors")
         });
+        let marked = subject.highlighted();
+        let marks = ui.add_enabled_ui(marked, |ui| {
+            let mut none = false;
+            let value = if marked { &mut choices.highlights } else { &mut none };
+            carbon::checkbox(ui, value, "Highlights")
+        });
+        geom.highlights = marks.inner.rect;
+        marks
+            .inner
+            .hint("What highlight scripts found")
+            .hint_disabled("Nothing is highlighted in it");
         let through = ui.add_enabled_ui(choices.format.sees_through(), |ui| {
             let mut none = false;
             let value =

@@ -1,0 +1,179 @@
+//! The Analysis tab: plots whose x is anything, on pages that can be split as one likes.
+//!
+//! [`layout`] is what is on which page and where; it knows nothing of how that is drawn. [`axes`]
+//! is what the plots are over, [`pane`] draws a page and what is done to it with the mouse, and
+//! [`tabs`] is the bar over it, with a tab for each.
+
+pub mod axes;
+pub mod layout;
+pub mod pane;
+pub mod tabs;
+
+use egui::Vec2;
+
+use crate::app::App;
+use crate::files::SeriesKey;
+use crate::layout::{Dragged, GroupMode, Item, ItemId};
+use layout::{Page, PageId, Pages, Place};
+pub use pane::AnalysisState;
+
+/// What is done to the pages: [`crate::app::Action::Page`].
+#[derive(Clone, Debug)]
+pub enum Act {
+    Add,
+    Open(PageId),
+    /// Take a page away, with its plots.
+    Close(PageId),
+    Rename(PageId, String),
+    /// Have a page be the one at that place.
+    Move(PageId, usize),
+    /// Whether plots over the same x move together.
+    Link(PageId, bool),
+    Put(Dragged, PageId, Place),
+    XMode(ItemId, GroupMode),
+    /// Whether an axis, x or y, is logarithmic.
+    Log(ItemId, usize, bool),
+}
+
+/// How large a page is taken to be before one was drawn.
+const ROOM: Vec2 = Vec2::new(1000.0, 700.0);
+
+impl App {
+    /// Whether what is done to a series is done to the page that is open, and not to the plots over
+    /// time.
+    pub fn on_a_page(&self) -> bool {
+        self.tab == crate::tab::Tab::Analysis
+    }
+
+    /// Whether a series can be plotted in the tab that is open: over time only what is over time.
+    pub fn fits_tab(&self, key: SeriesKey) -> bool {
+        self.plottable(key) || (self.on_a_page() && self.drawable(key))
+    }
+
+    /// Whether a series is plotted in the tab that is open.
+    pub fn is_plotted(&self, key: SeriesKey) -> bool {
+        match self.on_a_page() {
+            true => self.analysis.pages.active().contains(key),
+            false => self.pane.model.contains(key),
+        }
+    }
+
+    /// What is plotted in the tab that is open.
+    pub fn plotted_here(&self) -> Vec<SeriesKey> {
+        match self.on_a_page() {
+            true => self.analysis.pages.active().plotted(),
+            false => self.pane.model.plotted().collect(),
+        }
+    }
+
+    /// Something is dragged from elsewhere, to be dropped on what is open.
+    pub(crate) fn start_drag(
+        &mut self,
+        what: Dragged,
+        label: crate::names::Name,
+        colour: Option<crate::colourmap::Swatch>,
+    ) {
+        match self.on_a_page() {
+            true => self.analysis.start_drag(crate::plot_header::Drag { what, label, colour }),
+            false => self.pane.start_drag(what, label, colour),
+        }
+    }
+
+    /// Whether the axes of a plot are logarithmic, x and y: as it was said, or as the scripts of all
+    /// of its series say.
+    pub(crate) fn logs(&self, item: &Item, members: &[SeriesKey]) -> [bool; 2] {
+        [0, 1].map(|axis| {
+            let theirs = || members.iter().all(|&key| self.log_of(key)[axis]);
+            item.log[axis].unwrap_or_else(theirs)
+        })
+    }
+
+    pub(crate) fn logs_of(&self, item: &Item) -> [bool; 2] {
+        self.logs(item, &item.members)
+    }
+
+    /// Plot a series on the page that is open, if it is not there.
+    pub(crate) fn plot_here(&mut self, key: SeriesKey) {
+        if self.drawable(key) {
+            let room = self.analysis.room().unwrap_or(ROOM);
+            self.analysis.pages.add(key, room);
+        }
+    }
+
+    /// Whether a series can be drawn at all: it is of numbers, and no highlights.
+    pub(crate) fn drawable(&self, key: SeriesKey) -> bool {
+        self.kind_of(key) != crate::post::ScriptKind::Highlight
+            && self.info(key).is_some_and(|s| s.dtype.is_plottable())
+    }
+
+    pub(crate) fn group_here(&mut self, keys: &[SeriesKey], mode: GroupMode) {
+        let keys: Vec<SeriesKey> = keys.iter().copied().filter(|&k| self.drawable(k)).collect();
+        let room = self.analysis.room().unwrap_or(ROOM);
+        if let Some(id) = self.analysis.pages.add_group(&keys, room) {
+            self.analysis.pages.set_mode(id, mode);
+            self.tell_x_apart(id);
+        }
+    }
+
+    /// Give each plot of a group an x of its own where they are not over the same.
+    fn tell_x_apart(&mut self, id: ItemId) {
+        let Some(item) = self.analysis.pages.item(id) else { return };
+        let mut over = item.members.iter().map(|&key| self.x_axis(key));
+        let same = over.next().is_none_or(|first| over.all(|x| x.goes_with(&first)));
+        if !same && item.x_mode == GroupMode::Same {
+            self.analysis.pages.set_x_mode(id, GroupMode::Separate);
+        }
+    }
+
+    pub(crate) fn detach_here(&mut self, id: ItemId, key: SeriesKey) {
+        let room = self.analysis.room().unwrap_or(ROOM);
+        if let Err(why) = self.analysis.pages.detach(id, key, room) {
+            self.notify(why.says(), false);
+        }
+    }
+
+    pub(crate) fn ungroup_here(&mut self, id: ItemId) {
+        let room = self.analysis.room().unwrap_or(ROOM);
+        if let Err(why) = self.analysis.pages.ungroup(id, room) {
+            self.notify(why.says(), false);
+        }
+    }
+
+    /// Take everything off the page that is open.
+    pub(crate) fn clear_page(&mut self) {
+        let page: &mut Page = self.analysis.pages.active_mut();
+        page.root = None;
+    }
+
+    pub(crate) fn act_on_page(&mut self, act: Act) {
+        let room = self.analysis.room().unwrap_or(ROOM);
+        let pages: &mut Pages = &mut self.analysis.pages;
+        match act {
+            Act::Add => {
+                pages.add_page();
+            }
+            Act::Open(id) => pages.open(id),
+            Act::Close(id) => pages.remove_page(id),
+            Act::Rename(id, name) => pages.rename(id, &name),
+            Act::Move(id, to) => pages.move_page(id, to),
+            Act::Link(id, yes) => self.analysis.link(id, yes),
+            Act::Put(what, page, place) => {
+                if let Dragged::Series(key) = what {
+                    if !self.drawable(key) {
+                        return;
+                    }
+                }
+                match self.analysis.pages.drop(what, page, place, room) {
+                    Ok(id) => self.tell_x_apart(id),
+                    Err(why) => self.notify(why.says(), false),
+                }
+            }
+            Act::XMode(id, mode) => pages.set_x_mode(id, mode),
+            Act::Log(id, axis, yes) => {
+                if let Some(item) = pages.item_mut(id) {
+                    item.log[axis] = Some(yes);
+                }
+            }
+        }
+    }
+}

@@ -6,23 +6,29 @@ use std::path::{Path, PathBuf};
 
 use egui::{CornerRadius, Margin, RichText, Ui};
 
+use super::ScriptKind;
 use crate::carbon;
 
 /// A file longer than this is not shown.
 const MOST: u64 = 256 * 1024;
 
-/// The files of the scripts in a folder: those the host reads as scripts, in its order.
+/// The files of the scripts in a folder: those the host reads as scripts, in its order, each
+/// after the folder of its kind.
 pub fn scripts_in(folder: &Path) -> std::io::Result<Vec<String>> {
-    let mut names: Vec<String> = std::fs::read_dir(folder)?
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| {
+    std::fs::read_dir(folder)?;
+    let mut all = Vec::new();
+    for kind in ScriptKind::ALL.map(ScriptKind::folder) {
+        // Not every one of them has to be there.
+        let there = std::fs::read_dir(folder.join(kind)).into_iter().flatten().flatten();
+        let names = there.filter_map(|e| e.file_name().into_string().ok()).filter(|name| {
             let python = Path::new(name).extension().is_some_and(|x| x.eq_ignore_ascii_case("py"));
             python && !name.starts_with(['_', '.'])
-        })
-        .collect();
-    names.sort();
-    Ok(names)
+        });
+        let mut names: Vec<String> = names.map(|name| format!("{kind}/{name}")).collect();
+        names.sort();
+        all.extend(names);
+    }
+    Ok(all)
 }
 
 /// The text of one script at a time, read when another is shown and not at every frame.
@@ -113,19 +119,25 @@ mod tests {
         let folder = std::env::temp_dir().join(name);
         assert!(scripts_in(&folder).is_err(), "there is no such folder yet");
         std::fs::create_dir_all(&folder).unwrap();
-        for name in ["b.py", "a.PY", "_shared.py", ".hidden.py", "README.md"] {
+        assert_eq!(scripts_in(&folder).unwrap(), Vec::<String>::new());
+        std::fs::create_dir_all(folder.join("analysis")).unwrap();
+        std::fs::create_dir_all(folder.join("timeseries")).unwrap();
+        let files = ["old.py", "analysis/a.py", "timeseries/b.py", "timeseries/a.PY"];
+        let others = ["timeseries/_shared.py", "timeseries/.hidden.py", "timeseries/README.md"];
+        for name in files.into_iter().chain(others) {
             std::fs::write(folder.join(name), name).unwrap();
         }
-        assert_eq!(scripts_in(&folder).unwrap(), ["a.PY", "b.py"]);
+        let found = ["timeseries/a.PY", "timeseries/b.py", "analysis/a.py"];
+        assert_eq!(scripts_in(&folder).unwrap(), found);
 
         let mut source = Source::default();
-        let path = folder.join("b.py");
+        let path = folder.join("timeseries/b.py");
         source.read(&path, 1);
-        assert_eq!(source.text(), Ok("b.py"));
+        assert_eq!(source.text(), Ok("timeseries/b.py"));
         // Changed, it is read again once that is asked for.
         std::fs::write(&path, "changed").unwrap();
         source.read(&path, 1);
-        assert_eq!(source.text(), Ok("b.py"));
+        assert_eq!(source.text(), Ok("timeseries/b.py"));
         source.read(&path, 2);
         assert_eq!(source.text(), Ok("changed"));
         source.read(&folder.join("gone.py"), 2);

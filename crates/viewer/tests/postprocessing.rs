@@ -8,10 +8,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui::{Pos2, RawInput, Rect, Vec2};
-use multi_viewer::app::{Action, App, Selection, SeriesData};
+use multi_viewer::app::{Action, App, Selection, SeriesData, Transform};
+use multi_viewer::export::{Look, Studio};
 use multi_viewer::files::{FileId, SeriesKey, Status};
-use multi_viewer::post::{self, Derived, PostSettings, Registry};
+use multi_viewer::geo::{guess::guess, Kind};
+use multi_viewer::layout::GroupMode;
+use multi_viewer::post::asked::{Asked, File};
+use multi_viewer::post::{self, Derived, PostSettings, Range, Registry, ScriptKind, Shape, Span};
 use multi_viewer::settings::Settings;
+use multi_viewer::tab::Tab;
 use multi_viewer::tree::Row;
 use multi_viewer::units::{self, Measure};
 use serde_json::{json, Value};
@@ -51,8 +56,11 @@ impl Rig {
         let folder = std::env::temp_dir().join(folder);
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
+        for kind in ScriptKind::ALL {
+            std::fs::create_dir_all(folder.join(kind.folder())).unwrap();
+        }
         for (name, text) in scripts {
-            std::fs::write(folder.join(name), text).unwrap();
+            std::fs::write(folder.join(placed(name)), text).unwrap();
         }
         let mut app = App::new();
         let post = PostSettings { python, folder: folder.display().to_string() };
@@ -72,9 +80,21 @@ impl Rig {
     }
 
     fn frame(&mut self) {
+        self.frame_with(Vec::new());
+    }
+
+    /// Have the pointer there, for as long as it takes to be seen.
+    fn hover(&mut self, at: Pos2) {
+        self.frame_with(vec![egui::Event::PointerMoved(at)]);
+        self.frame();
+        self.frame();
+    }
+
+    fn frame_with(&mut self, events: Vec<egui::Event>) {
         let size = Vec2::new(1200.0, 800.0);
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
             ..RawInput::default()
         };
         let app = &mut self.app;
@@ -110,9 +130,10 @@ impl Rig {
 
     /// Process a series with a script; the result's id.
     fn run(&mut self, source: SeriesKey, script: &str) -> FileId {
-        self.act(Action::AddResult(source, script.to_owned()));
+        let script = placed(script);
+        self.act(Action::AddResult(source, script.clone()));
         let d = self.app.post.results.last().expect("a result");
-        assert_eq!((d.source, d.script.as_str()), (source, script));
+        assert_eq!((d.source, &d.script), (source, &script));
         d.id
     }
 
@@ -146,6 +167,14 @@ impl Rig {
     }
 }
 
+/// A script's place in the folder, or its key: a time series script's, unless it says more.
+fn placed(name: &str) -> String {
+    match name.contains('/') || name.ends_with(".md") {
+        true => name.to_owned(),
+        false => format!("timeseries/{name}"),
+    }
+}
+
 fn close(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs())))
@@ -160,10 +189,11 @@ def process(series, by):
 "#;
 
 #[test]
-fn every_example_makes_a_series() {
+fn every_example_of_a_time_series_makes_one() {
     let Some(mut rig) = Rig::new("examples", &post::EXAMPLES) else { return };
     let scripts = rig.app.post.scripts().to_vec();
-    let names: Vec<&str> = scripts.iter().map(|s| s.name.as_str()).collect();
+    let of = |kind: ScriptKind| scripts.iter().filter(move |s| s.kind == kind);
+    let names: Vec<&str> = of(ScriptKind::TimeSeries).map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["Clip", "Derivative", "Integral", "Moving average", "Resample"]);
     assert!(scripts.iter().all(|s| s.error.is_none() && !s.description.is_empty()));
     let key = rig.series(0);
@@ -297,14 +327,15 @@ fn a_script_that_cannot_be_used_is_listed_with_why() {
         ("f.py", named("SETTINGS = {'n': None}\ndef process(s, n): pass"), "SETTINGS['n'] must be"),
         ("g.py", named("SETTINGS = {'a b': 1}\ndef process(s, **k): pass"), "cannot be the name"),
         ("h.py", named("SETTINGS = {'n': []}\ndef process(s, n): pass"), "at least one"),
-        ("i.py", named("raise SystemExit"), "SystemExit"),
+        ("i.py", "NAME = str(1)\nraise SystemExit".to_owned(), "SystemExit"),
     ];
     let mut all: Vec<(&str, &str)> = scripts.iter().map(|(n, t, _)| (*n, t.as_str())).collect();
     all.extend([("ok.py", DOUBLE), ("_helper.py", "1 / 0"), ("notes.txt", "no script")]);
     let Some(mut rig) = Rig::new("unusable", &all) else { return };
     let found = rig.app.post.scripts().to_vec();
     let keys: Vec<&str> = found.iter().map(|s| s.key.as_str()).collect();
-    assert_eq!(keys, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "ok"]);
+    let named = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "ok"].map(placed);
+    assert_eq!(keys, named);
     for ((name, _, says), script) in scripts.iter().zip(&found) {
         let error = &script.error.as_ref().expect(name).text;
         assert!(error.contains(says), "{name}: {error}");
@@ -312,7 +343,7 @@ fn a_script_that_cannot_be_used_is_listed_with_why() {
     assert!(found[9].error.is_none());
     // One of them makes nothing.
     let key = rig.series(0);
-    rig.act(Action::AddResult(key, "a".into()));
+    rig.act(Action::AddResult(key, placed("a")));
     assert!(rig.app.post.results.is_empty());
 }
 
@@ -322,7 +353,8 @@ fn a_script_is_told_what_the_file_says() {
 NAME = "Told"
 def process(series):
     import json
-    told = {k: v for k, v in vars(series).items() if k not in ("values", "time")}
+    names = "comment file groups metadata name start_time time_unit unit alias kind"
+    told = {k: getattr(series, k) for k in names.split()}
     raise ValueError(json.dumps(told))
 "#;
     let Some(mut rig) = Rig::new("told", &[("told.py", says), ("double.py", DOUBLE)]) else {
@@ -341,10 +373,7 @@ def process(series):
     assert_eq!(first["time_unit"], json!("s"));
     assert_eq!(first["unit"], json!(info.unit.ucum.clone().unwrap_or_default()));
     assert_eq!(first["metadata"].as_object().unwrap().len(), info.metadata.len());
-    let mut names: Vec<&str> = first.as_object().unwrap().keys().map(String::as_str).collect();
-    names.sort_unstable();
-    let want = ["comment", "file", "groups", "metadata", "name", "start_time", "time_unit", "unit"];
-    assert_eq!(names, want);
+    assert_eq!((&first["alias"], &first["kind"]), (&json!(""), &json!("series")));
     // A unit set by hand is the one it is told, and telling it makes the result anew.
     rig.act(Action::SetUnit(key, Some(Unit::from_raw("km/h"))));
     assert_eq!(told(&rig, id)["unit"], json!("km/h"));
@@ -359,10 +388,13 @@ def process(series):
 #[test]
 fn a_result_is_made_again_when_what_it_depends_on_changes() {
     let Some(mut rig) = Rig::new("again", &post::EXAMPLES) else { return };
-    std::fs::write(rig.folder.join("double.py"), DOUBLE).unwrap();
+    std::fs::write(rig.folder.join("timeseries/double.py"), DOUBLE).unwrap();
     rig.app.want_scripts();
     rig.settle();
-    assert!(rig.app.post.script("double").is_some(), "a script added to the folder is read");
+    assert!(
+        rig.app.post.script("timeseries/double").is_some(),
+        "a script added to the folder is read"
+    );
     let key = rig.series(0);
     let (values, time) = rig.given(key);
     let times = |by: f64| values.iter().map(|v| v * by).collect::<Vec<_>>();
@@ -396,13 +428,14 @@ fn a_result_is_made_again_when_what_it_depends_on_changes() {
     assert_eq!(rig.samples(four).unwrap().1[0], 7.0);
 
     // The script.
-    std::fs::write(rig.folder.join("double.py"), DOUBLE.replace("* by", "* by + 1")).unwrap();
+    std::fs::write(rig.folder.join("timeseries/double.py"), DOUBLE.replace("* by", "* by + 1"))
+        .unwrap();
     rig.act(Action::ReloadScripts);
     assert!(close(
         &rig.samples(double).unwrap().0,
         &values.iter().map(|v| v * 5.0 + 1.0).collect::<Vec<_>>()
     ));
-    std::fs::remove_file(rig.folder.join("double.py")).unwrap();
+    std::fs::remove_file(rig.folder.join("timeseries/double.py")).unwrap();
     // The row of a result stays as it is while they are read: no icon comes or goes.
     rig.frame();
     let icons = |rig: &Rig| (rig.app.post.last.gears.clone(), rig.app.post.last.closes.clone());
@@ -413,7 +446,7 @@ fn a_result_is_made_again_when_what_it_depends_on_changes() {
     assert_eq!(rig.app.post.registry, Registry::Loading);
     assert!(!before.0.is_empty() && icons(&rig) == before);
     rig.settle();
-    assert!(rig.samples(double).unwrap_err().contains("no script double.py any more"));
+    assert!(rig.samples(double).unwrap_err().contains("no script timeseries/double.py any more"));
     assert!(rig.samples(four).is_err() && rig.samples(derivative).is_ok());
 
     // What Transform Data does to the plot is not the script's.
@@ -431,13 +464,14 @@ fn a_script_that_never_ends_is_stopped() {
     };
     let key = rig.series(0);
     for script in ["forever", "double"] {
-        rig.app.act(Action::AddResult(key, script.into()));
+        rig.app.act(Action::AddResult(key, placed(script)));
         for _ in 0..30 {
             rig.frame();
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    assert!(rig.app.python_does().unwrap().starts_with("Running Forever on "));
+    let does = rig.app.python_does().unwrap();
+    assert!(does.starts_with("1 of 2 · Forever on "), "{does}");
     let [forever, double] = [0, 1].map(|i| rig.app.post.results[i].id);
     assert!(rig.result(forever).keeps_waiting() && rig.app.post.last.stop.is_some());
     // Both: the one waited for the other.
@@ -452,7 +486,7 @@ fn a_script_that_never_ends_is_stopped() {
         rig.frame();
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::fs::write(rig.folder.join("forever.py"), DOUBLE).unwrap();
+    std::fs::write(rig.folder.join("timeseries/forever.py"), DOUBLE).unwrap();
     rig.act(Action::ReloadScripts);
     assert!(rig.samples(forever).is_ok());
 }
@@ -618,4 +652,814 @@ fn a_python_without_numpy_or_none_at_all_is_said() {
     rig.settle();
     assert!(matches!(rig.app.post.registry, Registry::Loaded(_)));
     assert_eq!(rig.samples(id).unwrap(), before);
+}
+
+// --- analyses, highlights and KPIs -----------------------------------------------------------
+
+/// Four seconds of a sine of 5 Hz and an amplitude of 2, a thousand samples a second, whatever it
+/// is made of.
+const SINE: &str = r#"
+import numpy as np
+NAME = "Sine"
+def process(series):
+    time = np.arange(4000) / 1000
+    return {"values": 2 * np.sin(2 * np.pi * 5 * time), "time": time, "unit": "m/s2"}
+"#;
+
+impl Rig {
+    /// What an analysis made: its values, its x, and what it says of itself.
+    fn analysis(&self, id: FileId) -> (Vec<f64>, Vec<f64>, &post::Analysis) {
+        let (values, x) = self.samples(id).unwrap();
+        (values, x, self.result(id).analysis().expect("an analysis"))
+    }
+
+    /// Everything Python did since this was asked last.
+    fn since(&self, before: &mut post::python::Counted) -> [u64; 3] {
+        let now = self.app.post.counted();
+        let was = std::mem::replace(before, now);
+        [now.starts - was.starts, now.scripts - was.scripts, now.samples - was.samples]
+    }
+}
+
+#[test]
+fn every_example_of_an_analysis_and_of_highlights_says_what_is_there() {
+    let mut scripts = post::EXAMPLES.to_vec();
+    scripts.push(("sine.py", SINE));
+    let Some(mut rig) = Rig::new("analyses", &scripts) else { return };
+    let source = rig.series(0);
+    let sine = rig.run(source, "sine");
+    let sine_key = rig.result(sine).key();
+    let most = |y: &[f64], x: &[f64]| {
+        let i = (0..y.len()).max_by(|&a, &b| y[a].total_cmp(&y[b])).unwrap();
+        (x[i], y[i])
+    };
+
+    // The amplitude of a sine is its own, whatever the window and the segment.
+    let spectrum = rig.run(sine_key, "analysis/spectrum");
+    for (window, segment) in [("Hann", 0.0), ("flat top", 0.0), ("none", 0.0), ("Hann", 1.0)] {
+        rig.set(spectrum, "window", json!(window));
+        rig.set(spectrum, "segment", json!(segment));
+        let (y, x, says) = rig.analysis(spectrum);
+        let (at, high) = most(&y, &x);
+        assert!((at - 5.0).abs() < 1e-9 && (high - 2.0).abs() < 1e-3, "{window}: {high} at {at}");
+        assert_eq!((says.x_label.as_str(), says.label.as_str()), ("Frequency", "Amplitude"));
+    }
+    let ds = &rig.result(spectrum).dataset;
+    assert_eq!((ds.time_bases[0].unit.label(), ds.series[0].unit.label()), ("Hz", "m/s²"));
+    // An analysis has no place among the plots over time.
+    assert!(!rig.app.pane.model.contains(rig.result(spectrum).key()));
+    rig.set(spectrum, "show", json!("power density"));
+    let (y, x, says) = rig.analysis(spectrum);
+    let step = x[1] - x[0];
+    assert!((y.iter().sum::<f64>() * step - 2.0).abs() < 0.05, "the power of the sine is 2");
+    assert_eq!(says.log, [false, true]);
+    assert!(rig.result(spectrum).dataset.series[0].unit.is_known());
+
+    // One analysis of another, and highlights on it.
+    let smooth = rig.run(rig.result(spectrum).key(), "analysis/octave_smoothing");
+    let (_, x, says) = rig.analysis(smooth);
+    assert!(x[0] > 0.0 && says.log[0]);
+    let peaks = rig.run(rig.result(spectrum).key(), "highlights/peaks");
+    rig.set(peaks, "count", json!(1));
+    let marks = rig.result(peaks).highlights();
+    assert_eq!((marks.len(), marks[0].label.as_str()), (1, "5 Hz"));
+
+    // A histogram has every sample in one of its bins.
+    let histogram = rig.run(sine_key, "analysis/histogram");
+    let (counts, middles, says) = rig.analysis(histogram);
+    assert_eq!((counts.len(), counts.iter().sum::<f64>()), (50, 4000.0));
+    let Shape::Bins { edges } = &says.shape else { panic!("{says:?}") };
+    assert!((edges[0] + 2.0).abs() < 1e-6 && edges.len() == 51 && middles.len() == 50);
+    for (show, sum) in [("share", 100.0), ("time", 3.999)] {
+        rig.set(histogram, "show", json!(show));
+        let sums = rig.analysis(histogram).0.iter().sum::<f64>();
+        assert!((sums - sum).abs() < 1e-9, "{show}: {sums}");
+    }
+
+    // A heat map is strongest where the sine is.
+    let spectrogram = rig.run(sine_key, "analysis/spectrogram");
+    rig.set(spectrogram, "segment", json!(1.0));
+    let (z, _, says) = rig.analysis(spectrogram);
+    let Shape::Grid { x, y, y_unit, .. } = &says.shape else { panic!("{says:?}") };
+    assert_eq!((z.len(), y_unit.label()), (x.len() * y.len(), "Hz"));
+    let row = (0..z.len()).max_by(|&a, &b| z[a].total_cmp(&z[b])).unwrap() / x.len();
+    assert!(close(&[y[row], x[0]], &[5.0, 0.5]), "{} at {}", y[row], x[0]);
+
+    // Over another series of the file.
+    let over = rig.run(source, "analysis/over_channel");
+    let error = rig.samples(over).unwrap_err();
+    assert_eq!(error, "choose a series for over; no series is called 'speed'");
+    let other = rig.series(1);
+    let name = rig.app.info(other).unwrap().name.clone();
+    rig.set(over, "over", post::channel(other.series, &name));
+    let (y, x, says) = rig.analysis(over);
+    assert_eq!((y, x), (rig.given(source).0, rig.given(other).0));
+    assert_eq!((&says.x_label, &says.shape), (&name, &Shape::Line));
+
+    let extremes = rig.run(sine_key, "highlights/extremes");
+    let marks = rig.result(extremes).highlights();
+    let high = (marks[0].x, marks[0].y);
+    assert_eq!((marks.len(), high), (3, (Some(Span::At(0.05)), Some(Span::At(2.0)))));
+    assert_eq!((marks[0].label.as_str(), marks[2].x), ("Max 2 m/s2", None));
+    let beyond = rig.run(sine_key, "highlights/beyond_limit");
+    let marks = rig.result(beyond).highlights();
+    let regions = marks.iter().filter(|m| matches!(m.x, Some(Span::From(a, b)) if a < b)).count();
+    assert_eq!((marks[0].y, regions), (Some(Span::At(1.0)), 20), "one for each turn");
+    rig.set(beyond, "pause", json!(0.2));
+    assert_eq!(rig.result(beyond).highlights().len(), 2, "all of them are one");
+    let gaps = rig.run(sine_key, "highlights/gaps");
+    assert!(rig.result(gaps).failure.is_none() && rig.result(gaps).highlights().is_empty());
+    assert!(rig.app.post.script("highlights/gaps").is_some_and(|s| s.attach));
+}
+
+#[test]
+fn what_an_analysis_or_highlights_return_wrongly_is_said() {
+    let analysis = [
+        ("series.values", "returned ndarray: an analysis returns {'x', 'y'}"),
+        ("{'x': [1, 2]}", "returned no 'y'"),
+        ("{'x': [1, 2], 'y': [1]}", "2 values of 'x' and 1 of 'y'"),
+        ("{'x': [np.nan], 'y': [1]}", "none of the values of 'x' is finite"),
+        ("{'x': [1], 'y': [1j]}", "are complex"),
+        ("{'x': [1], 'y': [1], 'colour': 'red'}", "'colour', which is not one of 'x', 'y'"),
+        ("{'x': [1], 'y': [1], 'x_scale': 'dB'}", "'x_scale' must be 'linear' or 'log'"),
+        ("{'x': [1], 'y': [1], 'x_unit': 3}", "'x_unit' must be a string"),
+        ("{'edges': [0, 1], 'counts': [1, 2]}", "one edge more than counts"),
+        ("{'edges': [0, 2, 2], 'counts': [1, 2]}", "must rise, and do not from 2 to 2 at 2"),
+        ("{'x': [1, 2], 'y': [1, 2, 3], 'z': np.ones((2, 3))}", ", (3, 2): return z.T"),
+        ("{'x': [1, 2], 'y': [1, 2, 3], 'z': [1, 2]}", "two dimensions"),
+        ("{'x': [], 'y': [], 'z': np.ones((0, 0))}", "no cells"),
+    ];
+    let highlights = [
+        ("None", "returned nothing"),
+        ("{'x': 1}", "returned a dict: a highlight script returns a list"),
+        ("[3]", "highlight 0 is 3"),
+        ("[{'x': 1}, {'label': 'a'}]", "highlight 1 has neither 'x' nor 'y'"),
+        ("[{'x': (1, 2, 3)}]", "a number, or two from which to which"),
+        ("[{'x': np.nan}]", "'x' must be finite"),
+        ("[{'x': 'soon'}]", "must be a number, not 'soon'"),
+        ("[{'x': (1, 2), 'y': 1}]", "both numbers, or both two"),
+        ("[{'x': 1, 'color': 'red'}]", "'color', which is not one of 'x', 'y', 'label', 'note'"),
+        ("[{'x': i} for i in range(10_001)]", "10001 highlights"),
+    ];
+    let text = |returned: &str| {
+        format!("import numpy as np\nNAME = 'Wrong'\ndef process(series):\n    return {returned}\n")
+    };
+    let all = analysis.iter().map(|w| ("analysis", w));
+    let all: Vec<_> = all.chain(highlights.iter().map(|w| ("highlights", w))).collect();
+    let mut scripts: Vec<(String, String)> = Vec::new();
+    for (i, (folder, (returned, _))) in all.iter().enumerate() {
+        scripts.push((format!("{folder}/wrong_{i}.py"), text(returned)));
+    }
+    // One in the wrong folder.
+    scripts.push(("timeseries/spectrum.py".into(), text("{'x': [1], 'y': [1]}")));
+    let refs: Vec<(&str, &str)> = scripts.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    let Some(mut rig) = Rig::new("wrong analyses", &refs) else { return };
+    let key = rig.series(0);
+    for (i, (folder, (returned, says))) in all.iter().enumerate() {
+        let id = rig.run(key, &format!("{folder}/wrong_{i}"));
+        let error = rig.samples(id).expect_err(returned);
+        assert!(error.contains(says), "{returned}: {error}");
+    }
+    let id = rig.run(key, "spectrum");
+    assert!(rig.samples(id).unwrap_err().contains("belongs in the folder analysis"));
+}
+
+#[test]
+fn what_a_script_says_of_itself_is_checked() {
+    let of = |more: &str| format!("NAME = 'x'\n{more}\ndef process(series): pass\n");
+    let scripts = [
+        (
+            "analysis/a.py",
+            of("INPUT = 'files'"),
+            "INPUT must be one of 'series', 'analysis', 'any'",
+        ),
+        ("timeseries/b.py", of("INPUT = 'any'"), "a time series is made of a time series"),
+        ("analysis/c.py", of("ATTACH = 'time'"), "only for highlights"),
+        ("highlights/d.py", of("ATTACH = 'x'"), "ATTACH = \"time\" is all there is"),
+        ("analysis/e.py", of("SETTINGS = {'dataset': 1}"), "'dataset' is the file"),
+    ];
+    let mut all: Vec<(&str, &str)> = scripts.iter().map(|(n, t, _)| (*n, t.as_str())).collect();
+    // What the text alone does not say is asked of the script itself.
+    let odd =
+        "import math\nNAME = 'Od' + 'd'\nLIMIT = 2 * math.sqrt(4)\nSETTINGS = {'limit': LIMIT}\n\
+               def process(series, limit): return series.values * limit\n";
+    let plain = "\"\"\"Said first.\n\nAnd more.\"\"\"\nfrom multi_viewer import Channel\n\
+                 import multi_viewer as mv\nNAME = 'Plain'\n\
+                 SETTINGS = {'a': Channel('sp*'), 'b': mv.Channel(), 'n': -1, 'c': ('x', 'y')}\n\
+                 def process(dataset, a: 'Series', b, n=2, *, c): pass\n";
+    all.extend([("odd.py", odd), ("kpi/plain.py", plain), ("kpi/README.md", "")]);
+    let Some(mut rig) = Rig::new("says", &all) else { return };
+    for (name, _, says) in &scripts {
+        let script = rig.app.post.script(name.trim_end_matches(".py")).expect(name);
+        let error = &script.error.as_ref().expect(name).text;
+        assert!(error.contains(says), "{name}: {error}");
+    }
+    let odd = rig.app.post.script("timeseries/odd").unwrap().clone();
+    assert_eq!((odd.name.as_str(), odd.settings[0].default.as_f64()), ("Odd", Some(4.0)));
+    let plain = rig.app.post.script("kpi/plain").unwrap().clone();
+    assert_eq!((plain.error, plain.description.as_str()), (None, "Said first."));
+    assert!(plain.dataset && plain.kind == ScriptKind::Kpi);
+    let kinds: Vec<_> = plain.settings.iter().map(|s| s.kind.clone()).collect();
+    let channel = |find: &str| post::Kind::Channel(find.into());
+    let choice = post::Kind::Choice(vec!["x".into(), "y".into()]);
+    assert_eq!(kinds, [channel("sp*"), channel(""), post::Kind::Int, choice]);
+    // KPIs are read, and nowhere to be picked yet.
+    let key = rig.series(0);
+    assert!(rig.app.scripts_for(key).iter().all(|s| s.kind != ScriptKind::Kpi));
+    rig.act(Action::AddResult(key, "kpi/plain".into()));
+    assert!(rig.app.post.results.is_empty());
+}
+
+#[test]
+fn a_kpi_script_s_numbers_are_checked() {
+    use post::python::{Host, Nobody};
+    let Some(python) = python() else { return };
+    let folder = std::env::temp_dir().join(format!("multi-viewer kpi {}", std::process::id()));
+    std::fs::create_dir_all(folder.join("kpi")).unwrap();
+    let host = Host::default();
+    let config = post::Config { python, folder: folder.clone() };
+    let mut n = 0;
+    let mut run = |returned: &str| {
+        n += 1;
+        let text = format!("NAME = 'K'\ndef process(dataset): return {returned}\n");
+        std::fs::write(folder.join(format!("kpi/k{n}.py")), text).unwrap();
+        let header = json!({
+            "op": "process", "script": format!("kpi/k{n}"), "epoch": "1", "length": 0,
+            "source": {"token": "1/0", "metadata": {}},
+        });
+        let answer = host.call(&config, 0, header.as_object().unwrap(), &mut Nobody);
+        answer.map(|m| m.header["kpis"].clone()).map_err(|e| e.text)
+    };
+    assert_eq!(
+        run("{'Most': (3, 'km/h'), 'Count': 7, 'Not there': None}"),
+        Ok(json!([["Most", 3.0, "km/h"], ["Count", 7.0, null], ["Not there", null, null]]))
+    );
+    for (returned, says) in [
+        ("3", "returned int: a KPI script returns {name: number}"),
+        ("{'a': 'b'}", "the KPI 'a' must be a number"),
+        ("{'a': (1, 2)}", "the unit of 'a' must be a string"),
+        ("{3: 1}", "3 cannot be the name of a KPI"),
+        ("{'a': float('inf')}", "must be finite"),
+    ] {
+        let error = run(returned).unwrap_err();
+        assert!(error.contains(says), "{returned}: {error}");
+    }
+    host.stop();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// The scripts that a page of the guide has, by the names it gives them.
+fn written_in(page: &str) -> Vec<(String, String)> {
+    let blocks = page.split("```python\n").skip(1).map(|b| b.split("```").next().unwrap());
+    let named = |block: &str| {
+        let name = block.lines().next()?.strip_prefix("# ")?.to_owned();
+        name.ends_with(".py").then(|| (name, block.to_owned()))
+    };
+    blocks.filter_map(named).collect()
+}
+
+#[test]
+fn every_script_in_the_guide_runs() {
+    let pages = post::EXAMPLES.iter().filter(|(name, _)| name.ends_with(".md"));
+    let written: Vec<(String, String)> = pages.flat_map(|(_, page)| written_in(page)).collect();
+    assert_eq!(written.len(), 10);
+    let all: Vec<(&str, &str)> = written.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    let Some(mut rig) = Rig::new("guide", &all) else { return };
+    // A file with several series that have something to do with one another.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    rig.file = rig.app.open(root.join("testdata/generated/geo/decimal_degrees.mf4"));
+    rig.settle();
+    let handle = rig.app.handle_of(rig.file).unwrap();
+    let ds = handle.dataset();
+    let speed = ds.series.iter().find(|s| s.name == "VehicleSpeed").unwrap().id;
+    let speed = SeriesKey { file: rig.file, series: speed };
+    for (name, _) in &all {
+        let key = name.trim_end_matches(".py");
+        let script = rig.app.post.script(key).expect(key).clone();
+        assert_eq!(script.error, None, "{name}");
+        assert!(!script.description.is_empty(), "{name}");
+        if script.kind == ScriptKind::Kpi {
+            // No menu has them yet: asked for as other results are.
+            let python = rig.app.settings.post.python.clone();
+            let config = post::Config { python, folder: rig.folder.clone() };
+            let (units, aliases) = Default::default();
+            let file = File { handle: handle.clone(), name: "a.mf4".into(), units, aliases };
+            let handle = handle.clone();
+            let (source, root) = (speed.series, speed.series);
+            let mut asked = Asked { handle, source, analysis: None, file, root };
+            let header = json!({
+                "op": "process", "script": key, "epoch": "1", "length": 0,
+                "source": {"token": "1/0", "metadata": {}},
+            });
+            let host = post::python::Host::default();
+            let kpis = host.call(&config, 0, header.as_object().unwrap(), &mut asked);
+            let kpis = kpis.map(|m| m.header["kpis"].to_string()).map_err(|e| e.text);
+            assert!(kpis.as_ref().is_ok_and(|k| k.contains("Most VehicleSpeed")), "{kpis:?}");
+            host.stop();
+            continue;
+        }
+        let made = rig.run(speed, key);
+        if key == "highlights/standstill" {
+            // It stands still only for a moment.
+            rig.set(made, "at_least", json!(0.0));
+        }
+        let d = rig.result(made);
+        assert!(d.failure.is_none() && !d.busy(), "{name}: {:?}", d.failure);
+        if script.kind == ScriptKind::Highlight {
+            assert!(!d.highlights().is_empty(), "{name} found nothing");
+        }
+    }
+}
+
+#[test]
+fn a_script_reads_of_the_file_only_what_it_looks_at() {
+    let looks = r#"
+import json
+NAME = "Looks"
+def process(series, dataset):
+    other = dataset.series[1]
+    told = {
+        "name": dataset.name, "count": len(dataset), "has": other.name in dataset,
+        "found": [s.name for s in dataset.find(other.name[:3] + "*")],
+        "unit": dataset[other.name].unit, "alias": other.alias, "groups": len(dataset.groups),
+        "at": other.at([other.time[2], -1e9]).tolist(), "third": other.values[2],
+        "nearest": other.at([other.time[2] * 1.0001], "nearest").tolist(),
+        "missing": None,
+    }
+    told["at"] = [None if v != v else v for v in told["at"]]
+    try:
+        dataset["no such series"]
+    except KeyError as e:
+        told["missing"] = str(e)
+    raise ValueError(json.dumps(told))
+"#;
+    let names = "NAME = 'Names'\nSETTINGS = {'n': 1}\ndef process(series, dataset, n):\n    \
+                 return [len(dataset.series) * n] * len(series.values)\n";
+    let Some(mut rig) = Rig::new("looks", &[("looks.py", looks), ("names.py", names)]) else {
+        return;
+    };
+    let (key, other) = (rig.series(0), rig.series(1));
+    rig.act(Action::SetAlias(multi_viewer::names::Named::Series(other), "Mine".into()));
+    rig.act(Action::SetUnit(other, Some(Unit::from_raw("km/h"))));
+    let mut counted = rig.app.post.counted();
+    let id = rig.run(key, "looks");
+    // The one it looked at, and not its own.
+    assert_eq!(rig.since(&mut counted), [0, 1, 1]);
+    let error = rig.samples(id).unwrap_err();
+    let told: Value = serde_json::from_str(error.strip_prefix("ValueError: ").unwrap()).unwrap();
+    let info = rig.app.info(other).unwrap();
+    let ds = rig.app.dataset(rig.file).unwrap();
+    assert_eq!((&told["name"], &told["has"]), (&json!("int16_sine_ramp.rsp"), &json!(true)));
+    assert_eq!(told["count"], json!(ds.series.len()));
+    assert!(told["found"].as_array().unwrap().contains(&json!(info.name)));
+    assert_eq!((&told["unit"], &told["alias"]), (&json!("km/h"), &json!("Mine")));
+    let third = rig.given(other).0[2];
+    assert_eq!(told["at"], json!([third, null]));
+    assert_eq!((&told["third"], &told["nearest"]), (&json!(third), &json!([third])));
+    assert!(told["missing"].as_str().unwrap().contains("no series called 'no such series'"));
+
+    // It may have looked at any of them: another time or unit in the file makes it again.
+    let id = rig.run(key, "names");
+    rig.samples(id).unwrap();
+    rig.act(Action::RemoveResult(rig.app.post.results[0].id));
+    let _ = rig.since(&mut counted);
+    rig.act(Action::SetUnit(other, None));
+    assert_eq!(rig.since(&mut counted)[1], 1);
+}
+
+#[test]
+fn what_a_file_keeps_beside_its_series_is_read_when_a_script_wants_it() {
+    let Some(mut rig) = Rig::new("attributes", &[]) else { return };
+    let script = r#"
+import json
+NAME = "Attributes"
+def process(series, dataset):
+    raise ValueError(json.dumps({
+        "own": series.metadata, "groups": [[g.name, g.path, g.metadata] for g in dataset.groups],
+        "in": [[s.name for s in g.series] for g in dataset.groups],
+        "parents": [g.parent.name if g.parent else None for g in dataset.groups],
+        "file": dataset.metadata, "format": dataset.format,
+    }))
+"#;
+    std::fs::write(rig.folder.join("timeseries/attributes.py"), script).unwrap();
+    rig.app.want_scripts();
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/generated");
+    let file = rig.app.open(data.join("hdf5/runs.h5"));
+    rig.settle();
+    let ds = rig.app.dataset(file).unwrap().clone();
+    let handle = rig.app.handle_of(file).unwrap();
+    let kept = |id| handle.metadata(tsmodel::Item::Series(id)).unwrap().unwrap_or_default();
+    let s = ds.series.iter().find(|s| s.dtype.is_plottable() && !kept(s.id).is_empty());
+    let s = s.expect("a series with attributes of its own");
+    let id = rig.run(SeriesKey { file, series: s.id }, "attributes");
+    let error = rig.samples(id).unwrap_err();
+    let told: Value = serde_json::from_str(error.strip_prefix("ValueError: ").unwrap()).unwrap();
+    for name in kept(s.id).keys() {
+        assert!(told["own"].get(name).is_some(), "{name} is not in {}", told["own"]);
+    }
+    let groups = told["groups"].as_array().unwrap();
+    assert_eq!((groups.len(), &told["format"]), (ds.groups.len(), &json!(ds.origin.format)));
+    let s = ds.series.iter().find(|s| s.group.is_some()).expect("a series in a group");
+    let within = s.group.unwrap().0 as usize;
+    assert!(told["in"][within].as_array().unwrap().contains(&json!(s.name)));
+    for (g, parent) in ds.groups.iter().zip(told["parents"].as_array().unwrap()) {
+        let name = g.parent.map(|p| ds.group(p).unwrap().name.clone());
+        assert_eq!(*parent, json!(name));
+    }
+}
+
+#[test]
+fn a_setting_can_be_another_series_of_the_file() {
+    let Some(rig) = Rig::new("channel names", &[]) else { return };
+    let (own, other) = (rig.series(0), rig.series(1));
+    let name = rig.app.info(other).unwrap().name.clone();
+    drop(rig);
+    let minus = format!(
+        "from multi_viewer import Channel\nNAME = 'Minus'\nSETTINGS = {{'other': Channel({name:?})}}\n\
+         def process(series, other):\n    return series.values - other.at(series.time)\n"
+    );
+    let mut rig = Rig::new("channel", &[("minus.py", &minus)]).expect("a Python, as before");
+    let id = rig.run(own, "minus");
+    let (a, b) = (rig.given(own).0, rig.given(other).0);
+    let difference = |k: f64| a.iter().zip(&b).map(|(a, b)| a - k * b).collect::<Vec<_>>();
+    assert!(close(&rig.samples(id).unwrap().0, &difference(1.0)));
+    assert_eq!(rig.result(id).label(), format!("Minus (other = {name})"));
+    // Itself is none of the others: what the search finds first is.
+    let back = rig.run(other, "minus");
+    assert!(rig.samples(back).unwrap_err().starts_with("choose a series for other"));
+    rig.set(back, "other", post::channel(own.series, "own"));
+    assert!(rig.samples(back).is_ok());
+    // It is made again when that series is another.
+    let tb = rig.app.info(other).unwrap().time_base;
+    let mut counted = rig.app.post.counted();
+    rig.act(Action::SetTime(rig.file, tb, TimeOverride::Uniform { start: 1e6, step: 1.0 }));
+    assert!(rig.since(&mut counted)[1] >= 1);
+    if rig.app.info(own).unwrap().time_base != tb {
+        assert!(rig.samples(id).unwrap().0.iter().all(|v| v.is_nan()), "never at the same time");
+    }
+    // Back to the defaults is back to what was searched for.
+    rig.act(Action::SetResult(back, None));
+    assert!(rig.samples(back).is_err() && rig.result(back).settings.is_empty());
+}
+
+#[test]
+fn an_analysis_can_be_of_the_times_that_are_shown() {
+    let ends = r#"
+NAME = "Ends"
+def process(series):
+    return {"x": [0, 1], "y": [series.time[0], series.time[-1]]}
+"#;
+    let Some(mut rig) = Rig::new("window", &[("analysis/ends.py", ends), ("double.py", DOUBLE)])
+    else {
+        return;
+    };
+    let key = rig.series(0);
+    let time = rig.given(key).1;
+    let (first, last) = (time[0], time[time.len() - 1]);
+    rig.act(Action::Plot(key));
+    let id = rig.run(key, "analysis/ends");
+    assert_eq!(rig.samples(id).unwrap().0, [first, last]);
+    let mut counted = rig.app.post.counted();
+    let quarter = (last - first) / 4.0;
+    let window = [first + quarter, last - quarter];
+    (rig.app.pane.x_view, rig.app.pane.x_follow) = (Some(window), false);
+    rig.settle();
+    assert_eq!(rig.since(&mut counted), [0, 0, 0], "it is of all of them");
+    rig.act(Action::SetRange(id, Range::Window));
+    let within = |y: &[f64]| y[0] >= window[0] && y[1] <= window[1] && y[1] > y[0];
+    let y = rig.samples(id).unwrap().0;
+    assert!(within(&y), "{y:?} in {window:?}, shown {:?}", rig.app.pane.x_view);
+    assert_eq!(rig.result(id).label(), "Ends (time window)");
+    let _ = rig.since(&mut counted);
+    // While it is dragged nothing is made; once it stays, one is.
+    for i in 1..=5 {
+        rig.app.pane.x_view =
+            Some([first + quarter, last - quarter - f64::from(i) * quarter / 10.0]);
+        rig.frame();
+    }
+    assert_eq!(rig.since(&mut counted), [0, 0, 0]);
+    rig.settle();
+    assert_eq!(rig.since(&mut counted), [0, 1, 0], "and Python has the samples already");
+    assert!(rig.samples(id).unwrap().0[1] <= last - 1.5 * quarter);
+    // The plot moved by a shift: the same window shows other samples.
+    let shift = multi_viewer::app::Transform { shift: quarter, ..Default::default() };
+    rig.act(Action::SetTransform(key, shift));
+    let y = rig.samples(id).unwrap().0;
+    assert!(y[0] < first + 0.1 * quarter + 1e-9 && y[1] <= last - 2.5 * quarter, "{y:?}");
+    // Only analyses are limited.
+    let double = rig.run(key, "double");
+    rig.act(Action::SetRange(double, Range::Window));
+    assert_eq!(rig.result(double).range, Range::Whole);
+}
+
+#[test]
+fn only_what_a_change_concerns_is_done_again() {
+    let helped = |name: &str| {
+        format!(
+            "import _factor\nNAME = {name:?}\nSETTINGS = {{'by': 1.0}}\n\
+             def process(series, by):\n    return series.values * by * _factor.FACTOR\n"
+        )
+    };
+    let (a, b) = (helped("A"), helped("B"));
+    // Beside the scripts of a kind, and for all of them.
+    let scripts = [
+        ("a.py", a.as_str()),
+        ("analysis/_factor.py", "FACTOR = 1 / 0\n"),
+        ("double.py", DOUBLE),
+        ("_unused.py", "1 / 0"),
+    ];
+    let Some(mut rig) = Rig::new("concerns", &scripts) else { return };
+    std::fs::write(rig.folder.join("_factor.py"), "FACTOR = 2.0\n").unwrap();
+    rig.act(Action::ReloadScripts);
+    let key = rig.series(0);
+    let values = rig.given(key).0;
+    let times = |by: f64| values.iter().map(|v| v * by).collect::<Vec<_>>();
+    let mut counted = rig.app.post.counted();
+    assert_eq!(counted.starts, 1, "one Python reads the scripts, and reads them again");
+    let of_a = rig.run(key, "a");
+    let double = rig.run(key, "double");
+    assert!(close(&rig.samples(of_a).unwrap().0, &times(2.0)));
+    assert_eq!(rig.since(&mut counted), [0, 2, 1], "the samples are sent once");
+    // A setting: the script on the samples Python has.
+    rig.set(of_a, "by", json!(3.0));
+    assert_eq!(rig.since(&mut counted), [0, 1, 0]);
+
+    // Nothing changed.
+    rig.act(Action::ReloadScripts);
+    assert_eq!(rig.since(&mut counted), [0, 0, 0]);
+    // What one of them imports did, in the same second and of the same length.
+    std::fs::write(rig.folder.join("_factor.py"), "FACTOR = 4.0\n").unwrap();
+    rig.act(Action::ReloadScripts);
+    assert_eq!(rig.since(&mut counted), [0, 1, 0]);
+    assert!(close(&rig.samples(of_a).unwrap().0, &times(12.0)));
+    // Another script, which has a module of the same name beside it.
+    std::fs::write(rig.folder.join("timeseries/_factor.py"), "FACTOR = 5.0\n").unwrap();
+    std::fs::write(rig.folder.join("timeseries/b.py"), &b).unwrap();
+    rig.act(Action::ReloadScripts);
+    assert_eq!(rig.since(&mut counted), [0, 1, 0], "the one it imports now is another");
+    let of_b = rig.run(key, "b");
+    assert!(close(&rig.samples(of_b).unwrap().0, &times(5.0)));
+    assert!(close(&rig.samples(of_a).unwrap().0, &times(15.0)));
+
+    // What nobody looks at waits until somebody does.
+    let _ = rig.since(&mut counted);
+    rig.act(Action::Unplot(rig.result(double).key()));
+    rig.set(double, "by", json!(7.0));
+    assert_eq!(rig.since(&mut counted), [0, 0, 0]);
+    let made_of_it = rig.run(rig.result(double).key(), "a");
+    assert_eq!(rig.since(&mut counted)[1], 2, "it, and what is made of it");
+    assert!(close(&rig.samples(made_of_it).unwrap().0, &times(35.0)));
+
+    // A Python started afresh makes everything that is looked at anew.
+    rig.act(Action::RestartPython);
+    assert_eq!(rig.since(&mut counted), [1, 4, 2], "and the samples of the two sources are sent");
+}
+
+#[test]
+fn a_script_can_name_what_it_makes() {
+    use multi_viewer::names::Named;
+    let named = "NAME = 'Named'\nSETTINGS = {'n': 1}\ndef process(series, n):\n    \
+                 return {'values': series.values, 'alias': 'Number %d' % n if n else None}\n";
+    let Some(mut rig) = Rig::new("alias", &[("named.py", named)]) else { return };
+    let key = rig.series(0);
+    let id = rig.run(key, "named");
+    let of = Named::Series(rig.result(id).key());
+    assert_eq!(rig.app.aliases.of(of), Some("Number 1"));
+    rig.set(id, "n", json!(2));
+    assert_eq!(rig.app.aliases.of(of), Some("Number 2"));
+    // The user's stays, whatever the script says.
+    rig.act(Action::SetAlias(of, "Mine".into()));
+    rig.set(id, "n", json!(3));
+    assert_eq!(rig.app.aliases.of(of), Some("Mine"));
+}
+
+#[test]
+fn a_script_says_how_far_it_is() {
+    let slow = "import time\nfrom multi_viewer import progress\nNAME = 'Slow'\n\
+                def process(series):\n    progress(0.4, 'half way')\n    time.sleep(1)\n    \
+                return series.values\n";
+    let Some(mut rig) = Rig::new("progress", &[("slow.py", slow)]) else { return };
+    let key = rig.series(0);
+    rig.app.act(Action::AddResult(key, placed("slow")));
+    let start = Instant::now();
+    loop {
+        rig.frame();
+        let does = rig.app.python_does().unwrap_or_default();
+        if does.contains(" · 40 %, half way") {
+            assert!(does.starts_with("Slow on "), "{does}");
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{does}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rig.settle();
+    assert_eq!(rig.app.python_does(), None);
+}
+
+// --- highlights on the plots ------------------------------------------------------------------
+
+const MARKS: &str = r#"
+NAME = "Marks"
+
+def process(series):
+    return [
+        {"x": 0.05, "y": 2.0, "label": "Top", "note": "The first of them"},
+        {"x": 1.0, "label": "Moment"},
+        {"x": (2.0, 3.0), "label": "Stretch"},
+        {"y": 1.0, "label": "Limit"},
+    ]
+"#;
+
+impl Rig {
+    /// What is written over the lines of the plot of a series: the labels, and where each is.
+    fn labels(&self, key: SeriesKey) -> Vec<(String, Pos2)> {
+        let (row, _) = self.app.pane.line_of(key).expect("a plot");
+        let scene = self.app.pane.scene(row).expect("a scene");
+        let texts = scene
+            .over
+            .iter()
+            .filter(|m| m.layer == plotcore::Layer::Data && m.kind == plotcore::MarkKind::Text);
+        texts.map(|m| (m.text.clone(), Pos2::new(m.x0 as f32, m.y0 as f32))).collect()
+    }
+
+    fn label_names(&self, key: SeriesKey) -> Vec<String> {
+        let mut names: Vec<String> = self.labels(key).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        names
+    }
+
+    /// Where the ring of a point is, from the corner of the figure of a series.
+    fn ring(&self, key: SeriesKey) -> Pos2 {
+        let (row, _) = self.app.pane.line_of(key).expect("a plot");
+        let scene = self.app.pane.scene(row).expect("a scene");
+        let rings = scene.over.iter().filter(|m| m.kind == plotcore::MarkKind::Marker);
+        let rings: Vec<_> = rings.map(|m| Pos2::new(m.x0 as f32, m.y0 as f32)).collect();
+        // It has something of the ground around it.
+        assert!(rings.len() == 2 && rings[0] == rings[1], "{rings:?}");
+        rings[0]
+    }
+
+    /// Where a time and a value are in the figure of a series, on the axes of its line.
+    fn place(&mut self, key: SeriesKey, x: f64, y: f64) -> Pos2 {
+        let [lo, hi] = self.app.pane.axis_of(key).expect("a plot");
+        let (row, _) = self.app.pane.line_of(key).unwrap();
+        let [x0, x1, ..] = self.app.pane.figure(row).unwrap().view();
+        let a = self.app.pane.scene(row).unwrap().area;
+        let (x, y) = ((x - x0) / (x1 - x0), (y - lo) / (hi - lo));
+        Pos2::new((a.x + x * a.width) as f32, (a.y + (1.0 - y) * a.height) as f32)
+    }
+}
+
+#[test]
+fn highlights_are_on_the_plots_of_their_series_and_go_where_that_does() {
+    let scripts = [("sine.py", SINE), ("highlights/marks.py", MARKS)];
+    let Some(mut rig) = Rig::new("marks", &scripts) else { return };
+    let (source, other) = (rig.series(0), rig.series(1));
+    let sine = rig.run(source, "sine");
+    let key = rig.result(sine).key();
+    rig.act(Action::Plot(other));
+    let marks = rig.run(key, "highlights/marks");
+    let all = ["Limit", "Moment", "Stretch", "The first of them", "Top"];
+    assert_eq!(rig.label_names(key), all);
+    assert!(rig.label_names(other).is_empty() && rig.app.pane.last.highlights.is_empty());
+    let near = |a: Pos2, b: Pos2| assert!(a.distance(b) < 1.5, "{a:?} and {b:?}");
+    near(rig.ring(key), rig.place(key, 0.05, 2.0));
+
+    // Moved, made larger and in another unit.
+    let t = Transform { shift: 0.5, offset: 1.0, scale: 3.0 };
+    rig.act(Action::SetTransform(key, t));
+    near(rig.ring(key), rig.place(key, 0.55, 9.0));
+    rig.act(Action::SetTransform(key, Transform::default()));
+
+    // In a group with an axis for each they are on that of their own.
+    rig.act(Action::RemoveAll);
+    rig.act(Action::PlotGroup(vec![other, key], GroupMode::Shared));
+    near(rig.ring(key), rig.place(key, 0.05, 2.0));
+    assert_eq!(rig.label_names(other), all, "it is the same figure");
+    rig.act(Action::Unplot(key));
+    assert!(rig.label_names(other).is_empty());
+
+    // Attached to time those at some time are everywhere, and on the timeline.
+    rig.act(Action::AttachHighlights(marks, true));
+    let timed = ["Moment", "Stretch", "The first of them", "Top"];
+    assert_eq!(rig.label_names(other), timed);
+    let on_bar = &rig.app.pane.last.highlights;
+    assert_eq!(on_bar.len(), 3);
+    let wide = on_bar.iter().filter(|r| r.width() > 3.0).count();
+    assert!(wide == 1 && on_bar.iter().all(|r| rig.app.pane.last.track.contains_rect(*r)));
+    rig.act(Action::ShowHighlights(marks, false));
+    assert!(rig.label_names(other).is_empty() && rig.app.pane.last.highlights.is_empty());
+    rig.act(Action::ShowHighlights(marks, true));
+    assert_eq!(rig.label_names(other), timed);
+    rig.act(Action::RemoveResult(marks));
+    assert!(rig.label_names(other).is_empty());
+}
+
+#[test]
+fn what_is_highlighted_is_said_under_the_pointer() {
+    let scripts = [("sine.py", SINE), ("highlights/marks.py", MARKS)];
+    let Some(mut rig) = Rig::new("pointed", &scripts) else { return };
+    let sine = rig.run(rig.series(0), "sine");
+    let key = rig.result(sine).key();
+    let marks = rig.run(key, "highlights/marks");
+    let (row, _) = rig.app.pane.line_of(key).unwrap();
+    let corner = rig.app.pane.last.rows().find(|r| r.id == row).unwrap().figure.min.to_vec2();
+    let at = rig.ring(key) + corner;
+    rig.hover(at);
+    assert_eq!(rig.app.pane.last.highlight, Some((marks, 0)));
+    let label = rig.labels(key).into_iter().find(|(name, _)| name == "Stretch").unwrap().1;
+    rig.hover(label + corner);
+    assert_eq!(rig.app.pane.last.highlight, Some((marks, 2)));
+    // Inside of it there is nothing to say: most of a plot can be.
+    let inside = rig.place(key, 2.5, -1.9) + corner;
+    rig.hover(inside);
+    assert_eq!(rig.app.pane.last.highlight, None);
+}
+
+const ON_THE_WAY: &str = r#"
+NAME = "On the way"
+
+def process(series):
+    return [
+        {"x": 10.0, "y": 0.0, "label": "Spot", "note": "Where it was"},
+        {"x": 20.0, "label": "Moment"},
+        {"x": (30.0, 40.0), "label": "Stretch"},
+        {"y": 1.0, "label": "Limit"},
+        {"x": 1e6, "label": "Never"},
+    ]
+"#;
+
+#[test]
+fn highlights_are_on_the_path_of_their_series_where_it_was_at_the_time() {
+    let Some(mut rig) = Rig::new("ways", &[("highlights/way.py", ON_THE_WAY)]) else { return };
+    let geo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/generated/geo");
+    let file = rig.app.open(geo.join("decimal_degrees.mf4"));
+    rig.settle();
+    let ds = rig.app.dataset(file).unwrap().clone();
+    let of = |name: &str| ds.series.iter().find(|s| s.name == name).unwrap();
+    let key = SeriesKey { file, series: of("VehicleSpeed").id };
+    let time = of("VehicleSpeed").time_base;
+    let found = guess(&ds, time, Kind::LatLon, |s| s.unit.clone());
+    rig.act(Action::SetPosition(file, time, found, true));
+    rig.act(Action::Plot(key));
+    rig.act(Action::ShowTab(Tab::Geospatial));
+    assert!(rig.app.map.last.highlights.is_empty());
+    let marks = rig.run(key, "highlights/way");
+
+    let path = rig.app.path_of(key).unwrap();
+    let track = rig.app.geo.track(&path).unwrap().clone();
+    let drawn = rig.app.map.last.highlights.clone();
+    let which: Vec<_> = drawn.iter().map(|d| d.of).collect();
+    assert_eq!(which, [(marks, 0), (marks, 1), (marks, 2)], "one is of no time, one never was");
+    for (d, time) in drawn.iter().zip([10.0, 20.0]) {
+        let at = rig.app.map.on_screen(track.at(time).unwrap()).unwrap();
+        assert!(d.at.distance(at) < 0.5, "{:?} and {at:?}", d.at);
+    }
+    // Every label is on the map, beside its mark, and over no other.
+    let pane = rig.app.map.last.pane.unwrap();
+    let labels: Vec<Rect> = drawn.iter().map(|d| d.label.expect("room for it")).collect();
+    for (i, label) in labels.iter().enumerate() {
+        assert!(pane.contains_rect(*label) && label.distance_to_pos(drawn[i].at) < 16.0);
+        assert!(!labels[..i].iter().any(|other| other.intersects(*label)));
+    }
+    rig.hover(labels[1].center());
+    assert_eq!(rig.app.map.last.highlight, Some((marks, 1)));
+    rig.hover(drawn[0].at);
+    assert_eq!(rig.app.map.last.highlight, Some((marks, 0)));
+
+    // Shifted by hand, it was elsewhere then.
+    rig.act(Action::SetTransform(key, Transform { shift: 5.0, ..Transform::default() }));
+    let at = rig.app.map.on_screen(track.at(15.0).unwrap()).unwrap();
+    assert!(rig.app.map.last.highlights[0].at.distance(at) < 0.5);
+    rig.act(Action::ShowHighlights(marks, false));
+    assert!(rig.app.map.last.highlights.is_empty());
+
+    // Those of a series that was recorded nowhere are on the map once they are attached to time.
+    let elsewhere = rig.run(rig.series(0), "highlights/way");
+    assert!(rig.app.map.last.highlights.is_empty());
+    rig.act(Action::AttachHighlights(elsewhere, true));
+    assert_eq!(rig.app.map.last.highlights.len(), 3);
+}
+
+#[test]
+fn a_picture_has_the_highlights_if_it_is_to_have_them() {
+    let scripts = [("sine.py", SINE), ("highlights/marks.py", MARKS)];
+    let Some(mut rig) = Rig::new("pictured", &scripts) else { return };
+    let sine = rig.run(rig.series(0), "sine");
+    let key = rig.result(sine).key();
+    rig.run(key, "highlights/marks");
+    let item = rig.app.pane.model.item_of(key).unwrap();
+    let subject = rig.app.pane.subject(&rig.app, &[item]);
+    assert!(subject.highlighted());
+    rig.act(Action::Export(item));
+    let window = rig.app.export.window.as_ref().expect("the window");
+    let look = |highlights: bool| Look { highlights, ..window.page(0).look };
+    let mut studio = Studio::default();
+    let mut grounds = |look: &Look| {
+        let sheet = studio.draw(&subject, &subject.plots, None, look).unwrap();
+        sheet.pixels().unwrap().data().chunks(4).filter(|p| p[..3] == [0x9e, 0xf0, 0xf0]).count()
+    };
+    let with = grounds(&look(true));
+    assert!(with > 1000, "the grounds of their labels: {with}");
+    assert_eq!(grounds(&look(false)), 0);
 }

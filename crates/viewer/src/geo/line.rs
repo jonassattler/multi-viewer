@@ -69,6 +69,15 @@ impl Line {
         [a, b]: [f64; 2],
         place: impl Fn(f64) -> Option<[f64; 2]>,
     ) -> Vec<[f64; 2]> {
+        self.timed_between([a, b], place).into_iter().map(|(at, _)| at).collect()
+    }
+
+    /// The same, each place with its time.
+    pub fn timed_between(
+        &self,
+        [a, b]: [f64; 2],
+        place: impl Fn(f64) -> Option<[f64; 2]>,
+    ) -> Vec<([f64; 2], f64)> {
         if a.is_nan() || b.is_nan() || a > b {
             return Vec::new();
         }
@@ -79,9 +88,11 @@ impl Line {
             let is = |i: usize| self.at.get(i).is_some_and(|at| !at[0].is_nan());
             i > 0 && is(i - 1) && is(i)
         };
-        let start = Some(a).filter(|_| goes(from)).and_then(&place);
-        let end = Some(b).filter(|_| goes(to)).and_then(&place);
-        start.into_iter().chain(self.at[from..to].iter().copied()).chain(end).collect()
+        let there = |t: f64| Some((place(t)?, t));
+        let start = Some(a).filter(|_| goes(from)).and_then(there);
+        let end = Some(b).filter(|_| goes(to)).and_then(there);
+        let between = self.at[from..to].iter().copied().zip(self.time[from..to].iter().copied());
+        start.into_iter().chain(between).chain(end).collect()
     }
 }
 

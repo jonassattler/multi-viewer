@@ -21,6 +21,7 @@ use basemap::{Camera, Layer, Over, Sight, View};
 
 use super::bands::{Bands, Ground};
 use super::earth::{self, Drawn};
+use super::highlights;
 use super::line::Line;
 use super::map::{self, Place, Shown};
 use super::{maps, rose, Kind};
@@ -28,9 +29,9 @@ use crate::app::App;
 use crate::carbon;
 use crate::colourmap::{Scale, Shows};
 use crate::export::picture::{self, AxisNames, Corner, Look};
+use crate::figure::{self, Paint};
 use crate::files::SeriesKey;
 use crate::names::{Name, Parts};
-use crate::pane::{self, Paint};
 
 /// What is to be in a picture of the map, besides the paths. Kept for the next time.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,7 +134,7 @@ impl map::MapState {
                 .iter()
                 .map(|band| Listed {
                     key: band.key,
-                    parts: app.parts(band.key, &pane::unit_shown(app, band.key)),
+                    parts: app.parts(band.key, &figure::unit_shown(app, band.key)),
                     shows: app.shows(band.key),
                 })
                 .collect(),
@@ -205,6 +206,11 @@ impl Chart {
         })
     }
 
+    /// Whether something is highlighted on a path.
+    pub fn highlighted(&self) -> bool {
+        self.paths.iter().any(|path| !path.shown.groups.is_empty())
+    }
+
     /// A name for its file: the paths on it.
     pub fn name(&self) -> Name {
         let names: Vec<Name> = self.paths.iter().map(|path| path.name.clone()).collect();
@@ -228,6 +234,7 @@ impl Chart {
     ) -> Result<Laid<'a>, String> {
         let colour = |path: &Route| Shown {
             colour: path.colours[usize::from(look.dark)],
+            groups: path.shown.groups.iter().filter(|_| look.highlights).cloned().collect(),
             ..path.shown.clone()
         };
         let shown: Vec<Shown> = self.paths.iter().map(colour).collect();
@@ -304,8 +311,9 @@ impl Chart {
         seen: Place,
         shown: &[Shown],
     ) -> Result<(Rect, Place, Scene), String> {
-        let ground = carbon::tokens(look.dark).background;
-        let mut figure = pane::base_figure();
+        let t = carbon::tokens(look.dark);
+        let ground = t.background;
+        let mut figure = figure::base_figure();
         picture::measure_with(&mut figure, ctx);
         let drawing = crate::settings::LineMode::default();
         let clock = false;
@@ -335,7 +343,7 @@ impl Chart {
                 let (w, h) = (x1 - x0, y1 - y0);
                 let area = [x0 - w, x1 + w, y0 - h, y1 + h];
                 let lines = map::plane_lines(shown, area, place.per());
-                map::draw_lines(&mut figure, shown, &lines, ground, look.wider);
+                map::draw_lines(&mut figure, shown, &lines, t, look.wider);
             }
             let _ = figure.set_view(x0, x1, y0, y1);
             let scene = scene(&mut figure, 0)?;
@@ -381,20 +389,36 @@ impl Laid<'_> {
                 notes.extend(corners.into_iter().flatten());
             }
             On::Plane { place, rect, scene } => {
-                let fonts: [FontId; TextRole::ALL.len()] = TextRole::ALL.map(pane::font_of);
+                let fonts: [FontId; TextRole::ALL.len()] = TextRole::ALL.map(figure::font_of);
                 let lines = picture::lines_of(scene, rect.min);
                 plotcore_egui::paint_frame(p, rect.min.to_vec2(), scene, &fonts, &lines);
                 let sees = place.view(self.pane.size());
                 let (per, fine) = (place.per(), 0.25 / place.per());
                 kit.bands.make(&self.shown, sees, per, |_, _| fine, |_, _| [per; 2], |at| at);
                 let at = |place| self.place(place);
+                let under_them = inside.add(egui::Shape::Noop);
                 kit.bands.paint(&inside, &self.shown, &ground, at, |at| at);
+                let lines = map::plane_lines(&self.shown, sees, per);
+                let of: Vec<&Line> = lines.iter().collect();
+                let bands = &kit.bands;
+                let around =
+                    highlights::around_bands(&self.shown, &of, bands, at, |at| at, &ground);
+                inside.set(under_them, around);
             }
         }
         map::paint_ends(&inside, &self.shown, t.background, |path, place, time| {
             Some(self.place(place) + kit.bands.moved(path, time))
         });
-        notes.extend(self.legend(&inside, &corners));
+        let marked = highlights::paint(
+            &inside,
+            self.look.dark,
+            self.pane,
+            &self.shown,
+            |path, place, time| Some(self.place(place) + kit.bands.moved(path, time)),
+        );
+        let labels: Vec<Rect> = marked.iter().filter_map(|marked| marked.label).collect();
+        notes.extend(self.legend(&inside, &corners, &labels));
+        notes.extend(labels);
         if let (On::Earth { view, drawn }, Some((_, layer))) = (&self.on, &mut kit.layer) {
             if on_map {
                 let lines = drawn.over().collect();
@@ -540,7 +564,9 @@ impl Laid<'_> {
     /// Say which path is which, and what the colours of the series stand for, in the corner that
     /// was asked for or the one where that hides the least of the paths: farther from it, where
     /// there is something in it. Where that is.
-    fn legend(&self, p: &Painter, corners: &[Option<Rect>; 4]) -> Option<Rect> {
+    /// The legend, in a corner where it is over as little as it can be of the paths and of the
+    /// `labels` on them, if it may choose.
+    fn legend(&self, p: &Painter, corners: &[Option<Rect>; 4], labels: &[Rect]) -> Option<Rect> {
         const GAP: f32 = 8.0;
         let asked = self.look.legend?;
         let inside = self.pane.shrink(GAP);
@@ -568,7 +594,9 @@ impl Laid<'_> {
                     let long: f32 = pairs.map(|w| picture::within(*rect, w[0], w[1])).sum();
                     // One that is not all on the map says less than one over a path.
                     let out = rect.area() - rect.intersect(inside).area().max(0.0);
-                    long + 10.0 * out.max(0.0)
+                    let over = labels.iter().map(|label| label.intersect(*rect));
+                    let over: f32 = over.filter(|r| r.is_positive()).map(|r| r.area()).sum();
+                    long + over + 10.0 * out.max(0.0)
                 };
                 let judged = places.iter().map(|rect| (rect, hides(rect)));
                 // Another corner has to be better by more than nobody would see.

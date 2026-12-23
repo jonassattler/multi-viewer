@@ -416,7 +416,7 @@ impl Scale {
         let [lo, hi] = self.range;
         let at = |i: usize| lo + (hi - lo) * i as f64 / (COLOURS - 1) as f64;
         let colours = self.colours.iter().enumerate();
-        colours.map(|(i, c)| (at(i), crate::pane::rgba(*c, 1.0))).collect()
+        colours.map(|(i, c)| (at(i), crate::figure::rgba(*c, 1.0))).collect()
     }
 
     pub fn swatch(&self) -> Swatch {
@@ -470,10 +470,12 @@ impl App {
         Some(Scale::new(range, &map.ramp()))
     }
 
-    /// The colours of its values as its plot shows them, if that is drawn in a colour map.
+    /// The colours of its values as its plot shows them, if that is drawn in a colour map: a heat
+    /// map always is, and a histogram never.
     pub fn plot_scale(&self, key: SeriesKey) -> Option<Scale> {
         let map = self.colour_map(key);
-        let range = map.range.or_else(|| self.least_and_most(key)).filter(|_| map.in_plot)?;
+        let mapped = self.is_grid(key) || (map.in_plot && self.is_line(key));
+        let range = map.range.or_else(|| self.least_and_most(key)).filter(|_| mapped)?;
         let shows = self.shows(key);
         Some(Scale::new(range.map(|v| shows.value(v)), &map.ramp()))
     }
@@ -728,7 +730,7 @@ fn range(
     used: bool,
     seen: &mut Vec<(String, Rect)>,
 ) {
-    let unit = crate::pane::unit_shown(app, key);
+    let unit = crate::figure::unit_shown(app, key);
     let heading = if unit.is_empty() { "Range".to_owned() } else { format!("Range [{unit}]") };
     carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, heading)));
     let shows = app.shows(key);

@@ -10,6 +10,7 @@ use basemap::{Camera, Corner, Faces, Fit, Keep, Layer, Look, Over, Sight, Turn, 
 use tsmodel::Track;
 
 use super::bands::{right_of_line, Bands, Ground, CASING};
+use super::highlights;
 use super::line::{Line, OnMap};
 use super::map::{self, track_id, Move, On, Shown, Told, Wheel};
 use super::{rose, PathKey};
@@ -335,6 +336,13 @@ impl Drawn {
         let wider = ground.wider;
         // Those with series beside them are painted with these.
         let alone = || shown.iter().zip(&self.lines).filter(|(s, _)| !s.is_banded());
+        let around = Stroke::new(highlights::width(wider), ground.highlight);
+        for (s, (_, line)) in alone() {
+            for stretch in highlights::stretches(s, line, basemap::world) {
+                p.extend(view.round_line(&stretch, around));
+            }
+        }
+        let under_bands = p.add(egui::Shape::Noop);
         for (s, (_, line)) in alone() {
             let stroke = match ground.on_map {
                 true => {
@@ -351,6 +359,10 @@ impl Drawn {
         let large = |s: &Shown, area: [f64; 4]| on_map(per, s, area).scale;
         bands.make(shown, view.bounds(), per, fine, large, world);
         bands.paint(p, shown, ground, |at| view.on_screen(at), world);
+        let of: Vec<&Line> = self.lines.iter().map(|(_, line)| line).collect();
+        let on_screen = |at| view.on_screen(at);
+        let around = highlights::around_bands(shown, &of, bands, on_screen, world, ground);
+        p.set(under_bands, around);
         for (s, (_, line)) in alone() {
             let line = line.between(s.window, |t| s.track.at(t).map(world));
             let stroke = Stroke::new(map::BRIGHT_W * wider, s.colour);

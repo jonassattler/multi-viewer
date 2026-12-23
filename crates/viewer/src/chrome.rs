@@ -10,10 +10,10 @@ use crate::app::{Action, App, SeriesData};
 use crate::carbon::{self, Checkbox, Hint, Icon, Severity, Tag, Tokens};
 use crate::controls;
 use crate::files::{name_of, FileKind, Status};
-use crate::geo::Tab;
 use crate::names::Name;
 use crate::plot_settings;
 use crate::settings::{Recent, Theme};
+use crate::tab::Tab;
 use crate::text;
 use crate::units;
 use crate::watermark::{self, Watermark};
@@ -75,29 +75,28 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
 
 /// The tabs, which say what the middle of the window shows: in the middle of the `bar`, or as near
 /// to it as `free` has the room for them; without their names where it has not.
-fn tabs(ui: &mut Ui, app: &mut App, free: Rect, bar: Rect) -> [Rect; 2] {
-    let tabs = [
-        (Tab::TimeSeries, Icon::ChartLine, carbon::header::TIME_SERIES, "Time Series"),
-        (Tab::Geospatial, Icon::Map, carbon::header::GEOSPATIAL, "Geospatial"),
-    ];
-    let hints = ["The plots", "The plots, and a map of where they were recorded"];
-    let widths = tabs.map(|(.., name)| carbon::header_tab_width(ui, Some(name)));
+fn tabs(ui: &mut Ui, app: &mut App, free: Rect, bar: Rect) -> [Rect; 3] {
+    let widths = Tab::ALL.map(|tab| carbon::header_tab_width(ui, Some(tab.label())));
     /// What is left free beside them, to drag the window by.
     const APART: f32 = 8.0;
     let named = widths.iter().sum::<f32>() + 2.0 * APART <= free.width();
-    let widths = if named { widths } else { [carbon::header_tab_width(ui, None); 2] };
+    let widths = if named { widths } else { [carbon::header_tab_width(ui, None); 3] };
     let all: f32 = widths.iter().sum();
     let most = (free.right() - APART - all).max(free.left());
     let mut x = (bar.center().x - all / 2.0).clamp((free.left() + APART).min(most), most).round();
-    let mut rects = [Rect::NOTHING; 2];
-    for (i, (tab, icon, colour, name)) in tabs.into_iter().enumerate() {
+    let mut rects = [Rect::NOTHING; 3];
+    for (i, tab) in Tab::ALL.into_iter().enumerate() {
         let size = Vec2::new(widths[i], bar.height());
         let rect = Rect::from_min_size(egui::pos2(x, bar.top()), size);
         x += widths[i];
         rects[i] = rect;
-        let open = app.geo.tab == tab;
-        let response = carbon::header_tab(ui, rect, icon, colour, (name, named), open);
-        let hint = if named { hints[i].to_owned() } else { format!("{name}: {}", hints[i]) };
+        let open = app.tab == tab;
+        let name = (tab.label(), named);
+        let response = carbon::header_tab(ui, rect, tab.icon(), tab.colour(), name, open);
+        let hint = match named {
+            true => tab.hint().to_owned(),
+            false => format!("{}: {}", tab.label(), tab.hint()),
+        };
         if response.hint(hint).clicked() && !open {
             app.act(Action::ShowTab(tab));
         }
@@ -438,7 +437,7 @@ pub struct Last {
     /// The Options button in the header.
     pub options: Option<egui::Rect>,
     /// The tabs in its middle: Time Series and Geospatial.
-    pub tabs: [Rect; 2],
+    pub tabs: [Rect; 3],
     /// Minimise, maximise and close, at the header's right.
     pub window_buttons: [Rect; 3],
     /// What files held over the window can be dropped on, while there are any.
@@ -478,7 +477,7 @@ impl Default for Last {
     fn default() -> Last {
         Last {
             options: None,
-            tabs: [Rect::NOTHING; 2],
+            tabs: [Rect::NOTHING; 3],
             window_buttons: [Rect::NOTHING; 3],
             drop: None,
             only_seconds: None,
@@ -557,8 +556,9 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
                 None if app.export.doing.is_some() => app.export.doing.clone().unwrap_or_default(),
                 None => "Reading…".to_owned(),
             };
-            ui.label(RichText::new(text).size(carbon::LABEL).color(t.text_secondary));
+            let label = ui.label(RichText::new(text).size(carbon::LABEL).color(t.text_secondary));
             if running.is_some() {
+                crate::post::ui::queue_popover(label, app);
                 // A link: a button is as tall as this line, and would move the plots.
                 let stop = ui.link(RichText::new("Stop").size(carbon::LABEL));
                 app.post.last.stop = Some(stop.rect);
@@ -591,7 +591,7 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
                 "{} {} · {} plotted · {} cached",
                 app.files.len(),
                 if app.files.len() == 1 { "file" } else { "files" },
-                app.pane.model.count(),
+                app.plotted_here().len(),
                 text::bytes(cached as u64)
             );
             ui.label(carbon::numbers_in(&counts, carbon::LABEL, t.text_secondary))
@@ -613,8 +613,8 @@ pub fn badge(kind: Option<FileKind>) -> (&'static str, &'static str) {
     }
 }
 
-/// The Carbon tag colour of a format's badge: each format its own, and none of them teal, which
-/// is post processing's.
+/// The Carbon tag colour of a format's badge: each format its own. The names of
+/// what scripts make are in some of these colours too, but these are badges with a letter on them.
 pub fn badge_tag(t: &Tokens, kind: Option<FileKind>) -> Tag {
     match kind {
         Some(FileKind::Mdf) => t.tag_blue,

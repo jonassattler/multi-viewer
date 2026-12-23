@@ -3,8 +3,10 @@
 //! scripts do.
 //!
 //! A message, either way, is a line of JSON and then arrays of float64, little endian, of the
-//! lengths its `"arrays"` lists. What the process writes to stderr -- all that a script
-//! prints -- is read as it comes, and its last lines are kept for the errors they explain.
+//! lengths its `"arrays"` lists. Between a request and its answer the process says what it is at,
+//! and asks for what the script wants to know of the file: a [`Viewer`] hears the one and answers
+//! the other. What the process writes to stderr -- all that a script prints -- is read as it
+//! comes, and its last lines are kept for the errors they explain.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -13,8 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+use tsmodel::F64s;
 
 use crate::text::quoted;
 
@@ -104,6 +108,11 @@ impl Failure {
         Failure { text: quoted(text.into()), detail: String::new() }
     }
 
+    /// The same, with more to say.
+    pub fn with(text: impl Into<String>, detail: impl Into<String>) -> Failure {
+        Failure { text: quoted(text.into()), detail: quoted(detail.into()) }
+    }
+
     /// What is said of a script the user stopped.
     pub fn stopped() -> Failure {
         Failure::new("stopped")
@@ -115,6 +124,176 @@ impl Failure {
         Failure {
             text: text("error").unwrap_or_else(|| "the script failed, and did not say why".into()),
             detail: text("traceback").unwrap_or_default(),
+        }
+    }
+}
+
+// --- while a script runs -------------------------------------------------------------------
+
+/// What Python is at.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Stage {
+    /// Nothing was heard of it yet.
+    #[default]
+    Asked,
+    Starting,
+    /// Importing a module, which can take seconds.
+    Importing(String),
+    /// Waiting for the samples of a series.
+    Reading(String),
+    Running,
+    /// How far the script says it is, and what it says it is at.
+    Progress(f64, String),
+}
+
+/// The same, and since when it is at the request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Doing {
+    pub stage: Stage,
+    pub since: Instant,
+}
+
+impl Doing {
+    /// In words, but for one that has only just begun and says nothing: `importing scipy · 4 s`.
+    pub fn says(&self) -> String {
+        let stage = match &self.stage {
+            Stage::Asked | Stage::Running => String::new(),
+            Stage::Starting => "starting Python".to_owned(),
+            Stage::Importing(what) => format!("importing {what}"),
+            Stage::Reading(what) => format!("reading {what}"),
+            Stage::Progress(part, text) => {
+                let part = format!("{:.0} %", part * 100.0);
+                if text.is_empty() {
+                    part
+                } else {
+                    format!("{part}, {text}")
+                }
+            }
+        };
+        let since = self.since.elapsed();
+        let time = match since.as_secs() {
+            0 => String::new(),
+            s @ 1..60 => format!("{s} s"),
+            s => format!("{}:{:02} min", s / 60, s % 60),
+        };
+        let parts: Vec<String> = [stage, time].into_iter().filter(|p| !p.is_empty()).collect();
+        parts.join(" · ")
+    }
+}
+
+/// What an answer to a question of the process holds.
+#[derive(Default)]
+pub struct Reply {
+    pub header: Map<String, Value>,
+    pub arrays: Vec<F64s>,
+}
+
+/// Who answers what the process asks while it is at a request.
+pub trait Viewer {
+    /// Answer `ask`, the rest of the question being in `header`; or say why not, which the script
+    /// is told as an exception.
+    fn answer(&mut self, ask: &str, header: &Map<String, Value>) -> Result<Reply, String>;
+
+    /// What is said while it reads what this asks for, if that takes long.
+    fn reads(&self, _ask: &str, _header: &Map<String, Value>) -> Option<String> {
+        None
+    }
+}
+
+/// Answers nothing: for the requests that run no script.
+pub struct Nobody;
+
+impl Viewer for Nobody {
+    fn answer(&mut self, ask: &str, _: &Map<String, Value>) -> Result<Reply, String> {
+        Err(format!("there is nothing to ask {ask} of"))
+    }
+}
+
+/// How often things were done that should not be done more often than they must.
+#[derive(Debug, Default)]
+pub struct Counts {
+    starts: AtomicU64,
+    scripts: AtomicU64,
+    samples: AtomicU64,
+}
+
+/// [`Counts`] as they are at one time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counted {
+    /// Pythons started.
+    pub starts: u64,
+    /// Scripts run.
+    pub scripts: u64,
+    /// Series whose samples were sent.
+    pub samples: u64,
+}
+
+/// What is heard of the process while it is at a request, by whoever wants to know.
+#[derive(Debug, Clone, Default)]
+struct Heard {
+    doing: Arc<Mutex<Option<Doing>>>,
+    counts: Arc<Counts>,
+}
+
+impl Heard {
+    fn at(&self, stage: Stage) {
+        if let Some(doing) = lock(&self.doing).as_mut() {
+            doing.stage = stage;
+        }
+    }
+
+    /// Take in a note of the process.
+    fn note(&self, note: &str, header: &Map<String, Value>) {
+        let text = |key: &str| header.get(key).and_then(Value::as_str).map(quoted);
+        self.at(match note {
+            "importing" => Stage::Importing(text("what").unwrap_or_default()),
+            "progress" => {
+                let part = header.get("fraction").and_then(Value::as_f64).unwrap_or_default();
+                Stage::Progress(part, text("text").unwrap_or_default())
+            }
+            _ => Stage::Running,
+        });
+    }
+}
+
+/// Send a request, and serve what the process says and asks until there is the answer; None where
+/// the process ended instead.
+fn converse(
+    running: &mut Running,
+    header: &Map<String, Value>,
+    viewer: &mut dyn Viewer,
+    heard: &Heard,
+) -> io::Result<Option<Message>> {
+    write_message(&mut running.stdin, header, &[])?;
+    loop {
+        let Some(m) = read_message(&mut running.stdout)? else { return Ok(None) };
+        let text = |key: &str| m.header.get(key).and_then(Value::as_str);
+        if let Some(note) = text("note") {
+            heard.note(note, &m.header);
+            continue;
+        }
+        let Some(ask) = text("ask") else { return Ok(Some(m)) };
+        let before = lock(&heard.doing).as_ref().map(|d| d.stage.clone());
+        if let Some(what) = viewer.reads(ask, &m.header) {
+            heard.at(Stage::Reading(what));
+        }
+        if ask == "samples" {
+            heard.counts.samples.fetch_add(1, Ordering::Relaxed);
+        }
+        let reply = viewer.answer(ask, &m.header);
+        if let Some(stage) = before {
+            heard.at(stage);
+        }
+        match reply {
+            Ok(Reply { mut header, arrays }) => {
+                header.insert("ok".into(), json!(true));
+                let arrays: Vec<&[f64]> = arrays.iter().map(|a| &a[..]).collect();
+                write_message(&mut running.stdin, &header, &arrays)?;
+            }
+            Err(why) => {
+                let header = [("ok".into(), json!(false)), ("error".into(), json!(why))];
+                write_message(&mut running.stdin, &header.into_iter().collect(), &[])?;
+            }
         }
     }
 }
@@ -236,11 +415,13 @@ pub struct Python {
     running: Option<Running>,
     stopper: Stopper,
     stderr: Arc<Mutex<VecDeque<String>>>,
+    heard: Heard,
 }
 
 impl Python {
     pub fn new(config: Config, stopper: Stopper) -> Python {
-        Python { config, running: None, stopper, stderr: Arc::default() }
+        let (stderr, heard) = (Arc::default(), Heard::default());
+        Python { config, running: None, stopper, stderr, heard }
     }
 
     /// End the process.
@@ -257,7 +438,9 @@ impl Python {
     /// scripts had been stopped when this was asked for: after one more it is not started.
     pub fn hello(&mut self, stops: u64) -> Result<Hello, Failure> {
         if self.running.as_ref().is_none_or(|r| r.stops != stops) {
+            self.heard.at(Stage::Starting);
             let started = self.start(stops);
+            self.heard.at(Stage::Asked);
             if started.is_err() {
                 self.end();
             }
@@ -270,22 +453,20 @@ impl Python {
         Ok(self.running.as_ref().expect("started above").hello.clone())
     }
 
-    /// Send a request and wait for its answer. A process that dies, or is stopped, says so,
-    /// and is started again for the next request.
+    /// Send a request and wait for its answer, with `viewer` for what is asked meanwhile. A
+    /// process that dies, or is stopped, says so, and is started again for the next request.
     pub fn call(
         &mut self,
         stops: u64,
         header: &Map<String, Value>,
-        arrays: &[&[f64]],
+        viewer: &mut dyn Viewer,
     ) -> Result<Message, Failure> {
         if self.stopper.stops() != stops {
             return Err(Failure::stopped());
         }
         self.hello(stops)?;
         let running = self.running.as_mut().expect("started above");
-        let answer = write_message(&mut running.stdin, header, arrays)
-            .and_then(|()| read_message(&mut running.stdout));
-        let text = match answer {
+        let text = match converse(running, header, viewer, &self.heard) {
             Ok(Some(m)) if m.header.get("ok") == Some(&Value::Bool(true)) => return Ok(m),
             Ok(Some(m)) => return Err(Failure::of(&m)),
             // A script that exits without a word, or crashes in a library of C.
@@ -310,7 +491,11 @@ impl Python {
             .arg("-c")
             .arg(HOST)
             .arg(&self.config.folder)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
+            // What is imported is compiled once and kept, or a script that needs scipy would take
+            // seconds more after every start; and kept by the viewer, not in folders of the
+            // user's, which may not even be written to.
+            .env("PYTHONPYCACHEPREFIX", crate::files::cache_folder().join("bytecode"))
+            .env_remove("PYTHONDONTWRITEBYTECODE")
             .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -362,6 +547,7 @@ impl Python {
                     executable: text("executable"),
                 };
                 self.running = Some(Running { stdin, stdout, hello, stops });
+                self.heard.counts.starts.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
             Ok(Some(m)) => Err(Failure::of(&m)),
@@ -373,9 +559,9 @@ impl Python {
     /// A failure with what Python wrote to stderr last.
     fn with_stderr(&self, text: String) -> Failure {
         // The thread that reads it may be a moment behind a process that just ended.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
         let lines: Vec<String> = lock(&self.stderr).iter().cloned().collect();
-        Failure { text: quoted(text), detail: quoted(lines.join("\n")) }
+        Failure::with(text, lines.join("\n"))
     }
 }
 
@@ -408,6 +594,7 @@ fn keep_lines(stream: impl Read, lines: &Mutex<VecDeque<String>>) {
 pub struct Host {
     python: Mutex<Option<Python>>,
     stopper: Stopper,
+    heard: Heard,
 }
 
 impl Host {
@@ -420,21 +607,41 @@ impl Host {
         self.stopper.stops()
     }
 
+    /// What Python is at, while it is at a request.
+    pub fn doing(&self) -> Option<Doing> {
+        lock(&self.heard.doing).clone()
+    }
+
+    pub fn counted(&self) -> Counted {
+        let c = &self.heard.counts;
+        let [starts, scripts, samples] =
+            [&c.starts, &c.scripts, &c.samples].map(|n| n.load(Ordering::Relaxed));
+        Counted { starts, scripts, samples }
+    }
+
     /// Ask the Python of `config`, which is started first if another one ran until now.
     pub fn call(
         &self,
         config: &Config,
         stops: u64,
         header: &Map<String, Value>,
-        arrays: &[&[f64]],
+        viewer: &mut dyn Viewer,
     ) -> Result<Message, Failure> {
         let mut python = lock(&self.python);
+        *lock(&self.heard.doing) = Some(Doing { stage: Stage::Asked, since: Instant::now() });
+        if header.get("op").is_some_and(|op| op == "process") {
+            self.heard.counts.scripts.fetch_add(1, Ordering::Relaxed);
+        }
         if python.as_ref().is_none_or(|p| p.config != *config) {
             // The old one ends before the new one takes its place in the stopper.
             *python = None;
-            *python = Some(Python::new(config.clone(), self.stopper.clone()));
+            let mut new = Python::new(config.clone(), self.stopper.clone());
+            new.heard = self.heard.clone();
+            *python = Some(new);
         }
-        python.as_mut().expect("made above").call(stops, header, arrays)
+        let answer = python.as_mut().expect("made above").call(stops, header, viewer);
+        *lock(&self.heard.doing) = None;
+        answer
     }
 }
 
@@ -483,10 +690,24 @@ mod tests {
         for python in ["no-python-is-called-this", path.to_str().unwrap()] {
             let config = Config { python: python.into(), folder: ".".into() };
             let host = Host::default();
-            let failed = host.call(&config, 0, &Map::new(), &[]).unwrap_err();
+            let failed = host.call(&config, 0, &Map::new(), &mut Nobody).unwrap_err();
             assert!(failed.text.starts_with("there is no "), "{failed:?}");
             assert!(failed.text.contains(python), "{failed:?}");
         }
+    }
+
+    #[test]
+    fn what_python_is_at_is_said_in_words() {
+        let ago = |stage: Stage, seconds: u64| {
+            let since = Instant::now().checked_sub(Duration::from_secs(seconds)).unwrap();
+            Doing { stage, since }.says()
+        };
+        assert_eq!(ago(Stage::Asked, 0), "");
+        assert_eq!(ago(Stage::Running, 4), "4 s");
+        assert_eq!(ago(Stage::Importing("scipy.signal".into()), 0), "importing scipy.signal");
+        assert_eq!(ago(Stage::Importing("scipy".into()), 75), "importing scipy · 1:15 min");
+        assert_eq!(ago(Stage::Progress(0.4, "octaves".into()), 2), "40 %, octaves · 2 s");
+        assert_eq!(ago(Stage::Progress(0.4, String::new()), 0), "40 %");
     }
 
     #[test]
@@ -495,7 +716,7 @@ mod tests {
         let before = host.stops();
         host.stop();
         let config = Config { python: "/no/such/python".into(), folder: ".".into() };
-        let failed = host.call(&config, before, &Map::new(), &[]).unwrap_err();
+        let failed = host.call(&config, before, &Map::new(), &mut Nobody).unwrap_err();
         assert_eq!(failed, Failure::stopped());
     }
 

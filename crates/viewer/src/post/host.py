@@ -1,16 +1,25 @@
 """The viewer's side of the Python process that runs the user's post processing scripts.
 
-The viewer starts it as `python -c <this file> <scripts folder>` and keeps it running. Requests
-come on stdin and answers go to stdout, each a line of JSON followed by arrays of float64, little
-endian, of the lengths its "arrays" lists. What a script prints goes to stderr, so that it never
-mixes with the answers.
+The viewer starts it as `python -c <this file> <scripts folder>` and keeps it running. Messages go
+both ways, each a line of JSON followed by arrays of float64, little endian, of the lengths its
+"arrays" lists: the viewer's come on stdin, this one's go to stdout. What a script prints goes to
+stderr, so that it never mixes with them.
 
-Requests:
-  {"op": "describe"}        every script of the folder: its key, name, description and settings, or
-                            why it cannot be used
-  {"op": "process", ...}    a script on one series: its values, and its time unless that is evenly
-                            spaced, when "time" has its start and step; in "series" what the script
-                            is told of it, and in "settings" what its settings are set to
+The viewer asks, one at a time:
+  {"op": "describe"}        every script there is: its key, kind, name, description and settings,
+                            and what it takes, or why it cannot be used
+  {"op": "process", ...}    a script on what "source" says: a series, or what an analysis made. In
+                            "settings" what its settings are set to, in "range" the times it is
+                            limited to, in "epoch" what the samples of the file are known by
+
+and the last message back is the answer, {"ok": true, ...} or {"ok": false, "error": ...}. Until
+then this one may send notes, which nobody answers, of what it is at:
+  {"note": "importing", "what": "scipy"}, {"note": "running"}, {"note": "progress", ...}
+and questions, which the viewer answers before anything else. Nothing of a file is sent that a
+script did not touch:
+  {"ask": "samples", "of": "source"} or {"ask": "samples", "series": 12}
+  {"ask": "file"}, {"ask": "find", "pattern": "eng*"}
+  {"ask": "about", "series": 12} or {"ask": "about", "group": 3}
 
 What a script is, assets/scripts/README.md says.
 """
@@ -21,21 +30,51 @@ import sys
 # signal.py or json.py is not to stand in for one of them.
 sys.path[:] = [p for p in sys.path if p]
 
+import ast
+import collections
+import contextlib
+import copy
+import hashlib
+import importlib.machinery
 import importlib.util
 import inspect
 import json
 import keyword
 import math
 import os
+import threading
+import time
 import traceback
 import types
 
-PROTOCOL = 1
-RESULT_KEYS = ("values", "time", "unit", "time_unit")
+PROTOCOL = 2
+
+# The folders of the scripts, which say what they make, and what a script of each is called.
+KINDS = {
+    "timeseries": "a time series script",
+    "analysis": "an analysis script",
+    "highlights": "a highlight script",
+    "kpi": "a KPI script",
+}
+# What a script says of itself besides what it does.
+DECLARED = ("NAME", "SETTINGS", "INPUT", "ATTACH")
+INPUTS = ("series", "analysis", "any")
+
+# Samples kept for the next run, in bytes: a setting that is dragged runs a script on the same ones
+# again and again.
+HELD = 256 << 20
+# More highlights than this are taken for a mistake.
+MOST_HIGHLIGHTS = 10_000
+# Larger heat maps than this are not drawn.
+MOST_CELLS = 16_000_000
 
 
 class Mistake(Exception):
     """What is wrong with a script or with what it returned, said without a traceback."""
+
+
+class Unclear(Exception):
+    """What a script declares cannot be told from its text alone."""
 
 
 # --- messages --------------------------------------------------------------------------------
@@ -72,20 +111,296 @@ def write_message(stream, header, arrays=()):
     stream.flush()
 
 
+def of_scripts(told):
+    """A traceback without the frames of this host and of the import machinery."""
+    while told is not None:
+        frames = [f for f in told.stack if not f.filename.startswith("<")]
+        told.stack = traceback.StackSummary.from_list(frames)
+        if told.__cause__ is not None:
+            of_scripts(told.__cause__)
+        told = told.__context__
+
+
 def failure(e):
     """An exception as the viewer shows it: in a line, and where in the user's script it was."""
     if isinstance(e, Mistake):
         return {"ok": False, "error": str(e)}
-    tb = e.__traceback__
-    # Without the frames of this host and of the import machinery.
-    while tb is not None and tb.tb_frame.f_code.co_filename.startswith("<"):
-        tb = tb.tb_next
+    told = traceback.TracebackException.from_exception(e)
+    of_scripts(told)
     last = traceback.format_exception_only(type(e), e)[-1].strip()
     return {
         "ok": False,
         "error": " ".join(last.split()),
-        "traceback": "".join(traceback.format_exception(type(e), e, tb)).rstrip(),
+        "traceback": "".join(told.format()).rstrip(),
     }
+
+
+class Viewer:
+    """The other end of the pipes, while a script runs."""
+
+    def __init__(self, np, requests, answers):
+        self.np = np
+        self.requests = requests
+        self.answers = answers
+        self.lock = threading.Lock()
+        self.running = False
+        self.said = 0.0
+        # Samples by what they are known by, and those the run at work has used.
+        self.held = {}
+        self.used = set()
+
+    def note(self, note, **more):
+        with self.lock:
+            if self.running:
+                write_message(self.answers, dict(more, note=note))
+
+    def progress(self, fraction, text):
+        now = time.monotonic()
+        # More often nobody can read it.
+        if now - self.said >= 0.05:
+            self.said = now
+            self.note("progress", fraction=fraction, text=text)
+
+    def ask(self, question, **more):
+        # A script may have threads of its own.
+        with self.lock:
+            if not self.running:
+                raise RuntimeError("the file can be read only while process() runs")
+            write_message(self.answers, dict(more, ask=question))
+            header, arrays = read_message(self.requests, self.np)
+        if header is None:
+            raise EOFError("the viewer closed the pipe")
+        if not header.get("ok"):
+            raise RuntimeError(header.get("error", "the viewer did not answer"))
+        return header, arrays
+
+    def samples(self, known, **which):
+        """Arrays of the script's own, to do with what it likes. `known` is what they are held by
+        until the next run."""
+        held = self.held.get(known)
+        if held is None:
+            header, arrays = self.ask("samples", **which)
+            held = (header.get("time"), arrays)
+            if sum(a.nbytes for a in arrays) > HELD:
+                return held
+            self.held[known] = held
+        self.used.add(known)
+        even, arrays = held
+        return even, [a.copy() for a in arrays]
+
+    @contextlib.contextmanager
+    def run(self):
+        self.running, self.used = True, set()
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.running = False
+            self.held = {k: v for k, v in self.held.items() if k in self.used}
+            sizes = [sum(a.nbytes for a in arrays) for _, arrays in self.held.values()]
+            if sum(sizes) > HELD:
+                self.held = {}
+
+
+# --- what a script gets ----------------------------------------------------------------------
+
+
+class Series:
+    """A time series, as assets/scripts/README.md describes it. Its samples, and what else the file
+    says of it, are asked for once the script wants them."""
+
+    kind = "series"
+
+    def __init__(self, viewer, which, known, told=None, window=None):
+        self._viewer = viewer
+        self._which = which
+        self._known = known
+        self._window = window
+        self._asked = "metadata" in (told or {})
+        self.__dict__.update(told or {})
+
+    def __getattr__(self, name):
+        # What is not there yet.
+        if name in ("values", "time"):
+            self._load()
+        elif not name.startswith("_") and not self._asked:
+            self._asked = True
+            header, _ = self._viewer.ask("about", **self._which)
+            for k, v in header["told"].items():
+                self.__dict__.setdefault(k, v)
+        if name in self.__dict__:
+            return self.__dict__[name]
+        raise AttributeError("a series has no %r" % name)
+
+    def _load(self):
+        np = self._viewer.np
+        even, arrays = self._viewer.samples(self._known, **self._which)
+        values = arrays[0]
+        if even is None:
+            times = arrays[1]
+        else:
+            times = even["start"] + even["step"] * np.arange(len(values), dtype=np.float64)
+        if self._window is not None:
+            inside = (times >= self._window[0]) & (times <= self._window[1])
+            if not inside.all():
+                values, times = values[inside], times[inside]
+                if len(values) == 0:
+                    raise Mistake("the series has no samples in the time window")
+        self.__dict__.setdefault("values", values)
+        self.__dict__.setdefault("time", times)
+
+    @property
+    def x(self):
+        return self.time
+
+    @property
+    def y(self):
+        return self.values
+
+    @property
+    def x_unit(self):
+        return self.time_unit
+
+    def at(self, times, between="linear"):
+        """The values at other times: on the line between the samples, or those of the "previous" or
+        the "nearest" one. NaN before the first and after the last."""
+        np = self._viewer.np
+        times = np.asarray(times, dtype=np.float64)
+        known = np.isfinite(self.values) & np.isfinite(self.time)
+        time, values = self.time[known], self.values[known]
+        if len(time) == 0:
+            return np.full(times.shape, np.nan)
+        if between == "linear":
+            return np.interp(times, time, values, left=np.nan, right=np.nan)
+        if between not in ("previous", "nearest"):
+            raise ValueError('between is "linear", "previous" or "nearest", not %r' % (between,))
+        last = len(time) - 1
+        before = np.clip(np.searchsorted(time, times, side="right") - 1, 0, last)
+        if between == "nearest":
+            after = np.minimum(before + 1, last)
+            before = np.where(time[after] - times < times - time[before], after, before)
+        return np.where((times >= time[0]) & (times <= time[-1]), values[before], np.nan)
+
+    def __len__(self):
+        return len(self.values)
+
+    def __repr__(self):
+        unit = self.unit
+        return "<Series %r%s>" % (self.name, " in " + unit if unit else "")
+
+
+class Analysis:
+    """What an analysis script made: a line, a histogram or a heat map."""
+
+    # What the arrays of each are, the first being the values.
+    SHAPES = {"line": ("y", "x"), "histogram": ("counts", "edges"), "heat map": ("z", "x", "y")}
+
+    def __init__(self, viewer, which, known, told):
+        self._viewer = viewer
+        self._which = which
+        self._known = known
+        self.__dict__.update(told)
+
+    def __getattr__(self, name):
+        if not name.startswith("_") and name in ("x", "y", "z", "edges", "counts"):
+            _, arrays = self._viewer.samples(self._known, **self._which)
+            found = dict(zip(self.SHAPES[self.kind], arrays))
+            if self.kind == "histogram":
+                # As a line: each count at the middle of its bin.
+                found["x"] = (found["edges"][1:] + found["edges"][:-1]) / 2
+                found["y"] = found["counts"]
+            elif self.kind == "heat map":
+                found["z"] = found["z"].reshape(len(found["y"]), len(found["x"]))
+            for k, v in found.items():
+                self.__dict__.setdefault(k, v)
+        if name in self.__dict__:
+            return self.__dict__[name]
+        raise AttributeError("a %s has no %r" % (self.__dict__.get("kind", "result"), name))
+
+    def __repr__(self):
+        return "<%s %r>" % (self.kind.capitalize(), self.name)
+
+
+class Group:
+    """A group of a file, and in `series` those directly in it."""
+
+    def __init__(self, viewer, number, told):
+        self._viewer = viewer
+        self._number = number
+        self.series = []
+        self.__dict__.update(told)
+
+    def __getattr__(self, name):
+        if name == "metadata":
+            header, _ = self._viewer.ask("about", group=self._number)
+            self.metadata = header["metadata"]
+            return self.metadata
+        raise AttributeError("a group has no %r" % name)
+
+    def __repr__(self):
+        return "<Group %r with %d series>" % (self.name, len(self.series))
+
+
+class Dataset:
+    """The file a series is from, of which nothing is read before it is looked at."""
+
+    def __init__(self, viewer, epoch):
+        self._viewer = viewer
+        self._epoch = epoch
+
+    def __getattr__(self, name):
+        if not name.startswith("_") and "series" not in self.__dict__:
+            header, _ = self._viewer.ask("file")
+            groups = [Group(self._viewer, i, told) for i, told in enumerate(header.pop("groups"))]
+            for g in groups:
+                g.parent = None if g.parent is None else groups[g.parent]
+            series = []
+            for number, (told, group) in enumerate(zip(header.pop("series"), header.pop("within"))):
+                series.append(self._one(number, told))
+                if group is not None:
+                    groups[group].series.append(series[-1])
+            header = {k: v for k, v in header.items() if k not in ("ok", "arrays")}
+            self.__dict__.update(header, groups=groups, series=series)
+        if name in self.__dict__:
+            return self.__dict__[name]
+        raise AttributeError("a dataset has no %r" % name)
+
+    def _one(self, number, told=None):
+        known = "%s/%d" % (self._epoch, number)
+        return Series(self._viewer, {"series": number}, known, told)
+
+    def find(self, pattern):
+        """The series the viewer's own search finds: `*` is anything, and words may be apart."""
+        header, _ = self._viewer.ask("find", pattern=str(pattern))
+        return [self.series[number] for number in header["found"]]
+
+    def __getitem__(self, name):
+        found = next((s for s in self.series if s.name == name), None)
+        if found is None:
+            raise KeyError("the file has no series called %r" % (name,))
+        return found
+
+    def __contains__(self, name):
+        return any(s.name == name for s in self.series)
+
+    def __iter__(self):
+        return iter(self.series)
+
+    def __len__(self):
+        return len(self.series)
+
+    def __repr__(self):
+        return "<Dataset %r with %d series>" % (self.name, len(self.series))
+
+
+class Channel:
+    """A setting whose value is another series of the same file: at first the one that a search of
+    the viewer finds first."""
+
+    def __init__(self, find=""):
+        if not isinstance(find, str):
+            raise Mistake("Channel(...) takes what to search for, as Channel(\"speed*\")")
+        self.find = find
 
 
 # --- scripts ---------------------------------------------------------------------------------
@@ -95,6 +410,8 @@ def setting(name, default):
     """A setting as the viewer lists it, its kind and choices told by its default."""
     if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
         raise Mistake("SETTINGS: %r cannot be the name of an argument" % (name,))
+    if name == "dataset":
+        raise Mistake("SETTINGS: 'dataset' is the file, and cannot be a setting")
     out = {"name": name}
     if isinstance(default, bool):
         out.update(kind="bool", default=default)
@@ -108,55 +425,243 @@ def setting(name, default):
         out.update(kind="float", default=float(default))
     elif isinstance(default, str):
         out.update(kind="text", default=default)
+    elif isinstance(default, Channel):
+        out.update(kind="channel", default=None, find=default.find)
     elif isinstance(default, (list, tuple)):
         if not default or not all(isinstance(c, str) for c in default):
             raise Mistake("SETTINGS[%r]: a list of choices must be of strings, at least one" % name)
         out.update(kind="choice", default=default[0], choices=list(default))
     else:
         raise Mistake(
-            "SETTINGS[%r] must be a bool, a number, a string or a list of strings, not %r"
-            % (name, default)
+            "SETTINGS[%r] must be a bool, a number, a string, a list of strings or a Channel, "
+            "not %r" % (name, default)
         )
     return out
 
 
-class Script:
-    """A script's module, read afresh, and what it declares; raises what is wrong with it."""
-
-    def __init__(self, folder, key):
-        path = os.path.join(folder, key + ".py")
-        spec = importlib.util.spec_from_file_location("multi_viewer_script_" + key, path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        self.name = getattr(module, "NAME", None)
-        if not isinstance(self.name, str) or not self.name.strip():
-            raise Mistake('a script needs a NAME, such as NAME = "Moving average"')
-        self.process = getattr(module, "process", None)
-        if not callable(self.process):
-            raise Mistake("a script needs a function process(series, ...)")
-        settings = getattr(module, "SETTINGS", {})
-        if not isinstance(settings, dict):
-            raise Mistake("SETTINGS must be a dict of names and defaults")
-        self.settings = [setting(k, v) for k, v in settings.items()]
-        try:
-            signature = inspect.signature(self.process)
-        except (TypeError, ValueError):
-            signature = None
-        if signature is not None:
-            try:
-                signature.bind(None, **{s["name"]: None for s in self.settings})
-            except TypeError as e:
-                raise Mistake("process%s does not fit SETTINGS: %s" % (signature, e)) from None
+def declared(kind, given, signature, doc):
+    """What a script declares, checked: `given` by its names, and the signature of process()."""
+    name = given.get("NAME")
+    if not isinstance(name, str) or not name.strip():
+        raise Mistake('a script needs a NAME, such as NAME = "Moving average"')
+    if signature is None:
+        raise Mistake("a script needs a function process(series, ...)")
+    settings = given.get("SETTINGS", {})
+    if not isinstance(settings, dict):
+        raise Mistake("SETTINGS must be a dict of names and defaults")
+    settings = [setting(k, v) for k, v in settings.items()]
+    takes = given.get("INPUT", "series")
+    if takes not in INPUTS:
+        raise Mistake("INPUT must be one of %s" % ", ".join(map(repr, INPUTS)))
+    if takes != "series" and kind == "timeseries":
+        raise Mistake("a time series is made of a time series: INPUT is for the other scripts")
+    if takes != "series" and kind == "kpi":
+        raise Mistake("KPIs are made of a whole file: INPUT is for the other scripts")
+    attach = given.get("ATTACH")
+    if attach is not None and (attach != "time" or kind != "highlights"):
+        raise Mistake('ATTACH = "time" is all there is, and only for highlights')
+    # KPIs are those of a file: it is what their scripts are given, in the place of a series.
+    dataset = kind == "kpi" or "dataset" in signature.parameters
+    try:
+        more = {"dataset": None} if dataset and kind != "kpi" else {}
+        signature.bind(None, **{s["name"]: None for s in settings}, **more)
+    except TypeError as e:
+        raise Mistake("process%s does not fit SETTINGS: %s" % (signature, e)) from None
+    return {
+        "name": name,
         # The first paragraph of the docstring, on one line.
-        text = (module.__doc__ or "").strip()
-        self.description = " ".join(text.split("\n\n")[0].split())
+        "description": " ".join((doc or "").strip().split("\n\n")[0].split()),
+        "settings": settings,
+        "input": takes,
+        "attach": attach == "time",
+        "dataset": dataset,
+    }
 
-    def arguments(self, given):
+
+def literal(node):
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        raise Unclear from None
+
+
+def settings_in(node):
+    """SETTINGS as it is written: of literals and Channel(...)."""
+    if not isinstance(node, ast.Dict):
+        return literal(node)
+    out = {}
+    for key, value in zip(node.keys, node.values):
+        if key is None:
+            raise Unclear
+        called = isinstance(value, ast.Call) and value.func
+        if getattr(called, "id", getattr(called, "attr", None)) == "Channel":
+            if any(k.arg is None for k in value.keywords):
+                raise Unclear
+            named = {k.arg: literal(k.value) for k in value.keywords}
+            out[literal(key)] = Channel(*[literal(a) for a in value.args], **named)
+        else:
+            out[literal(key)] = literal(value)
+    return out
+
+
+def signature_in(node):
+    """That of a function as it is written, without what its defaults and annotations are."""
+    stub = ast.parse("def process(): pass")
+    args = stub.body[0].args = copy.deepcopy(node.args)
+    every = getattr(args, "posonlyargs", []) + args.args + args.kwonlyargs
+    for a in every + [args.vararg, args.kwarg]:
+        if a is not None:
+            a.annotation = None
+    nothing = ast.Constant(value=None)
+    args.defaults = [nothing for _ in args.defaults]
+    args.kw_defaults = [None if d is None else nothing for d in args.kw_defaults]
+    scope = {}
+    exec(compile(ast.fix_missing_locations(stub), "<signature>", "exec"), scope)
+    return inspect.signature(scope["process"])
+
+
+def bound_in(tree):
+    """How often each name is given something, anywhere in a script."""
+    out = collections.Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            out[node.id] += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out[node.name] += 1
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for a in node.names:
+                if a.name == "*":
+                    raise Unclear
+                out[a.asname or a.name.split(".")[0]] += 1
+    return out
+
+
+def declared_in(kind, tree):
+    """What a script declares, from its text: importing it would import all that it needs, which
+    can take seconds. Raises Unclear where the text does not say it."""
+    bound = bound_in(tree)
+    given, signature = {}, None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            name = getattr(node.targets[0], "id", None)
+            if name in DECLARED and bound[name] == 1:
+                given[name] = (settings_in if name == "SETTINGS" else literal)(node.value)
+        elif isinstance(node, ast.FunctionDef) and node.name == "process":
+            if bound["process"] == 1 and not node.decorator_list:
+                signature = signature_in(node)
+    if any(bound[name] and name not in given for name in DECLARED):
+        raise Unclear
+    if bound["process"] and signature is None:
+        raise Unclear
+    return declared(kind, given, signature, ast.get_docstring(tree))
+
+
+def imports_of(nodes):
+    """The modules some statements import, by their whole names, and in which line."""
+    out = {}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                out.setdefault(a.name, node.lineno)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            out.setdefault(node.module, node.lineno)
+    return out
+
+
+class Plain(importlib.machinery.SourceFileLoader):
+    """Loads a file of the scripts folder as it is now: no bytecode of it is kept, which a change
+    within a second could pass by."""
+
+    def get_code(self, name):
+        path = self.get_filename(name)
+        return compile(self.get_data(path), path, "exec", dont_inherit=True)
+
+
+class Beside:
+    """Finds what a script imports out of the scripts folder: beside the script, or else in the
+    folder itself. It is asked last, for the reason the folder this starts in is not searched."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        # The folder of the script at work, and the names of the modules found.
+        self.at = None
+        self.found = set()
+
+    def file_of(self, name):
+        if self.at is None or "." in name:
+            return None
+        for folder in (self.at, self.folder):
+            alone, package = os.path.join(folder, name + ".py"), os.path.join(folder, name)
+            for file in (alone, os.path.join(package, "__init__.py")):
+                if os.path.isfile(file):
+                    return file
+        return None
+
+    def find_spec(self, name, path=None, target=None):
+        file = None if path is not None else self.file_of(name)
+        if file is None:
+            return None
+        self.found.add(name)
+        inside = [os.path.dirname(file)] if file.endswith("__init__.py") else None
+        return importlib.util.spec_from_file_location(
+            name, file, loader=Plain(name, file), submodule_search_locations=inside
+        )
+
+
+class Noticed:
+    """Asked first of everything that is imported, to say when a script waits for it."""
+
+    def __init__(self, viewer):
+        self.viewer = viewer
+        self.names = set()
+
+    def find_spec(self, name, path=None, target=None):
+        if name in self.names:
+            self.names.discard(name)
+            self.viewer.note("importing", what=name)
+        return None
+
+
+class Script:
+    """A script that was imported, and what it declares."""
+
+    def __init__(self, scripts, key, version=None):
+        kind, name = key.split("/")
+        self.path = scripts.path_of(key)
+        self.version = version
+        # What it imported out of the scripts folder: its own, so that it is read afresh with it
+        # and that two scripts may have a _helper.py each.
+        self.modules = {}
+        called = "multi_viewer_script_" + name
+        loader = Plain(called, self.path)
+        spec = importlib.util.spec_from_file_location(called, self.path, loader=loader)
+        module = importlib.util.module_from_spec(spec)
+        self.modules[called] = module
+        with scripts.at_work(self):
+            spec.loader.exec_module(module)
+        self.process = getattr(module, "process", None)
+        signature = None
+        if callable(self.process):
+            try:
+                signature = inspect.signature(self.process)
+            except (TypeError, ValueError):
+                signature = inspect.signature(lambda series, **settings: None)
+        given = {n: getattr(module, n) for n in DECLARED if hasattr(module, n)}
+        self.kind = kind
+        self.declared = declared(kind, given, signature, module.__doc__)
+
+    def arguments(self, given, dataset):
         """What process() is called with: what is set, as its default's type, else the default."""
         out = {}
-        for s in self.settings:
+        for s in self.declared["settings"]:
             value = given.get(s["name"], s["default"])
-            if s["kind"] == "bool":
+            if s["kind"] == "channel":
+                if not isinstance(value, dict):
+                    looked = "; no series is called %r" % s["find"] if s["find"] else ""
+                    name = s["name"].replace("_", " ")
+                    raise Mistake("choose a series for %s%s" % (name, looked))
+                value = dataset._one(value["series"])
+            elif s["kind"] == "bool":
                 value = bool(value)
             elif s["kind"] == "int":
                 value = int(round(value))
@@ -165,39 +670,142 @@ class Script:
             elif s["kind"] == "choice" and value not in s["choices"]:
                 value = s["default"]
             out[s["name"]] = value
+        if self.declared["dataset"] and self.kind != "kpi":
+            out["dataset"] = dataset
         return out
 
 
-def describe(folder, scripts):
-    """Read every script. The viewer asks this of a process it just started: nothing the
-    scripts import is left from before they were changed."""
-    found = []
-    try:
-        files = sorted(os.listdir(folder))
-    except FileNotFoundError:
-        files = []
-    for file in files:
-        key, suffix = os.path.splitext(file)
-        if suffix.lower() != ".py" or key.startswith(("_", ".")):
-            continue
-        entry = {"key": key, "name": key}
+class Scripts:
+    """The scripts folder: what is in it, and those of its scripts that were imported."""
+
+    def __init__(self, folder, viewer):
+        self.folder = folder
+        self.beside = Beside(folder)
+        self.noticed = Noticed(viewer)
+        sys.meta_path.insert(0, self.noticed)
+        sys.meta_path.append(self.beside)
+        self.imported = {}
+
+    def path_of(self, key):
+        return os.path.join(self.folder, *key.split("/")) + ".py"
+
+    @contextlib.contextmanager
+    def at_work(self, script):
+        """While a script is imported or runs, its own modules are there, and only then."""
+        self.beside.at = os.path.dirname(script.path)
+        self.beside.found = {n.split(".")[0] for n in script.modules}
+        sys.modules.update(script.modules)
         try:
-            script = scripts[key] = Script(folder, key)
-            entry.update(
-                name=script.name, description=script.description, settings=script.settings
-            )
-        except (Exception, SystemExit) as e:
-            failed = failure(e)
-            entry.update(error=failed["error"], traceback=failed.get("traceback", ""))
-        found.append(entry)
-    return {"ok": True, "scripts": found}
+            yield
+        finally:
+            for name in list(sys.modules):
+                if name.split(".")[0] in self.beside.found:
+                    script.modules[name] = sys.modules.pop(name)
+            self.beside.at = None
+
+    def read(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def look(self, key):
+        """What a script declares, and its version: another one once its text is another, or that of
+        what it imports out of the folder."""
+        path = self.path_of(key)
+        self.beside.at = os.path.dirname(path)
+        try:
+            text = self.read(path)
+            tree = compile(text, path, "exec", ast.PyCF_ONLY_AST, dont_inherit=True)
+            files, trees = {path: text}, [tree]
+            while trees:
+                for name in imports_of(ast.walk(trees.pop())):
+                    for file in self.own(name.split(".")[0]):
+                        if file not in files:
+                            files[file] = self.read(file)
+                            with contextlib.suppress(SyntaxError, ValueError):
+                                trees.append(ast.parse(files[file]))
+            digest = hashlib.sha256()
+            for file in sorted(files):
+                digest.update(b"%d\n" % len(files[file]) + files[file])
+            version = digest.hexdigest()[:16]
+            for name, line in imports_of(tree.body).items():
+                self.check(name.split(".")[0], line)
+        finally:
+            self.beside.at = None
+        script = self.imported.get(key)
+        if script is not None and script.version != version:
+            del self.imported[key]
+        try:
+            return dict(declared_in(key.split("/")[0], tree), version=version)
+        except Unclear:
+            return dict(self.script(key, version).declared, version=version)
+
+    def own(self, name):
+        """The files of the scripts folder that make a module."""
+        file = None if name in sys.modules else self.beside.file_of(name)
+        if file is None:
+            return []
+        if not file.endswith("__init__.py"):
+            return [file]
+        found = []
+        for folder, _, files in os.walk(os.path.dirname(file)):
+            found += [os.path.join(folder, f) for f in files if f.endswith(".py")]
+        return found
+
+    def check(self, name, line):
+        """That a module is there, without importing it."""
+        if name in sys.modules or importlib.util.find_spec(name) is not None:
+            return
+        raise Mistake(
+            "line %d: No module named %r: install it for %s" % (line, name, sys.executable)
+        )
+
+    def script(self, key, version=None):
+        """A script, imported unless it is already."""
+        if key not in self.imported:
+            path = self.path_of(key)
+            if not os.path.isfile(path):
+                raise Mistake("there is no script %s" % path)
+            with contextlib.suppress(SyntaxError, ValueError):
+                names = imports_of(ast.walk(ast.parse(self.read(path))))
+                self.noticed.names = {n for n in names if n not in sys.modules}
+            try:
+                self.imported[key] = Script(self, key, version)
+            finally:
+                self.noticed.names = set()
+        return self.imported[key]
+
+    def describe(self):
+        """Every script of the folder. None is imported that says in plain text what it is."""
+        importlib.invalidate_caches()
+        found = []
+        for kind in KINDS:
+            try:
+                files = sorted(os.listdir(os.path.join(self.folder, kind)))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            for file in files:
+                name, suffix = os.path.splitext(file)
+                if suffix.lower() != ".py" or name.startswith(("_", ".")):
+                    continue
+                key = kind + "/" + name
+                entry = {"key": key, "name": name, "kind": kind}
+                try:
+                    entry.update(self.look(key))
+                except (Exception, SystemExit) as e:
+                    self.imported.pop(key, None)
+                    failed = failure(e)
+                    entry.update(error=failed["error"], traceback=failed.get("traceback", ""))
+                found.append(entry)
+        there = {entry["key"] for entry in found}
+        self.imported = {k: v for k, v in self.imported.items() if k in there}
+        return {"ok": True, "scripts": found}
 
 
 # --- results ---------------------------------------------------------------------------------
 
 
-def samples(np, given, what):
-    """What a script returned as float64 in one dimension, NaN where a masked array has none."""
+def samples(np, given, what, wants="a script returns a time series", dimensions=1):
+    """What a script returned as float64, NaN where a masked array has none."""
     array = np.ma.asarray(given) if isinstance(given, np.ma.MaskedArray) else np.asarray(given)
     if array.dtype.kind == "c":
         raise Mistake("%s are complex: return np.abs(...) or np.real(...) of them" % what)
@@ -210,44 +818,71 @@ def samples(np, given, what):
     if array.dtype.kind not in "biuf":
         raise Mistake("%s are not numbers but of the type %s" % (what, array.dtype))
     if array.ndim == 0:
-        raise Mistake("%s are a single value: a script returns a time series" % what)
-    if array.ndim != 1:
-        raise Mistake("%s must have one dimension, not the shape %s" % (what, array.shape))
+        raise Mistake("%s are a single value: %s" % (what, wants))
+    if array.ndim != dimensions:
+        many = "one dimension" if dimensions == 1 else "two dimensions"
+        raise Mistake("%s must have %s, not the shape %s" % (what, many, array.shape))
     if isinstance(array, np.ma.MaskedArray):
         array = array.astype(np.float64).filled(np.nan)
     return np.ascontiguousarray(array, dtype="<f8")
 
 
-def answer(np, result, n):
-    """The reply to a "process" request, for what the script returned for `n` samples."""
-    if result is None:
-        raise Mistake("process() returned nothing: it returns the values of a time series")
-    if not isinstance(result, dict):
-        result = {"values": result}
-    unknown = [repr(k) for k in result if k not in RESULT_KEYS]
+def known(result, keys):
+    unknown = [repr(k) for k in result if k not in keys]
     if unknown:
         raise Mistake(
             "process() returned %s, which is not one of %s"
-            % (", ".join(unknown), ", ".join(map(repr, RESULT_KEYS)))
+            % (", ".join(unknown), ", ".join(map(repr, keys)))
         )
-    if result.get("values") is None:
-        raise Mistake("process() returned no 'values'")
-    values = samples(np, result["values"], "the values")
-    reply = {"ok": True}
-    for key in ("unit", "time_unit"):
+
+
+def texts(result, keys):
+    """Those of `keys` that are given, which are strings."""
+    out = {}
+    for key in keys:
         text = result.get(key)
         if text is None:
             continue
         if not isinstance(text, str):
             raise Mistake("%r must be a string, not %r" % (key, text))
-        reply[key] = text
+        out[key] = text
+    return out
+
+
+def rising(np, array, what):
+    if not np.isfinite(array).all():
+        raise Mistake("%s are not all finite" % what)
+    if (array[1:] <= array[:-1]).any():
+        at = int(np.argmax(array[1:] <= array[:-1]))
+        raise Mistake(
+            "%s must rise, and do not from %g to %g at %d"
+            % (what, array[at], array[at + 1], at + 1)
+        )
+    return array
+
+
+def a_series(np, result, n):
+    """What a time series script returned for `n` samples."""
+    if result is None:
+        raise Mistake("process() returned nothing: it returns the values of a time series")
+    if not isinstance(result, dict):
+        result = {"values": result}
+    if any(k in result for k in ("x", "y", "edges", "counts", "z")):
+        raise Mistake(
+            "process() returned an analysis: a script that makes one belongs in the folder analysis"
+        )
+    known(result, ("values", "time", "unit", "time_unit", "alias"))
+    if result.get("values") is None:
+        raise Mistake("process() returned no 'values'")
+    values = samples(np, result["values"], "the values")
+    reply = texts(result, ("unit", "time_unit", "alias"))
     if result.get("time") is None:
         if "time_unit" in reply:
             raise Mistake("process() returned a 'time_unit' and no 'time'")
-        if len(values) != n:
+        if len(values) != n():
             raise Mistake(
                 "process() returned %d values for a series of %d samples: values on another "
-                "time need it, as {'values': ..., 'time': ...}" % (len(values), n)
+                "time need it, as {'values': ..., 'time': ...}" % (len(values), n())
             )
         return reply, [values]
     time = samples(np, result["time"], "the times")
@@ -264,26 +899,187 @@ def answer(np, result, n):
     return reply, [values, time]
 
 
-def process(np, folder, scripts, header, arrays):
-    key = header["script"]
-    if key not in scripts:
-        # Not read yet by this process, as after the one before was stopped.
-        if not os.path.isfile(os.path.join(folder, key + ".py")):
-            raise Mistake("there is no script %s.py in %s" % (key, folder))
-        scripts[key] = Script(folder, key)
-    script = scripts[key]
-    values = arrays[0]
-    even = header.get("time")
-    if even is None:
-        time = arrays[1]
+EVERY = ("unit", "label", "x_unit", "x_label", "x_scale", "y_scale", "alias")
+LINE = ("x", "y") + EVERY
+BINS = ("edges", "counts") + EVERY
+GRID = ("x", "y", "z", "y_unit", "y_label") + EVERY
+
+
+def an_analysis(np, result):
+    """What an analysis script returned: a line, a histogram or a heat map."""
+    wants = "an analysis returns {'x', 'y'}, {'edges', 'counts'} or {'x', 'y', 'z'}"
+    if not isinstance(result, dict):
+        raise Mistake("process() returned %s: %s" % (type(result).__name__, wants))
+
+    def array(key, dimensions=1):
+        if result.get(key) is None:
+            raise Mistake("process() returned no %r: %s" % (key, wants))
+        return samples(np, result[key], "the values of %r" % key, wants, dimensions)
+
+    if "z" in result:
+        known(result, GRID)
+        x = rising(np, array("x"), "the values of 'x'")
+        y = rising(np, array("y"), "the values of 'y'")
+        z = array("z", 2)
+        if z.shape != (len(y), len(x)):
+            turned = ": return z.T" if z.shape == (len(x), len(y)) else ""
+            raise Mistake(
+                "'z' has the shape %s, and must have a row for each 'y' and a column for each 'x', "
+                "%s%s" % (z.shape, (len(y), len(x)), turned)
+            )
+        if z.size == 0:
+            raise Mistake("the heat map has no cells")
+        if z.size > MOST_CELLS:
+            raise Mistake(
+                "the heat map has %d cells, and more than %d are not drawn" % (z.size, MOST_CELLS)
+            )
+        shape, arrays = "heat map", [z.reshape(-1), x, y]
+    elif "edges" in result or "counts" in result:
+        known(result, BINS)
+        counts, edges = array("counts"), rising(np, array("edges"), "the values of 'edges'")
+        if len(edges) != len(counts) + 1:
+            raise Mistake(
+                "process() returned %d counts and %d edges: a histogram has one edge more than "
+                "counts" % (len(counts), len(edges))
+            )
+        shape, arrays = "histogram", [counts, edges]
     else:
-        time = even["start"] + even["step"] * np.arange(len(values), dtype=np.float64)
-    series = types.SimpleNamespace(values=values, time=time, **header["series"])
-    result = script.process(series, **script.arguments(header.get("settings", {})))
-    return answer(np, result, len(values))
+        known(result, LINE)
+        x, y = array("x"), array("y")
+        if len(x) != len(y):
+            raise Mistake("process() returned %d values of 'x' and %d of 'y'" % (len(x), len(y)))
+        there = np.isfinite(x)
+        if not there.all():
+            # A gap, as a y without a value is, at the x before.
+            if not there.any():
+                raise Mistake("none of the values of 'x' is finite")
+            last = np.maximum.accumulate(np.where(there, np.arange(len(x)), -1))
+            x, y = x[np.where(last < 0, np.argmax(there), last)], np.where(there, y, np.nan)
+        shape, arrays = "line", [y, x]
+    reply = texts(result, ("unit", "label", "x_unit", "x_label", "y_unit", "y_label", "alias"))
+    for key in ("x_scale", "y_scale"):
+        scale = result.get(key)
+        if scale not in (None, "linear", "log"):
+            raise Mistake("%r must be 'linear' or 'log', not %r" % (key, scale))
+        reply[key] = scale or "linear"
+    return dict(reply, shape=shape), arrays
+
+
+def number(given, what):
+    try:
+        out = float(given)
+    except (TypeError, ValueError):
+        raise Mistake("%s must be a number, not %r" % (what, given)) from None
+    if not math.isfinite(out):
+        raise Mistake("%s must be finite, not %r" % (what, given))
+    return out
+
+
+def the_highlights(np, result):
+    """What a highlight script returned: a list of points, lines and regions."""
+    wants = "a highlight script returns a list, of {'x': ...}, {'y': ...} or both"
+    if result is None:
+        raise Mistake("process() returned nothing: %s" % wants)
+    if isinstance(result, (dict, str)):
+        raise Mistake("process() returned a %s: %s" % (type(result).__name__, wants))
+    try:
+        result = list(result)
+    except TypeError:
+        raise Mistake("process() returned %r: %s" % (result, wants)) from None
+    if len(result) > MOST_HIGHLIGHTS:
+        raise Mistake(
+            "process() returned %d highlights, and more than %d help nobody: return the ones that "
+            "matter" % (len(result), MOST_HIGHLIGHTS)
+        )
+    out = []
+    for i, given in enumerate(result):
+        what = "highlight %d" % i
+        if not isinstance(given, dict):
+            raise Mistake("%s is %r: %s" % (what, given, wants))
+        known(given, ("x", "y", "label", "note"))
+        entry = texts(given, ("label", "note"))
+        for axis in ("x", "y"):
+            at = given.get(axis)
+            if at is None:
+                continue
+            if isinstance(at, (tuple, list)) or getattr(at, "ndim", 0) == 1:
+                if len(at) != 2:
+                    raise Mistake("%s: %r is a number, or two from which to which" % (what, axis))
+                ends = [number(v, "%s: an end of %r" % (what, axis)) for v in at]
+                entry[axis] = sorted(ends)
+            else:
+                entry[axis] = number(at, "%s: %r" % (what, axis))
+        if "x" not in entry and "y" not in entry:
+            raise Mistake("%s has neither 'x' nor 'y'" % what)
+        if isinstance(entry.get("x"), list) != isinstance(entry.get("y"), list) and len(
+            {"x", "y"} & set(entry)
+        ) == 2:
+            raise Mistake("%s: 'x' and 'y' are both numbers, or both two" % what)
+        out.append(entry)
+    return {"highlights": out}, []
+
+
+def the_kpis(np, result):
+    """What a KPI script returned: numbers by their names, each with a unit if it has one."""
+    if not isinstance(result, dict):
+        raise Mistake(
+            "process() returned %s: a KPI script returns {name: number} or {name: (number, unit)}"
+            % type(result).__name__
+        )
+    out = []
+    for name, given in result.items():
+        if not isinstance(name, str) or not name.strip():
+            raise Mistake("%r cannot be the name of a KPI" % (name,))
+        value, unit = given if isinstance(given, tuple) and len(given) == 2 else (given, None)
+        if unit is not None and not isinstance(unit, str):
+            raise Mistake("the unit of %r must be a string, not %r" % (name, unit))
+        if value is not None:
+            value = number(value, "the KPI %r" % name)
+        out.append([name, value, unit])
+    return {"kpis": out}, []
+
+
+def process(np, viewer, scripts, header):
+    script = scripts.script(header["script"])
+    told = header["source"]
+    token = told.pop("token")
+    window = header.get("range")
+    if told.get("kind", "series") == "series":
+        given = Series(viewer, {"of": "source"}, token, told, window)
+    else:
+        given = Analysis(viewer, {"of": "source"}, token, told)
+    dataset = Dataset(viewer, header["epoch"])
+    if script.kind == "kpi":
+        given = dataset
+    arguments = script.arguments(header.get("settings", {}), dataset)
+    viewer.note("running")
+    with scripts.at_work(script):
+        result = script.process(given, **arguments)
+    if script.kind == "timeseries":
+        reply, out = a_series(np, result, lambda: header["length"])
+    elif script.kind == "analysis":
+        reply, out = an_analysis(np, result)
+    elif script.kind == "highlights":
+        reply, out = the_highlights(np, result)
+    else:
+        reply, out = the_kpis(np, result)
+    return dict(reply, ok=True), out
 
 
 # --- the process -----------------------------------------------------------------------------
+
+
+def built_in(viewer):
+    """The module `multi_viewer` that scripts import from."""
+    module = types.ModuleType("multi_viewer", "What a script can use of the viewer.")
+
+    def progress(fraction, text=""):
+        """Say how far a script is, from 0 to 1, and what it is at."""
+        viewer.progress(min(max(float(fraction), 0.0), 1.0), str(text))
+
+    module.Channel = Channel
+    module.progress = progress
+    sys.modules["multi_viewer"] = module
 
 
 def main():
@@ -297,8 +1093,6 @@ def main():
     os.dup2(nothing, 0)
     os.close(nothing)
     sys.stdout = sys.stderr
-    # Last, for the same reason the folder this starts in is not searched at all.
-    sys.path.append(folder)
     try:
         import numpy as np
     except ImportError as e:
@@ -318,17 +1112,20 @@ def main():
             "numpy": np.__version__,
         },
     )
-    scripts = {}
+    viewer = Viewer(np, requests, answers)
+    built_in(viewer)
+    scripts = Scripts(folder, viewer)
     while True:
-        header, arrays = read_message(requests, np)
+        header, _ = read_message(requests, np)
         if header is None:
             return
         out = []
         try:
             if header.get("op") == "describe":
-                reply = describe(folder, scripts)
+                reply = scripts.describe()
             elif header.get("op") == "process":
-                reply, out = process(np, folder, scripts, header, arrays)
+                with viewer.run():
+                    reply, out = process(np, viewer, scripts, header)
             else:
                 reply = {"ok": False, "error": "unknown request %r" % header.get("op")}
         except (Exception, SystemExit) as e:

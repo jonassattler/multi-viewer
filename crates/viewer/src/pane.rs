@@ -42,91 +42,79 @@
 //! plot.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, Vec2,
 };
-use plotcore::{Axis, Figure, Layer, Mark, MarkKind, TextRole};
-use plotcore_egui::{PlotView, Strokes};
-use tsmodel::TimeData;
+use plotcore::{Axis, Figure, Layer, Mark, MarkKind};
+use plotcore_egui::Strokes;
 
-use crate::app::{Action, App, LineColour, Selection, SeriesData, Transform};
-use crate::carbon::{self, Dropdown, Hint, Icon};
-use crate::chrome;
-use crate::colourmap::{self, Scale, Swatch};
+use crate::app::{Action, App, Selection, SeriesData, Transform};
+use crate::carbon::{self, Hint, Icon};
+use crate::colourmap::Swatch;
 use crate::controls::{self, Axes, Snap};
-use crate::cursor::{self, Hairs, Line, Note, Readout};
+use crate::cursor::{self, Line, Note};
 use crate::export::{LineLook, Plot, Row, Subject};
-use crate::files::{FileId, Prepared, SeriesKey};
-use crate::geo::{self, Tab};
+use crate::figure::{
+    axis_seen, base_figure, boxes_in, build_cost, crossed, fit_shown, free_axes, hairs, in_time,
+    keep_axis, line_of, make, new_fig, overlay, paint_band_marks, paint_marks, put_axes, recipe,
+    same_series, same_window, say, series_at, series_meant, show_x, signature, time_in, told_at,
+    under, unit_shown, view_of, Built, Dress, Fig, Look, Made, Makers, Paint, Pin, RowId, RowRects,
+    Said, Samples, Taken, Told, Under, BUILD_BUDGET_NS, GUTTERS, INLINE_NS,
+};
+use crate::files::{FileId, SeriesKey};
+use crate::geo;
+use crate::highlights;
 use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
-use crate::names::{FilePart, Name};
+use crate::names::Name;
 use crate::pixels::{self, Pixels};
-use crate::post;
-use crate::same::Same;
-use crate::settings::LineMode;
+use crate::plot_header::{
+    self, outlines, paint_dragged, paint_target, plot_menu, Drag, Held, ItemRects, Pins,
+};
 use crate::slider::{Hold, Marked, Slider, STEP_INSET};
-use crate::style::{self, Interp, Marks};
+use crate::tab::Tab;
 use crate::text;
-use crate::units;
 
 /// The bar over the stack, and the room under it.
-const BAR_H: f32 = carbon::HEAD_H;
+pub(crate) const BAR_H: f32 = carbon::HEAD_H;
+
 /// The panel's margins at the left and the right, which the bar reaches over.
 pub const MARGIN: f32 = 8.0;
-const BAR_GAP: f32 = 4.0;
+
+pub(crate) const BAR_GAP: f32 = 4.0;
+
 /// The chips above a plot or a group: Carbon's medium tags, and 2 px around them.
-const HEADER_H: f32 = 28.0;
-/// The buttons at its right, and what is between them: the options are apart from the two
-/// that take the plot away, and those from one another, so that none is hit for another.
-const BUTTON_W: f32 = 24.0;
-const BUTTON_GAP: f32 = 8.0;
-const BUTTONS_APART: f32 = 20.0;
+pub(crate) const HEADER_H: f32 = 28.0;
+
 /// The grip right of a plot.
 const HANDLE_W: f32 = 12.0;
-/// The button that is the end of a group's chip, its icon in the middle of it.
-const DETACH_W: f32 = 26.0;
+
 /// Between two plots or groups: the line that resizes them.
-const SEP: f32 = 6.0;
+pub(crate) const SEP: f32 = 6.0;
+
 /// Between the plots of a group drawn apart.
-const ROW_GAP: f32 = 5.0;
+pub(crate) const ROW_GAP: f32 = 5.0;
+
 /// A group's lines at its top and its bottom.
-const GROUP_EDGE: f32 = 3.0;
+pub(crate) const GROUP_EDGE: f32 = 3.0;
+
 /// The overview: the track, and a line of times under it.
 const OVERVIEW_H: f32 = 42.0;
+
 pub(crate) const TRACK_H: f32 = 22.0;
+
 const SCROLL_W: f32 = 10.0;
-/// plotcore's gutter right of a pane (its `s9`, 24 by default): the handle sits close.
-const RIGHT_GUTTER: f32 = 14.0;
-/// What a figure's gutters are taken to be before it has drawn.
-const GUTTERS: [f32; 2] = [NUMBERS_W + 18.0, RIGHT_GUTTER];
-/// The room for the numbers of a y axis, and the gap to the pane.
-const NUMBERS_W: f32 = 52.0;
+
 /// The least a figure is given: room for some data and its x numbers.
 const ROW_MIN: f32 = 72.0;
+
 const SHARED_ROW_MIN: f32 = 104.0;
+
 /// A grab on a line between rows reaches this far into a header below it; it stays off the
 /// figures, which take a press for themselves wherever their rectangle is.
 const DIVIDER_REACH: f32 = 4.0;
-
-/// A plot, group or series being dragged.
-#[derive(Clone, Debug)]
-pub struct Drag {
-    pub what: Dragged,
-    pub label: Name,
-    pub colour: Option<Swatch>,
-}
-
-/// One figure of the stack: an item's only one (`member` none), or one plot of a group
-/// drawn apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RowId {
-    pub item: ItemId,
-    pub member: Option<SeriesKey>,
-}
 
 /// Where everything was drawn last frame: for the drop targets, the wheel, and the tests.
 #[derive(Clone, Debug)]
@@ -156,6 +144,10 @@ pub struct Geometry {
     pub band_marks: Vec<Vec<Pos2>>,
     /// The numbers beside it, those of its two corners last.
     pub band_says: Vec<String>,
+    /// The highlight under the pointer, by its result and its number in that; and where those
+    /// attached to time are on the timeline.
+    pub highlight: Option<(FileId, usize)>,
+    pub highlights: Vec<Rect>,
 }
 
 impl Default for Geometry {
@@ -175,6 +167,8 @@ impl Default for Geometry {
             menu: Vec::new(),
             band_marks: Vec::new(),
             band_says: Vec::new(),
+            highlight: None,
+            highlights: Vec::new(),
         }
     }
 }
@@ -184,92 +178,6 @@ impl Geometry {
     pub fn rows(&self) -> impl Iterator<Item = &RowRects> {
         self.items.iter().flat_map(|i| i.rows.iter())
     }
-}
-
-/// A plot or group as drawn.
-#[derive(Clone, Debug)]
-pub struct ItemRects {
-    pub id: ItemId,
-    /// All of it: its header, its figures and its handle.
-    pub rect: Rect,
-    pub header: Rect,
-    /// The button that puts its series on the map, where there is one; that of its Export menu, the
-    /// ⚙ that opens its Plot Options, and the buttons that minimise and remove it.
-    pub map: Option<Rect>,
-    pub export: Rect,
-    pub options: Rect,
-    pub collapse: Rect,
-    pub close: Rect,
-    pub handle: Rect,
-    /// The chip of each series named in the header, and the sign on it of one that is on the map.
-    pub chips: Vec<(SeriesKey, Rect)>,
-    pub on_map: Vec<(SeriesKey, Rect)>,
-    /// The icon on a group's chip that takes its plot out of the group.
-    pub detach: Vec<(SeriesKey, Rect)>,
-    pub rows: Vec<RowRects>,
-    /// What is outlined of it in the colour of a path on the map.
-    pub outlines: Vec<(Rect, Color32)>,
-}
-
-/// A plot's cursor as drawn: the sample its crosshair is on, at `at` in the window and `x` in
-/// time; what is said beside the samples; and the time, on the x axis.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Said {
-    pub row: RowId,
-    /// The series that sample is of.
-    pub key: SeriesKey,
-    pub at: Pos2,
-    pub x: f64,
-    pub boxes: Vec<Readout>,
-    pub time: Readout,
-}
-
-/// A figure as drawn.
-#[derive(Clone, Debug)]
-pub struct RowRects {
-    pub id: RowId,
-    /// Where the figure may go before it is moved to line its pane up with the others.
-    pub column: Rect,
-    pub figure: Rect,
-    /// plotcore's pane inside the figure, as it drew it, in window coordinates.
-    pub pane: Option<Rect>,
-}
-
-struct Fig {
-    view: PlotView,
-    built: Option<Built>,
-    lines: Vec<(SeriesKey, i32)>,
-    gutters: Option<[f32; 2]>,
-    fit: Option<[f64; 2]>,
-    paint: Option<Paint>,
-    /// What each line was dressed in.
-    colours: Vec<Dress>,
-    /// The series whose samples were marked last frame, and how many marks each had.
-    marked: HashMap<SeriesKey, usize>,
-    /// The window of a series' own y axis, before any zoom, where it is kept: plotcore fits
-    /// such an axis to its line, and one that followed a line moved by hand would leave the
-    /// line where it was and move the numbers instead.
-    own: HashMap<SeriesKey, [f64; 2]>,
-}
-
-/// What a figure's lines were made from; when it differs, the lines are made again. Their
-/// colours are not in it: a colour is set on a line as it is.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Built {
-    /// Each series, its samples, its transform and unit conversion, and whether it is a
-    /// staircase.
-    members: Vec<(SeriesKey, MadeOf, [u64; 4], bool)>,
-    /// Several series in one figure, and how.
-    shared: Option<GroupMode>,
-}
-
-/// The samples of a series: which those are, or why there are none.
-#[derive(Clone, Debug, PartialEq)]
-enum MadeOf {
-    Unplaced,
-    Loading,
-    Nothing,
-    Samples(Same<Prepared>),
 }
 
 /// A plot being moved by hand, with the transform modifier: what was taken hold of is kept
@@ -310,13 +218,6 @@ impl Hand {
         }
         t
     }
-}
-
-/// What is under a place on a figure: the time and the value on a line's axes, past the pane's
-/// edges too, and what a pixel is worth there.
-struct Under {
-    value: [f64; 2],
-    pixel: [f64; 2],
 }
 
 /// `v` without the digits nobody can see, a pixel being worth `pixel`: to a tenth of one or
@@ -393,33 +294,6 @@ impl PaneState {
     pub fn building(&self) -> bool {
         self.waiting > 0
     }
-}
-
-/// Show the time window `x` in a figure: its y fitted to what the window holds, or, with
-/// `keep_y`, left as it is.
-fn show_x(figure: &mut Figure, [a, b]: [f64; 2], keep_y: bool) {
-    if keep_y {
-        let v = figure.view();
-        let _ = figure.set_view(a, b, v[2], v[3]);
-    } else {
-        let _ = figure.set_x_view(a, b);
-    }
-}
-
-/// Whether a figure made again draws the series it drew before: then it can keep its y.
-fn same_series(before: &[(SeriesKey, i32)], now: &[(SeriesKey, i32)]) -> bool {
-    !before.is_empty()
-        && before.len() == now.len()
-        && before.iter().zip(now).all(|((a, _), (b, _))| a == b)
-}
-
-fn close(a: f64, b: f64, span: f64) -> bool {
-    (a - b).abs() <= 1e-9 * span.abs().max(f64::MIN_POSITIVE) + f64::EPSILON * a.abs().max(b.abs())
-}
-
-fn same_window(a: [f64; 2], b: [f64; 2]) -> bool {
-    let span = (a[1] - a[0]).abs().max((b[1] - b[0]).abs());
-    close(a[0], b[0], span) && close(a[1], b[1], span)
 }
 
 /// The figures an item is drawn as: none while it is minimised.
@@ -528,6 +402,11 @@ impl PaneState {
         self.weights = self.model.items.iter().flat_map(figures_of).map(|row| (row, 1.0)).collect();
     }
 
+    /// The times the plots show, where those are not all there are.
+    pub fn window(&self) -> Option<[f64; 2]> {
+        self.x_view.filter(|_| !self.x_follow)
+    }
+
     /// Every figure back to the whole range.
     pub fn fit_all(&mut self) {
         self.x_view = self.extent;
@@ -603,6 +482,7 @@ impl PaneState {
         Subject {
             plots,
             map: None,
+            page: None,
             x: self.x_view.or(self.extent),
             whole: self.extent,
             clock: !app.settings.only_seconds,
@@ -618,12 +498,9 @@ impl PaneState {
             let (members, shared) = (row_members(item, id), row_shared(item, id));
             let recipe = recipe(app, &members, shared, offsets);
             let fig = self.figs.get(&id).filter(|f| !f.lines.is_empty());
-            let looks = recipe.lines.iter().map(|l| LineLook {
-                parts: app.parts(l.key, &l.unit),
-                colours: [false, true].map(|dark| app.colour_in(l.key, dark)),
-                scale: app.plot_scale(l.key),
-                style: app.style(l.key),
-                marked: fig.is_some_and(|f| f.marked.contains_key(&l.key)),
+            let looks = recipe.lines.iter().map(|l| {
+                let marked = fig.is_some_and(|f| f.marked.contains_key(&l.key));
+                LineLook::of(app, l.key, &l.unit, marked)
             });
             // A plot out of sight is not moved along in time: it is fitted to it once it is in
             // sight again, or keeps its y, as it would there.
@@ -641,6 +518,9 @@ impl PaneState {
                 y: seen.map(|(_, v)| [v[2], v[3]]),
                 own: seen.map(|(f, _)| f.own.clone()).unwrap_or_default(),
                 weight: self.weight(item, id),
+                groups: app.highlights_on(&members, true, offsets),
+                across: None,
+                made_by: Vec::new(),
                 loading,
             }
         });
@@ -650,6 +530,32 @@ impl PaneState {
     fn weight(&self, item: &Item, row: RowId) -> f32 {
         self.weights.get(&row).copied().unwrap_or_else(|| row_size(item, row).1)
     }
+}
+
+/// Figures in these rooms, those of rooms as wide as one another and at the same place with their
+/// panes in line: with the widest of what is left and right of a pane there, by the number of its
+/// room.
+pub(crate) fn in_line(rooms: &[Rect], gutters: impl Fn(usize) -> [f32; 2]) -> Vec<Rect> {
+    let column = |room: &Rect| [room.left().round(), room.right().round()];
+    let mut widest: Vec<([f32; 2], [f32; 2])> = Vec::new();
+    for (i, room) in rooms.iter().enumerate() {
+        let (at, own) = (column(room), gutters(i));
+        match widest.iter_mut().find(|(other, _)| *other == at) {
+            Some((_, all)) => *all = [all[0].max(own[0]), all[1].max(own[1])],
+            None => widest.push((at, own)),
+        }
+    }
+    let place = |(i, room): (usize, &Rect)| {
+        let (own, at) = (gutters(i), column(room));
+        let all = widest.iter().find(|(of, _)| *of == at).map_or(own, |(_, all)| *all);
+        // With a pane that has no width left each has its own.
+        if room.width() - all[0] - all[1] <= 60.0 {
+            return *room;
+        }
+        let across = room.left() + all[0] - own[0]..=room.right() - all[1] + own[1];
+        Rect::from_x_y_ranges(across, room.y_range())
+    };
+    rooms.iter().enumerate().map(place).collect()
 }
 
 /// The whole x range of what is plotted, shifts included; with nothing plotted, of what is on the
@@ -671,572 +577,6 @@ fn extent(app: &App, model: &Pane, offsets: &HashMap<FileId, f64>) -> Option<[f6
     out.map(|[a, b]| if a < b { [a, b] } else { [a - 0.5, b + 0.5] })
 }
 
-fn signature(
-    app: &App,
-    members: &[SeriesKey],
-    shared: Option<GroupMode>,
-    offsets: &HashMap<FileId, f64>,
-) -> Built {
-    let members = members
-        .iter()
-        .map(|&key| {
-            let data = match app.data.get(&key) {
-                _ if app.unplaced(key).is_some() => MadeOf::Unplaced,
-                Some(SeriesData::Ready(p)) => MadeOf::Samples(Same::of(p)),
-                Some(SeriesData::Loading) => MadeOf::Loading,
-                _ => MadeOf::Nothing,
-            };
-            let t = app.transform(key);
-            let shift = t.shift + offsets.get(&key.file).copied().unwrap_or(0.0);
-            let stairs = app.style(key).line == Interp::Staircase;
-            let factor = app.conversion(key).map_or(1.0, |c| c.factor);
-            (
-                key,
-                data,
-                [shift.to_bits(), t.offset.to_bits(), t.scale.to_bits(), factor.to_bits()],
-                stairs,
-            )
-        })
-        .collect();
-    Built { members, shared }
-}
-
-/// About what making a figure's lines takes, in nanoseconds: plotcore folds a line into its
-/// pyramid at some 7 ns a sample and takes an explicit x at some 1.5 ns a sample (measured,
-/// release build); a transformed or shifted copy costs a little more.
-fn build_cost(app: &App, members: &[SeriesKey]) -> u64 {
-    members
-        .iter()
-        .map(|k| match app.data.get(k) {
-            Some(SeriesData::Ready(p)) if app.unplaced(*k).is_none() => {
-                let n = p.len() as u64;
-                // Samples that are not f64 are made so first.
-                let convert = if p.is_f64() { 0 } else { n };
-                let x = if matches!(p.time, TimeData::Explicit(_)) { 2 * n } else { 0 };
-                let copied = !app.transform(*k).is_identity()
-                    || app.conversion(*k).is_some_and(|c| c.factor != 1.0);
-                let copy = if copied { n } else { 0 };
-                8 * n + x + copy + convert
-            }
-            _ => 0,
-        })
-        .sum()
-}
-
-/// How long one frame may spend making lines, beyond the first figure it makes (which it
-/// always does): series that arrive together are taken in over several frames rather than
-/// in one that stalls.
-const BUILD_BUDGET_NS: u64 = 12_000_000;
-
-/// A figure as every row's starts.
-pub(crate) fn base_figure() -> Figure {
-    let mut figure = Figure::new();
-    // The header names the series; the right panel moves and scales them.
-    let _ = figure.set_bool("legend", false);
-    let _ = figure.set_bool("lineGestures", false);
-    // Shift is y, Control x and neither both: what Controls::translate says it in.
-    let _ = figure.set_text("zoomModifiers", "keycaps");
-    // Every figure shows the window it is given, however far past its own data that is.
-    let _ = figure.set_bool("viewAsStated", true);
-    let _ = figure.set_style("s9", f64::from(RIGHT_GUTTER));
-    // What is read off it is said by `cursors`.
-    let _ = figure.set_bool("readout", false);
-    // Its numbers as large as the overview's, and its names; an exponent a little smaller.
-    for role in TextRole::ALL {
-        let size = if role == TextRole::TickMinor { EXPONENT } else { carbon::LABEL };
-        let _ = figure.set_style(role.style_name(), f64::from(size));
-    }
-    // Room for numbers of six characters, so that the pane stays where it is while they change.
-    let _ = figure.set_style("labelMargin", f64::from(NUMBERS_W));
-    // Carbon's corners are square.
-    let _ = figure.set_style("radius", 0.0);
-    figure
-}
-
-/// The edge around a line that has a colour for each of its values, which is seen where the line
-/// itself hardly is: how wide it is, and how much there is of it.
-const EDGE_W: f64 = 0.75;
-const EDGE: f64 = 0.4;
-
-/// What a line is drawn in.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Dress {
-    pub colour: Option<plotcore::Rgba>,
-    /// The colours of its values as they are drawn, if it has one for each.
-    pub scale: Option<Scale>,
-    pub width: f32,
-    pub dark: bool,
-}
-
-impl Dress {
-    pub fn put_on(&self, f: &mut Figure, line: i32) {
-        let mapped = self.scale.is_some();
-        // An axis of its own is written in the line's one colour, which a line in a colour map has
-        // nowhere else: the bar says whose axis it is.
-        let ink = carbon::tokens(self.dark).text_primary;
-        let colour = if mapped { Some(rgba(ink, 1.0)) } else { self.colour };
-        let _ = f.set_line_colour(line, colour);
-        let stops = self.scale.as_ref().map(Scale::stops).unwrap_or_default();
-        let _ = f.set_line_value_colours(line, &stops);
-        let _ = f.set_line_bool(line, "valueBar", mapped);
-        let _ = f.set_line_number(line, "width", f64::from(self.width));
-        let edge = || (rgba(ink, EDGE), EDGE_W);
-        let _ = f.set_line_casing(line, mapped.then(edge));
-    }
-}
-
-/// The exponent of a number written as a power, beside its base of [`carbon::LABEL`].
-const EXPONENT: f32 = 10.0;
-
-/// A figure as it is shown: numbers in Plex Mono, names in Plex Sans.
-pub(crate) fn view_of(figure: Figure) -> PlotView {
-    let mut view = PlotView::new(figure);
-    for role in TextRole::ALL {
-        view.set_family(role, font_of(role).family);
-    }
-    view
-}
-
-/// What a figure's texts are set in.
-pub(crate) fn font_of(role: TextRole) -> egui::FontId {
-    match role {
-        TextRole::Tick => carbon::mono(carbon::LABEL),
-        TextRole::TickMinor => carbon::mono(EXPONENT),
-        _ => carbon::sans(carbon::LABEL),
-    }
-}
-
-fn new_fig(label: &str) -> Fig {
-    Fig {
-        view: view_of(base_figure()).with_label(label),
-        built: None,
-        lines: Vec::new(),
-        gutters: None,
-        fit: None,
-        paint: None,
-        colours: Vec::new(),
-        marked: HashMap::new(),
-        own: HashMap::new(),
-    }
-}
-
-/// The window plotcore gives the own axis of a line from `lo` to `hi`: a little air around it.
-fn padded((lo, hi): (f64, f64)) -> [f64; 2] {
-    let air = if hi > lo { (hi - lo) * 0.05 } else { 1.0 };
-    [lo - air, hi + air]
-}
-
-/// Keep a series' own y axis as it is, from before the series is moved. Only a line of a group
-/// with an axis each has one: on a common axis the view is what holds still.
-fn keep_axis(fig: &mut Fig, key: SeriesKey) {
-    if fig.built.as_ref().and_then(|b| b.shared) != Some(GroupMode::Shared) {
-        return;
-    }
-    let Some(&(_, line)) = fig.lines.iter().find(|(k, _)| *k == key) else { return };
-    if let Ok(extent) = fig.view.figure.line_extent(line) {
-        fig.own.entry(key).or_insert(padded(extent));
-    }
-}
-
-/// The own axes that are kept, put back on lines that were made again: plotcore has an axis
-/// as what it fits to the line, that moved and scaled.
-fn put_axes(fig: &mut Fig) {
-    own_axes(&mut fig.view.figure, &fig.lines, &fig.own);
-}
-
-/// Give the lines of a figure these windows as their own axes.
-pub(crate) fn own_axes(
-    f: &mut Figure,
-    lines: &[(SeriesKey, i32)],
-    own: &HashMap<SeriesKey, [f64; 2]>,
-) {
-    for (key, line) in lines {
-        let Some(&[lo, hi]) = own.get(key) else { continue };
-        let Ok(extent) = f.line_extent(*line) else { continue };
-        let [a, b] = padded(extent);
-        let (scale, shift) = ((b - a) / (hi - lo), (lo + hi) / 2.0 - (a + b) / 2.0);
-        if scale > 0.0 && scale.is_finite() && shift.is_finite() {
-            let _ = f.set_line_number(*line, "scale", scale);
-            let _ = f.set_line_number(*line, "shift", shift);
-        }
-    }
-}
-
-/// Every own axis fitted to its line again.
-fn free_axes(fig: &mut Fig) {
-    for key in std::mem::take(&mut fig.own).into_keys() {
-        if let Some((_, line)) = fig.lines.iter().find(|(k, _)| *k == key) {
-            let _ = fig.view.figure.set_line_number(*line, "scale", 1.0);
-            let _ = fig.view.figure.set_line_number(*line, "shift", 0.0);
-        }
-    }
-}
-
-/// The series whose line is drawn at `local`, from the figure's corner.
-fn series_at(fig: &mut Fig, local: Vec2) -> Option<SeriesKey> {
-    let line = fig
-        .view
-        .figure
-        .line_at(f64::from(local.x), f64::from(local.y), 8.0)
-        .or_else(|| line_under(fig.view.last_scene()?, local, 6.0))?;
-    fig.lines.iter().find(|(_, l)| *l == line).map(|(k, _)| *k)
-}
-
-/// The series a gesture on a plot at `local` is for: a figure's only one, else the one whose
-/// line is there, else the selected one if it is in this figure.
-fn series_meant(fig: &mut Fig, local: Vec2, selection: Selection) -> Option<SeriesKey> {
-    if let [(key, _)] = fig.lines[..] {
-        return Some(key);
-    }
-    series_at(fig, local).or_else(|| match selection {
-        Selection::Series(k) => fig.lines.iter().any(|(l, _)| *l == k).then_some(k),
-        _ => None,
-    })
-}
-
-/// What is at `local`, from the figure's corner, on the axes of a series' line.
-fn under(fig: &mut Fig, key: SeriesKey, local: Vec2) -> Option<Under> {
-    let (_, line) = *fig.lines.iter().find(|(k, _)| *k == key)?;
-    let (x, y, w, h) = {
-        let a = &fig.view.last_scene()?.area;
-        (a.x, a.y, a.width, a.height)
-    };
-    // plotcore clamps a place to the pane: two corners of it say what is beyond as well.
-    let f = &mut fig.view.figure;
-    let (a, b) = (f.data_at(x, y, Some(line))?, f.data_at(x + w, y + h, Some(line))?);
-    let pixel = [(b[0] - a[0]) / w, (b[1] - a[1]) / h];
-    let value =
-        [a[0] + (f64::from(local.x) - x) * pixel[0], a[1] + (f64::from(local.y) - y) * pixel[1]];
-    pixel.iter().chain(&value).all(|v| v.is_finite()).then_some(Under { value, pixel })
-}
-
-/// Show all of a figure along one axis, and leave the other as it is.
-fn reset_along(figure: &mut Figure, axes: Axes) {
-    let was = figure.view();
-    let _ = figure.reset_view();
-    let all = figure.view();
-    let x = if axes.x() { &all } else { &was };
-    let y = if axes.y() { &all } else { &was };
-    let _ = figure.set_view(x[0], x[1], y[2], y[3]);
-}
-
-/// What is seen of the y axis of a figure's line, its own or that of all of them: from the foot
-/// of the pane to its top.
-fn axis_seen(fig: &mut Fig, line: i32) -> Option<[f64; 2]> {
-    let (x, y, h) = fig.view.last_scene().map(|s| (s.area.x, s.area.y, s.area.height))?;
-    let f = &mut fig.view.figure;
-    let mut at = |y: f64| f.data_at(x, y, Some(line)).map(|v| v[1]);
-    Some([at(y + h)?, at(y)?])
-}
-
-/// Fit a figure along one axis to the samples it shows now, as it would be fitted were they all
-/// there is of its series; the other axis stays. With fewer of them than make a range, so does
-/// this one.
-fn fit_shown(app: &App, fig: &mut Fig, axes: Axes, offsets: &HashMap<FileId, f64>) {
-    let [x0, x1, y0, y1] = fig.view.figure.view();
-    let own = fig.built.as_ref().and_then(|b| b.shared) == Some(GroupMode::Shared);
-    // Those at an edge are in it, whatever the last digit of the window.
-    let air = |a: f64, b: f64| (b - a).abs() * 1e-9;
-    let mut x = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut y = x;
-    let mut axis = Vec::new();
-    for (key, line) in fig.lines.clone() {
-        let Some(samples) = Samples::plotted(app, key, offsets) else { continue };
-        // What the line's own axis shows, where it has one.
-        let window = if own { axis_seen(fig, line) } else { Some([y0, y1]) };
-        let Some(window) = window else { continue };
-        let shown = shown_of(samples, [x0, x1], window, air(x0, x1));
-        if let Some([a, b, lo, hi]) = shown {
-            x = (x.0.min(a), x.1.max(b));
-            y = (y.0.min(lo), y.1.max(hi));
-        }
-        axis.push((key, shown.map_or(window, |[.., lo, hi]| padded((lo, hi)))));
-    }
-    if axes.x() && x.1 > x.0 {
-        let _ = fig.view.figure.set_view(x.0, x.1, y0, y1);
-    }
-    if !axes.y() || y.1 < y.0 {
-        return;
-    }
-    if own {
-        // Each on its own, and the view all of them: a line that shows nothing keeps its axis
-        // as it is seen.
-        reset_along(&mut fig.view.figure, Axes::Y);
-        fig.own.extend(axis);
-        put_axes(fig);
-    } else {
-        let [lo, hi] = padded(y);
-        let _ = fig.view.figure.set_view(x0, x1, lo, hi);
-    }
-}
-
-/// The samples of a plotted series, and what is done to them before they are drawn.
-#[derive(Clone, Copy)]
-pub(crate) struct Samples<'a> {
-    of: &'a Prepared,
-    transform: Transform,
-    /// What to multiply values by, last, after the transform: a unit conversion.
-    factor: f64,
-    /// Its shift and its file's place on the time axis.
-    shift: f64,
-}
-
-impl<'a> Samples<'a> {
-    /// Those of a series that is plotted, once they are there.
-    fn plotted(app: &'a App, key: SeriesKey, offsets: &HashMap<FileId, f64>) -> Option<Self> {
-        let Some(SeriesData::Ready(of)) = app.data.get(&key) else { return None };
-        let transform = app.transform(key);
-        let factor = app.conversion(key).map_or(1.0, |c| c.factor);
-        let shift = transform.shift + offsets.get(&key.file).copied().unwrap_or(0.0);
-        Some(Samples { of, transform, factor, shift })
-    }
-
-    /// The one nearest to a time, of those from `x0` to `x1`.
-    fn shown_near(&self, time: f64, [x0, x1]: [f64; 2]) -> Option<usize> {
-        let i = self.of.nearest(time - self.shift)?;
-        // The nearest of all can be just past the end.
-        match self.of.within(x0 - self.shift, x1 - self.shift) {
-            Some(shown) if shown.is_empty() => None,
-            Some(shown) => Some(i.clamp(shown.start, shown.end - 1)),
-            None => Some(i),
-        }
-    }
-
-    /// The time and the value of one as they are drawn.
-    fn x(&self, i: usize) -> f64 {
-        self.of.x_at(i) + self.shift
-    }
-
-    fn y(&self, i: usize) -> f64 {
-        self.transform.y(self.of.y_at(i)) * self.factor
-    }
-}
-
-/// The range in time and in value, `[x0, x1, y0, y1]`, of the samples of a series that are in a
-/// window. None if none is. Within `air` of the window's ends in time is in it.
-fn shown_of(
-    samples: Samples<'_>,
-    [x0, x1]: [f64; 2],
-    [lo, hi]: [f64; 2],
-    air: f64,
-) -> Option<[f64; 4]> {
-    let (p, shift) = (samples.of, samples.shift);
-    let range = p.within(x0 - shift - air, x1 - shift + air).unwrap_or(0..p.len());
-    let mut out: Option<[f64; 4]> = None;
-    for i in range {
-        let (x, y) = (samples.x(i), samples.y(i));
-        // Out of order, or without a value, it can be anywhere.
-        if !(x >= x0 - air && x <= x1 + air && y >= lo && y <= hi) {
-            continue;
-        }
-        let [a, b, c, d] = out.unwrap_or([x, x, y, y]);
-        out = Some([a.min(x), b.max(x), c.min(y), d.max(y)]);
-    }
-    out
-}
-
-fn set_time(f: &mut Figure, line: i32, time: &TimeData, shift: f64) {
-    match time {
-        TimeData::Uniform { start, step, len } => {
-            // An index axis costs nothing; plotcore refuses a step of 0.
-            if f.set_line_index_axis(line, start + shift, *step).is_err() {
-                let v: Vec<f64> = (0..*len).map(|i| start + shift + step * i as f64).collect();
-                let _ = f.set_line_time(line, Some(&v));
-            }
-        }
-        TimeData::Explicit(v) if shift == 0.0 => {
-            let _ = f.set_line_time(line, Some(v));
-        }
-        TimeData::Explicit(v) => {
-            let shifted: Vec<f64> = v.iter().map(|x| x + shift).collect();
-            let _ = f.set_line_time(line, Some(&shifted));
-        }
-    }
-}
-
-/// What a figure's lines are made of, taken from the app so that they can be made on
-/// another thread.
-pub(crate) struct Recipe {
-    pub lines: Vec<LineRecipe>,
-    pub shared: Option<GroupMode>,
-}
-
-pub(crate) struct LineRecipe {
-    pub key: SeriesKey,
-    label: String,
-    pub unit: String,
-    prepared: Arc<Prepared>,
-    transform: Transform,
-    /// What to multiply values by, last, after the transform: a unit conversion. 1.0 when
-    /// the series is shown in its own units.
-    factor: f64,
-    /// Its shift and its file's place on the time axis.
-    shift: f64,
-    /// Drawn as a staircase rather than straight.
-    stairs: bool,
-}
-
-impl Recipe {
-    /// The unit the one y axis is named after: that of its series, if it is the same for all.
-    pub fn common_unit(&self) -> Option<&str> {
-        if !matches!(self.shared, None | Some(GroupMode::Same)) {
-            return None;
-        }
-        let mut units = self.lines.iter().map(|l| l.unit.as_str());
-        let first = units.next()?;
-        units.all(|u| u == first).then_some(first)
-    }
-}
-
-impl LineRecipe {
-    pub fn samples(&self) -> Samples<'_> {
-        let LineRecipe { prepared, transform, factor, shift, .. } = self;
-        Samples { of: prepared, transform: *transform, factor: *factor, shift: *shift }
-    }
-}
-
-/// The unit a series' values are drawn in: a conversion replaces the file's with what the
-/// values become.
-pub(crate) fn unit_shown(app: &App, key: SeriesKey) -> String {
-    let converted = app.conversion(key).map(|c| c.label);
-    units::shown(&converted.unwrap_or_else(|| app.unit_of(key).label().to_owned()))
-}
-
-fn recipe(
-    app: &App,
-    members: &[SeriesKey],
-    shared: Option<GroupMode>,
-    offsets: &HashMap<FileId, f64>,
-) -> Recipe {
-    let lines = members
-        .iter()
-        .filter_map(|&key| {
-            let Some(SeriesData::Ready(p)) = app.data.get(&key) else { return None };
-            app.info(key)?;
-            if app.unplaced(key).is_some() {
-                return None;
-            }
-            let transform = app.transform(key);
-            Some(LineRecipe {
-                key,
-                label: app.label(key).to_string(),
-                unit: unit_shown(app, key),
-                prepared: p.clone(),
-                transform,
-                factor: app.conversion(key).map_or(1.0, |c| c.factor),
-                shift: transform.shift + offsets.get(&key.file).copied().unwrap_or(0.0),
-                stairs: app.style(key).line == Interp::Staircase,
-            })
-        })
-        .collect();
-    Recipe { lines, shared }
-}
-
-/// Make a figure's lines again from its series' samples; the lines made, by series.
-pub(crate) fn make(f: &mut Figure, recipe: &Recipe) -> Vec<(SeriesKey, i32)> {
-    let _ = f.clear();
-    let mut lines = Vec::new();
-    for r in &recipe.lines {
-        let y = r.prepared.y();
-        let t = r.transform;
-        let line = if t.offset == 0.0 && t.scale == 1.0 && r.factor == 1.0 {
-            f.add_line(&y, &r.label)
-        } else {
-            let fac = r.factor;
-            let y: Vec<f64> = y.iter().map(|&v| t.y(v) * fac).collect();
-            f.add_line(&y, &r.label)
-        };
-        drop(y);
-        let Ok(line) = line else { continue };
-        set_time(f, line, &r.prepared.time, r.shift);
-        // Each value held until the next sample, the step drawn by plotcore: its points are
-        // the samples and nothing else, so what is read off it and marked on it is data.
-        let _ = f.set_line_bool(line, "steps", r.stairs);
-        if recipe.shared.is_some() {
-            let _ = f.set_line_text(line, "axisLabel", &r.unit);
-            let _ = f.set_line_bool(line, "ownAxis", recipe.shared == Some(GroupMode::Shared));
-        }
-        lines.push((r.key, line));
-    }
-    let _ = f.set_text("yLabel", recipe.common_unit().unwrap_or_default());
-    lines
-}
-
-/// A figure made on another thread: its lines, and what they were made from.
-struct Made {
-    row: RowId,
-    built: Built,
-    figure: Figure,
-    lines: Vec<(SeriesKey, i32)>,
-    look: Look,
-}
-
-/// How a figure is painted: the theme, how its lines are drawn, how its time axis is
-/// written, and its grounds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Paint {
-    pub dark: bool,
-    pub drawing: LineMode,
-    /// The time as a clock, rather than in seconds.
-    pub clock: bool,
-    /// Behind the numbers: what the figure is on.
-    pub ground: Color32,
-    /// Behind the lines.
-    pub pane: Color32,
-    /// Whether plotcore has its crosshair on the sample nearest to the pointer.
-    pub crosshair: bool,
-}
-
-impl Paint {
-    pub fn apply(&self, f: &mut Figure) {
-        let _ = f.set_bool("dark", self.dark);
-        let _ = f.set_bool("cursor", self.crosshair);
-        let _ = f.set_text("drawing", self.drawing.name());
-        let _ = f.set_bool("xClock", self.clock);
-        let _ = f.set_colour("groundColour", rgba(self.ground, 1.0));
-        let _ = f.set_colour("paneColour", rgba(self.pane, 1.0));
-        // The band of a zoom, along one axis or both, as whatever a drag selects here is
-        // drawn, and its numbers in the box the readouts are in.
-        let t = carbon::tokens(self.dark);
-        let (ground, ink) = cursor::inverse(t);
-        let _ = f.set_colour("bandFillColour", rgba(t.interactive, f64::from(SELECTS)));
-        let _ = f.set_colour("bandEdgeColour", rgba(t.interactive, 1.0));
-        let _ = f.set_colour("readoutGroundColour", rgba(ground, 1.0));
-        let _ = f.set_colour("readoutInkColour", rgba(ink, 1.0));
-    }
-}
-
-/// An opaque colour as plotcore has them, at `alpha`.
-pub(crate) fn rgba(c: Color32, alpha: f64) -> plotcore::Rgba {
-    let part = |v: u8| f64::from(v) / 255.0;
-    plotcore::Rgba::new(part(c.r()), part(c.g()), part(c.b()), alpha)
-}
-
-/// How much of the interactive blue is over what a drag would select or drop into.
-pub(crate) const SELECTS: f32 = 0.12;
-
-/// What says what a band over a plot is of, in `pane`: in the blue of its edge, and off what is
-/// drawn there by a line of the ground.
-fn paint_band_marks(ui: &Ui, pane: Rect, marks: &[Vec<Pos2>]) {
-    /// How wide they are, and how much of that is outside of the band, whose own edge is the rest.
-    const WIDE: f32 = 3.0;
-    const OUT: f32 = 1.0;
-    let (t, px) = (carbon::of(ui), Pixels::of(ui));
-    // They are beyond the edge of the pane, if the band goes to that.
-    let p = ui.painter().with_clip_rect(pane.expand(WIDE).intersect(ui.clip_rect()));
-    let pieces = px.along_sides(marks, WIDE, OUT);
-    let off = px.wide(1.0);
-    pixels::fill(&p, pieces.iter().map(|piece| piece.expand(off)), t.background);
-    pixels::fill(&p, pieces, t.interactive);
-}
-
-/// `rect` as where a drag would drop what it holds.
-fn paint_target(p: &egui::Painter, t: &carbon::Tokens, rect: Rect) {
-    let fill = t.interactive.gamma_multiply(SELECTS);
-    let edge = Stroke::new(2.0, t.interactive);
-    p.rect(rect, CornerRadius::ZERO, fill, edge, StrokeKind::Inside);
-}
-
 /// What files can be dropped on, `rect`, while some are held over the window: wherever in it
 /// they are dropped, they are opened. `rect`, if it is shown.
 pub fn file_drop(ui: &Ui, rect: Rect) -> Option<Rect> {
@@ -1255,62 +595,11 @@ pub fn file_drop(ui: &Ui, rect: Rect) -> Option<Rect> {
     Some(rect)
 }
 
-/// How a figure is to look, given to one made on another thread so that it is ready to be
-/// shown: a figure's first view of lines of millions of samples costs milliseconds too.
-#[derive(Clone, Copy, PartialEq)]
-struct Look {
-    paint: Paint,
-    fit: Option<[f64; 2]>,
-    x_view: Option<[f64; 2]>,
-    /// The size it was last shown at, and the pixels per point.
-    size: Option<(Vec2, f32)>,
-}
-
-impl Look {
-    fn apply(&self, f: &mut Figure) {
-        self.paint.apply(f);
-        let [lo, hi] = self.fit.unwrap_or([f64::NAN, f64::NAN]);
-        let _ = f.set_number("fitXLow", lo);
-        let _ = f.set_number("fitXHigh", hi);
-        match self.x_view {
-            Some([a, b]) => {
-                let _ = f.set_x_view(a, b);
-            }
-            None => {
-                let _ = f.reset_view();
-            }
-        }
-        if let Some((size, ppp)) = self.size {
-            let _ = f.set_size(f64::from(size.x), f64::from(size.y), f64::from(ppp));
-            let _ = f.scene();
-        }
-    }
-}
-
-/// Figures made on other threads: those whose lines take longer than a frame should.
-struct Makers {
-    tx: Sender<Made>,
-    rx: Receiver<Made>,
-    /// Rows a figure is being made for; one at a time each.
-    running: HashSet<RowId>,
-}
-
-impl Default for Makers {
-    fn default() -> Makers {
-        let (tx, rx) = channel();
-        Makers { tx, rx, running: HashSet::new() }
-    }
-}
-
-/// Lines that take longer than this to make are made on another thread, the figure shown
-/// as it was until they are there; shorter ones in the frame, under [`BUILD_BUDGET_NS`].
-const INLINE_NS: u64 = 6_000_000;
-
 /// The plots; and in Geospatial the map over them, of where they were recorded. The plots are
 /// drawn first: what they say is under the pointer is marked on the map in the same frame.
 pub fn show(ui: &mut Ui, app: &mut App) {
     let full = ui.available_rect_before_wrap();
-    let mapped = app.geo.tab == Tab::Geospatial;
+    let mapped = app.tab == Tab::Geospatial;
     let room = if mapped { geo::map::split(full, app.settings.map_share)[2] } else { full };
     let mut acts = Vec::new();
     // From edge to edge of the panel.
@@ -1399,15 +688,15 @@ fn top_bar(ui: &mut Ui, app: &App, bar: Rect, empty: bool, acts: &mut Vec<Action
 /// The colours of the stack, Carbon's: a plot alone on the panel's ground, a group a tile
 /// on `layer-01` with its plots on it, each pane on the panel's ground again, a subtle line
 /// between them.
-struct Ink {
-    ground: Color32,
-    group: Color32,
-    pane: Color32,
-    divider: Color32,
+pub(crate) struct Ink {
+    pub ground: Color32,
+    pub group: Color32,
+    pub pane: Color32,
+    pub divider: Color32,
 }
 
 impl Ink {
-    fn of(ui: &Ui) -> Ink {
+    pub fn of(ui: &Ui) -> Ink {
         let t = carbon::of(ui);
         Ink {
             ground: t.background,
@@ -1422,7 +711,7 @@ impl Ink {
 /// being the range of everything plotted. Zoomed out over all of it, it is all of it, and not
 /// a window that hangs over one end; zoomed out near an end, what the window gained is taken
 /// where there is data. A window that only moved stays where it was put, past an end too.
-fn settled(to: [f64; 2], from: Option<[f64; 2]>, whole: Option<[f64; 2]>) -> [f64; 2] {
+pub(crate) fn settled(to: [f64; 2], from: Option<[f64; 2]>, whole: Option<[f64; 2]>) -> [f64; 2] {
     let Some([e0, e1]) = whole else { return to };
     let (width, span) = (to[1] - to[0], e1 - e0);
     let grew = from.is_some_and(|f| width > (f[1] - f[0]) * (1.0 + 1e-6));
@@ -1438,33 +727,6 @@ fn settled(to: [f64; 2], from: Option<[f64; 2]>, whole: Option<[f64; 2]>) -> [f6
     } else {
         to
     }
-}
-
-/// The line of a scene drawn within `reach` of `at`, the nearest: plotcore's `line_at` finds
-/// samples, and between two that are far apart -- along the tread of a staircase -- there is
-/// a line and no sample.
-fn line_under(scene: &plotcore::Scene, at: Vec2, reach: f32) -> Option<i32> {
-    let mut best: Option<(f32, i32)> = None;
-    for line in scene.lines.iter().filter(|l| !l.casing) {
-        for run in &line.runs {
-            let point = |p: &[f64; 2]| Vec2::new(p[0] as f32, p[1] as f32);
-            for w in run.windows(2) {
-                let d = off_segment(at, point(&w[0]), point(&w[1]));
-                if d <= reach && best.is_none_or(|(b, _)| d < b) {
-                    best = Some((d, line.line));
-                }
-            }
-        }
-    }
-    best.map(|(_, line)| line)
-}
-
-/// The distance from `p` to the segment `a`..`b`, in points.
-pub(crate) fn off_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
-    let ab = b - a;
-    let l2 = ab.length_sq();
-    let t = if l2 == 0.0 { 0.0 } else { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) };
-    (p - (a + ab * t)).length()
 }
 
 impl PaneState {
@@ -1540,6 +802,7 @@ impl PaneState {
             fig.lines = made.lines;
             fig.built = Some(made.built);
             fig.colours.clear();
+            fig.groups = None;
             if kept.is_some() {
                 put_axes(fig);
             } else {
@@ -1636,6 +899,7 @@ impl PaneState {
                     fig.lines = lines;
                     fig.built = Some(sig);
                     fig.colours.clear();
+                    fig.groups = None;
                     if keep {
                         put_axes(fig);
                     } else {
@@ -1657,18 +921,15 @@ impl PaneState {
                 as_built.push(row);
             }
             // Colours as they are now: the palette or the theme may have changed.
-            let dress = |&(k, _): &(SeriesKey, i32)| {
-                let scale = app.plot_scale(k);
-                let width = app.settings.lines.of(scale.is_some());
-                Dress { colour: app.colour_rgba(k), scale, width, dark: app.dark }
-            };
-            let colours: Vec<Dress> = fig.lines.iter().map(dress).collect();
+            let colours: Vec<Dress> =
+                fig.lines.iter().map(|&(key, _)| Dress::of(app, key)).collect();
             if colours != fig.colours {
                 for ((_, line), dress) in fig.lines.iter().zip(&colours) {
                     dress.put_on(&mut fig.view.figure, *line);
                 }
                 fig.colours = colours;
             }
+            fig.highlight(app.highlights_on(&members, true, &offsets), app.dark);
         }
         // What was moved by hand is drawn where it was moved to: its y is as any other's again.
         self.held.retain(|id| {
@@ -1771,25 +1032,9 @@ impl PaneState {
             let handle =
                 Rect::from_min_max(Pos2::new(figure_right, rows_top), Pos2::new(column.right(), y));
             y = (y + edge).min(column.bottom());
-            items.push(ItemRects {
-                id: item.id,
-                rect: Rect::from_min_max(
-                    Pos2::new(column.left(), top),
-                    Pos2::new(column.right(), y),
-                ),
-                header,
-                map: None,
-                export: Rect::NOTHING,
-                options: Rect::NOTHING,
-                collapse: Rect::NOTHING,
-                close: Rect::NOTHING,
-                handle,
-                chips: Vec::new(),
-                on_map: Vec::new(),
-                detach: Vec::new(),
-                rows: rects,
-                outlines: Vec::new(),
-            });
+            let rect =
+                Rect::from_min_max(Pos2::new(column.left(), top), Pos2::new(column.right(), y));
+            items.push(ItemRects::new(item.id, rect, header, handle, rects));
             y += SEP;
         }
 
@@ -1826,7 +1071,7 @@ impl PaneState {
             stack.left() + GUTTERS[0].min(stack.width() / 3.0),
             (stack.right() - HANDLE_W - GUTTERS[1]).max(stack.left() + stack.width() * 2.0 / 3.0),
         ]);
-        self.overview(ui, app, overview, track_x, stack.x_range());
+        self.overview(ui, app, overview, track_x, stack.x_range(), &offsets);
 
         // The figures' events: what is held means to plotcore what Controls says it does.
         let controls = app.settings.controls;
@@ -1861,12 +1106,14 @@ impl PaneState {
         self.last.menu.clear();
         self.last.band_marks.clear();
         self.last.band_says.clear();
+        self.last.highlight = None;
         for it in &mut items {
             let Some(item) = self.model.item(it.id).cloned() else { continue };
             if item.is_group() {
                 ui.painter().rect_filled(it.rect, CornerRadius::ZERO, ink.group);
             }
-            self.header(ui, app, &item, it, acts);
+            let mut held = Held { drag: &mut self.drag, menu: &mut self.last.menu };
+            plot_header::header(&mut held, ui, app, &item, it, acts);
             self.handle(ui, app, &item, it);
             for row in &mut it.rows {
                 let Some(fig) = self.figs.get_mut(&row.id) else { continue };
@@ -1971,9 +1218,23 @@ impl PaneState {
                         moved = Some([v[0], v[1]]);
                     }
                 }
-                // A click on a line selects its series.
+                // What the pointer is on of the highlights, unless it is at something else.
+                let marked = on.filter(|_| self.hand.is_none() && !response.dragged());
+                let marked = marked.and_then(|p| {
+                    let local = p - row.figure.min;
+                    highlights::at(&mut fig.view.figure, &fig.refs, local)
+                });
+                if let Some((which, _)) = marked.filter(|_| !response.context_menu_opened()) {
+                    highlights::say(ui, app, which);
+                    self.last.highlight = Some(which);
+                }
+                // A click on a line selects its series, and one on a label what found it.
                 if response.clicked() {
-                    if let Some(p) = response.interact_pointer_pos() {
+                    if let Some(((of, _), true)) = marked {
+                        if let Some(d) = app.result(of) {
+                            acts.push(Action::Select(Selection::Series(d.key())));
+                        }
+                    } else if let Some(p) = response.interact_pointer_pos() {
                         if let Some(key) = series_at(fig, p - row.figure.min) {
                             acts.push(Action::Select(Selection::Series(key)));
                         }
@@ -2031,7 +1292,7 @@ impl PaneState {
         }
         let pinned = self.pinned(ui, app, &items, &offsets);
         let cursors = self.cursors(ui, app, &items, &pinned, &offsets);
-        self.copied(ui, &items, acts);
+        plot_header::copied(ui, &items, acts);
         self.move_by_hand(ui, app, &items, acts);
         self.dividers(ui, &items, &ink);
         if regauged {
@@ -2115,7 +1376,9 @@ impl PaneState {
         let mut read = |row: &RowRects| {
             if by_time {
                 let at = Pos2::new(upright.map_or(pointer.x, |p| p.x), pointer.y);
-                return (!banding).then(|| self.in_time(app, row, at, offsets)).flatten();
+                return (!banding)
+                    .then(|| in_time(app, self.figs.get_mut(&row.id)?, row, at, offsets))
+                    .flatten();
             }
             let scene = self.figs.get(&row.id).and_then(|f| f.view.last_scene());
             let r = scene.and_then(|s| s.reading.as_ref())?;
@@ -2178,38 +1441,10 @@ impl PaneState {
                 hairs(ui, fig, pane, told[cross].2.at);
             }
             let boxes = boxes_in(pinned, row.id);
-            said.extend(say(ui, app, fig, row, pane, &[(told, cross)], pointer, &boxes));
+            let time = |_, x| time_in(fig, x, app.settings.only_seconds);
+            said.extend(say(ui, &time, row, pane, &[(told, cross)], pointer, &boxes));
         }
         said
-    }
-
-    /// Of the samples of a plot's lines that are nearest in time to the pointer, one of each, the
-    /// one that is nearest to it in height.
-    fn in_time(
-        &mut self,
-        app: &App,
-        row: &RowRects,
-        pointer: Pos2,
-        offsets: &HashMap<FileId, f64>,
-    ) -> Option<Taken> {
-        let pane = row.pane.filter(|pane| pane.contains(pointer))?;
-        let fig = self.figs.get_mut(&row.id)?;
-        let [x0, x1, ..] = fig.view.figure.view();
-        let part = f64::from((pointer.x - pane.left()) / pane.width().max(1.0));
-        let time = x0 + (x1 - x0) * part;
-        let high = pointer.y - row.figure.top();
-        let mut best: Option<Taken> = None;
-        for &(key, line) in &fig.lines {
-            let Some(s) = Samples::plotted(app, key, offsets) else { continue };
-            let Some(i) = s.shown_near(time, [x0, x1]) else { continue };
-            let at = mark_points(&mut fig.view.figure, line, s, i..i + 1);
-            let Some(&at) = at.first() else { continue };
-            let nearer = |b: &Taken| (at.y - high).abs() < (b.at.y - high).abs();
-            if best.as_ref().is_none_or(nearer) {
-                best = Some(Taken { line, x: s.x(i), y: s.y(i), at });
-            }
-        }
-        best
     }
 
     /// The time of the sample in view of a plot that is nearest in time to `x` in the window, or to
@@ -2308,30 +1543,10 @@ impl PaneState {
                 crossing.push((told, cross));
             }
             let boxes = boxes_in(others, row.id);
-            said.extend(say(ui, app, fig, row, pane, &crossing, None, &boxes));
+            let time = |_, x| time_in(fig, x, app.settings.only_seconds);
+            said.extend(say(ui, &time, row, pane, &crossing, None, &boxes));
         }
         said
-    }
-
-    /// Ctrl+C with the pointer over a plot copies it, or the group it is in: unless a text is
-    /// written or selected somewhere, which is what is meant then.
-    fn copied(&self, ui: &Ui, items: &[ItemRects], acts: &mut Vec<Action>) {
-        if !ui.is_enabled() || !ui.input(|i| i.events.contains(&egui::Event::Copy)) {
-            return;
-        }
-        let selected = || {
-            let state = ui.ctx().plugin_opt::<egui::text_selection::LabelSelectionState>();
-            state.is_some_and(|s| s.lock().has_selection())
-        };
-        if ui.ctx().text_edit_focused() || selected() {
-            return;
-        }
-        let over = ui
-            .input(|i| i.pointer.latest_pos())
-            .filter(|&p| ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id()));
-        if let Some(item) = over.and_then(|p| items.iter().find(|i| i.rect.contains(p))) {
-            acts.push(Action::CopyPlot(item.id));
-        }
     }
 
     /// The plot being moved by hand, where the pointer has it now: its series' shift and
@@ -2443,290 +1658,6 @@ impl PaneState {
         }
     }
 
-    /// An item's header: a tag for each series, a group's way of drawing them, its Plot
-    /// Options and the button that removes it.
-    fn header(
-        &mut self,
-        ui: &mut Ui,
-        app: &App,
-        item: &Item,
-        it: &mut ItemRects,
-        acts: &mut Vec<Action>,
-    ) {
-        let header = it.header;
-        if item.collapsed {
-            // Its figures are gone, and the grip beside them with them: the header is it.
-            let rest = ui.interact(header, Id::unique(("header", item.id)), Sense::drag());
-            if rest.drag_started() {
-                self.drag_item(app, item);
-            }
-            rest.on_hover_cursor(CursorIcon::Grab);
-        }
-        // From the right: remove, minimise, and, apart from them, the options and the export.
-        let button = |right: f32| {
-            Rect::from_center_size(
-                Pos2::new(right - BUTTON_W / 2.0, header.center().y),
-                Vec2::splat(BUTTON_W),
-            )
-        };
-        let close = button(header.right());
-        let collapse = button(close.left() - BUTTON_GAP);
-        let options = button(collapse.left() - BUTTONS_APART);
-        let group = item.is_group();
-        let hint = if group { "Remove the group and its plots" } else { "Remove the plot" };
-        let x = chrome::close_button(ui, close, Id::unique(("remove item", item.id)), hint);
-        if x.clicked() {
-            acts.push(if group {
-                Action::RemoveItem(item.id)
-            } else {
-                Action::Unplot(item.members[0])
-            });
-        }
-        let (icon, hint) = match (item.collapsed, group) {
-            (false, false) => (Icon::Subtract, "Minimize: only this line of the plot stays"),
-            (false, true) => (Icon::Subtract, "Minimize: only this line of the group stays"),
-            (true, false) => (Icon::Maximize, "Show the plot again"),
-            (true, true) => (Icon::Maximize, "Show the group's plots again"),
-        };
-        let id = Id::unique(("collapse item", item.id));
-        if carbon::icon_button_at(ui, collapse, id, icon).hint(hint).clicked() {
-            acts.push(Action::SetCollapsed(item.id, !item.collapsed));
-        }
-        options_button(ui, app, item, options, acts, &mut self.last.menu);
-        let export = button(options.left() - BUTTON_GAP);
-        export_button(ui, item, export, acts, &mut self.last.menu);
-        (it.export, it.options, it.collapse, it.close) = (export, options, collapse, close);
-        let map = button(export.left() - BUTTON_GAP);
-        it.map = map_button(ui, app, item, map, acts).then_some(map);
-        let right = it.map.unwrap_or(export).left() - 8.0;
-        if group {
-            // The way the group is drawn, at the right of its chips: Carbon's inline
-            // dropdown, as wide as the longest of them.
-            const PAD: f32 = 8.0;
-            let width = GroupMode::ALL
-                .iter()
-                .map(|m| Dropdown::inline_width(ui, m.label(), PAD, carbon::LABEL))
-                .fold(0.0, f32::max);
-            let least = header.left() + 60.0;
-            let end = self.chips(ui, app, item, it, (right - width - 8.0).max(least), acts);
-            let combo = Rect::from_center_size(
-                Pos2::new(end + 8.0 + width / 2.0, header.center().y),
-                Vec2::new(width, BUTTON_W),
-            );
-            let mut cui = ui.new_child(UiBuilder::new().max_rect(combo).id_salt(("mode", item.id)));
-            let mut mode = item.mode;
-            Dropdown::new(("mode", item.id), mode.label())
-                .inline()
-                .width(width)
-                .height(BUTTON_W)
-                .pad(PAD)
-                .font(carbon::LABEL)
-                .show(&mut cui, |ui| {
-                    for m in GroupMode::ALL {
-                        carbon::option(ui, &mut mode, m, m.label()).hint(m.hint());
-                    }
-                })
-                .hint(item.mode.hint());
-            if mode != item.mode {
-                acts.push(Action::SetMode(item.id, mode));
-            }
-        } else {
-            let end = self.chips(ui, app, item, it, right, acts);
-            // After the chip: where the series comes from, if the chip does not say it.
-            let key = item.members[0];
-            let mut rest = match app.settings.legend.file {
-                FilePart::None => Name::plain("· ").and(&app.file_name(app.root(key.file))),
-                FilePart::Name | FilePart::Alias => Name::default(),
-            };
-            if !app.transform(key).is_identity() {
-                rest = rest.with("  (transformed)");
-            }
-            let room = right - end - 8.0;
-            if room > 20.0 {
-                let font = carbon::sans(carbon::LABEL);
-                let ink = carbon::of(ui).text_secondary;
-                let shown = rest.fitted(ui.ctx(), &font, room).job(&font, ink);
-                let galley = ui.fonts_mut(|f| f.layout_job(shown));
-                let cy = header.center().y;
-                carbon::paint_centred(ui.painter(), end + 8.0, cy, galley, carbon::LABEL, ink);
-            }
-        }
-    }
-
-    /// The chips of an item's series from the header's left, up to `right`: Carbon's tags,
-    /// the selected one inverted. Drag one to move it (a plot alone, or out of its group),
-    /// click it to select its series. A group's end in an icon that takes the plot out of the
-    /// group: a button of its own, with a pointer and a colour of its own. Where the last one
-    /// ends.
-    fn chips(
-        &mut self,
-        ui: &mut Ui,
-        app: &App,
-        item: &Item,
-        it: &mut ItemRects,
-        right: f32,
-        acts: &mut Vec<Action>,
-    ) -> f32 {
-        let t = carbon::of(ui);
-        let font = carbon::sans(carbon::LABEL);
-        let row = it.header;
-        let mut x = row.left() + 4.0;
-        let n = item.members.len();
-        let group = item.is_group();
-        // Room for "+N" when not all fit.
-        let more_w = if n > 1 { 30.0 } else { 0.0 };
-        let max_w = ((right - x - more_w) / n as f32).clamp(90.0, 320.0);
-        for (index, &key) in item.members.iter().enumerate() {
-            let Some(info) = app.info(key) else { continue };
-            // What it is on the map by, while there is one to be seen.
-            let on_map = app.mapped_path(key);
-            let sign_w = if on_map.is_some() { 12.0 + 4.0 } else { 0.0 };
-            // The grip, that, the colour, and the end: the button, or the tag's padding.
-            let end_w = if group { 4.0 + DETACH_W } else { 10.0 };
-            let fixed = 6.0 + 12.0 + 4.0 + sign_w + 8.0 + 6.0 + end_w;
-            let (name, whole) = (app.legend(key), app.label(key));
-            let unclear = app
-                .dataset(key.file)
-                .and_then(|d| d.time_base(info.time_base))
-                .is_some_and(|t| t.confidence.needs_attention());
-            let warn_w = if unclear { 4.0 + 12.0 } else { 0.0 };
-            let room = (max_w - fixed - warn_w).max(24.0);
-            let shown = name.fitted(ui.ctx(), &font, room).job(&font, Color32::PLACEHOLDER);
-            let galley = ui.fonts_mut(|f| f.layout_job(shown));
-            let w = galley.size().x + fixed + warn_w;
-            let last = index + 1 == n;
-            if x + w > right - if last { 0.0 } else { more_w } {
-                let hidden: Vec<Name> =
-                    item.members[index..].iter().map(|&k| app.label(k)).collect();
-                let r = Rect::from_min_size(
-                    Pos2::new(x, row.top() + 2.0),
-                    Vec2::new(more_w, row.height() - 4.0),
-                );
-                ui.painter().text(
-                    r.left_center(),
-                    Align2::LEFT_CENTER,
-                    format!("+{}", hidden.len()),
-                    carbon::mono(carbon::LABEL),
-                    t.text_secondary,
-                );
-                ui.interact(r, Id::unique(("more chips", item.id)), Sense::hover())
-                    .hint(Name::joined(&hidden, "\n"));
-                return r.right();
-            }
-            let chip = Rect::from_min_size(
-                Pos2::new(x, row.top() + 2.0),
-                Vec2::new(w, row.height() - 4.0),
-            );
-            x += w + 4.0;
-            let response =
-                ui.interact(chip, Id::unique(("chip", item.id, key)), Sense::click_and_drag());
-            let selected = app.selection == Selection::Series(key);
-            // The button at its end, over the chip: it takes presses, drags too, for itself,
-            // so that a hand that moves a little while it clicks does not drag the chip.
-            let detach = group.then(|| {
-                let r = chip.with_min_x(chip.right() - DETACH_W);
-                ui.interact(r, Id::unique(("detach", item.id, key)), Sense::click_and_drag())
-            });
-            let on_button = detach.as_ref().is_some_and(|d| d.hovered() || d.dragged());
-            let hot = (response.hovered() || response.dragged()) && !on_button;
-            let (fill, ink) = if selected {
-                (t.layer_selected_inverse, t.text_inverse)
-            } else {
-                (if hot { t.tag_gray.hover } else { t.tag_gray.background }, t.tag_gray.text)
-            };
-            carbon::paint_tag(ui.painter(), chip, fill);
-            // grip, colour, name, warning, close
-            let cy = chip.center().y;
-            let grip =
-                Rect::from_center_size(Pos2::new(chip.left() + 6.0 + 6.0, cy), Vec2::splat(12.0));
-            carbon::paint_icon(ui.painter(), grip, Icon::Draggable, ink.gamma_multiply(0.75));
-            if let Some(path) = on_map {
-                let at = Pos2::new(grip.right() + 4.0 + 6.0, cy);
-                let at = Rect::from_center_size(at, Vec2::splat(12.0));
-                let colour = app.geo.colour(&path, app.dark);
-                carbon::paint_icon(ui.painter(), at, Icon::Map, seen_on(colour, fill, ink));
-                it.on_map.push((key, at));
-            }
-            let dot = grip.right() + 4.0 + sign_w;
-            if let Some(swatch) = app.swatch(key) {
-                swatch.dot(ui.painter(), Pos2::new(dot + 4.0, cy), 4.0);
-            }
-            let text_x = dot + 8.0 + 6.0;
-            let name_w = galley.size().x;
-            carbon::paint_centred(ui.painter(), text_x, cy, galley, carbon::LABEL, ink);
-            let mut hint = whole.clone().with(
-                "\nClick to transform it or see its details; right click for its Plot \
-                 Settings and Post Processing",
-            );
-            if unclear {
-                let at = Pos2::new(text_x + name_w + 4.0 + 6.0, cy);
-                carbon::paint_warning(
-                    ui.painter(),
-                    Rect::from_center_size(at, Vec2::splat(12.0)),
-                    t,
-                );
-                hint = hint.with("\nIts time is unclear: select it to check or set it");
-            }
-            if response.clicked() && !on_button {
-                acts.push(Action::Select(Selection::Series(key)));
-            }
-            if response.drag_started() {
-                let what = if item.is_group() {
-                    Dragged::Member(item.id, key)
-                } else {
-                    Dragged::Item(item.id)
-                };
-                self.start_drag(what, name, app.swatch(key));
-            }
-            hint = hint.with(if group {
-                "\nDrag it out of the group to plot it alone, or onto another plot"
-            } else {
-                "\nDrag it to move the plot, or onto another plot to group them"
-            });
-            plot_menu(&response, app, &[key], None, acts, &mut self.last.menu);
-            it.chips.push((key, chip));
-            if let Some(detach) = detach {
-                let t = carbon::of(ui);
-                let r = detach.rect;
-                let held = detach.is_pointer_button_down_on();
-                let (ground, icon) = match (held, on_button) {
-                    (true, _) => (t.button_primary_active, t.text_on_color),
-                    (false, true) => (t.button_primary, t.text_on_color),
-                    (false, false) => (Color32::TRANSPARENT, ink),
-                };
-                // The chip's own end: as round as it at the right, and straight at the left.
-                let round = (r.height() / 2.0).round() as u8;
-                let end = CornerRadius { nw: 0, sw: 0, ne: round, se: round };
-                ui.painter().rect_filled(r, end, ground);
-                // A hair left of its middle, which the round end makes look right of it.
-                let middle = r.center() - Vec2::new(1.0, 0.0);
-                let at = Rect::from_center_size(middle, Vec2::splat(14.0));
-                carbon::paint_icon(ui.painter(), at, Icon::Launch, icon);
-                it.detach.push((key, r));
-                if detach.clicked() {
-                    acts.push(Action::Detach(item.id, key));
-                }
-                detach.on_hover_cursor(CursorIcon::PointingHand).hint(
-                    Name::plain("Detach ").and(&whole).with(": a plot of its own, below the group"),
-                );
-            }
-            if !on_button {
-                response.on_hover_cursor(CursorIcon::Grab).hint(hint);
-            }
-        }
-        x - 4.0
-    }
-
-    fn drag_item(&mut self, app: &App, item: &Item) {
-        let (label, colour) = if item.is_group() {
-            (Name::plain(format!("{} plots", item.members.len())), None)
-        } else {
-            let key = item.members[0];
-            (app.legend(key), app.swatch(key))
-        };
-        self.start_drag(Dragged::Item(item.id), label, colour);
-    }
-
     /// The grip right of an item's figures: drag the plot or the group by it.
     fn handle(&mut self, ui: &mut Ui, app: &App, item: &Item, it: &ItemRects) {
         if item.collapsed {
@@ -2742,7 +1673,8 @@ impl PaneState {
         let grip = Rect::from_center_size(it.handle.center(), Vec2::splat(12.0));
         carbon::paint_icon(ui.painter(), grip, Icon::Draggable, ink);
         if handle.drag_started() {
-            self.drag_item(app, item);
+            let mut held = Held { drag: &mut self.drag, menu: &mut self.last.menu };
+            held.drag_item(app, item);
         }
         handle
             .on_hover_cursor(CursorIcon::Grab)
@@ -2807,6 +1739,7 @@ impl PaneState {
         rect: Rect,
         [left, right]: [f32; 2],
         room: egui::Rangef,
+        offsets: &HashMap<FileId, f64>,
     ) {
         let t = carbon::of(ui);
         let right = right.max(left + 1.0);
@@ -2852,7 +1785,10 @@ impl PaneState {
         // The window: Carbon's highlight, its edges the handles in the interactive blue.
         let p = ui.painter();
         let marks = steps.iter().map(|(value, _)| *value);
-        slider.paint(ui, [v0, v1], marks, t.highlight, t.interactive);
+        pixels::fill(p, [slider.window([v0, v1])], t.highlight);
+        let highlights = app.highlights_of_time(offsets);
+        self.last.highlights = highlights::paint_times(ui, &slider, &highlights);
+        slider.paint(ui, [v0, v1], marks, Color32::TRANSPARENT, t.interactive);
 
         let galley = |s: &str, ink: Color32| {
             ui.fonts_mut(|f| f.layout_job(carbon::numbers_in(s, carbon::LABEL, ink)))
@@ -3126,18 +2062,7 @@ impl PaneState {
             );
         }
         if let Some(p) = pointer {
-            // What is dragged, as a Carbon popover by the pointer.
-            let label = drag.label.job(&carbon::sans(carbon::BODY), t.text_primary);
-            let galley = ui.fonts_mut(|f| f.layout_job(label));
-            let at = p + Vec2::new(14.0, 10.0);
-            let dot = if drag.colour.is_some() { 16.0 } else { 0.0 };
-            let r = Rect::from_min_size(at, galley.size() + Vec2::new(24.0 + dot, 12.0));
-            painter.add(ui.visuals().popup_shadow.as_shape(r, CornerRadius::ZERO));
-            painter.rect_filled(r, CornerRadius::ZERO, t.layer_01);
-            if let Some(swatch) = drag.colour {
-                swatch.dot(&painter, Pos2::new(r.left() + 16.0, r.center().y), 4.0);
-            }
-            painter.galley(Pos2::new(r.left() + 12.0 + dot, r.top() + 6.0), galley, t.text_primary);
+            paint_dragged(ui, &painter, &drag, p);
         }
         if ui.input(|i| i.pointer.any_released()) {
             if let Some(t) = target {
@@ -3149,323 +2074,6 @@ impl PaneState {
             self.target = None;
         }
     }
-}
-
-/// A button of an item's header that opens a menu, on a ground of its own while that is open.
-fn menu_button(ui: &Ui, rect: Rect, id: Id, icon: Icon, hint: &str) -> egui::Response {
-    let response = ui.interact(rect, id, Sense::click());
-    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-    if open {
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, carbon::of(ui).layer_selected_01);
-    }
-    carbon::paint_icon_button(ui, rect, &response, icon);
-    response.hint(hint)
-}
-
-/// The export icon left of an item's options: what makes a picture of it.
-fn export_button(
-    ui: &Ui,
-    item: &Item,
-    rect: Rect,
-    acts: &mut Vec<Action>,
-    seen: &mut Vec<(String, Rect)>,
-) {
-    let hint = if item.is_group() {
-        "Export the group: copy it, or save it as a picture"
-    } else {
-        "Export the plot: copy it, or save it as a picture"
-    };
-    let id = Id::unique(("plot export", item.id));
-    let response = menu_button(ui, rect, id, Icon::Export, hint);
-    let copy = format!("Copy it as it is shown. {} does too, over a plot", copy_keys(ui));
-    carbon::menu(&response).show(|ui| {
-        let items = [
-            ("Copy Plot", copy.as_str(), Action::CopyPlot(item.id)),
-            (
-                "Save Plot",
-                "Save it as it is shown: PNG, JPG, SVG or PDF",
-                Action::SavePlot(item.id),
-            ),
-            ("Export Plot", "Set its size, title, legend and theme first", Action::Export(item.id)),
-        ];
-        for (name, hint, action) in items {
-            let item = carbon::menu_item(ui, name);
-            seen.push((name.to_owned(), item.rect));
-            if item.hint(hint).clicked() {
-                acts.push(action);
-                ui.close();
-            }
-        }
-    });
-}
-
-/// The button left of that for the export, in the colour of the path its series were recorded on:
-/// it puts them on the map, those that are not there yet, or else takes them off it again. Nothing
-/// where there is no map to see. Whether there is one.
-fn map_button(ui: &mut Ui, app: &App, item: &Item, rect: Rect, acts: &mut Vec<Action>) -> bool {
-    if app.geo.tab != geo::Tab::Geospatial {
-        return false;
-    }
-    let t = carbon::of(ui);
-    let paths = app.paths_of(&item.members);
-    let off: Vec<SeriesKey> =
-        item.members.iter().copied().filter(|&key| !app.geo.on_map().contains(&key)).collect();
-    let is = off.is_empty();
-    let id = Id::unique(("plot on map", item.id));
-    let response = ui.interact(rect, id, Sense::click());
-    let p = ui.painter();
-    let fill = match (is, response.hovered()) {
-        (true, true) => t.layer_selected_hover_01,
-        (true, false) => t.layer_selected_01,
-        (false, true) => t.background_hover,
-        (false, false) => Color32::TRANSPARENT,
-    };
-    p.rect_filled(rect, CornerRadius::ZERO, fill);
-    // A group can have some of each: it is that of the first then, as its outline begins with.
-    let colour = paths.first().map(|path| app.geo.colour(path, app.dark));
-    let icon = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
-    carbon::paint_icon(p, icon, Icon::Map, colour.unwrap_or(t.icon_secondary));
-    if response.has_focus() {
-        let line = Stroke::new(2.0, t.focus);
-        p.rect_stroke(rect, CornerRadius::ZERO, line, StrokeKind::Inside);
-    }
-    if response.clicked() {
-        match is {
-            true => acts.extend(item.members.iter().map(|&key| Action::TakeOffMap(key))),
-            false => acts.push(Action::AddToMap(off)),
-        }
-    }
-    let hint = match (is, item.is_group(), paths.is_empty()) {
-        (true, false, _) => "It is on the map beside its path. Take it off the map",
-        (true, true, _) => "They are on the map beside their paths. Take them off the map",
-        (false, _, true) => "Add it to the map, which asks for its position",
-        (false, false, _) => "Add it to the map, beside its path",
-        (false, true, _) => "Add all of them to the map, beside their paths",
-    };
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, is, "On the map"));
-    response.hint(hint);
-    true
-}
-
-/// A colour if it can be told from what is under it, and the other one if not.
-fn seen_on(colour: Color32, ground: Color32, or: Color32) -> Color32 {
-    const LEAST: f32 = 2.0;
-    if colourmap::contrast(colour, ground) >= LEAST {
-        colour
-    } else {
-        or
-    }
-}
-
-/// The keys that copy, as the system writes them.
-fn copy_keys(ui: &Ui) -> String {
-    let copy = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::C);
-    ui.ctx().format_shortcut(&copy)
-}
-
-/// The settings icon left of an item's close button: its Plot Options. A plot's are its
-/// own; a group's list its plots, each with its own.
-fn options_button(
-    ui: &mut Ui,
-    app: &App,
-    item: &Item,
-    rect: Rect,
-    acts: &mut Vec<Action>,
-    seen: &mut Vec<(String, Rect)>,
-) {
-    let hint = if item.is_group() {
-        "Plot Options of the plots in this group: their colors, marks, and the line"
-    } else {
-        "Plot Options: the color, marks, and the line"
-    };
-    let id = Id::unique(("plot options", item.id));
-    let response = menu_button(ui, rect, id, Icon::Settings, hint);
-    carbon::menu(&response).show(|ui| {
-        if let [key] = item.members[..] {
-            plot_options(ui, app, key, acts, seen);
-        } else {
-            group_options(ui, app, &item.members, acts, seen);
-        }
-    });
-}
-
-/// One series' Plot Options: its colour, then how its line and its samples are drawn. Where the
-/// items of the colour are goes into `seen`.
-pub fn plot_options(
-    ui: &mut Ui,
-    app: &App,
-    key: SeriesKey,
-    acts: &mut Vec<Action>,
-    seen: &mut Vec<(String, Rect)>,
-) {
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let mut note = |text: &str, rect: Rect| seen.push((text.to_owned(), rect));
-    let other = carbon::menu_item(ui, "Different Color");
-    note("Different Color", other.rect);
-    if other.hint("The next of the palette's colors that no other plot has").clicked() {
-        acts.push(Action::OtherColour(key));
-    }
-    let now = app.colour_of(key);
-    let choose = carbon::submenu(ui, "Choose Color", None, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let choices = app.colour_choices();
-        let custom = now.filter(|c| choices.iter().all(|(.., of)| of != c));
-        let mut picker = None;
-        let own = carbon::submenu(ui, "Custom", custom.map(Swatch::One), |ui| {
-            carbon::in_menu(ui, |ui| {
-                let mut colour = now.unwrap_or(ui.visuals().text_color());
-                let opaque = egui::color_picker::Alpha::Opaque;
-                // As wide as the numbers over it.
-                ui.spacing_mut().slider_width = 200.0;
-                if egui::color_picker::color_picker_color32(ui, &mut colour, opaque) {
-                    acts.push(Action::SetColour(key, LineColour::Custom(colour)));
-                }
-                picker = Some(ui.min_rect());
-            });
-        });
-        note("Custom", own.rect);
-        if let Some(r) = picker {
-            note("Custom color", r);
-        }
-        carbon::menu_divider(ui);
-        for (name, choice, colour) in choices {
-            let item = carbon::menu_colour(ui, &name, colour, now == Some(colour));
-            note(&name, item.rect);
-            if item.clicked() {
-                acts.push(Action::SetColour(key, choice));
-            }
-        }
-    });
-    note("Choose Color", choose.rect);
-    let mapped = carbon::submenu(ui, "Color Map", None, |ui| {
-        colourmap::menu(ui, app, key, true, acts, seen);
-    });
-    seen.push(("Color Map".to_owned(), mapped.rect));
-    carbon::menu_divider(ui);
-    if let Some(s) = style::options_menu(ui, app.style(key), app.default_style(key)) {
-        acts.push(Action::SetStyle(key, s));
-    }
-}
-
-/// The Plot Options of several series: a list of them, each opening its own.
-fn group_options(
-    ui: &mut Ui,
-    app: &App,
-    members: &[SeriesKey],
-    acts: &mut Vec<Action>,
-    seen: &mut Vec<(String, Rect)>,
-) {
-    ui.spacing_mut().item_spacing.y = 0.0;
-    carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in This Group")));
-    for &key in members {
-        let name = in_menu(ui, &app.label(key));
-        carbon::submenu(ui, name, app.swatch(key), |ui| plot_options(ui, app, key, acts, seen));
-    }
-}
-
-/// A name as an item of a menu is set.
-fn in_menu(ui: &Ui, name: &Name) -> egui::text::LayoutJob {
-    name.job(&egui::TextStyle::Button.resolve(ui.style()), Color32::PLACEHOLDER)
-}
-
-/// What a plot's menu can do with the cursors that stay: the sample that was clicked on, if one
-/// was, and whether there are any in the plot.
-#[derive(Clone, Copy)]
-struct Pins {
-    pointed: Option<Pin>,
-    any: bool,
-}
-
-/// The menu a right click on a plot or its chip opens: its Plot Settings, and the scripts that
-/// make another series of one of its; on a plot, the cursors that stay, `pins`. Where its items
-/// are goes into `seen`.
-fn plot_menu(
-    response: &egui::Response,
-    app: &App,
-    members: &[SeriesKey],
-    pins: Option<Pins>,
-    acts: &mut Vec<Action>,
-    seen: &mut Vec<(String, Rect)>,
-) {
-    carbon::context_menu(response).show(|ui| {
-        let settings = carbon::submenu(ui, "Plot Settings", None, |ui| match members {
-            [key] => plot_options(ui, app, *key, acts, seen),
-            _ => group_options(ui, app, members, acts, seen),
-        });
-        seen.push(("Plot Settings".to_owned(), settings.rect));
-        let scripts = carbon::submenu(ui, "Post Processing", None, |ui| {
-            // Python is started, or the folder looked at, once the menu is opened.
-            let id = Id::unique("scripts of a plot asked for");
-            let now = ui.ctx().cumulative_frame_nr();
-            let before = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(id), now));
-            if before + 1 < now {
-                acts.push(Action::WantScripts);
-            }
-            if let [key] = *members {
-                seen.extend(post::ui::script_menu(ui, app, key, acts).items);
-                return;
-            }
-            ui.spacing_mut().item_spacing.y = 0.0;
-            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in This Group")));
-            for &key in members {
-                let name = app.label(key);
-                let item = in_menu(ui, &name);
-                let of = carbon::submenu(ui, item, app.swatch(key), |ui| {
-                    seen.extend(post::ui::script_menu(ui, app, key, acts).items);
-                });
-                seen.push((name.to_string(), of.rect));
-            }
-        });
-        seen.push(("Post Processing".to_owned(), scripts.rect));
-        if let Some(Pins { pointed, any }) = pins {
-            let there = pointed.is_some();
-            let pin = ui.add_enabled_ui(there, |ui| carbon::menu_item(ui, "Pin Cursor")).inner;
-            seen.push(("Pin Cursor".to_owned(), pin.rect));
-            let hint = "Keep the cursor on this sample, with its time and its value. With Multi \
-                        Cursor on, in every plot";
-            let pin = pin.hint(hint).hint_disabled("There is no sample where you clicked");
-            if let Some(pointed) = pointed.filter(|_| pin.clicked()) {
-                acts.push(Action::Pin(pointed));
-                ui.close();
-            }
-            let remove =
-                ui.add_enabled_ui(any, |ui| carbon::menu_item(ui, "Remove Pinned Cursors")).inner;
-            seen.push(("Remove Pinned Cursors".to_owned(), remove.rect));
-            if remove.hint_disabled("None is pinned in this plot").clicked() {
-                acts.push(Action::Unpin(members.to_vec()));
-                ui.close();
-            }
-        }
-        // One plot: what its group's chip has no button for.
-        if let [key] = *members {
-            let remove = carbon::menu_item(ui, "Remove Plot");
-            seen.push(("Remove Plot".to_owned(), remove.rect));
-            if remove.clicked() {
-                acts.push(Action::Unplot(key));
-                ui.close();
-            }
-        }
-    });
-}
-
-/// A cursor that stays: at a time, in the plot it was made in, or in every plot.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Pin {
-    pub time: f64,
-    /// The series its crosshair was on when it was made.
-    pub key: SeriesKey,
-    /// Made with Multi Cursor on, it is in every plot, and says what all their series are at.
-    /// Else it is in the plot of that series, and says only that.
-    pub everywhere: bool,
-}
-
-/// The sample a crosshair is on: the line of its figure it is of, the sample as it is drawn, and
-/// where that is from the figure's corner.
-struct Taken {
-    line: i32,
-    x: f64,
-    y: f64,
-    at: Vec2,
 }
 
 /// Where what is said of a part of the timeline can be, each so wide, the best place first: after
@@ -3496,286 +2104,10 @@ struct Standing<'a> {
     of: Box<dyn Fn(SeriesKey) -> bool + 'a>,
 }
 
-/// A sample that is said: of which series it is, when it is, and what is said of it, where.
-pub(crate) type Told = (SeriesKey, f64, Note);
-
-/// The samples nearest to `time` of some lines of a figure whose corner is at `corner`, those that
-/// are in the time it shows: the nearest of all, or of those `within` a time. `line_of` is what is
-/// said of a value.
-pub(crate) fn told_at<'a>(
-    figure: &mut Figure,
-    lines: impl IntoIterator<Item = (SeriesKey, i32, Samples<'a>)>,
-    time: f64,
-    within: Option<[f64; 2]>,
-    corner: Pos2,
-    line_of: &dyn Fn(SeriesKey, f64) -> Line,
-) -> Vec<Told> {
-    let lines = lines.into_iter();
-    lines
-        .filter_map(|(key, line, samples)| {
-            let i = match within {
-                Some(shown) => samples.shown_near(time, shown)?,
-                None => samples.of.nearest(time - samples.shift)?,
-            };
-            // Off the plot there is nothing to stand beside.
-            let at = *mark_points(figure, line, samples, i..i + 1).first()?;
-            Some((key, samples.x(i), Note { at: corner + at, line: line_of(key, samples.y(i)) }))
-        })
-        .collect()
-}
-
-/// The one of these samples a crosshair at `time` is on: the nearest in time; of some that are as
-/// near to the eye, within half a pixel of `per_px`, that of the series that is `chosen`.
-pub(crate) fn crossed(
-    told: &[Told],
-    time: f64,
-    per_px: f64,
-    chosen: Option<SeriesKey>,
-) -> Option<usize> {
-    let off = |i: usize| (told[i].1 - time).abs();
-    let least = (0..told.len()).map(off).fold(f64::INFINITY, f64::min);
-    let mut nearest = (0..told.len()).filter(|&i| off(i) <= least + 0.5 * per_px);
-    nearest.clone().find(|&i| Some(told[i].0) == chosen).or_else(|| nearest.next())
-}
-
-/// The value of a sample beside the colour of its series.
-pub(crate) fn line_of(colour: Option<Color32>, y: f64, unit: &str) -> Line {
-    Line { colour, text: format!("{} {unit}", text::reading(y)).trim_end().to_owned() }
-}
-
-/// Paint a crosshair on `at` in a figure of the window, as plotcore does in the one the pointer is
-/// on.
-fn hairs(ui: &Ui, fig: &Fig, pane: Rect, at: Pos2) {
-    let Some(scene) = fig.view.last_scene() else { return };
-    let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
-    cursor::crosshair(&p, pane, at, hairs_of(&scene.chrome));
-}
-
-/// Paint what cursors say in a figure of the window, each given by its samples there and which of
-/// them its crosshair is on: what the samples are at, off the boxes of each other and these of
-/// `others`, and the times on the x axis.
-#[allow(clippy::too_many_arguments)]
-fn say(
-    ui: &Ui,
-    app: &App,
-    fig: &Fig,
-    row: &RowRects,
-    pane: Rect,
-    cursors: &[(Vec<Told>, usize)],
-    pointer: Option<Pos2>,
-    others: &[Rect],
-) -> Vec<Said> {
-    let [x0, x1, ..] = fig.view.figure.view();
-    // As the numbers of that axis are written.
-    let time = |x: f64| {
-        let text = fig.view.figure.axis_text(Axis::X, x, x0, x1);
-        text.unwrap_or_else(|_| text::time(x, app.settings.only_seconds))
-    };
-    let at = cursors.iter().map(|(told, cross)| &told[*cross]);
-    let times: Vec<_> = at.map(|(_, x, note)| (note.at.x, time(*x))).collect();
-    let (p, t) = (ui.painter(), carbon::of(ui));
-    // On the axis, and so outside of the pane.
-    let outside = p.with_clip_rect(row.figure.intersect(p.clip_rect()));
-    let times = cursor::times(&outside, t, pane, row.figure, &times);
-    let inside = p.with_clip_rect(pane.intersect(p.clip_rect()));
-    let mut taken = others.to_vec();
-    let mut said = Vec::with_capacity(cursors.len());
-    for ((told, cross), time) in cursors.iter().zip(times) {
-        let (key, x, Note { at, .. }) = told[*cross];
-        let notes: Vec<Note> = told.iter().map(|(.., n)| n.clone()).collect();
-        let boxes = cursor::beside_samples(&inside, t, pane, *cross, pointer, &taken, &notes);
-        taken.extend(boxes.iter().map(|b| b.rect));
-        said.push(Said { row: row.id, key, at, x, boxes, time });
-    }
-    said
-}
-
-/// The boxes these cursors have in a figure.
-fn boxes_in(said: &[Said], row: RowId) -> Vec<Rect> {
-    let there = said.iter().filter(|s| s.row == row);
-    there.flat_map(|s| s.boxes.iter().map(|b| b.rect)).collect()
-}
-
-/// The colours of a crosshair in a figure that was drawn.
-pub(crate) fn hairs_of(chrome: &plotcore::Chrome) -> Hairs {
-    Hairs {
-        lines: plotcore_egui::colour(chrome.axis_rule),
-        ring: plotcore_egui::colour(chrome.cursor_ink),
-    }
-}
-
-/// The marks on a figure's samples, line by line as their Plot Options say, painted over it
-/// in its pane. Each line's own window maps its values to pixels, so the marks sit on the
-/// lines of a group whose plots have a y axis each. How many of each line were painted is
-/// kept: for Auto's memory of the frame before, and for the tests.
-fn paint_marks(
-    ui: &Ui,
-    app: &App,
-    fig: &mut Fig,
-    origin: Pos2,
-    pane: Rect,
-    offsets: &HashMap<FileId, f64>,
-) {
-    let was = std::mem::take(&mut fig.marked);
-    let painter = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
-    for (key, line) in fig.lines.clone() {
-        let style = app.style(key);
-        let Some(samples) = Samples::plotted(app, key, offsets) else { continue };
-        let was = was.contains_key(&key);
-        let figure = &mut fig.view.figure;
-        let Some(at) = marked(figure, line, samples, style.marks, pane.width(), was) else {
-            continue;
-        };
-        let ink = app.colour_of(key).unwrap_or(ui.visuals().text_color());
-        // Each in the colour the line has there, if that has one for each value.
-        let drawn = fig.view.last_scene().and_then(|s| line_in(s, line));
-        let drawn = drawn.filter(|l| !l.shades.is_empty());
-        let radius = style::mark_radius(app.settings.lines.of(drawn.is_some()));
-        for &v in &at {
-            let ink = drawn.map_or(ink, |l| colour_on(l, v));
-            style::paint_mark(&painter, origin + v, style.shape, radius, ink);
-        }
-        fig.marked.insert(key, at.len());
-    }
-}
-
-/// A line of a scene, and not the edge around it.
-pub(crate) fn line_in(scene: &plotcore::Scene, line: i32) -> Option<&plotcore::DrawnLine> {
-    scene.lines.iter().find(|l| l.line == line && !l.casing)
-}
-
-/// The colour a line is drawn in at a place, from the figure's corner.
-pub(crate) fn colour_on(line: &plotcore::DrawnLine, at: Vec2) -> Color32 {
-    plotcore_egui::colour(line.colour_at([f64::from(at.x), f64::from(at.y)]))
-}
-
-/// Where the samples of a figure's line are marked, from the figure's corner, its pane `width`
-/// wide; None if they are not. `was` is whether they were.
-pub(crate) fn marked(
-    figure: &mut Figure,
-    line: i32,
-    samples: Samples<'_>,
-    marks: Marks,
-    width: f32,
-    was: bool,
-) -> Option<Vec<Vec2>> {
-    let [x0, x1, _, _] = figure.view();
-    if marks == Marks::Off || !x0.is_finite() || !x1.is_finite() || x1 <= x0 {
-        return None;
-    }
-    let (p, shift) = (samples.of, samples.shift);
-    // The samples in the window; when x is out of order, all of them, if few.
-    let range = match p.within(x0 - shift, x1 - shift) {
-        Some(r) => r,
-        None if p.len() <= style::MAX_MARKS => 0..p.len(),
-        None => return None,
-    };
-    // How far apart they are goes by the width they cover, not the pane's: past the end of the
-    // data there is none of them.
-    let covered = match p.x_range {
-        Some([a, b]) => ((b + shift).min(x1) - (a + shift).max(x0)) / (x1 - x0),
-        None => 1.0,
-    };
-    let width = width * covered.clamp(0.0, 1.0) as f32;
-    let some = style::marked(marks, range.len(), width, was);
-    some.then(|| mark_points(figure, line, samples, range))
-}
-
-/// Where the samples `range` of a figure's line are drawn, from the figure's corner: those in
-/// its x window with a value. The line's own window maps its values to pixels -- linearly, as
-/// no axis here is logarithmic, so two points of it are enough. Those two are taken across the
-/// line's own values, and not at y of 0 and 1: a series far from zero puts both probes far off
-/// the view, where a pixel is counted in hundreds, and two that close together round to the
-/// same f32 -- their difference, the y scale, was nothing but rounding noise, and the marks
-/// came out beside the line, tens of points away for values at 1e14.
-fn mark_points(
-    figure: &mut Figure,
-    line: i32,
-    samples: Samples<'_>,
-    range: std::ops::Range<usize>,
-) -> Vec<Vec2> {
-    let [x0, x1, _, _] = figure.view();
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for i in range.clone() {
-        let v = samples.y(i);
-        if v.is_finite() {
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-    }
-    if !lo.is_finite() || !hi.is_finite() {
-        return Vec::new();
-    }
-    let (Some(a), Some(b)) =
-        (figure.pixel_at(x0, lo, Some(line)), figure.pixel_at(x1, hi, Some(line)))
-    else {
-        return Vec::new();
-    };
-    let (sx, sy) =
-        ((b[0] - a[0]) / (x1 - x0), if hi > lo { (b[1] - a[1]) / (hi - lo) } else { 0.0 });
-    if !sx.is_finite() || !sy.is_finite() {
-        return Vec::new();
-    }
-    range
-        .filter_map(|i| {
-            let (x, y) = (samples.x(i), samples.y(i));
-            (x >= x0 && x <= x1 && y.is_finite())
-                .then(|| Vec2::new((a[0] + (x - x0) * sx) as f32, (a[1] + (y - lo) * sy) as f32))
-        })
-        .collect()
-}
-
 /// Whether items `first..=last` fit in `height` at their least.
 fn fits(mins: &[f32], first: usize, last: usize, height: f32) -> bool {
     let need: f32 = mins[first..=last].iter().sum::<f32>() + SEP * (last - first) as f32;
     need <= height
-}
-
-/// Spinners and errors over a figure whose samples are not all there, or which nobody said the
-/// place of, beside a map.
-fn overlay(ui: &Ui, app: &App, members: &[SeriesKey], row: &RowRects) {
-    let loading =
-        members.iter().any(|k| matches!(app.data.get(k), Some(SeriesData::Loading) | None));
-    let failed: Vec<String> = members
-        .iter()
-        .filter_map(|k| {
-            let why = match app.data.get(k) {
-                Some(SeriesData::Failed(e)) => e.clone(),
-                _ => app.unplaced(*k)?,
-            };
-            Some(format!("{}: {why}", app.info(*k).map_or("?", |s| s.name.as_str())))
-        })
-        .collect();
-    if loading {
-        let r = Rect::from_center_size(row.figure.center(), Vec2::splat(24.0));
-        carbon::spinner(ui, 24.0).paint_at(ui, r);
-    }
-    if !failed.is_empty() {
-        // In the pane, where no number of an axis is under it.
-        let room = row.pane.unwrap_or(row.figure).shrink2(Vec2::new(8.0, 6.0));
-        let (font, ink) = (carbon::sans(carbon::LABEL), carbon::of(ui).text_error);
-        let says = ui.painter().layout(failed.join("\n"), font, ink, room.width().max(40.0));
-        ui.painter().with_clip_rect(row.figure).galley(room.min, says, ink);
-    }
-}
-
-/// What of a plot or a group is outlined to say which path on the map it belongs to, where there
-/// are several: all of it, if it is of one path, else what of it is of one.
-fn outlines(app: &App, item: &Item, it: &ItemRects) -> Vec<(Rect, Color32)> {
-    if app.geo.tab != Tab::Geospatial || app.geo.shown().len() < 2 {
-        return Vec::new();
-    }
-    let dark = app.dark;
-    let colour = |key: SeriesKey| app.path_of(key).map(|p| app.geo.colour(&p, dark));
-    match app.paths_of(&item.members)[..] {
-        [] => Vec::new(),
-        [ref path] => vec![(it.rect, app.geo.colour(path, dark))],
-        _ => {
-            let chips = it.chips.iter().filter_map(|&(key, r)| Some((r, colour(key)?)));
-            let apart = it.rows.iter().filter_map(|r| Some((r.column, colour(r.id.member?)?)));
-            chips.chain(apart).collect()
-        }
-    }
 }
 
 /// How many wheel notches turned this frame, up positive.
@@ -3820,277 +2152,6 @@ mod tests {
         assert!((h.iter().sum::<f32>() - 100.0).abs() < 1e-3, "{h:?}");
     }
 
-    /// A figure of one line of these samples, made as the pane makes it, laid out and drawn.
-    fn drawn(y: Vec<f64>, time: TimeData, stairs: bool) -> (Figure, Arc<Prepared>, i32) {
-        drawn_converted(y, time, stairs, 1.0)
-    }
-
-    /// …with a unit conversion in force: every value times `factor` after the transform.
-    fn drawn_converted(
-        y: Vec<f64>,
-        time: TimeData,
-        stairs: bool,
-        factor: f64,
-    ) -> (Figure, Arc<Prepared>, i32) {
-        let n = y.len();
-        let values = Arc::new(tsmodel::Values::from(tsmodel::Data::F64(y)));
-        let prepared = Arc::new(Prepared::new(values, time));
-        let line = LineRecipe {
-            key: SeriesKey { file: 1, series: tsmodel::SeriesId(0) },
-            label: "s".into(),
-            unit: String::new(),
-            prepared: prepared.clone(),
-            transform: Transform::default(),
-            factor,
-            shift: 0.0,
-            stairs,
-        };
-        let mut f = base_figure();
-        let lines = make(&mut f, &Recipe { lines: vec![line], shared: None });
-        assert_eq!(lines.len(), 1);
-        // A staircase's line is its samples and nothing more.
-        assert_eq!(f.line_length(lines[0].1), n as i64);
-        f.set_size(400.0, 200.0, 1.0).unwrap();
-        f.reset_view().unwrap();
-        (f, prepared, lines[0].1)
-    }
-
-    /// The points of the line as drawn, from the figure's corner, and in values.
-    fn runs(f: &mut Figure) -> (Vec<Vec2>, Vec<[f64; 2]>) {
-        let scene = f.scene().unwrap();
-        let l = &scene.lines[0];
-        let px = l.runs.iter().flatten().map(|p| Vec2::new(p[0] as f32, p[1] as f32)).collect();
-        (px, l.values.iter().flatten().copied().collect())
-    }
-
-    #[test]
-    fn a_staircase_holds_each_value_until_the_next_sample() {
-        let x = tsmodel::F64s::from(vec![0.0, 1.0, 3.0, 4.0]);
-        let (mut f, _, _) = drawn(vec![0.0, 2.0, 1.0, 3.0], TimeData::Explicit(x), true);
-        // The scene's values are its pixels read back: as good as a pixel, not exact.
-        let near = |got: &[[f64; 2]], want: &[[f64; 2]]| {
-            got.len() == want.len()
-                && got
-                    .iter()
-                    .zip(want)
-                    .all(|(g, w)| (g[0] - w[0]).abs() + (g[1] - w[1]).abs() < 1e-9)
-        };
-        let (_, values) = runs(&mut f);
-        let want =
-            [[0.0, 0.0], [1.0, 0.0], [1.0, 2.0], [3.0, 2.0], [3.0, 1.0], [4.0, 1.0], [4.0, 3.0]];
-        assert!(near(&values, &want), "{values:?}");
-        // On an even time base too, an invalid sample a gap until the next.
-        let even = TimeData::Uniform { start: 10.0, step: 0.5, len: 4 };
-        let (mut f, _, _) = drawn(vec![1.0, f64::NAN, 2.0, 2.5], even, true);
-        let (_, values) = runs(&mut f);
-        let want = [[10.0, 1.0], [10.5, 1.0], [11.0, 2.0], [11.5, 2.0], [11.5, 2.5]];
-        assert!(near(&values, &want), "{values:?}");
-    }
-
-    #[test]
-    fn zoomed_in_every_sample_is_drawn_at_its_own_x() {
-        // Longer than the pane has columns, shorter than twice: what plotcore once drew from
-        // its summary however far it was zoomed in.
-        let n = 500;
-        let x: Vec<f64> = (0..n).map(|i| i as f64 * 0.01).collect();
-        let y: Vec<f64> = (0..n).map(|i| ((i / 2) % 2) as f64).collect();
-        for stairs in [false, true] {
-            let time = TimeData::Explicit(tsmodel::F64s::from(x.clone()));
-            let (mut f, _, _) = drawn(y.clone(), time, stairs);
-            f.set_x_view(0.033, 0.283).unwrap();
-            let (_, values) = runs(&mut f);
-            let inside: Vec<[f64; 2]> =
-                values.into_iter().filter(|p| p[0] > 0.035 && p[0] < 0.28).collect();
-            // Every point of the line, then those in the window.
-            let want: Vec<[f64; 2]> = if stairs {
-                // A corner at each step, and none where the value stays.
-                (0..2 * n - 1)
-                    .filter(|k| k % 2 == 0 || y[k / 2] != y[k / 2 + 1])
-                    .map(|k: usize| [x[k.div_ceil(2)], y[k / 2]])
-                    .collect()
-            } else {
-                (0..n).map(|i| [x[i], y[i]]).collect()
-            };
-            let want: Vec<[f64; 2]> =
-                want.into_iter().filter(|p| p[0] > 0.035 && p[0] < 0.28).collect();
-            let ok = inside.len() == want.len()
-                && inside
-                    .iter()
-                    .zip(&want)
-                    .all(|(g, w)| (g[0] - w[0]).abs() < 1e-6 && (g[1] - w[1]).abs() < 1e-6);
-            assert!(ok, "stairs {stairs}:\n got {inside:?}\nwant {want:?}");
-        }
-    }
-
-    fn samples(of: &Prepared, factor: f64) -> Samples<'_> {
-        Samples { of, transform: Transform::default(), factor, shift: 0.0 }
-    }
-
-    #[test]
-    fn what_a_window_shows_is_the_range_of_its_samples() {
-        let p = |time: TimeData, y: &[f64]| {
-            let y = tsmodel::Data::F64(y.to_vec());
-            Prepared::new(Arc::new(tsmodel::Values::from(y)), time)
-        };
-        let time = TimeData::Uniform { start: 0.0, step: 1.0, len: 6 };
-        let y = [0.0, 10.0, 2.0, f64::NAN, 3.0, 50.0];
-        let even = p(time, &y);
-        let all = [-1e9, 1e9];
-        let same = samples(&even, 1.0);
-        assert_eq!(shown_of(same, [1.0, 4.0], all, 1e-9), Some([1.0, 4.0, 2.0, 10.0]));
-        // Not those over or under it, which are nearer in time.
-        let low = [0.0, 5.0];
-        assert_eq!(shown_of(same, [1.0, 4.5], low, 1e-9), Some([2.0, 4.0, 2.0, 3.0]));
-        // Where it is drawn: moved by 10 and made twice as high.
-        let twice = Samples { shift: 10.0, ..samples(&even, 2.0) };
-        let moved = shown_of(twice, [11.5, 14.0], all, 1e-9);
-        assert_eq!(moved, Some([12.0, 14.0, 4.0, 6.0]));
-        assert_eq!(shown_of(same, [2.2, 3.4], all, 1e-9), None);
-        // Out of order.
-        let x = TimeData::Explicit(tsmodel::F64s::from(vec![0.0, 3.0, 1.0, 2.0, 9.0, 1.5]));
-        let mixed = shown_of(samples(&p(x, &y), 1.0), [0.9, 3.0], all, 1e-9);
-        assert_eq!(mixed, Some([1.0, 3.0, 2.0, 50.0]));
-    }
-
-    #[test]
-    fn marks_sit_on_the_samples_as_drawn() {
-        let y = vec![0.5, 2.0, -1.0, 1.5, 0.0, 3.0];
-        for stairs in [false, true] {
-            let time = TimeData::Uniform { start: 2.0, step: 0.25, len: y.len() as u64 };
-            let (mut f, p, line) = drawn(y.clone(), time, stairs);
-            let (drawn, _) = runs(&mut f);
-            let marks = mark_points(&mut f, line, samples(&p, 1.0), 0..p.len());
-            // A staircase's samples are every other point: the corners between are not.
-            let samples: Vec<Vec2> =
-                drawn.iter().step_by(1 + usize::from(stairs)).copied().collect();
-            assert_eq!(marks.len(), y.len());
-            for (m, d) in marks.iter().zip(&samples) {
-                assert!((*m - *d).length() < 0.01, "stairs {stairs}: mark {m:?}, line {d:?}");
-            }
-        }
-    }
-
-    /// A unit conversion scales the line; the marks must follow it, or they would sit
-    /// beside the line rather than on it.
-    #[test]
-    fn marks_of_a_converted_line_sit_on_the_converted_line() {
-        for stairs in [false, true] {
-            let time = TimeData::Uniform { start: 0.0, step: 0.5, len: 4 };
-            let (mut f, p, line) = drawn_converted(vec![1.0, 4.0, 2.0, 3.0], time, stairs, 3.6);
-            let (drawn, _) = runs(&mut f);
-            let marks = mark_points(&mut f, line, samples(&p, 3.6), 0..p.len());
-            let samples: Vec<Vec2> =
-                drawn.iter().step_by(1 + usize::from(stairs)).copied().collect();
-            assert_eq!(marks.len(), 4);
-            for (m, d) in marks.iter().zip(&samples) {
-                assert!((*m - *d).length() < 0.01, "stairs {stairs}: mark {m:?}, line {d:?}");
-            }
-        }
-    }
-
-    /// Marks of a series whose values are huge -- float32 samples at 1e14, as an rpc3
-    /// lognormal file keeps them -- must lie on the line at every zoom. Probes at y of 0 and
-    /// 1 sat far off that view, where a pixel is counted in hundreds: they rounded to the
-    /// same f32, their difference was rounding noise, and the marks came out beside the
-    /// line, up to tens of points away.
-    #[test]
-    fn marks_of_huge_values_sit_on_the_line_at_every_zoom() {
-        let mut s: u64 = 0x2545F4914F6CDD1D;
-        let y: Vec<f64> = (0..7777)
-            .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let u = ((s >> 11) as f64) / ((1u64 << 53) as f64);
-                (3e14 + 1e14 * u) as f32 as f64 // as the file's float32 storage holds it
-            })
-            .collect();
-        let time = TimeData::Uniform { start: 0.0, step: 0.002, len: y.len() as u64 };
-        let (mut f, p, line) = drawn(y.clone(), time, false);
-        // A zoom where the fold draws every sample (100 in 400 px) and marks are shown: the
-        // marks must land on the line, not beside it. At denser views the fold is a min/max
-        // envelope a mark may legitimately fall between -- and `Marks::Auto` hides marks there.
-        let (a, b) = (2.0, 2.2);
-        f.set_x_view(a, b).unwrap();
-        let _ = runs(&mut f); // the y the new x fits to, before anything is mapped.
-        let (drawn, _) = runs(&mut f);
-        let [x0, x1, _, _] = f.view();
-        let range = p.within(x0, x1).unwrap();
-        let marks = mark_points(&mut f, line, samples(&p, 1.0), range);
-        assert!(!marks.is_empty(), "view [{a}, {b}]: nothing marked");
-        for m in &marks {
-            let near =
-                drawn.windows(2).map(|w| off_segment(*m, w[0], w[1])).fold(f32::MAX, f32::min);
-            assert!(near < 0.5, "view [{a}, {b}]: mark {m:?} is {near:.1} px from the line");
-        }
-    }
-
-    #[test]
-    fn a_conversion_multiplies_the_values_as_drawn() {
-        // m/s to km/h: every value 3.6 times as big, straight and as a staircase.
-        for stairs in [false, true] {
-            let even = TimeData::Uniform { start: 0.0, step: 1.0, len: 3 };
-            let (mut f, _, _) = drawn_converted(vec![1.0, 2.0, 3.0], even, stairs, 3.6);
-            let (_, values) = runs(&mut f);
-            let want: Vec<f64> =
-                if stairs { vec![3.6, 3.6, 7.2, 7.2, 10.8] } else { vec![3.6, 7.2, 10.8] };
-            let got: Vec<f64> = values.iter().map(|p| p[1]).collect();
-            assert_eq!(got.len(), want.len());
-            for (g, w) in got.iter().zip(&want) {
-                assert!((g - w).abs() < 1e-9, "stairs {stairs}: {got:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn an_axis_of_its_own_is_kept_while_its_line_is_moved() {
-        let key = |n| SeriesKey { file: 1, series: tsmodel::SeriesId(n) };
-        let line = |n: u32, offset: f64, scale: f64| LineRecipe {
-            key: key(n),
-            label: "s".into(),
-            unit: String::new(),
-            prepared: Arc::new(Prepared::new(
-                Arc::new(tsmodel::Values::from(tsmodel::Data::F64(vec![1.0, 5.0, 3.0]))),
-                TimeData::Uniform { start: 0.0, step: 1.0, len: 3 },
-            )),
-            transform: Transform { shift: 0.0, offset, scale },
-            factor: 1.0,
-            shift: 0.0,
-            stairs: false,
-        };
-        let shared = Some(GroupMode::Shared);
-        let mut fig = new_fig("two");
-        let make_with = |fig: &mut Fig, offset, scale| {
-            let lines = vec![line(1, 0.0, 1.0), line(2, offset, scale)];
-            fig.lines = make(&mut fig.view.figure, &Recipe { lines, shared });
-            fig.built = Some(Built { members: Vec::new(), shared });
-            let _ = fig.view.figure.set_size(400.0, 200.0, 1.0);
-        };
-        let height = |fig: &mut Fig, y: f64| {
-            let (_, line) = fig.lines[1];
-            fig.view.figure.pixel_at(0.0, y, Some(line)).unwrap()[1]
-        };
-        make_with(&mut fig, 0.0, 1.0);
-        let at = height(&mut fig, 3.0);
-        // Moved up by 2 and made again, plotcore has the axis where the line now is...
-        make_with(&mut fig, 2.0, 1.0);
-        assert!((height(&mut fig, 5.0) - at).abs() < 1e-6);
-        // ...and kept, the axis is where it was: a 3 is drawn where a 3 was.
-        make_with(&mut fig, 0.0, 1.0);
-        keep_axis(&mut fig, key(2));
-        for (offset, scale) in [(2.0, 1.0), (-7.5, 3.0), (0.0, -1.0)] {
-            make_with(&mut fig, offset, scale);
-            put_axes(&mut fig);
-            assert!((height(&mut fig, 3.0) - at).abs() < 1e-6, "offset {offset}, scale {scale}");
-        }
-        make_with(&mut fig, 2.0, 1.0);
-        put_axes(&mut fig);
-        free_axes(&mut fig);
-        assert!((height(&mut fig, 5.0) - at).abs() < 1e-6, "a reset fits it to the line again");
-        // A line on the common axis has none to keep.
-        fig.built = Some(Built { members: Vec::new(), shared: Some(GroupMode::Same) });
-        keep_axis(&mut fig, key(2));
-        assert!(fig.own.is_empty());
-    }
-
     #[test]
     fn a_move_by_hand_is_written_to_a_tenth_of_a_pixel() {
         for (v, pixel, want) in [
@@ -4108,12 +2169,7 @@ mod tests {
     #[test]
     fn a_group_drawn_apart_is_a_figure_a_series() {
         let k = |n| SeriesKey { file: 1, series: tsmodel::SeriesId(n) };
-        let mut item = Item {
-            id: 7,
-            members: vec![k(1), k(2), k(3)],
-            mode: GroupMode::Separate,
-            collapsed: false,
-        };
+        let mut item = Item::new(7, vec![k(1), k(2), k(3)]);
         assert_eq!(rows_of(&item).len(), 3);
         assert!(rows_of(&item).iter().all(|r| row_shared(&item, *r).is_none()));
         item.mode = GroupMode::Shared;

@@ -207,7 +207,7 @@ fn a_series_of_few_values_is_a_staircase() {
     let n = 5000;
     let of = |many: u32| (0..n).map(|i| f64::from(i * 7 % many) * 0.1).collect::<Vec<_>>();
     let series = [("gear", of(6)), ("most", of(256)), ("more", of(257)), ("speed", of(n))];
-    let keys = run.open("few.h5", &series);
+    let keys = run.open("few_values.h5", &series);
     for key in &keys {
         run.app.act(Action::Plot(*key));
     }

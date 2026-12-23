@@ -16,9 +16,10 @@ use multi_viewer::export::Board;
 use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::geo::guess::guess;
 use multi_viewer::geo::maps::Colours;
-use multi_viewer::geo::{Channels, Kind, PathKey, PathState, Tab};
+use multi_viewer::geo::{Channels, Kind, PathKey, PathState};
 use multi_viewer::layout::GroupMode;
 use multi_viewer::settings::{Settings, Theme};
+use multi_viewer::tab::Tab;
 use serde_json::Value;
 use tsmodel::{SeriesId, TimeBaseId};
 
@@ -56,7 +57,7 @@ impl Run {
             || self.app.files.iter().any(|f| matches!(f.status, Status::Opening | Status::Loading))
             || self.app.data.values().any(|d| matches!(d, SeriesData::Loading))
             || self.app.pane.building()
-            || self.app.geo.tab == Tab::Geospatial
+            || self.app.tab == Tab::Geospatial
                 && (self.app.geo.loading() || self.app.map.last.loading)
     }
 
@@ -1227,9 +1228,9 @@ fn the_tabs_change_the_middle_alone() {
     run.app.pane.x_view = Some([10.0, 20.0]);
     run.app.pane.x_follow = false;
     run.settle();
-    let [plots, map] = run.app.chrome.tabs;
+    let [plots, map, _] = run.app.chrome.tabs;
     run.click(map.center());
-    assert_eq!(run.app.geo.tab, Tab::Geospatial);
+    assert_eq!(run.app.tab, Tab::Geospatial);
     assert_eq!(run.window(), [10.0, 20.0]);
     assert!(run.app.pane.model.contains(speed));
     // What is dragged between the map and the plots shares the room out anew.
@@ -1240,7 +1241,7 @@ fn the_tabs_change_the_middle_alone() {
     let moved = run.app.map.last.divider.unwrap().center();
     assert!((divider.y - moved.y - 100.0).abs() < 2.0, "{} {}", divider.y, moved.y);
     run.click(plots.center());
-    assert_eq!(run.app.geo.tab, Tab::TimeSeries);
+    assert_eq!(run.app.tab, Tab::TimeSeries);
     assert!(run.app.map.last.pane.is_none());
 }
 

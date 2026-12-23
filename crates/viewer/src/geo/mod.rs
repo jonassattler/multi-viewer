@@ -21,6 +21,7 @@ pub mod bands;
 pub mod dialog;
 pub mod earth;
 pub mod guess;
+pub mod highlights;
 mod line;
 pub mod map;
 pub mod maps;
@@ -39,18 +40,9 @@ use crate::carbon;
 use crate::colourmap::{ColourMap, Scheme};
 use crate::files::{FileId, Jobs, Msg, SeriesKey};
 use crate::names::Name;
+use crate::tab::Tab;
 use crate::text;
 use crate::units::{self, Measure};
-
-/// What the middle of the window shows of what is plotted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Tab {
-    /// The plots.
-    #[default]
-    TimeSeries,
-    /// The plots under a map of where they were recorded.
-    Geospatial,
-}
 
 /// What a position is given in. The two are not on one map: nothing says where on the Earth an x
 /// and a y are.
@@ -142,7 +134,6 @@ struct Path {
 
 #[derive(Default)]
 pub struct Geo {
-    pub tab: Tab,
     positions: HashMap<FileId, OfFile>,
     paths: HashMap<PathKey, Path>,
     /// The paths of what is plotted and of what is on the map, in the order of the plots.
@@ -269,6 +260,14 @@ impl App {
         self.pane.model.plotted().chain(only).collect()
     }
 
+    /// The same with what is on a page of the Analysis tab: all whose samples are needed.
+    pub(crate) fn drawn_series(&self) -> Vec<SeriesKey> {
+        let mut all = self.shown_series();
+        let there: std::collections::HashSet<SeriesKey> = all.iter().copied().collect();
+        all.extend(self.analysis.pages.plotted().into_iter().filter(|key| !there.contains(key)));
+        all
+    }
+
     /// Put a series on the map, beside the path it was recorded on, and have its plot drawn in
     /// the same colours. One that had no colour map yet gets one no other on the map has.
     pub(crate) fn put_on_map(&mut self, key: SeriesKey) {
@@ -303,7 +302,7 @@ impl App {
 
     /// The path a series is beside on the map, while there is a map to see.
     pub fn mapped_path(&self, key: SeriesKey) -> Option<PathKey> {
-        let there = self.geo.tab == Tab::Geospatial && self.geo.on_map.contains(&key);
+        let there = self.tab == Tab::Geospatial && self.geo.on_map.contains(&key);
         if there {
             self.path_of(key)
         } else {
@@ -325,7 +324,7 @@ impl App {
     /// Why a series is not drawn beside a map: nobody said where it was recorded, or what was
     /// said makes no path. None where there is no map.
     pub fn unplaced(&self, key: SeriesKey) -> Option<String> {
-        if self.geo.tab != Tab::Geospatial {
+        if self.tab != Tab::Geospatial {
             return None;
         }
         self.time_of(key)?;
@@ -403,7 +402,7 @@ impl App {
             self.geo.shown = shown;
             self.geo.give_colours();
         }
-        if self.geo.tab != Tab::Geospatial {
+        if self.tab != Tab::Geospatial {
             return;
         }
         for key in self.geo.shown.clone() {

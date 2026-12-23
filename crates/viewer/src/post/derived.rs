@@ -1,27 +1,71 @@
-//! What a script made of a series, and the work of making it: which results have to be made
-//! again, the request to Python, and the dataset out of its answer.
+//! What the scripts made, in the app: which results have to be made again and which of them are
+//! worth it, the request to Python for one after the other, and what becomes of its answer.
+//! [`super::made`] has what a result is, [`super::asked`] what a script is told.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use tsmodel::{
-    Confidence, DType, Data, Dataset, DatasetHandle, F64s, MetaValue, Metadata, Origin, Quantity,
-    SeriesId, SeriesInfo, TimeBase, TimeBaseId, TimeData, TimeKind, UcumStatus, Unit, Values,
-};
+use tsmodel::{Dataset, DatasetHandle, SeriesId};
 
-use super::python::{Config, Message, Python, Stopper};
-use super::{said, spoken, Changed, Failure, Registry, Script};
+use super::asked::{Asked, File};
+use super::made::{self, blank, nothing, time_unit, unit_text, Analysis, Highlight, Made, Output};
+use super::python::{Config, Nobody, Python, Stopper};
+use super::{said, spoken, Changed, Failure, Kind, Registry, Script, ScriptKind};
 use crate::app::{App, SeriesData};
 use crate::files::{FileId, Jobs, Msg, SeriesKey};
-use crate::units::{self, Measure};
+use crate::names::Named;
 
 /// How long a result may take to be made again before its row says so: less, and the row would
 /// flicker while a setting is dragged.
 const PATIENCE: Duration = Duration::from_millis(300);
+/// How long the time window has to stay as it is before what is made of it is made again.
+const STILL: Duration = Duration::from_millis(250);
 
-/// A time series a script makes of another.
+/// Of which times an analysis is made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Range {
+    #[default]
+    Whole,
+    /// Those the plots of the Time Series tab show.
+    Window,
+}
+
+impl Range {
+    pub const ALL: [Range; 2] = [Range::Whole, Range::Window];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Range::Whole => "Whole Series",
+            Range::Window => "Time Window",
+        }
+    }
+}
+
+/// What a script is to make: what is asked for when a result is added.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Order {
+    pub source: SeriesKey,
+    /// The script's key.
+    pub script: String,
+    /// What is set, where that is not the default.
+    pub settings: Changed,
+    pub range: Range,
+    /// What it is called, if not by the script.
+    pub alias: String,
+}
+
+impl Order {
+    /// That of a script with its settings as they are.
+    pub fn new(source: SeriesKey, script: &str) -> Order {
+        let settings = Changed::new();
+        let (script, alias) = (script.to_owned(), String::new());
+        Order { source, script, settings, range: Range::Whole, alias }
+    }
+}
+
+/// What a script makes of a series, or of an analysis.
 pub struct Derived {
     /// Its id, out of the same numbers as the files'.
     pub id: FileId,
@@ -29,16 +73,32 @@ pub struct Derived {
     /// The script's key, and its name when it was last read.
     pub script: String,
     pub name: String,
+    pub kind: ScriptKind,
     pub settings: Changed,
+    pub range: Range,
     /// The result, once there is one; gone while the script fails.
     pub handle: Option<Arc<DatasetHandle>>,
     /// The result's dataset, or one that has its name and no samples.
     pub dataset: Arc<Dataset>,
+    pub output: Output,
     pub failure: Option<Failure>,
-    /// The number of the request Python works on for it.
+    /// Whether highlights are shown, and whether on every plot over time.
+    pub shown: bool,
+    pub attach: bool,
+    /// The script as it was when it was made, the times it was made of where they are limited,
+    /// and the alias it gave.
+    version: String,
+    window: Option<[f64; 2]>,
+    alias: Option<String>,
+    /// Whether the script can look at the whole file, and the result with that depends on it.
+    reads_file: bool,
+    /// The number of the request Python works on for it, and of the last one it is from.
     running: Option<u64>,
-    /// Whether it has to be made again: something it depends on changed.
+    stamp: u64,
+    /// Whether it has to be made again: something it depends on changed; and whether anybody
+    /// looks at it, without which it waits.
     stale: bool,
+    wanted: bool,
     /// Since when it is stale or being made.
     since: Instant,
 }
@@ -51,7 +111,7 @@ impl Derived {
 
     /// Whether it is being made, or is about to be.
     pub fn busy(&self) -> bool {
-        self.stale || self.running.is_some()
+        (self.stale && self.wanted) || self.running.is_some()
     }
 
     /// Whether its row is to say that it is being made.
@@ -59,14 +119,67 @@ impl Derived {
         self.busy() && (self.handle.is_none() || self.since.elapsed() > PATIENCE)
     }
 
+    /// Whether Python is at it now, and not at another it waits for.
+    pub fn runs(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Its name below its source: the script's, and the settings that are not the default.
     pub fn label(&self) -> String {
-        if self.settings.is_empty() {
+        self.told("time window".to_owned())
+    }
+
+    /// The same under its plot, with the times it is of, if those are not all.
+    pub fn caption(&self, only_seconds: bool) -> String {
+        let time = |t| crate::text::time(t, only_seconds);
+        self.told(match self.window {
+            Some([a, b]) => format!("{} – {}", time(a), time(b)),
+            None => "time window".to_owned(),
+        })
+    }
+
+    fn told(&self, window: String) -> String {
+        let mut set: Vec<String> =
+            self.settings.iter().map(|(k, v)| format!("{} = {}", spoken(k), said(v))).collect();
+        if self.range == Range::Window {
+            set.push(window);
+        }
+        if set.is_empty() {
             return self.name.clone();
         }
-        let set: Vec<String> =
-            self.settings.iter().map(|(k, v)| format!("{} = {}", spoken(k), said(v))).collect();
         format!("{} ({})", self.name, set.join(", "))
+    }
+
+    /// What an analysis made, once it did.
+    pub fn analysis(&self) -> Option<&Arc<Analysis>> {
+        match &self.output {
+            Output::Analysis(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn highlights(&self) -> &[Highlight] {
+        match &self.output {
+            Output::Highlights(all) => all,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn all_highlights(&self) -> Option<&Arc<[Highlight]>> {
+        match &self.output {
+            Output::Highlights(all) => Some(all),
+            _ => None,
+        }
+    }
+
+    /// Whether these are highlights that are attached to time.
+    pub fn attached(&self) -> bool {
+        self.kind == ScriptKind::Highlight && self.attach
+    }
+
+    /// The times it was made of, if not of all.
+    pub fn window(&self) -> Option<[f64; 2]> {
+        self.window
     }
 
     fn spoil(&mut self) {
@@ -79,71 +192,15 @@ impl Derived {
     /// There is no result, for this reason.
     fn fail(&mut self, failure: Failure) {
         (self.stale, self.running, self.handle) = (false, None, None);
+        self.output = Output::Series;
         self.dataset = Arc::new(nothing(&self.dataset));
         self.failure = Some(failure);
     }
-}
 
-/// The dataset of a result that is not there: its name, and no samples.
-fn nothing(of: &Dataset) -> Dataset {
-    let mut ds = of.clone();
-    ds.series[0].len = 0;
-    ds.time_bases[0] = TimeBase::uniform(TimeBaseId(0), "", 0, 0.0, 1.0);
-    ds
-}
-
-/// What a result's dataset is before there is a result: `name` is the series'.
-fn blank(origin: Origin, start_time_ns: Option<i64>, name: &str) -> Dataset {
-    let mut ds = Dataset::new(Origin { format: "Post Processing".into(), ..origin });
-    ds.start_time_ns = start_time_ns;
-    let tb = ds.add_time_base(TimeBase::uniform(TimeBaseId(0), "", 0, 0.0, 1.0));
-    ds.add_series(SeriesInfo::new(SeriesId(0), name, DType::F64, 0, tb));
-    ds
-}
-
-// --- what a script is told -------------------------------------------------------------------
-
-fn meta_json(v: &MetaValue) -> Value {
-    match v {
-        MetaValue::Bool(v) => json!(v),
-        MetaValue::Int(v) => json!(v),
-        MetaValue::UInt(v) => json!(v),
-        MetaValue::Float(v) => json!(v),
-        MetaValue::Text(v) => json!(v),
-        MetaValue::Bytes(_) => json!(v.to_string()),
-        MetaValue::List(items) => items.iter().map(meta_json).collect(),
-        MetaValue::Map(map) => metadata_json(map),
+    /// The series of the file that settings name.
+    fn channels(&self) -> impl Iterator<Item = SeriesId> + '_ {
+        self.settings.values().filter_map(super::channel_of)
     }
-}
-
-fn metadata_json(m: &Metadata) -> Value {
-    Value::Object(m.iter().map(|(k, v)| (k.clone(), meta_json(v))).collect())
-}
-
-/// A unit as a script is told it: in UCUM where it was understood, else as it was written.
-fn unit_text(unit: &Unit) -> String {
-    match unit.status {
-        UcumStatus::Exact | UcumStatus::Mapped => unit.ucum.clone().unwrap_or_default(),
-        _ => unit.raw.clone().unwrap_or_default(),
-    }
-}
-
-/// The unit of a time base as a script is told it: seconds where it is a time and the file does
-/// not say more, as the plots take it.
-fn time_unit(tb: &TimeBase) -> String {
-    match unit_text(&tb.unit) {
-        unit if unit.is_empty() && tb.quantity == Quantity::Time => "s".to_owned(),
-        unit => unit,
-    }
-}
-
-/// How many seconds one of a unit of time is.
-fn seconds(unit: &str) -> Option<f64> {
-    let unit = Unit::from_raw(unit);
-    if units::classify(&unit) != Some(Measure::Time) {
-        return None;
-    }
-    units::base_factor(unit.ucum.as_deref()?)
 }
 
 // --- making it -----------------------------------------------------------------------------
@@ -152,127 +209,37 @@ fn seconds(unit: &str) -> Option<f64> {
 struct Request {
     id: FileId,
     stamp: u64,
-    handle: Arc<DatasetHandle>,
-    source: SeriesId,
-    script: String,
-    settings: Changed,
-    /// What the script is told of the series.
-    series: Map<String, Value>,
-    /// The unit of the source's values, the one assigned to it by hand if there is one.
-    unit: Unit,
+    kind: ScriptKind,
+    header: Map<String, Value>,
+    asked: Asked,
+    source: made::Source,
     /// The result's dataset but for its samples, its unit and its time.
     blank: Dataset,
 }
 
-fn process_job(jobs: &Jobs, host: &Arc<super::python::Host>, config: Config, mut request: Request) {
+fn process_job(jobs: &Jobs, host: &Arc<super::python::Host>, config: Config, request: Request) {
     let host = host.clone();
     let stops = host.stops();
     jobs.spawn(move |send| {
-        let (id, stamp) = (request.id, request.stamp);
-        let result = (|| {
-            let failed = |e: tsmodel::Error| Failure::new(e.to_string());
-            let ds = request.handle.dataset();
-            let tb = ds.series(request.source).and_then(|s| ds.time_base(s.time_base));
-            let tb = tb.cloned().ok_or_else(|| Failure::new("the series is gone"))?;
-            let values = request.handle.series(request.source).map_err(failed)?;
-            let values = F64s::of(&values)
-                .ok_or_else(|| Failure::new(format!("{} values are no numbers", values.dtype())))?;
-            let time = request.handle.time(tb.id).map_err(failed)?;
-            let series = std::mem::take(&mut request.series);
-            let mut header = Map::new();
-            header.insert("op".into(), json!("process"));
-            header.insert("script".into(), json!(request.script));
-            header.insert("settings".into(), json!(request.settings));
-            header.insert("series".into(), Value::Object(series));
-            let answer = match &time {
-                TimeData::Uniform { start, step, .. } => {
-                    header.insert("time".into(), json!({"start": start, "step": step}));
-                    host.call(&config, stops, &header, &[&values])
-                }
-                TimeData::Explicit(t) => host.call(&config, stops, &header, &[&values, t]),
-            }?;
-            dataset(request.blank.clone(), &request.unit, &tb, time, answer)
-        })();
+        let Request { id, stamp, kind, header, mut asked, source, blank } = request;
+        let result = host.call(&config, stops, &header, &mut asked).and_then(|answer| {
+            let time = || {
+                let time = asked.handle.time_of(asked.source);
+                time.map_err(|e| Failure::new(e.to_string()))
+            };
+            made::result(kind, blank, &source, time, answer)
+        });
         send(Msg::Post { id, stamp, result });
     });
 }
 
-/// The result's dataset out of the script's answer, in memory. `tb` and `time` are the source's.
-fn dataset(
-    mut ds: Dataset,
-    unit: &Unit,
-    tb: &TimeBase,
-    time: TimeData,
-    answer: Message,
-) -> Result<Arc<DatasetHandle>, Failure> {
-    let text = |key: &str| answer.header.get(key).and_then(Value::as_str);
-    let mut arrays = answer.arrays.into_iter();
-    let values = arrays.next().ok_or_else(|| Failure::new("the script returned no values"))?;
-    let len = values.len() as u64;
-    // The unit the script was told is the source's, however the file spells it.
-    let unit = match text("unit") {
-        Some(u) if u != unit_text(unit) => Unit::from_raw(u),
-        _ => unit.clone(),
-    };
-    let mut new = TimeBase { id: TimeBaseId(0), len, source: 0, original: None, ..tb.clone() };
-    let time = match arrays.next() {
-        None => {
-            new.note = Some("that of the series it was made from".into());
-            time
-        }
-        Some(mut times) => {
-            new.name = "time".into();
-            new.note = Some("given by the script".into());
-            new.kind = TimeKind::Source;
-            if let Some(given) = text("time_unit").filter(|u| !u.trim().is_empty()) {
-                let from = seconds(given).ok_or_else(|| {
-                    Failure::new(format!(
-                        "the script returned values over {given:?}, which is no unit of time"
-                    ))
-                })?;
-                // In the unit of the source's time, so that the two line up; in seconds where
-                // that is none.
-                let to = if tb.quantity == Quantity::Time { time_unit(tb) } else { String::new() };
-                let (to, unit) = match seconds(&to) {
-                    Some(factor) => (factor, Unit::from_raw(&to)),
-                    None => (1.0, Unit::from_raw("s")),
-                };
-                if from != to {
-                    times.iter_mut().for_each(|t| *t = *t * from / to);
-                }
-                if tb.quantity != Quantity::Time {
-                    (new.quantity, new.confidence) = (Quantity::Time, Confidence::Certain);
-                }
-                new.unit = unit;
-            }
-            TimeData::Explicit(F64s::from(times))
-        }
-    };
-    let times = match &time {
-        TimeData::Uniform { start, step, .. } => {
-            new.kind = TimeKind::Uniform { start: *start, step: *step };
-            None
-        }
-        TimeData::Explicit(t) => {
-            new.kind = TimeKind::Source;
-            Some(t.clone())
-        }
-    };
-    ds.time_bases[0] = new;
-    ds.series[0].len = len;
-    ds.series[0].unit = unit;
-    DatasetHandle::in_memory(ds, vec![Values::from(Data::F64(values))], vec![times])
-        .map_err(|e| Failure::new(e.to_string()))
-}
-
-/// Read the scripts in the folder, with a process started for it.
+/// Read what the scripts in the folder declare.
 fn describe_job(jobs: &Jobs, host: &Arc<super::python::Host>, config: Config, stamp: u64) {
     let host = host.clone();
     let stops = host.stops();
     jobs.spawn(move |send| {
-        let mut header = Map::new();
-        header.insert("op".into(), json!("describe"));
-        let result = host.call(&config, stops, &header, &[]).map(|m| {
+        let header = [("op".to_owned(), json!("describe"))].into_iter().collect();
+        let result = host.call(&config, stops, &header, &mut Nobody).map(|m| {
             let scripts = m.header.get("scripts").and_then(Value::as_array);
             scripts.map(|s| s.iter().filter_map(Script::from_json).collect()).unwrap_or_default()
         });
@@ -299,6 +266,11 @@ impl App {
 
     fn result_mut(&mut self, id: FileId) -> Option<&mut Derived> {
         self.post.results.iter_mut().find(|d| d.id == id)
+    }
+
+    /// What a result is, where a series is one.
+    pub fn kind_of(&self, key: SeriesKey) -> ScriptKind {
+        self.result(key.file).map_or(ScriptKind::TimeSeries, |d| d.kind)
     }
 
     /// The file a result was made from in the end; a file is its own.
@@ -340,9 +312,12 @@ impl App {
         }
     }
 
-    /// Read the scripts, in a Python started afresh; what they made is made again after.
+    /// Read the scripts; what those made that were changed is made again after. Python goes on
+    /// running, with all it has imported, unless it is at something: that may never end.
     pub fn read_scripts(&mut self) {
-        self.post.host.stop();
+        if self.post.busy_now() {
+            self.post.host.stop();
+        }
         for d in &mut self.post.results {
             if d.running.take().is_some() {
                 d.stale = true;
@@ -353,6 +328,14 @@ impl App {
         self.post.registry = Registry::Loading;
         self.post.stamp += 1;
         describe_job(&self.jobs, &self.post.host, config, self.post.stamp);
+    }
+
+    /// Start Python afresh, for what was installed or changed outside the scripts folder, and
+    /// make every result anew.
+    pub(crate) fn restart_python(&mut self) {
+        self.post.host.stop();
+        self.post.results.iter_mut().for_each(Derived::spoil);
+        self.read_scripts();
     }
 
     /// The settings name another Python or folder.
@@ -376,11 +359,16 @@ impl App {
                         Some(Script { error: Some(e), .. }) => e.clone(),
                         Some(script) => {
                             d.name = script.name.clone();
+                            let before = d.settings.len();
                             d.settings.retain(|k, v| {
                                 let setting = script.settings.iter().find(|s| s.name == *k);
                                 setting.is_some_and(|s| s.takes(v) && s.default != *v)
                             });
-                            d.spoil();
+                            // One that failed may do better now: what it needs was installed.
+                            let same = d.version == script.version && d.failure.is_none();
+                            if !same || d.settings.len() != before {
+                                d.spoil();
+                            }
                             continue;
                         }
                     };
@@ -399,49 +387,131 @@ impl App {
         self.generation += 1;
     }
 
-    /// Make a new series of `source` with a script, its settings at their defaults; its key.
-    pub fn add_result(&mut self, source: SeriesKey, script: &str) -> Option<SeriesKey> {
-        let script = self.post.script(script).filter(|s| s.error.is_none())?.clone();
+    /// Whether a script can run on a series, or on what an analysis made of one.
+    pub fn can_process(&self, key: SeriesKey) -> bool {
+        let numbers = self.info(key).is_some_and(|s| s.dtype.is_plottable());
+        numbers && self.kind_of(key) != ScriptKind::Highlight
+    }
+
+    /// The scripts that take a series, or what an analysis made; and those that cannot be used,
+    /// to say why.
+    pub fn scripts_for(&self, key: SeriesKey) -> Vec<&Script> {
+        let kind = self.kind_of(key);
+        self.post.scripts().iter().filter(|s| s.is_offered() && s.takes(kind)).collect()
+    }
+
+    /// The first series of a source's file, but for itself, that a setting's search finds.
+    pub(crate) fn channel_for(&self, source: SeriesKey, find: &str) -> Option<Value> {
+        if find.trim().is_empty() {
+            return None;
+        }
+        let root = self.root_series(source);
+        let ds = self.dataset(root.file)?;
+        let id = self.file_asked(root.file, true)?.find(find).into_iter().find(|&id| {
+            id != root.series && ds.series(id).is_some_and(|s| s.dtype.is_plottable())
+        })?;
+        Some(super::channel(id, &ds.series(id)?.name))
+    }
+
+    /// The series the settings of a script name before they are set: they are searched for.
+    pub(crate) fn channels_for(&self, source: SeriesKey, script: &Script) -> Changed {
+        let named = script.settings.iter().filter_map(|s| match &s.kind {
+            Kind::Channel(find) => Some((s.name.clone(), self.channel_for(source, find)?)),
+            _ => None,
+        });
+        named.collect()
+    }
+
+    /// Have a script make something; the key of its series.
+    pub fn add_result(&mut self, order: Order) -> Option<SeriesKey> {
+        let Order { source, script, settings: set, range, alias } = order;
+        let kind = self.kind_of(source);
+        let script = self.post.script(&script).filter(|s| s.error.is_none())?.clone();
+        if !script.is_offered() || !script.takes(kind) || !self.can_process(source) {
+            return None;
+        }
         let ds = self.dataset(source.file)?;
-        ds.series(source.series).filter(|s| s.dtype.is_plottable())?;
         let blank = blank(ds.origin.clone(), ds.start_time_ns, "");
+        let mut settings = self.channels_for(source, &script);
+        for (name, value) in set {
+            let setting = script.settings.iter().find(|s| s.name == name);
+            if setting.is_some_and(|s| s.takes(&value) && s.default != value) {
+                settings.insert(name, value);
+            }
+        }
+        let limited = script.kind == ScriptKind::Analysis && kind == ScriptKind::TimeSeries;
         let id = self.new_id();
         self.post.results.push(Derived {
             id,
             source,
             script: script.key,
             name: script.name,
-            settings: Changed::new(),
+            kind: script.kind,
+            settings,
+            range: if limited { range } else { Range::Whole },
             handle: None,
             dataset: Arc::new(blank),
+            output: Output::Series,
             failure: None,
+            shown: true,
+            attach: script.attach && kind == ScriptKind::TimeSeries,
+            version: String::new(),
+            window: None,
+            alias: None,
+            reads_file: script.dataset,
             running: None,
+            stamp: 0,
             stale: true,
+            wanted: true,
             since: Instant::now(),
         });
         self.generation += 1;
         self.name_result(id);
-        self.result(id).map(Derived::key)
+        let key = self.result(id).map(Derived::key)?;
+        if !alias.trim().is_empty() {
+            self.aliases.set(Named::Series(key), alias.trim().to_owned());
+        }
+        Some(key)
     }
 
-    /// What Python is doing, in words, if it is doing anything.
+    /// What Python is doing, in words, if it is doing anything: `3 of 12 · Spectrum on speed ·
+    /// importing scipy · 4 s`.
     pub fn python_does(&self) -> Option<String> {
+        let doing = self.post.host.doing().map(|d| d.says()).unwrap_or_default();
+        let mut parts = Vec::new();
         if self.post.registry == Registry::Loading {
-            return Some("Reading the scripts…".to_owned());
+            parts.push("Reading the scripts".to_owned());
+        } else {
+            let d = self.post.results.iter().find(|d| d.running.is_some())?;
+            let (done, all) = self.post.batch;
+            if all > 1 {
+                parts.push(format!("{} of {all}", (done + 1).min(all)));
+            }
+            let source = self.info(d.source).map(|s| s.name.as_str()).unwrap_or_default();
+            parts.push(format!("{} on {source}", d.name));
         }
-        let d = self.post.results.iter().find(|d| d.running.is_some())?;
-        let source = self.info(d.source).map(|s| s.name.as_str()).unwrap_or_default();
-        Some(format!("Running {} on {source}…", d.name))
+        parts.push(doing);
+        parts.retain(|p| !p.is_empty());
+        Some(parts.join(" · "))
+    }
+
+    /// The results Python is still to make, in the order it makes them, the one it is at first.
+    pub fn queue(&self) -> Vec<&Derived> {
+        let mut all: Vec<&Derived> = self.post.results.iter().filter(|d| d.busy()).collect();
+        all.sort_by_key(|d| d.running.is_none());
+        all
     }
 
     /// Change a setting of a result's script, or with None all of them to their defaults.
     pub(crate) fn set_result(&mut self, id: FileId, change: Option<(String, Value)>) {
         let Some(d) = self.result(id) else { return };
+        let script = self.post.script(&d.script);
         let mut settings = d.settings.clone();
         match change {
-            None => settings.clear(),
+            None => {
+                settings = script.map(|s| self.channels_for(d.source, s)).unwrap_or_default();
+            }
             Some((name, value)) => {
-                let script = self.post.script(&d.script);
                 let setting = script.and_then(|s| s.settings.iter().find(|s| s.name == name));
                 match setting {
                     Some(s) if !s.takes(&value) => return,
@@ -464,6 +534,34 @@ impl App {
         self.generation += 1;
     }
 
+    /// Make an analysis of other times.
+    pub(crate) fn set_range(&mut self, id: FileId, range: Range) {
+        let limited = self.result(id).is_some_and(|d| {
+            d.kind == ScriptKind::Analysis && self.kind_of(d.source) == ScriptKind::TimeSeries
+        });
+        let Some(d) = self.result_mut(id).filter(|d| limited && d.range != range) else { return };
+        d.range = range;
+        d.spoil();
+        self.generation += 1;
+    }
+
+    pub(crate) fn show_highlights(&mut self, id: FileId, yes: bool) {
+        if let Some(d) = self.result_mut(id).filter(|d| d.kind == ScriptKind::Highlight) {
+            d.shown = yes;
+        }
+    }
+
+    /// Show highlights on every plot over time, or on those of their source alone. What an
+    /// analysis is over is no time.
+    pub(crate) fn attach_highlights(&mut self, id: FileId, yes: bool) {
+        let timed =
+            self.result(id).is_some_and(|d| self.kind_of(d.source) == ScriptKind::TimeSeries);
+        let found = self.result_mut(id).filter(|d| timed && d.kind == ScriptKind::Highlight);
+        if let Some(d) = found {
+            d.attach = yes;
+        }
+    }
+
     /// Make a result again, though nothing it depends on changed.
     pub(crate) fn run_result(&mut self, id: FileId) {
         if let Some(d) = self.result_mut(id) {
@@ -483,9 +581,31 @@ impl App {
     /// The series with this time, or this one series, are not what they were: what was made
     /// from them is made again.
     pub(crate) fn spoil_results(&mut self, changed: impl Fn(SeriesKey) -> bool) {
-        for d in self.post.results.iter_mut().filter(|d| changed(d.source)) {
+        let roots: Vec<FileId> = self.post.results.iter().map(|d| self.root(d.id)).collect();
+        let whole = |file: FileId| {
+            let ds = self.dataset(file);
+            let mut all = ds.into_iter().flat_map(|ds| &ds.series);
+            all.any(|s| changed(SeriesKey { file, series: s.id }))
+        };
+        let spoilt: Vec<bool> = self
+            .post
+            .results
+            .iter()
+            .zip(roots)
+            .map(|(d, file)| {
+                changed(d.source)
+                    || d.channels().any(|series| changed(SeriesKey { file, series }))
+                    || (d.reads_file && whole(file))
+            })
+            .collect();
+        for (d, _) in self.post.results.iter_mut().zip(spoilt).filter(|(_, spoilt)| *spoilt) {
             d.spoil();
         }
+    }
+
+    /// The samples of files are not what they were: none that Python kept are used again.
+    pub(crate) fn samples_changed(&mut self) {
+        self.post.epoch += 1;
     }
 
     /// Call a result's series after its source, the script and its settings; the dataset of a
@@ -504,98 +624,182 @@ impl App {
         Some(nothing(&ds))
     }
 
-    /// What a script is told of a series: what the file says of it, or of the one it was made
-    /// from.
-    fn told(&self, key: SeriesKey) -> Map<String, Value> {
-        let root = self.root_series(key);
-        let mut out = Map::new();
-        let mut put = |k: &str, v: Value| out.insert(k.to_owned(), v);
-        put("unit", json!(unit_text(&self.unit_of(key))));
-        let name = self.info(key).map(|s| s.name.as_str());
-        put("name", json!(name.unwrap_or_default()));
-        put("file", json!(self.file(root.file).map(|f| f.name()).unwrap_or_default()));
-        let ds = self.dataset(root.file);
-        let start = ds.and_then(|d| d.start_time_ns);
-        put("start_time", json!(start.map(|ns| ns as f64 * 1e-9)));
-        let info = self.info(root);
-        put("comment", json!(info.and_then(|s| s.comment.as_deref()).unwrap_or_default()));
-        put("metadata", info.map_or(json!({}), |s| metadata_json(&s.metadata)));
-        let mut groups = Vec::new();
-        let mut group = info.and_then(|s| s.group);
-        while let Some(g) = group.and_then(|g| ds?.group(g)) {
-            groups.insert(0, g.name.clone());
-            group = g.parent;
-        }
-        put("groups", json!(groups));
-        let own = self.dataset(key.file);
-        let tb = own.and_then(|d| d.time_base(d.series(key.series)?.time_base));
-        put("time_unit", json!(tb.map(time_unit).unwrap_or_default()));
-        out
+    /// A file as a script can ask for it, with the aliases of its series if that may be of all.
+    fn file_asked(&self, id: FileId, all: bool) -> Option<File> {
+        let file = self.file(id)?;
+        let units = self.unit_overrides.iter().filter(|(k, _)| k.file == id);
+        let aliases = |k: &SeriesKey| self.aliases.of(Named::Series(*k)).map(str::to_owned);
+        let series = file.dataset.iter().filter(|_| all).flat_map(|ds| &ds.series);
+        Some(File {
+            handle: file.handle.clone()?,
+            name: file.name(),
+            units: units.map(|(k, u)| (k.series, u.clone())).collect(),
+            aliases: series
+                .filter_map(|s| Some((s.id, aliases(&SeriesKey { file: id, series: s.id })?)))
+                .collect(),
+        })
     }
 
-    /// Ask Python for the results that have to be made, each once what it is made from is.
+    /// The times the plots show, in those of a series; None where all of them are to be taken.
+    fn window_of(&self, key: SeriesKey) -> Option<[f64; 2]> {
+        let [a, b] = self.pane.window()?;
+        let offsets = self.file_offsets(self.pane.align_starts);
+        let shift = self.transform(key).shift + offsets.get(&key.file).copied().unwrap_or(0.0);
+        Some([a - shift, b - shift])
+    }
+
+    /// The times a result is to be made of now.
+    fn times_for(&self, d: &Derived) -> Option<[f64; 2]> {
+        (d.range == Range::Window).then(|| self.window_of(d.source)).flatten()
+    }
+
+    /// What is asked of Python for a result, or why nothing can be.
+    fn request_for(&mut self, id: FileId) -> Result<Request, Failure> {
+        let gone = || Failure::new("what it is made from is not there");
+        let blank = self.name_result(id).ok_or_else(gone)?;
+        let d = self.result(id).ok_or_else(gone)?;
+        let (key, root) = (d.source, self.root_series(d.source));
+        let handle = self.handle_of(key.file).ok_or_else(gone)?;
+        let all = d.reads_file || d.channels().next().is_some();
+        let file = self.file_asked(root.file, all).ok_or_else(gone)?;
+        let ds = handle.dataset();
+        let series = ds.series(key.series).ok_or_else(gone)?;
+        let base = ds.time_base(series.time_base).cloned().ok_or_else(gone)?;
+        let unit = self.unit_of(key).into_owned();
+
+        // What the file says of the series at the root of it all, and of the source itself.
+        let mut told = file.told(&file.handle.dataset(), root.series);
+        let mut put = |k: &str, v: Value| told.insert(k.to_owned(), v);
+        put("name", json!(series.name));
+        put("unit", json!(unit_text(&unit)));
+        put("time_unit", json!(time_unit(&base)));
+        put("alias", json!(self.aliases.of(Named::Series(key)).unwrap_or_default()));
+        let epoch = format!("{}.{}", root.file, self.post.epoch);
+        let token = match self.result(key.file) {
+            Some(source) => format!("{}:{}", source.id, source.stamp),
+            None => format!("{epoch}/{}", key.series.0),
+        };
+        put("token", json!(token));
+        let analysis = self.result(key.file).and_then(Derived::analysis).cloned();
+        if let Some(analysis) = &analysis {
+            Asked::tell(analysis, &mut told);
+        }
+        let header = json!({
+            "op": "process",
+            "script": d.script,
+            "settings": d.settings,
+            "range": self.times_for(d),
+            "epoch": epoch,
+            "length": series.len,
+            "source": told,
+        });
+        let Value::Object(header) = header else { unreachable!("made as an object") };
+        Ok(Request {
+            id,
+            stamp: 0,
+            kind: d.kind,
+            header,
+            asked: Asked { handle, source: key.series, analysis, file, root: root.series },
+            source: made::Source { unit, base },
+            blank,
+        })
+    }
+
+    /// Which results anybody looks at: what is plotted, on the map or selected, highlights that
+    /// are shown, and what those are made from.
+    fn want_results(&mut self) {
+        let mut wanted: HashSet<FileId> = self.drawn_series().iter().map(|k| k.file).collect();
+        if let crate::app::Selection::Series(key) = self.selection {
+            wanted.insert(key.file);
+        }
+        // Each comes after what it was made from.
+        for d in self.post.results.iter_mut().rev() {
+            d.wanted = wanted.contains(&d.id) || (d.kind == ScriptKind::Highlight && d.shown);
+            if d.wanted {
+                wanted.insert(d.source.file);
+            }
+        }
+    }
+
+    /// Have what is made of the time window made again, once that stays as it is.
+    fn follow_window(&mut self) {
+        self.post.waits = None;
+        let shown = self.pane.window();
+        if self.post.window.0 != shown {
+            self.post.window = (shown, Some(Instant::now()));
+        }
+        let of_window = self.post.results.iter().filter(|d| d.range == Range::Window && d.wanted);
+        let moved: Vec<FileId> = of_window
+            .filter(|d| !d.busy() && d.window != self.times_for(d))
+            .map(|d| d.id)
+            .collect();
+        if moved.is_empty() {
+            return;
+        }
+        let since = self.post.window.1.map_or(STILL, |since| since.elapsed());
+        if since < STILL {
+            self.post.waits = Some(STILL - since);
+            return;
+        }
+        for d in self.post.results.iter_mut().filter(|d| moved.contains(&d.id)) {
+            d.spoil();
+        }
+    }
+
+    /// Ask Python for a result that has to be made, once what it is made from is: one at a time,
+    /// so that they are made in the order they are in and it is known which one is.
     pub(crate) fn make_results(&mut self) {
+        self.want_results();
+        self.follow_window();
         if self.post.registry == Registry::Loading {
             return; // the scripts may not be what they were
         }
-        let stale: Vec<FileId> = self
-            .post
-            .results
-            .iter()
-            .filter(|d| d.stale && d.running.is_none())
-            .map(|d| d.id)
-            .collect();
-        for id in stale {
-            let Some(d) = self.result(id) else { continue };
-            let source = d.source;
-            if self.result(source.file).is_some_and(Derived::busy) {
-                continue;
+        loop {
+            let results = &self.post.results;
+            let waiting = results.iter().filter(|d| d.busy()).count();
+            let (done, _) = self.post.batch;
+            self.post.batch = if waiting == 0 { (0, 0) } else { (done, done + waiting) };
+            if waiting == 0 || results.iter().any(Derived::runs) {
+                return;
             }
-            let Some(handle) = self.handle_of(source.file) else {
-                self.made(id, None, Err(Failure::new("what it is made from is not there")));
-                continue;
-            };
-            let (script, settings) = (d.script.clone(), d.settings.clone());
-            let series = self.told(source);
-            let unit = self.unit_of(source).into_owned();
-            let Some(blank) = self.name_result(id) else { continue };
-            self.post.stamp += 1;
-            let stamp = self.post.stamp;
-            let request = Request {
-                id,
-                stamp,
-                handle,
-                source: source.series,
-                script,
-                settings,
-                series,
-                unit,
-                blank,
-            };
-            let d = self.result_mut(id).expect("there above");
-            (d.stale, d.running) = (false, Some(stamp));
-            process_job(&self.jobs, &self.post.host, self.settings.post.config(), request);
+            let ready =
+                |d: &&Derived| d.busy() && !self.result(d.source.file).is_some_and(Derived::busy);
+            let Some(id) = results.iter().find(ready).map(|d| d.id) else { return };
+            match self.request_for(id) {
+                Ok(mut request) => {
+                    self.post.stamp += 1;
+                    let stamp = self.post.stamp;
+                    request.stamp = stamp;
+                    let d = self.result(id).expect("asked for above");
+                    let window = self.times_for(d);
+                    let version = self.post.script(&d.script).map(|s| s.version.clone());
+                    let d = self.result_mut(id).expect("asked for above");
+                    (d.stale, d.running, d.window) = (false, Some(stamp), window);
+                    d.version = version.unwrap_or_default();
+                    process_job(&self.jobs, &self.post.host, self.settings.post.config(), request);
+                }
+                Err(failure) => self.made(id, None, Err(failure)),
+            }
         }
     }
 
     /// Take in a result, or why there is none. `stamp` is the request it answers.
-    pub(crate) fn made(
-        &mut self,
-        id: FileId,
-        stamp: Option<u64>,
-        made: Result<Arc<DatasetHandle>, Failure>,
-    ) {
+    pub(crate) fn made(&mut self, id: FileId, stamp: Option<u64>, made: Result<Made, Failure>) {
         let Some(d) = self.result_mut(id) else { return };
         if d.running != stamp {
             return; // asked for anew since
         }
         let key = d.key();
+        let mut alias = None;
         let failed = match made {
-            Ok(handle) => {
+            Ok(made) => {
                 d.running = None;
-                d.dataset = handle.dataset();
-                d.handle = Some(handle);
+                d.stamp = stamp.unwrap_or_default();
+                d.dataset = made.handle.dataset();
+                d.handle = Some(made.handle);
+                d.output = made.output;
                 d.failure = None;
+                alias = Some((std::mem::replace(&mut d.alias, made.alias.clone()), made.alias));
                 None
             }
             Err(failure) => {
@@ -609,6 +813,14 @@ impl App {
                 say.then_some(failure.text)
             }
         };
+        self.post.batch.0 += 1;
+        // One the user gave stays.
+        if let Some((before, now)) = alias.filter(|(before, now)| before != now) {
+            let of = Named::Series(key);
+            if self.aliases.typed(of) == before.unwrap_or_default() {
+                self.aliases.set(of, now.unwrap_or_default());
+            }
+        }
         if let Some(text) = failed {
             let name = self.info(key).map_or_else(String::new, |s| s.name.clone());
             self.notify(format!("{name}: {text}"), true);
@@ -622,86 +834,5 @@ impl App {
         }
         self.spoil_results(|k| k.file == id);
         self.generation += 1;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The dataset of a script's answer to a series of three samples over `tb`.
-    fn result(
-        tb: TimeBase,
-        arrays: Vec<Vec<f64>>,
-        header: Value,
-    ) -> Result<Arc<DatasetHandle>, Failure> {
-        let origin = Origin {
-            path: "x".into(),
-            format: String::new(),
-            format_version: None,
-            size: 0,
-            modified: None,
-        };
-        let blank = blank(origin, None, "speed › Twice");
-        let time = TimeData::Uniform { start: 1.0, step: 0.5, len: 3 };
-        let unit = Unit::from_raw("km/h");
-        let header = header.as_object().unwrap().clone();
-        dataset(blank, &unit, &tb, time, Message { header, arrays })
-    }
-
-    fn seconds_base(unit: &str) -> TimeBase {
-        let mut tb = TimeBase::uniform(TimeBaseId(4), "t", 3, 1.0, 0.5);
-        tb.unit = Unit::from_raw(unit);
-        tb
-    }
-
-    #[test]
-    fn a_result_without_a_time_has_its_source_s() {
-        let h = result(seconds_base("s"), vec![vec![2.0, 4.0, 6.0]], json!({})).unwrap();
-        let ds = h.dataset();
-        assert_eq!(ds.validate(), Ok(()));
-        assert_eq!(ds.series[0].name, "speed › Twice");
-        assert_eq!(ds.series[0].unit, Unit::from_raw("km/h"));
-        let time = h.time_of(SeriesId(0)).unwrap();
-        assert_eq!(time, TimeData::Uniform { start: 1.0, step: 0.5, len: 3 });
-        // The unit it was told comes back as the file spelt it, another one as it is.
-        let h = result(seconds_base("s"), vec![vec![0.0; 3]], json!({"unit": "m/s2"})).unwrap();
-        let unit = &h.dataset().series[0].unit;
-        assert_eq!(units::classify(unit), Some(Measure::Acceleration));
-    }
-
-    #[test]
-    fn a_time_of_its_own_is_in_the_unit_of_its_source_s() {
-        let times = |source: &str, given: Value| -> Result<(Vec<f64>, String), Failure> {
-            let arrays = vec![vec![1.0, 2.0], vec![0.0, 2000.0]];
-            let h = result(seconds_base(source), arrays, given)?;
-            let ds = h.dataset();
-            assert_eq!(ds.validate(), Ok(()));
-            Ok((h.time_of(SeriesId(0)).unwrap().to_vec(), ds.time_bases[0].unit.label().to_owned()))
-        };
-        let same = Ok((vec![0.0, 2000.0], "s".to_owned()));
-        assert_eq!(times("s", json!({})), same);
-        assert_eq!(times("s", json!({"time_unit": "s"})), same);
-        assert_eq!(times("s", json!({"time_unit": "ms"})), Ok((vec![0.0, 2.0], "s".into())));
-        assert_eq!(times("ms", json!({"time_unit": "ms"})), Ok((vec![0.0, 2000.0], "ms".into())));
-        assert_eq!(times("ms", json!({"time_unit": "s"})), Ok((vec![0.0, 2e6], "ms".into())));
-        for no_time in ["Hz", "m", "nonsense"] {
-            let failed = times("s", json!({"time_unit": no_time})).unwrap_err();
-            assert!(failed.text.contains("no unit of time"), "{no_time}: {failed:?}");
-        }
-    }
-
-    #[test]
-    fn a_script_can_give_a_time_to_a_series_without_one() {
-        let index = TimeBase::index(TimeBaseId(0), "row", 3, "no time");
-        assert_eq!(time_unit(&index), "");
-        let arrays = || vec![vec![1.0, 2.0], vec![0.0, 0.1]];
-        let h = result(index.clone(), arrays(), json!({"time_unit": "s"})).unwrap();
-        let tb = h.dataset().time_bases[0].clone();
-        assert_eq!((tb.quantity, tb.confidence), (Quantity::Time, Confidence::Certain));
-        // Without a unit it is what it was: numbers of samples, still to be looked at.
-        let h = result(index, arrays(), json!({})).unwrap();
-        let tb = h.dataset().time_bases[0].clone();
-        assert_eq!((tb.quantity, tb.confidence), (Quantity::Index, Confidence::Unknown));
     }
 }

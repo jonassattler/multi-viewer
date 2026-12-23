@@ -1,16 +1,21 @@
-//! Post processing: time series made from others by the user's own Python scripts.
+//! Post processing: what the user's own Python scripts make of time series -- others, analyses
+//! such as a spectrum, and highlights on their plots.
 //!
-//! A script is a Python file in a folder of the user's (`assets/scripts/README.md` says what it
-//! holds). The scripts run in the user's own Python, a process of its own ([`python`]): the
-//! viewer links no Python, and a script has whatever the user installed for it. What a script
-//! makes of a series is a [`Derived`] ([`derived`]): a dataset of one series, in memory, with an
-//! id like a file's -- so that all the app does with a series, plotting, transforming,
-//! converting, works for it too -- and it can be the source of another. The menus and the
-//! dialog of it all are in [`ui`].
+//! A script is a Python file in a folder of the user's, and in which of the folders in that says
+//! what it makes ([`ScriptKind`]); `assets/scripts/README.md` says what it holds. The scripts run
+//! in the user's own Python, a process of its own ([`python`]): the viewer links no Python, and a
+//! script has whatever the user installed for it. What a script is told, and can ask while it
+//! runs, is in [`asked`]. What it makes of a series is a [`Derived`] ([`derived`]): a dataset of
+//! one series, in memory ([`made`]), with an id like a file's -- so that all the app does with a
+//! series, plotting, transforming, converting, works for it too -- and it can be the source of
+//! another. The menus and the dialog of it all are in [`ui`].
 //!
 //! Python is started when the scripts are first asked for, not before.
 
+pub mod asked;
+pub mod derive;
 pub mod derived;
+pub mod made;
 pub mod python;
 pub mod source;
 pub mod ui;
@@ -20,16 +25,87 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+use tsmodel::SeriesId;
 
+use crate::carbon::{Icon, Tokens};
 use crate::files::FileId;
 use crate::text::quoted;
-pub use derived::Derived;
+pub use derived::{Derived, Order, Range};
+pub use made::{Analysis, Highlight, Output, Shape, Span};
 pub use python::{default_python, Config, Failure, Hello};
 
 // --- what a script is ----------------------------------------------------------------------
+
+/// What a script makes, which the folder it is in says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ScriptKind {
+    #[default]
+    TimeSeries,
+    Analysis,
+    Highlight,
+    Kpi,
+}
+
+impl ScriptKind {
+    pub const ALL: [ScriptKind; 4] =
+        [ScriptKind::TimeSeries, ScriptKind::Analysis, ScriptKind::Highlight, ScriptKind::Kpi];
+
+    /// The folder its scripts are in.
+    pub const fn folder(self) -> &'static str {
+        match self {
+            ScriptKind::TimeSeries => "timeseries",
+            ScriptKind::Analysis => "analysis",
+            ScriptKind::Highlight => "highlights",
+            ScriptKind::Kpi => "kpi",
+        }
+    }
+
+    pub fn of_folder(folder: &str) -> Option<ScriptKind> {
+        ScriptKind::ALL.into_iter().find(|k| k.folder() == folder)
+    }
+
+    /// What is above its scripts in a list.
+    pub fn title(self) -> &'static str {
+        match self {
+            ScriptKind::TimeSeries => "Time Series",
+            ScriptKind::Analysis => "Analysis",
+            ScriptKind::Highlight => "Highlights",
+            ScriptKind::Kpi => "KPIs",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            ScriptKind::TimeSeries => Icon::ChartLine,
+            ScriptKind::Analysis => Icon::ChartHistogram,
+            ScriptKind::Highlight => Icon::Flag,
+            ScriptKind::Kpi => Icon::Meter,
+        }
+    }
+
+    /// What is written in where something is of this kind.
+    pub fn colour(self, t: &Tokens) -> egui::Color32 {
+        match self {
+            ScriptKind::TimeSeries => t.post_series,
+            ScriptKind::Analysis => t.post_analysis,
+            ScriptKind::Highlight => t.post_highlight,
+            ScriptKind::Kpi => t.post_kpi,
+        }
+    }
+}
+
+/// What a script takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Input {
+    #[default]
+    Series,
+    Analysis,
+    Any,
+}
 
 /// What a setting of a script can be set to.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +116,18 @@ pub enum Kind {
     Text,
     /// One of these.
     Choice(Vec<String>),
+    /// Another series of the file, at first the one this search finds.
+    Channel(String),
+}
+
+/// A series as the value of a setting: which it is, and its name for whoever reads it.
+pub fn channel(id: SeriesId, name: &str) -> Value {
+    json!({"series": id.0, "name": name})
+}
+
+/// The series a value of a setting is, if it is one.
+pub fn channel_of(value: &Value) -> Option<SeriesId> {
+    Some(SeriesId(u32::try_from(value.get("series")?.as_u64()?).ok()?))
 }
 
 /// A setting a script declares.
@@ -61,6 +149,7 @@ impl Setting {
                 let choices = value.get("choices")?.as_array()?;
                 Kind::Choice(choices.iter().filter_map(Value::as_str).map(str::to_owned).collect())
             }
+            "channel" => Kind::Channel(value.get("find")?.as_str()?.to_owned()),
             _ => return None,
         };
         let name = value.get("name")?.as_str()?.to_owned();
@@ -76,6 +165,7 @@ impl Setting {
             Kind::Float => value.is_number(),
             Kind::Text => value.is_string(),
             Kind::Choice(choices) => value.as_str().is_some_and(|v| choices.iter().any(|c| c == v)),
+            Kind::Channel(_) => channel_of(value).is_some(),
         }
     }
 
@@ -95,23 +185,35 @@ fn spoken(name: &str) -> String {
 /// What settings are set to, where that is not their default.
 pub type Changed = BTreeMap<String, Value>;
 
-/// A value of a setting as it is read: a text without its quotes.
+/// A value of a setting as it is read: a text without its quotes, a series by its name.
 pub fn said(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
-        v => v.to_string(),
+        Value::Null => "none".to_owned(),
+        v => match v.get("name").and_then(Value::as_str) {
+            Some(channel) => channel.to_owned(),
+            None => v.to_string(),
+        },
     }
 }
 
 /// A script, as its file declares it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Script {
-    /// Its file's name without the `.py`.
+    /// Its file in the folder of the scripts, without the `.py`: `analysis/spectrum`.
     pub key: String,
+    pub kind: ScriptKind,
     pub name: String,
     pub description: String,
     /// In the order the script has them.
     pub settings: Vec<Setting>,
+    pub input: Input,
+    /// Whether what it highlights is to be seen in whatever is plotted over the same time.
+    pub attach: bool,
+    /// Whether it wants the whole file, to look for what it needs in it.
+    pub dataset: bool,
+    /// Another one whenever its text is another, or that of what it imports out of the folder.
+    pub version: String,
     /// Why it cannot be used.
     pub error: Option<Failure>,
 }
@@ -122,7 +224,17 @@ impl Script {
         let text = |k: &str| value.get(k).and_then(Value::as_str).map(str::to_owned);
         let key = text("key")?;
         let settings = value.get("settings").and_then(Value::as_array);
+        let is = |k: &str| value.get(k).and_then(Value::as_bool).unwrap_or_default();
         Some(Script {
+            kind: ScriptKind::of_folder(key.split('/').next()?)?,
+            input: match value.get("input").and_then(Value::as_str) {
+                Some("analysis") => Input::Analysis,
+                Some("any") => Input::Any,
+                _ => Input::Series,
+            },
+            attach: is("attach"),
+            dataset: is("dataset"),
+            version: text("version").unwrap_or_default(),
             name: text("name").unwrap_or_else(|| key.clone()),
             description: text("description").map(quoted).unwrap_or_default(),
             settings: settings
@@ -134,6 +246,20 @@ impl Script {
             }),
             key,
         })
+    }
+
+    /// Whether it can be run on what is of this kind.
+    pub fn takes(&self, kind: ScriptKind) -> bool {
+        match kind {
+            ScriptKind::TimeSeries => self.input != Input::Analysis,
+            ScriptKind::Analysis => self.input != Input::Series,
+            ScriptKind::Highlight | ScriptKind::Kpi => false,
+        }
+    }
+
+    /// Whether there is anywhere to show what it makes.
+    pub fn is_offered(&self) -> bool {
+        self.kind != ScriptKind::Kpi
     }
 }
 
@@ -165,10 +291,20 @@ pub struct Post {
     stamp: u64,
     /// What the folder held when the scripts were read.
     seen: u64,
+    /// Another one whenever the samples of a file may be others: what Python keeps of them is
+    /// known by it.
+    epoch: u64,
+    /// How many results were made since there was nothing to do, and how many are to be.
+    batch: (usize, usize),
+    /// The times the plots show, since when, and how long until what is made of them is.
+    window: (Option<[f64; 2]>, Option<Instant>),
+    pub(crate) waits: Option<Duration>,
     /// The result whose settings are open in a menu.
     pub open: Option<FileId>,
     /// The dialog of Options ▸ Post Processing, while it is open.
     pub draft: Option<ui::Draft>,
+    /// The Derived Menu, while it is open.
+    pub derive: Option<derive::Derive>,
     /// The script the right panel shows.
     pub source: source::Source,
     /// Where its widgets were drawn last frame, for the self-test.
@@ -185,7 +321,23 @@ impl Drop for Post {
 impl Post {
     /// Whether the scripts are being read, or a result is being made or will be.
     pub fn busy(&self) -> bool {
-        self.registry == Registry::Loading || self.results.iter().any(Derived::busy)
+        let waits = self.registry == Registry::Loading || self.waits.is_some();
+        waits || self.results.iter().any(Derived::busy)
+    }
+
+    /// Whether Python is at something.
+    fn busy_now(&self) -> bool {
+        self.registry == Registry::Loading || self.results.iter().any(Derived::runs)
+    }
+
+    /// How often Python was started, scripts were run and samples sent.
+    pub fn counted(&self) -> python::Counted {
+        self.host.counted()
+    }
+
+    /// What Python is at, in words, and for how long.
+    pub fn doing(&self) -> Option<python::Doing> {
+        self.host.doing()
     }
 
     pub fn scripts(&self) -> &[Script] {
@@ -241,20 +393,28 @@ pub fn default_folder() -> PathBuf {
 
 // --- the folder ----------------------------------------------------------------------------
 
+/// The Python files of the scripts, and of what they import from beside them or from the folder
+/// itself: their places in the folder.
+fn python_files(folder: &Path) -> Vec<(PathBuf, std::fs::Metadata)> {
+    let kinds = ScriptKind::ALL.map(|kind| Path::new(kind.folder()).to_owned());
+    let mut files = Vec::new();
+    for part in kinds.into_iter().chain([PathBuf::new()]) {
+        let there = std::fs::read_dir(folder.join(&part)).into_iter().flatten().flatten();
+        let python = |p: &Path| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("py"));
+        let found = there.map(|e| (part.join(e.file_name()), e.metadata()));
+        files.extend(found.filter_map(|(p, m)| Some((p, m.ok()?))).filter(|(p, _)| python(p)));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
 /// What the folder holds, as far as a change to a script shows in it: its Python files, how
 /// large they are and when they were written.
 pub fn look(folder: &Path) -> u64 {
-    let mut files: Vec<_> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("py")))
-        .filter_map(|e| Some((e.file_name(), e.metadata().ok()?)))
-        .map(|(name, m)| (name, m.len(), m.modified().ok()))
-        .collect();
-    files.sort();
     let mut h = DefaultHasher::new();
-    files.hash(&mut h);
+    for (path, m) in python_files(folder) {
+        (path, m.len(), m.modified().ok()).hash(&mut h);
+    }
     h.finish()
 }
 
@@ -265,50 +425,40 @@ macro_rules! example {
 }
 
 /// The scripts that come with the viewer, and what is said of writing one.
-pub const EXAMPLES: [(&str, &str); 6] = [
+pub const EXAMPLES: [(&str, &str); 20] = [
     example!("README.md"),
-    example!("clip.py"),
-    example!("derivative.py"),
-    example!("integral.py"),
-    example!("moving_average.py"),
-    example!("resample.py"),
+    example!("timeseries/README.md"),
+    example!("timeseries/clip.py"),
+    example!("timeseries/derivative.py"),
+    example!("timeseries/integral.py"),
+    example!("timeseries/moving_average.py"),
+    example!("timeseries/resample.py"),
+    example!("analysis/README.md"),
+    example!("analysis/_evenly.py"),
+    example!("analysis/histogram.py"),
+    example!("analysis/octave_smoothing.py"),
+    example!("analysis/over_channel.py"),
+    example!("analysis/spectrogram.py"),
+    example!("analysis/spectrum.py"),
+    example!("highlights/README.md"),
+    example!("highlights/beyond_limit.py"),
+    example!("highlights/extremes.py"),
+    example!("highlights/gaps.py"),
+    example!("highlights/peaks.py"),
+    example!("kpi/README.md"),
 ];
 
-/// What examples were before they were changed, as [`fingerprint`] has them: of a series without
-/// a unit they once made a derivative in `1/s` and an integral in `s`.
-const FORMER: [(&str, u64); 3] = [
-    ("README.md", 0x1d1f_ecb5_facb_c169),
-    ("derivative.py", 0x4bc8_7fc6_96e4_1849),
-    ("integral.py", 0x9a48_c67c_cb18_2aa0),
-];
-
-/// A number that tells one text from another: FNV-1a, which is the same on every machine.
-const fn fingerprint(text: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut i = 0;
-    while i < text.len() {
-        hash = (hash ^ text[i] as u64).wrapping_mul(0x0100_0000_01b3);
-        i += 1;
-    }
-    hash
-}
-
-/// Write the examples into the folder, making it first if it is not there. A file that is there
-/// already stays as it is, unless it is an example as it was before: one nobody has changed.
+/// Make the folders of the scripts and write the examples into them. A file that is there already
+/// stays as it is.
 pub fn add_examples(folder: &Path) -> std::io::Result<()> {
     use std::io::Write;
-    std::fs::create_dir_all(folder)?;
+    for kind in ScriptKind::ALL {
+        std::fs::create_dir_all(folder.join(kind.folder()))?;
+    }
     for (name, text) in EXAMPLES {
-        let path = folder.join(name);
-        match std::fs::File::create_new(&path) {
+        match std::fs::File::create_new(folder.join(name)) {
             Ok(mut file) => file.write_all(text.as_bytes())?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // One that cannot be read is not one of them, and stays.
-                let there = std::fs::read(&path).map(|text| fingerprint(&text));
-                if there.is_ok_and(|is| FORMER.contains(&(name, is))) {
-                    std::fs::write(&path, text)?;
-                }
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
     }
@@ -341,53 +491,50 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn an_example_as_it_was_before_is_made_the_new_one_and_one_that_was_changed_is_kept() {
-        let folder = std::env::temp_dir().join(format!("mv former {}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let (_, now) = EXAMPLES.iter().find(|(name, _)| *name == "derivative.py").unwrap();
-        let before = now
-            .replace("        # Of values in no unit the derivative is in none either.\n", "")
-            .replace(
-                "f\"{series.unit}/{per}\" if series.unit else None",
-                "(series.unit or \"1\") + \"/\" + per",
-            );
-        let path = folder.join("derivative.py");
-        std::fs::write(&path, &before).unwrap();
-        add_examples(&folder).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), *now);
-        let changed = before + "# mine\n";
-        std::fs::write(&path, &changed).unwrap();
-        add_examples(&folder).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
-        // None of the examples is one of those it was before.
-        assert!(EXAMPLES.iter().all(|(n, t)| !FORMER.contains(&(n, fingerprint(t.as_bytes())))));
-        std::fs::remove_dir_all(&folder).unwrap();
-    }
-
-    #[test]
     fn a_script_is_read_from_what_the_host_says() {
         let s = Script::from_json(&json!({
-            "key": "smooth", "name": "Smooth", "description": "A mean.",
+            "key": "timeseries/smooth", "name": "Smooth", "description": "A mean.",
             "settings": [
                 {"name": "window", "kind": "int", "default": 21},
                 {"name": "ends", "kind": "choice", "default": "cut", "choices": ["cut", "shrink"]},
                 {"name": "remove_mean", "kind": "bool", "default": false},
+                {"name": "by", "kind": "channel", "default": null, "find": "speed*"},
             ],
+            "version": "1",
         }))
         .unwrap();
-        assert_eq!((s.key.as_str(), s.name.as_str(), s.error.as_ref()), ("smooth", "Smooth", None));
-        let [window, ends, mean] = &s.settings[..] else { panic!("{:?}", s.settings) };
+        assert_eq!((s.key.as_str(), s.name.as_str()), ("timeseries/smooth", "Smooth"));
+        assert_eq!((s.kind, s.version.as_str(), &s.error), (ScriptKind::TimeSeries, "1", &None));
+        let [window, ends, mean, by] = &s.settings[..] else { panic!("{:?}", s.settings) };
         assert!(
             window.takes(&json!(5)) && !window.takes(&json!(5.5)) && !window.takes(&json!("5"))
         );
         assert!(ends.takes(&json!("shrink")) && !ends.takes(&json!("wrap")));
         assert_eq!((mean.title(), mean.default.clone()), ("Remove mean".into(), json!(false)));
+        let speed = channel(SeriesId(7), "speed_1");
+        assert_eq!((by.takes(&speed), by.takes(&json!("speed_1"))), (true, false));
+        assert_eq!((channel_of(&speed), said(&speed).as_str()), (Some(SeriesId(7)), "speed_1"));
+        assert_eq!(by.kind, Kind::Channel("speed*".into()));
 
         let broken =
-            json!({"key": "b", "name": "b", "error": "SyntaxError", "traceback": "line 1"});
+            json!({"key": "kpi/b", "name": "b", "error": "SyntaxError", "traceback": "line 1"});
         let broken = Script::from_json(&broken).unwrap();
         let error = Failure { text: "SyntaxError".into(), detail: "line 1".into() };
-        assert_eq!((broken.name.as_str(), broken.error), ("b", Some(error)));
+        assert_eq!((broken.name.as_str(), &broken.error), ("b", &Some(error)));
+        assert!(!broken.is_offered(), "KPIs have nowhere to be shown yet");
+        assert!(Script::from_json(&json!({"key": "b", "name": "b"})).is_none());
+    }
+
+    #[test]
+    fn a_script_takes_what_its_input_says() {
+        let takes = |input: &str| {
+            let s = json!({"key": "analysis/a", "input": input});
+            let s = Script::from_json(&s).unwrap();
+            ScriptKind::ALL.map(|kind| s.takes(kind))
+        };
+        assert_eq!(takes("series"), [true, false, false, false]);
+        assert_eq!(takes("analysis"), [false, true, false, false]);
+        assert_eq!(takes("any"), [true, true, false, false]);
     }
 
     #[test]
@@ -395,15 +542,34 @@ mod tests {
         let name = format!("multi-viewer examples {}", std::process::id());
         let folder = std::env::temp_dir().join(name).join("scripts");
         let empty = look(&folder);
+        // One from before there were folders is the user's, and nothing that is read.
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("notes.txt"), "mine").unwrap();
+        assert_eq!(look(&folder), empty);
         add_examples(&folder).unwrap();
         let added = look(&folder);
         assert_ne!(empty, added);
-        std::fs::write(folder.join("clip.py"), "mine").unwrap();
+        for kind in ScriptKind::ALL {
+            let there = std::fs::read_dir(folder.join(kind.folder())).unwrap().count();
+            let of_kind = |(name, _): &&(&str, &str)| name.starts_with(kind.folder());
+            assert_eq!(there, EXAMPLES.iter().filter(of_kind).count(), "{kind:?}");
+            assert!(folder.join(kind.folder()).join("README.md").is_file(), "{kind:?}");
+        }
+        let clip = folder.join("timeseries/clip.py");
+        std::fs::write(&clip, "mine").unwrap();
         assert_ne!(look(&folder), added);
         add_examples(&folder).unwrap();
-        assert_eq!(std::fs::read_to_string(folder.join("clip.py")).unwrap(), "mine");
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), EXAMPLES.len());
+        assert_eq!(std::fs::read_to_string(&clip).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(folder.join("notes.txt")).unwrap(), "mine");
         std::fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn every_example_is_in_the_folder_of_its_kind() {
+        for (name, _) in EXAMPLES {
+            let there = name.split_once('/').map(|(folder, _)| ScriptKind::of_folder(folder));
+            assert!(there.is_none_or(|kind| kind.is_some()), "{name}");
+        }
     }
 
     #[test]

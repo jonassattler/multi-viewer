@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, Vec2};
+use egui::{vec2, Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, Vec2};
 use tsmodel::{TimeKind, TimeOverride};
 
 use crate::app::{Action, App, Selection, SeriesData, Transform};
@@ -39,12 +39,13 @@ use crate::controls::{Axes, Controls, Key, Role, Snap};
 use crate::export::{Board, Choices, Format};
 use crate::files::{DbcSource, FileId, SeriesKey, Status};
 use crate::geo::maps::Colours;
-use crate::geo::{Kind, Tab};
+use crate::geo::Kind;
 use crate::layout::{Dragged, GroupMode};
 use crate::names::{FilePart, Legend, Named, SeriesPart};
 use crate::pane::rows_of;
 use crate::settings::{LineMode, Theme};
 use crate::style::{self, Interp, LineStyle, Marks};
+use crate::tab::Tab;
 use crate::tree::Row;
 use crate::units::{self, UnitConvert};
 
@@ -139,7 +140,8 @@ impl Walk {
                 .all(|f| !matches!(f.status, Status::Opening | Status::Loading) && !f.dbc_busy)
             && !self.app.data.values().any(|d| matches!(d, SeriesData::Loading))
             && !self.app.pane.building()
-            && (self.app.geo.tab != Tab::Geospatial
+            && !self.app.analysis.building()
+            && (self.app.tab != Tab::Geospatial
                 || !self.app.geo.loading() && !self.app.map.last.loading)
     }
 
@@ -1207,11 +1209,11 @@ fn geospatial(walk: &mut Walk, dir: &Path) {
     };
     walk.act(Action::Plot(speed));
     let before = walk.app.pane.last.stack;
-    let [plots, map] = walk.app.chrome.tabs;
+    let [plots, map, _] = walk.app.chrome.tabs;
     walk.click(map.center(), PointerButton::Primary);
     let last = walk.app.map.last.clone();
     walk.check(
-        walk.app.geo.tab == Tab::Geospatial
+        walk.app.tab == Tab::Geospatial
             && walk.app.pane.last.stack.height() < before.height()
             && last.pane.is_none()
             && last.dialog.is_some(),
@@ -1389,21 +1391,21 @@ fn geospatial(walk: &mut Walk, dir: &Path) {
         "…where it is taken away again",
     );
 
-    // In a narrow window the tabs are icons.
+    // In a window as narrow as there is one the tabs are icons.
     let wide = walk.app.chrome.tabs;
-    walk.size = Vec2::new(620.0, SIZE.y);
+    walk.size = Vec2::new(800.0, SIZE.y);
     walk.settle();
     let narrow = walk.app.chrome.tabs;
     let buttons = walk.app.chrome.window_buttons;
     walk.check(
-        narrow[0].width() < wide[0].width() && narrow[1].right() <= buttons[0].left(),
+        narrow[0].width() < wide[0].width() && narrow[2].right() <= buttons[0].left(),
         "the tabs are icons alone where there is no room for their names",
     );
     walk.size = SIZE;
     walk.settle();
     walk.click(plots.center(), PointerButton::Primary);
     walk.check(
-        walk.app.geo.tab == Tab::TimeSeries
+        walk.app.tab == Tab::TimeSeries
             && walk.app.unplaced(speed).is_none()
             && walk.app.pane.last.stack.height() == before.height(),
         "Time Series has the plots alone, wherever they were recorded",
@@ -2512,9 +2514,12 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         return finish(walk);
     }
     let names: Vec<String> = walk.app.post.scripts().iter().map(|s| s.name.clone()).collect();
-    let listed = names.iter().all(|n| walk.app.post.last.items.iter().any(|(i, _)| i == n));
+    let is_script = |(name, _): &&(&str, &str)| name.ends_with(".py") && !name.contains("/_");
+    let scripts = crate::post::EXAMPLES.iter().filter(is_script).count();
+    let of_it: Vec<String> = walk.app.scripts_for(source).iter().map(|s| s.name.clone()).collect();
+    let listed = of_it.iter().all(|n| walk.app.post.last.items.iter().any(|(i, _)| i == n));
     walk.check(
-        added && names.len() == crate::post::EXAMPLES.len() - 1 && listed,
+        added && names.len() == scripts && of_it.len() == names.len() - 1 && listed,
         &format!("the examples are added from the icon's menu, which lists them: {names:?}"),
     );
 
@@ -2528,16 +2533,16 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let at = |walk: &Walk, key: SeriesKey| {
         walk.app.post.last.names.iter().find(|(k, ..)| *k == key).copied()
     };
-    let teal = crate::carbon::tokens(walk.app.dark).post_process;
+    let blue = crate::carbon::tokens(walk.app.dark).post_series;
     let below = match (at(walk, source), at(walk, result)) {
         (Some((_, above, ink)), Some((_, below, result_ink))) => {
-            below.x > above.x && below.y > above.y && result_ink == teal && ink != teal
+            below.x > above.x && below.y > above.y && result_ink == blue && ink != blue
         }
         _ => false,
     };
     walk.check(
         below && !egui::Popup::is_any_open(&walk.ctx),
-        "a script picked from the menu makes a result, listed in teal under its series, in from it",
+        "a script picked from the menu makes a result, listed in blue under its series, in from it",
     );
     let samples = |walk: &Walk, key: SeriesKey| match walk.app.data.get(&key) {
         Some(SeriesData::Ready(p)) => p.y().to_vec(),
@@ -2547,7 +2552,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     walk.check(
         walk.drawn(result).is_some()
             && Some(first.len() as u64) == walk.app.info(source).map(|s| s.len)
-            && colour.is_some_and(|c| c != teal),
+            && colour.is_some_and(|c| c != blue),
         "…and plotted over the same samples, in a colour of the palette",
     );
 
@@ -2673,7 +2678,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     walk.act(Action::RemoveAll);
     walk.act(Action::PlotGroup(vec![source, other], GroupMode::Shared));
     walk.act(Action::Plot(made));
-    walk.act(Action::AddResult(other, "derivative".into()));
+    walk.act(Action::AddResult(other, "timeseries/derivative".into()));
     let second = walk.app.post.results.last().map(|d| d.key()).unwrap_or(source);
     walk.check(
         members(walk) == [vec![source, other], vec![second], vec![made]],
@@ -2724,7 +2729,9 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     };
     let first = of(walk);
     walk.check(
-        first.as_ref().is_some_and(|(name, text)| name == "clip.py" && text.contains("upper")),
+        first
+            .as_ref()
+            .is_some_and(|(name, text)| name == "timeseries/clip.py" && text.contains("upper")),
         &format!("the dialog shows the first script of its folder: {:?}", first.map(|f| f.0)),
     );
     if let Some(g) = walk.app.post.last.dialog {
@@ -2734,7 +2741,9 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     }
     let second = of(walk);
     walk.check(
-        second.as_ref().is_some_and(|(name, text)| name == "derivative.py" && !text.is_empty()),
+        second
+            .as_ref()
+            .is_some_and(|(name, text)| name == "timeseries/derivative.py" && !text.is_empty()),
         &format!("…and another once it is picked: {:?}", second.map(|s| s.0)),
     );
     walk.frame(vec![key(egui::Key::Escape)]);
@@ -2744,7 +2753,123 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     for id in results {
         walk.act(Action::RemoveResult(id));
     }
+    analyses(walk, source, other);
     finish(walk);
+}
+
+/// The Analysis tab, with the example scripts: what is made of a series there, how plots are put
+/// beside one another, and a picture of them.
+fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
+    let left = PointerButton::Primary;
+    let [plots, _, tab] = walk.app.chrome.tabs;
+    walk.click(tab.center(), left);
+    walk.check(
+        walk.app.tab == Tab::Analysis && walk.app.analysis.last.items.is_empty(),
+        "the Analysis tab opens, with nothing in it",
+    );
+    // The pointer rests on a series, and what can be made of it is under that.
+    let row = |walk: &Walk, key: SeriesKey| {
+        let mut rows = walk.app.tree.drawn.series.iter();
+        rows.find(|(of, ..)| *of == key).map(|(_, tick, _)| tick.right_center() + vec2(40.0, 0.0))
+    };
+    if let Some(at) = row(walk, source) {
+        walk.frame(vec![Event::PointerMoved(at)]);
+        for _ in 0..40 {
+            walk.frame(vec![]);
+        }
+    }
+    let adds = walk.app.post.last.adds.clone();
+    let kinds: Vec<_> = adds.iter().map(|(kind, _)| kind.folder()).collect();
+    walk.check(
+        kinds == ["timeseries", "analysis", "highlights"],
+        &format!("a series the pointer rests on says what can be made of it: {kinds:?}"),
+    );
+    if let Some((_, rect)) = adds.get(1) {
+        walk.click(rect.center(), left);
+    }
+    let items = walk.app.post.last.items.clone();
+    if let Some((_, rect)) = items.iter().find(|(name, _)| name == "Spectrum") {
+        walk.click(rect.center(), left);
+    }
+    let made = |walk: &Walk, n: usize| {
+        let d = walk.app.post.results.get(n)?;
+        d.failure.is_none().then(|| d.key())
+    };
+    let Some(spectrum) = made(walk, 0) else {
+        walk.check(false, "…and a spectrum picked there is made");
+        return;
+    };
+    let said = walk.app.analysis.last.captions.first().map(|(_, text, _)| text.clone());
+    walk.check(
+        said.as_deref() == Some("Spectrum"),
+        &format!("…and a spectrum picked there is plotted, with its name below: {said:?}"),
+    );
+
+    // The Derived Menu: nothing is made before Add.
+    walk.act(Action::DeriveDialog(source));
+    let script = |walk: &Walk, key: &str| {
+        let geom = walk.app.post.last.derive.as_ref()?;
+        geom.scripts.iter().find(|(of, _)| of == key).map(|(_, rect)| rect.center())
+    };
+    if let Some(at) = script(walk, "analysis/histogram") {
+        walk.click(at, left);
+    }
+    let before = walk.app.post.results.len();
+    if let Some(geom) = walk.app.post.last.derive.clone() {
+        walk.click(geom.add.center(), left);
+    }
+    let histogram = made(walk, 1);
+    walk.check(
+        before == 1 && histogram.is_some(),
+        "the Derived Menu makes a histogram once Add is pressed, and not before",
+    );
+    let Some(histogram) = histogram else { return };
+
+    // Plots are dragged: from the list to the side of one, and by the header elsewhere.
+    let rect = |walk: &Walk, key: SeriesKey| {
+        let item = walk.app.analysis.pages.active().item_of(key)?;
+        walk.app.analysis.last.items.iter().find(|it| it.id == item).map(|it| it.rect)
+    };
+    if let (Some(at), Some(to)) = (row(walk, other), rect(walk, spectrum)) {
+        walk.drag(at, to.left_center() + vec2(30.0, 0.0));
+    }
+    let beside = rect(walk, other)
+        .zip(rect(walk, spectrum))
+        .is_some_and(|(a, b)| a.right() < b.left() && a.height() == b.height());
+    walk.check(beside, "a series dropped at the left side of a plot is plotted there");
+    let area = walk.app.analysis.last.area;
+    let grip = rect(walk, histogram).map(|r| r.left_top() + vec2(10.0, 16.0));
+    if let Some(at) = grip {
+        walk.drag(at, area.center_bottom() - vec2(0.0, 4.0));
+    }
+    let below = rect(walk, histogram).is_some_and(|r| {
+        (r.width() - area.width()).abs() < 1.0 && r.bottom() > area.bottom() - 2.0
+    });
+    walk.check(below, "a plot dropped at the edge of the page is as wide as all of it");
+
+    // All of it in one picture, with what the plots are drawn in.
+    walk.act(Action::CopyAll);
+    let picture = copied(walk);
+    let lines: Vec<_> =
+        [other, spectrum, histogram].map(|k| walk.app.colour_in(k, walk.app.dark)).into();
+    walk.check(
+        picture.as_ref().is_some_and(|(_, rgba)| lines.iter().all(|&ink| has(rgba, ink))),
+        &format!("the tab is copied as one picture: {:?}", picture.as_ref().map(|p| p.0)),
+    );
+    walk.act(Action::ExportAll);
+    let window = walk.app.export.window.as_ref().map(|w| w.page(0).plots);
+    walk.check(window == Some(0..3), "…and the Export window has all of its plots");
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.settle();
+    walk.app.close_export();
+
+    walk.act(Action::RemoveResult(histogram.file));
+    walk.act(Action::RemoveResult(spectrum.file));
+    let there = walk.app.analysis.pages.active().plotted();
+    walk.check(there == [other], "plots of what is removed are gone from the page");
+    walk.act(Action::RemoveAll);
+    walk.click(plots.center(), left);
+    walk.check(walk.app.tab == Tab::TimeSeries, "…and the Time Series tab is back");
 }
 
 /// A plot's colour, from the menu a right click on it opens: another, one of the palette, and one
@@ -2971,7 +3096,7 @@ fn central_bar(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
         let unit = units::shown(walk.app.unit_of(key).label());
         Some((p.x_at(i), format!("{} {unit}", crate::text::reading(p.y_at(i))).trim().to_owned()))
     };
-    let lines = |said: &crate::pane::Said| -> Vec<String> {
+    let lines = |said: &crate::figure::Said| -> Vec<String> {
         said.boxes.iter().flat_map(|b| &b.lines).map(|l| l.text.clone()).collect()
     };
     let [first, second] = [a, b].map(|k| walk.app.pane.line_of(k).map(|(row, _)| row));
@@ -3393,12 +3518,12 @@ fn copies(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], dir: &Path) {
     walk.click(copy, left);
     let dark = walk.app.dark;
     let ink = walk.app.colour_of(a).unwrap_or_default();
-    let on_screen = |item: &crate::pane::ItemRects| {
+    let on_screen = |item: &crate::plot_header::ItemRects| {
         let (first, last) = (item.rows[0].column, item.rows[item.rows.len() - 1].column);
         [first.width(), last.bottom() - first.top()].map(|s| s.round() as usize)
     };
     // The panels beside it are some fraction of a point wide.
-    let as_large = |size: &[usize; 2], item: &crate::pane::ItemRects| {
+    let as_large = |size: &[usize; 2], item: &crate::plot_header::ItemRects| {
         size.iter().zip(on_screen(item)).all(|(a, b)| a.abs_diff(b) <= 1)
     };
     let one = copied(walk);
@@ -4491,7 +4616,8 @@ fn controls(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], many: FileId) {
             let clear = |p: Pos2| {
                 [&la, &lb].iter().all(|l| {
                     l.windows(2).all(|w| {
-                        crate::pane::off_segment(p.to_vec2(), w[0].to_vec2(), w[1].to_vec2()) > 12.0
+                        crate::figure::off_segment(p.to_vec2(), w[0].to_vec2(), w[1].to_vec2())
+                            > 12.0
                     })
                 })
             };
@@ -4712,7 +4838,7 @@ fn moved_by_hand(walk: &mut Walk, key: SeriesKey, what: &str, axes: Axes) {
         .map(|p| {
             after
                 .windows(2)
-                .map(|w| crate::pane::off_segment(p.to_vec2(), w[0].to_vec2(), w[1].to_vec2()))
+                .map(|w| crate::figure::off_segment(p.to_vec2(), w[0].to_vec2(), w[1].to_vec2()))
                 .fold(f32::MAX, f32::min)
         })
         .fold(0.0, f32::max);

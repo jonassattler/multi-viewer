@@ -2,22 +2,28 @@
 //! function icon of a series opens, the menu of a result's settings, and the dialog of
 //! Options ▸ Post Processing.
 
+use std::fmt::Debug;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::{vec2, CornerRadius, Id, Rect, RichText, Sense, Ui, Vec2};
 use serde_json::{json, Value};
+use tsmodel::SeriesId;
 
 use super::derived::check_job;
 use super::python::Stopper;
 use super::source::{scripts_in, Source};
 use super::{
-    default_folder, default_python, said, Config, Failure, Hello, Kind, PostSettings, Registry,
-    Setting,
+    channel, channel_of, default_folder, default_python, said, Config, Failure, Hello, Kind,
+    PostSettings, Range, Registry, ScriptKind, Setting,
 };
 use crate::app::{Action, App};
 use crate::carbon::{self, Button, Hint, Icon, Severity, Size};
 use crate::chrome;
 use crate::files::{FileId, Pick, SeriesKey};
+use crate::names::Name;
+use crate::search::Pattern;
 use crate::settings::Settings;
 
 /// Where things were drawn last frame: the self-test drives them through egui headless, and can
@@ -35,12 +41,17 @@ pub struct Last {
     /// it says where it has no scripts to list.
     pub items: Vec<(String, Rect)>,
     pub says: Option<String>,
-    /// The fields of the menu of settings while it is open, by the settings' names.
+    /// The fields of the menu of settings while it is open, by the settings' names, and what the
+    /// open list of one that names a series offers.
     pub fields: Vec<(String, Rect)>,
+    pub options: Vec<(String, Rect)>,
     pub reset: Option<Rect>,
     /// The status line's Stop.
     pub stop: Option<Rect>,
     pub dialog: Option<Geom>,
+    /// What floats under a row of the tree in the Analysis tab, and the Derived Menu.
+    pub adds: Vec<(ScriptKind, Rect)>,
+    pub derive: Option<super::derive::Geom>,
 }
 
 /// Where the dialog drew its widgets.
@@ -57,9 +68,15 @@ pub struct Geom {
 
 // --- the icons of a row --------------------------------------------------------------------
 
-/// An icon button of a tree row: teal, on the ground of a button whose menu is open while
-/// `open`.
-fn row_button(ui: &Ui, rect: Rect, response: &egui::Response, icon: Icon, open: bool) {
+/// An icon button of a tree row, in the ink of what scripts of a kind make; on the ground of a
+/// button whose menu is open while `open`.
+fn row_button(
+    ui: &Ui,
+    rect: Rect,
+    response: &egui::Response,
+    (icon, kind): (Icon, ScriptKind),
+    open: bool,
+) {
     let t = carbon::of(ui);
     let ground = if response.is_pointer_button_down_on() {
         t.background_active
@@ -70,7 +87,7 @@ fn row_button(ui: &Ui, rect: Rect, response: &egui::Response, icon: Icon, open: 
     };
     ui.painter().rect_filled(rect, CornerRadius::ZERO, ground);
     let at = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
-    carbon::paint_icon(ui.painter(), at, icon, t.post_process);
+    carbon::paint_icon(ui.painter(), at, icon, kind.colour(t));
 }
 
 /// The function icon of a series, and the menu of scripts it opens.
@@ -87,13 +104,13 @@ pub fn function_button(ui: &mut Ui, app: &mut App, rect: Rect, key: SeriesKey, p
     }
     let response = ui.interact(rect, id, Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-    row_button(ui, rect, &response, Icon::FunctionMath, open);
+    row_button(ui, rect, &response, (Icon::FunctionMath, ScriptKind::TimeSeries), open);
     if response.clicked() && !open {
         app.want_scripts();
     }
-    let response = response.hint("Post processing: make another series of this one");
+    let response = response.hint("Post processing: have a script make something of it");
     let mut acts = Vec::new();
-    let shown = carbon::menu(&response).show(|ui| script_menu(ui, app, key, &mut acts));
+    let shown = carbon::menu(&response).show(|ui| script_menu(ui, app, key, None, &mut acts));
     if let Some(menu) = shown {
         app.post.last.items = menu.inner.items;
         app.post.last.says = menu.inner.says;
@@ -105,9 +122,14 @@ pub fn function_button(ui: &mut Ui, app: &mut App, rect: Rect, key: SeriesKey, p
 
 /// A sentence in a menu, which would space its words to fill the line as it makes its items
 /// fill it.
-fn sentence(ui: &mut Ui, text: &str) {
+pub(super) fn sentence(ui: &mut Ui, text: &str) {
     ui.vertical(|ui| ui.label(text));
 }
+
+/// What opens the Derived Menu, and what that is.
+pub const OPEN_DERIVED: &str = "Open Derived Menu";
+pub const DERIVED_HINT: &str =
+    "What the scripts can make of it, with their settings and an alias set first";
 
 /// How wide the menu of scripts is at most where it says something at length.
 const MENU_W: f32 = 320.0;
@@ -120,10 +142,54 @@ pub struct ScriptMenu {
     pub says: Option<String>,
 }
 
-/// The scripts, each of which makes another series of `key`, and what is done with them.
-pub fn script_menu(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action>) -> ScriptMenu {
+/// What is above some entries of a menu: the scripts of a kind, in its colour and with its icon.
+pub fn kind_heading(ui: &mut Ui, kind: ScriptKind) {
+    let ink = kind.colour(carbon::of(ui));
+    carbon::in_menu(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+            carbon::paint_icon(ui.painter(), rect, kind.icon(), ink);
+            ui.label(carbon::key(ui, kind.title()).color(ink));
+        });
+    });
+}
+
+/// What is said where there are no scripts for something: whether there are none at all, and
+/// where they would have to be.
+pub(super) fn no_scripts(app: &App) -> String {
+    if app.post.scripts().is_empty() {
+        let folders = ScriptKind::ALL.map(ScriptKind::folder);
+        let [first @ .., last] = &folders;
+        format!("There are no scripts in {} or {last} of the folder yet.", first.join(", "))
+    } else {
+        "No script takes this: INPUT in a script says what it takes.".to_owned()
+    }
+}
+
+/// The same where only those of a category are asked for.
+fn none_of(app: &App, only: Option<ScriptKind>) -> String {
+    match only {
+        Some(kind) if app.post.scripts().iter().all(|s| s.kind != kind) => {
+            format!("There are no scripts in {} of the folder yet.", kind.folder())
+        }
+        _ => no_scripts(app),
+    }
+}
+
+/// The scripts, each of which makes something of `key`, or those of one category; and what is done
+/// with them.
+pub fn script_menu(
+    ui: &mut Ui,
+    app: &App,
+    key: SeriesKey,
+    only: Option<ScriptKind>,
+    acts: &mut Vec<Action>,
+) -> ScriptMenu {
     ui.spacing_mut().item_spacing.y = 0.0;
     let registry = &app.post.registry;
+    let mut scripts = app.scripts_for(key);
+    scripts.retain(|s| only.is_none_or(|kind| s.kind == kind));
     let mut items = Vec::new();
     let mut item = |ui: &mut Ui, text: &str| {
         let response = carbon::menu_item(ui, text);
@@ -138,7 +204,9 @@ pub fn script_menu(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action
     let heading = |ui: &mut Ui, text: &str| {
         carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, text)));
     };
-    heading(ui, "Post Processing");
+    if only.is_none() {
+        heading(ui, "Post Processing");
+    }
     match registry {
         Registry::Unknown | Registry::Loading => carbon::in_menu(ui, |ui| {
             ui.horizontal(|ui| {
@@ -150,8 +218,11 @@ pub fn script_menu(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action
             ui.set_width(MENU_W);
             carbon::notification(ui, Severity::Error, |ui| say(ui, &failure.text));
         }),
-        Registry::Loaded(scripts) if scripts.is_empty() => {
-            carbon::in_menu(ui, |ui| say(ui, "There are no scripts in the folder yet."));
+        Registry::Loaded(_) if scripts.is_empty() => {
+            carbon::in_menu(ui, |ui| {
+                ui.set_max_width(MENU_W);
+                say(ui, &none_of(app, only));
+            });
             if item(ui, "Add Example Scripts")
                 .hint(format!("Into {}", app.settings.post.folder().display()))
                 .clicked()
@@ -159,9 +230,13 @@ pub fn script_menu(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action
                 acts.push(Action::AddExamples);
             }
         }
-        Registry::Loaded(scripts) => {
+        Registry::Loaded(_) => {
             egui::ScrollArea::vertical().max_height(LIST_H).show(ui, |ui| {
+                let mut above = None;
                 for s in scripts {
+                    if above.replace(s.kind) != Some(s.kind) {
+                        kind_heading(ui, s.kind);
+                    }
                     // Two can have one name, as a copy that is being changed.
                     ui.push_id(&s.key, |ui| match &s.error {
                         Some(e) => {
@@ -186,14 +261,27 @@ pub fn script_menu(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action
         }
     }
     carbon::menu_divider(ui);
+    if item(ui, OPEN_DERIVED).hint(DERIVED_HINT).clicked() {
+        acts.push(Action::DeriveDialog(key));
+        ui.close();
+    }
     let reading = matches!(registry, Registry::Loading);
     if ui
         .add_enabled_ui(!reading, |ui| item(ui, "Reload Scripts"))
         .inner
-        .hint("Read the scripts again, and make anew what they made")
+        .hint("Read the scripts again, and make anew what the changed ones made")
         .clicked()
     {
         acts.push(Action::ReloadScripts);
+    }
+    if item(ui, "Restart Python")
+        .hint(
+            "For what was installed or changed outside the scripts folder. Everything is made anew",
+        )
+        .clicked()
+    {
+        acts.push(Action::RestartPython);
+        ui.close();
     }
     if item(ui, "Open Scripts Folder")
         .hint(app.settings.post.folder().display().to_string())
@@ -216,7 +304,8 @@ pub fn script_menu(ui: &mut Ui, app: &App, key: SeriesKey, acts: &mut Vec<Action
 pub fn settings_button(ui: &mut Ui, app: &mut App, rect: Rect, id: FileId) {
     let response = ui.interact(rect, ui.scope_id().with(("post settings", id)), Sense::click());
     let mut open = app.post.open == Some(id);
-    row_button(ui, rect, &response, Icon::Settings, open);
+    let kind = app.result(id).map_or(ScriptKind::TimeSeries, |d| d.kind);
+    row_button(ui, rect, &response, (Icon::Settings, kind), open);
     app.post.last.gears.push((id, rect));
     let response = response.hint("The settings of the script that made it");
     carbon::field_menu(&response, &mut open, |ui| settings_menu(ui, app, id));
@@ -239,24 +328,54 @@ pub fn remove_button(ui: &mut Ui, app: &mut App, rect: Rect, id: FileId) {
 
 /// The menu of settings: how wide its names and its fields are.
 const NAME_W: f32 = 120.0;
-const FIELD_W: f32 = 160.0;
+pub(super) const FIELD_W: f32 = 160.0;
+/// How wide a list of series is at least: their names are longer than most fields.
+const CHANNELS_W: f32 = 280.0;
+
+/// What is to be made of `now` and what may be, where it can be limited.
+pub fn range_field(ui: &mut Ui, salt: impl Hash + Debug, now: Range) -> (Rect, Option<Range>) {
+    ui.horizontal(|ui| {
+        field_name(ui, "Range");
+        let mut picked = now;
+        let field = carbon::Dropdown::new(("post range", salt), now.label()).width(FIELD_W);
+        let response = field.show(ui, |ui| {
+            for range in Range::ALL {
+                carbon::option(ui, &mut picked, range, range.label());
+            }
+        });
+        let hint = "All of the series, or only the times the plots of the Time Series tab show: \
+                    then it is made again whenever those are others";
+        (response.hint(hint).rect, (picked != now).then_some(picked))
+    })
+    .inner
+}
 
 fn settings_menu(ui: &mut Ui, app: &mut App, id: FileId) {
     let Some(d) = app.result(id) else { return };
+    let (source, range) = (d.source, d.range);
+    let limited = d.kind == ScriptKind::Analysis && app.kind_of(source) == ScriptKind::TimeSeries;
     let (set, failure) = (d.settings.clone(), d.failure.clone().filter(|_| !d.busy()));
     let name = d.name.clone();
     let settings = app.post.script(&d.script).map(|s| s.settings.clone()).unwrap_or_default();
     let mut fields = Vec::new();
+    let mut options = Vec::new();
     carbon::in_menu(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
         ui.set_width(NAME_W + 8.0 + FIELD_W);
         ui.label(RichText::new(name).font(carbon::semibold(carbon::BODY)));
         for s in &settings {
             let now = set.get(&s.name).unwrap_or(&s.default);
-            let (rect, new) = field(ui, id, s, now);
+            let (rect, new) = field(ui, app, id, source, s, now, &mut options);
             fields.push((s.name.clone(), rect));
             if let Some(value) = new {
                 app.act(Action::SetResult(id, Some((s.name.clone(), value))));
+            }
+        }
+        if limited {
+            let (rect, new) = range_field(ui, id, range);
+            fields.push(("range".to_owned(), rect));
+            if let Some(range) = new {
+                app.act(Action::SetRange(id, range));
             }
         }
         if let Some(failure) = &failure {
@@ -272,7 +391,39 @@ fn settings_menu(ui: &mut Ui, app: &mut App, id: FileId) {
         }
     });
     app.post.last.fields = fields;
+    app.post.last.options = options;
 }
+
+/// Over what is said of the running script: all that Python is still to make.
+pub fn queue_popover(over: egui::Response, app: &App) {
+    let queue = app.queue();
+    if queue.is_empty() {
+        return;
+    }
+    over.hint_ui(|ui| {
+        ui.label(carbon::key(ui, "Post Processing"));
+        for d in queue.iter().take(QUEUE_MOST) {
+            let ink = d.kind.colour(carbon::of(ui));
+            let source = app.info(d.source).map(|s| s.name.as_str()).unwrap_or_default();
+            let doing = app.post.doing().filter(|_| d.runs()).map(|d| d.says());
+            let doing = doing.unwrap_or_else(|| "waits".to_owned());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                carbon::paint_icon(ui.painter(), rect, d.kind.icon(), ink);
+                ui.label(RichText::new(d.label()).color(ink));
+                ui.label(format!("on {source}"));
+                ui.label(RichText::new(doing).color(carbon::of(ui).text_secondary));
+            });
+        }
+        if queue.len() > QUEUE_MOST {
+            ui.label(format!("and {} more", queue.len() - QUEUE_MOST));
+        }
+    });
+}
+
+/// How many results the popover of the queue lists.
+const QUEUE_MOST: usize = 12;
 
 /// What a number changes by for each point it is dragged: a hundredth of what it is, or of its
 /// default where that is more, so that it gets to zero and past it.
@@ -282,24 +433,116 @@ fn drag_speed(now: &Value, default: &Value) -> f64 {
     size(now).max(usual) * 0.01
 }
 
-/// A setting: its name and its field, of the kind its default says. Where the field is, and
-/// what it was set to, if it was.
-fn field(ui: &mut Ui, id: FileId, s: &Setting, now: &Value) -> (Rect, Option<Value>) {
+/// What a field is of, before it.
+pub(super) fn field_name(ui: &mut Ui, name: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(NAME_W, 24.0), Sense::hover());
+    let ink = carbon::of(ui).text_secondary;
+    let font = carbon::sans(carbon::BODY);
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), font, ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(NAME_W);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let at = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, ink);
+}
+
+/// The series of a file a list offers, and what it was made for.
+#[derive(Clone)]
+struct Offered {
+    of: (SeriesKey, u64, u64, String),
+    series: Arc<Vec<SeriesId>>,
+}
+
+/// The field of a setting that names a series of the file `source` is from, and the list it
+/// opens: searched by typing.
+fn channel_field(
+    ui: &mut Ui,
+    app: &App,
+    salt: impl Hash + Debug,
+    source: SeriesKey,
+    now: &Value,
+    options: &mut Vec<(String, Rect)>,
+) -> (Rect, Option<Value>) {
+    let root = app.root_series(source);
+    let of = |id: SeriesId| SeriesKey { file: root.file, series: id };
+    let id = Id::unique(("post channel", salt));
+    let was = channel_of(now);
+    let font = carbon::sans(carbon::BODY);
+    let set = |name: Name| name.job(&font, egui::Color32::PLACEHOLDER);
+    let shown = was.map_or_else(|| Name::plain("Pick a series"), |s| app.series_name(of(s)));
+    let mut picked = was;
+    let mut open = false;
+    let field = carbon::Dropdown::new(id, set(shown.clone())).width(FIELD_W);
+    let field = field.show(ui, |ui| {
+        open = true;
+        ui.set_min_width(CHANNELS_W);
+        let kept = ui.data(|d| d.get_temp::<String>(id));
+        let mut query = kept.clone().unwrap_or_default();
+        let search = carbon::search(ui, &mut query, "post channel query", "Search series", 32.0);
+        if kept.is_none() {
+            // It has just been opened, to be typed in at once.
+            search.request_focus();
+        }
+        let of_list = (root, app.generation, app.aliases.changes(), query.clone());
+        ui.data_mut(|d| d.insert_temp(id, query));
+        let before = ui.data(|d| d.get_temp::<Offered>(id)).filter(|o| o.of == of_list);
+        let list = before.map(|o| o.series).unwrap_or_else(|| {
+            let pattern = Pattern::new(&of_list.3, false);
+            let all = app.dataset(root.file).into_iter().flat_map(|ds| &ds.series);
+            let found = all.filter(|s| {
+                s.id != root.series
+                    && s.dtype.is_plottable()
+                    && (pattern.is_empty() || app.finds(&pattern, of(s.id), &s.name))
+            });
+            let series = Arc::new(found.map(|s| s.id).collect::<Vec<_>>());
+            ui.data_mut(|d| d.insert_temp(id, Offered { of: of_list, series: series.clone() }));
+            series
+        });
+        if list.is_empty() {
+            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "No series is called that")));
+        }
+        carbon::long_list(ui, list.len(), |ui, k| {
+            let name = app.series_name(of(list[k]));
+            let said = name.to_string();
+            let option = carbon::option(ui, &mut picked, Some(list[k]), set(name));
+            options.push((said, option.rect));
+        });
+    });
+    if !open {
+        ui.data_mut(|d| {
+            d.remove::<String>(id);
+            d.remove::<Offered>(id);
+        });
+    }
+    let rect = field.rect;
+    if was.is_some() {
+        field.hint(shown);
+    }
+    let new =
+        picked.filter(|_| picked != was).and_then(|id| Some(channel(id, &app.info(of(id))?.name)));
+    (rect, new)
+}
+
+/// A setting: its name and its field, of the kind its default says, for a script on `source`.
+/// Where the field is, and what it was set to, if it was. What an open list of series offers goes
+/// into `options`.
+pub fn field(
+    ui: &mut Ui,
+    app: &App,
+    id: impl Hash + Debug + Copy,
+    source: SeriesKey,
+    s: &Setting,
+    now: &Value,
+    options: &mut Vec<(String, Rect)>,
+) -> (Rect, Option<Value>) {
     let size = vec2(FIELD_W, 24.0);
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(NAME_W, 24.0), Sense::hover());
-        let ink = carbon::of(ui).text_secondary;
-        let mut job =
-            egui::text::LayoutJob::simple_singleline(s.title(), carbon::sans(carbon::BODY), ink);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(NAME_W);
-        let galley = ui.fonts_mut(|f| f.layout_job(job));
-        let at = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(at, galley, ink);
+        field_name(ui, &s.title());
         // While a number is written, or dragged, the pointer is off its field.
         let number = |ui: &mut Ui, value: egui::DragValue<'_>| {
             carbon::number_field(ui, size, value.update_while_editing(false)).rect
         };
         match &s.kind {
+            Kind::Channel(_) => channel_field(ui, app, (id, &s.name), source, now, options),
             Kind::Bool => {
                 let mut on = now.as_bool().unwrap_or_default();
                 let response = carbon::checkbox(ui, &mut on, "");
@@ -516,7 +759,8 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             }
             carbon::helper(
                 ui,
-                "Every Python file in it is a script, except those whose name begins with _.",
+                "Every Python file in its folders timeseries, analysis, highlights and kpi is a \
+                 script, except those whose name begins with _.",
             );
 
             // Once a folder is written: what is in it.

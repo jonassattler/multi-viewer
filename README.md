@@ -30,9 +30,14 @@ of them was sampled at.
 - **Units.** They are read as [UCUM](https://ucum.org) where possible and converted to the
   ones you choose, for each quantity or for a single series.
 - **Shift, offset and scale** of a series, typed or by dragging its plot.
-- **Post processing in Python.** A script in a folder of yours makes one series out of
-  another, with settings the viewer shows. See
+- **Post processing in Python.** A script in a folder of yours makes something of a series:
+  another series, an analysis or highlights, with settings the viewer shows. See
   [how a script is written](crates/viewer/assets/scripts/README.md).
+- **Analyses:** spectra, histograms, heat maps, one series over another, and whatever else a
+  script makes that is not over time. They have a tab of their own, in which plots are put beside
+  and below one another by dragging them.
+- **Highlights:** points, lines and stretches that a script finds, marked on the plots, the
+  timeline and the map.
 - **Aliases.** A file or a series can be given another name, which is shown in italics
   before its own. An HDF5 dataset with an attribute such as `Alias` comes with one. Legends say the
   names or the aliases, as *Options ▸ Plot Settings* has it.
@@ -67,7 +72,8 @@ window bring its own, as KDE Plasma does.
 **Windows:** `multi-viewer-<version>.exe`, which runs as it is. It is not code-signed, so
 SmartScreen warns the first time: *More info*, then *Run anyway*.
 
-Post processing needs a Python with numpy, chosen under *Options ▸ Post Processing*.
+Post processing, and with it analyses and highlights, needs a Python with numpy, chosen under
+*Options ▸ Post Processing*.
 
 ## Using it
 
@@ -177,6 +183,37 @@ tiles are sharp however near they are, and light or dark: like the viewer, or as
 under *Options ▸ Maps*. The names of places, streets and water are written over them, and the
 numbers of roads, but not over a path. A name is as it is written there, and in English or German
 where the viewer has no letters for that.
+
+### Analysis
+
+The function icon beside a series lists the scripts that take it, and *Add Example Scripts* there
+puts some to begin with into the scripts folder. What a script makes is listed below the series, in a
+colour and with an icon that say what it is:
+
+| | |
+|---|---|
+| Blue | A time series, plotted wherever the series can be |
+| Magenta | An analysis, plotted in the *Analysis* tab |
+| Teal | Highlights, drawn on what they were made from |
+
+In the *Analysis* tab, rest the pointer on a series and the ways to go on appear below it. *Open
+Derived Menu*, with a right click, has all scripts that take the series, with their settings and an
+alias set before anything is made. An analysis can be made of the whole series or, with *Range* set to
+*Time Window*, of the times the *Time Series* tab shows, and it is made again when those change.
+
+- **Tabs.** *+* adds one, a double click on its name renames it, and dragging it moves it.
+- **Dragging a plot,** by its header or out of the list, onto the edge of another puts it at that side.
+  Onto the middle of one it joins it in a group, onto the edge of the whole tab it is beside
+  all of them, and onto the name of another tab it moves there. What is between two plots can be
+  dragged, too.
+- **Groups** have a choice for the x axis besides that for the y axis: the same for all, one each in one
+  plot, or a plot each. Plots over different things, such as a spectrum and a histogram, can so be in
+  one.
+- ***Linked Zoom*** moves the plots together whose x is the same.
+- **The settings of a plot** make its axes logarithmic, or linear.
+- ***Export*** at the right of the tabs copies or saves the whole tab as one picture.
+
+Below each plot is what made it, with those of its settings that are not as the script has them.
 
 ### Getting a map
 

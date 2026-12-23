@@ -31,6 +31,7 @@ use tsmodel::{Pass, Stay, Track};
 
 use super::bands::{self, Band, Bands, Ground};
 use super::earth::Earth;
+use super::highlights::{self, around_bands};
 use super::line::{Line, OnMap};
 use super::{dialog, length_unit, path_menu, Kind, PathKey, PathState};
 use crate::app::{Action, App, Selection};
@@ -39,10 +40,12 @@ use crate::colourmap;
 use crate::controls;
 use crate::cursor;
 use crate::export::{self, ui::Has};
-use crate::files::SeriesKey;
+use crate::figure::{self, Paint};
+use crate::files::{FileId, SeriesKey};
+use crate::highlights::Group;
 use crate::layout::Dragged;
 use crate::names::Name;
-use crate::pane::{self, Paint};
+use crate::pane;
 use crate::pixels::Pixels;
 use crate::same::Same;
 use crate::slider::{Hold, Marked, Moved, Slider};
@@ -231,6 +234,9 @@ pub struct Geometry {
     pub marks: Vec<(PathKey, Pos2, bool)>,
     /// What marks where the part of a path begins that the plots show, and where it ends.
     pub ends: Vec<End>,
+    /// What is highlighted, and the one of these the pointer is on.
+    pub highlights: Vec<highlights::Drawn>,
+    pub highlight: Option<(FileId, usize)>,
     /// On the map of the Earth what says how long something is, and on both the place under the
     /// pointer, as it is written.
     pub scale: Option<(Rect, basemap::ScaleBar)>,
@@ -374,6 +380,8 @@ pub(super) struct Shown {
     pub window: [f64; 2],
     /// The series that are drawn beside it.
     pub bands: Vec<Band>,
+    /// What is highlighted of it, at its own times.
+    pub groups: Vec<Group>,
 }
 
 impl Shown {
@@ -436,7 +444,7 @@ impl Value {
     fn of(app: &App, band: &Band, time: f64) -> Option<Value> {
         let value = band.at(time)?;
         let says = app.shows(band.key).value(value);
-        let says = pane::line_of(None, says, &pane::unit_shown(app, band.key)).text;
+        let says = figure::line_of(None, says, &figure::unit_shown(app, band.key)).text;
         Some(Value { ink: band.colour(value)?, name: app.series_name(band.key), says })
     }
 }
@@ -581,8 +589,8 @@ struct Lines {
 }
 
 /// What the figure has of them: of each its colour, the window of its times, and whether there are
-/// series beside it; and what is under them.
-type Drawn = (Vec<(Color32, [f64; 2], bool)>, Color32);
+/// series beside it, and what is highlighted of it; and what is under them.
+type Drawn = (Vec<(Color32, [f64; 2], bool, Vec<Group>)>, Color32);
 
 /// The map of x and y.
 #[derive(Default)]
@@ -823,6 +831,7 @@ impl MapState {
                 .paint_at(ui, Rect::from_center_size(pane.center(), Vec2::splat(24.0)));
         }
         self.ends(ui, pane, kind, &shown);
+        self.highlights(ui, app, pane, kind, &shown);
         self.marks(ui, pane, kind, &spots);
         let mut tags = Vec::new();
         let mut x = figure.right();
@@ -1231,6 +1240,21 @@ impl MapState {
         });
     }
 
+    /// Mark what is highlighted, and say what the pointer is on of that.
+    fn highlights(&mut self, ui: &Ui, app: &App, pane: Rect, kind: Kind, shown: &[Shown]) {
+        let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
+        self.last.highlights = highlights::paint(&p, app.dark, pane, shown, |path, place, time| {
+            Some(self.at(kind, pane, place)? + self.bands.moved(path, time))
+        });
+        let at = ui.input(|i| i.pointer.latest_pos().filter(|_| !i.pointer.any_down()));
+        let on = |at: &Pos2| ui.ctx().layer_id_at(*at).is_none_or(|l| l == ui.layer_id());
+        let at = at.filter(|at| ui.is_enabled() && pane.contains(*at) && on(at));
+        self.last.highlight = at.and_then(|at| highlights::under(&self.last.highlights, at));
+        if let Some(which) = self.last.highlight {
+            crate::highlights::say(ui, app, which);
+        }
+    }
+
     /// Mark the places that are pointed at.
     fn marks(&mut self, ui: &Ui, pane: Rect, kind: Kind, spots: &[Spot]) {
         let t = carbon::of(ui);
@@ -1328,7 +1352,7 @@ impl MapState {
         let stood = far <= 0.0;
         slider.paint_ground(ui);
         let (unit, per) = if metres { length_unit(far) } else { ("", 1.0) };
-        let ruler = self.ruler.get_or_insert_with(pane::base_figure);
+        let ruler = self.ruler.get_or_insert_with(figure::base_figure);
         let height = f64::from(track.height());
         let steps = if stood {
             vec![(0.0, "0".to_owned())]
@@ -1728,6 +1752,7 @@ pub(super) fn shown(app: &App, kind: Kind) -> Vec<Shown> {
             offset,
             window: window.map(|t| t - offset),
             bands: Vec::new(),
+            groups: app.highlights_on_path(p, offset, &offsets),
         })
     });
     shown.collect()
@@ -1805,10 +1830,10 @@ impl Map {
         let t = carbon::of(ui);
         let around = self.around();
         let view = self.view.get_or_insert_with(|| {
-            let mut figure = pane::base_figure();
+            let mut figure = figure::base_figure();
             // All of these are done here, for both ways at once.
             let _ = figure.set_bool("viewGestures", false);
-            pane::view_of(figure).with_label("Map")
+            figure::view_of(figure).with_label("Map")
         });
         view.strokes = if app.settings.antialias { Strokes::Feathered } else { Strokes::Triangles };
         let paint = Paint {
@@ -1890,10 +1915,11 @@ impl Map {
             self.drawn = None;
         }
         let (Some(view), Some(lines)) = (&mut self.view, &self.lines) else { return pane };
-        let of = shown.iter().map(|s| (s.colour, s.window, s.is_banded())).collect();
+        let of =
+            shown.iter().map(|s| (s.colour, s.window, s.is_banded(), s.groups.clone())).collect();
         let drawn = (of, t.background);
         if self.drawn.as_ref() != Some(&drawn) {
-            draw_lines(&mut view.figure, shown, &lines.lines, t.background, 1.0);
+            draw_lines(&mut view.figure, shown, &lines.lines, t, 1.0);
             self.drawn = Some(drawn);
         }
         let _ = view.figure.set_view(sees[0], sees[1], sees[2], sees[3]);
@@ -1930,7 +1956,10 @@ impl Map {
         };
         bands.make(shown, sees, place.per, |_, _| 0.25 / place.per, |_, _| [place.per; 2], |at| at);
         let ground = Ground::on_screen(t, false);
+        let under_them = p.add(egui::Shape::Noop);
         bands.paint(&p, shown, &ground, on_screen, |at| at);
+        let of: Vec<&Line> = lines.lines.iter().collect();
+        p.set(under_them, around_bands(shown, &of, bands, on_screen, |at| at, &ground));
         self.told = Told::paint(&p, t, pane, spots, under, |[x, y]| {
             let [x, y] = [x, y].map(|v| about(v, 1.0 / place.per));
             let unit = if metres { " m" } else { "" };
@@ -2069,7 +2098,7 @@ pub(super) fn bounds(shown: &[Shown]) -> Option<[f64; 4]> {
 pub(super) fn paint_band(app: &App, ui: &Ui, pane: Rect, from: Pos2, to: Pos2) {
     let t = carbon::of(ui);
     let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
-    let fill = t.interactive.gamma_multiply(pane::SELECTS);
+    let fill = t.interactive.gamma_multiply(figure::SELECTS);
     let edge = Stroke::new(1.0, t.interactive);
     p.rect(band(app, ui, pane, from, to), CornerRadius::ZERO, fill, edge, StrokeKind::Inside);
 }
@@ -2086,14 +2115,14 @@ pub(super) fn plane_lines(shown: &[Shown], area: [f64; 4], per: f64) -> Vec<Line
     shown.iter().map(|s| Line::new(&s.track, area, 0.25 / per, &map)).collect()
 }
 
-/// Those lines on a figure, so many times as wide as on the screen: all of each, faint, and over
-/// those of every path what the plots show. Not those of paths with series beside them, which are
-/// painted with these.
+/// Those lines on a figure, so many times as wide as on the screen: what is highlighted, over that
+/// all of each, faint, and over those of every path what the plots show. Not those of paths with
+/// series beside them, which are painted with these.
 pub(super) fn draw_lines(
     figure: &mut Figure,
     shown: &[Shown],
     lines: &[Line],
-    ground: Color32,
+    t: &carbon::Tokens,
     wider: f32,
 ) {
     let _ = figure.clear();
@@ -2103,13 +2132,17 @@ pub(super) fn draw_lines(
             return;
         }
         if let Ok(line) = figure.add_path(&x, &y, "") {
-            let _ = figure.set_line_colour(line, Some(pane::rgba(stroke.color, 1.0)));
+            let _ = figure.set_line_colour(line, Some(figure::rgba(stroke.color, 1.0)));
             let _ = figure.set_line_number(line, "width", f64::from(stroke.width));
         }
     };
     let alone = || shown.iter().zip(lines).filter(|(s, _)| !s.is_banded());
+    let around = Stroke::new(highlights::width(wider), t.post_highlight);
+    for stretch in alone().flat_map(|(s, line)| highlights::stretches(s, line, |at| at)) {
+        add(&stretch, around);
+    }
     for (s, line) in alone() {
-        add(&line.at, faint(s, ground, wider));
+        add(&line.at, faint(s, t.background, wider));
     }
     for (s, line) in alone() {
         let line = line.between(s.window, |t| s.track.at(t));

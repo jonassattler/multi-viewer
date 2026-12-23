@@ -135,6 +135,20 @@ pub fn data_folder(only_here: bool) -> PathBuf {
     data.join("multi-viewer")
 }
 
+/// The folder the platform has for what a program keeps only to be faster the next time, and in
+/// it the viewer's.
+pub fn cache_folder() -> PathBuf {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let home = || std::env::home_dir().unwrap_or_default();
+    if cfg!(windows) {
+        data_folder(true).join("cache")
+    } else if cfg!(target_os = "macos") {
+        home().join("Library").join("Caches").join("multi-viewer")
+    } else {
+        var("XDG_CACHE_HOME").unwrap_or_else(|| home().join(".cache")).join("multi-viewer")
+    }
+}
+
 impl Drop for OpenFile {
     /// Closed while it is being opened, it is not looked through to its end.
     fn drop(&mut self) {
@@ -413,7 +427,7 @@ pub enum Msg {
     Post {
         id: FileId,
         stamp: u64,
-        result: Result<Arc<DatasetHandle>, crate::post::Failure>,
+        result: Result<crate::post::made::Made, crate::post::Failure>,
     },
     /// Which Python the setting `python` names.
     Python {

@@ -22,11 +22,11 @@ use crate::app::{Action, App, Selection, SeriesData};
 use crate::carbon::{self, Button, Hint, Icon, Size};
 use crate::chrome;
 use crate::files::{FileId, OpenFile, SeriesKey, Status};
-use crate::geo;
 use crate::layout::Dragged;
 use crate::names::{Aliases, Name, Named};
-use crate::post::{self, Derived};
+use crate::post::{self, derive::Rests, Derived, ScriptKind};
 use crate::search::Pattern;
+use crate::tab::Tab;
 use crate::text;
 use crate::units::{self, QuantityFilter};
 
@@ -145,6 +145,8 @@ pub struct TreeState {
     pub selectable: Vec<SeriesKey>,
     /// Series Select All waits to plot until the user says yes.
     pub confirm: Option<Vec<SeriesKey>>,
+    /// The row the pointer rests on, for what floats under it.
+    pub rests: Option<Rests>,
     pub units: Vec<(String, usize)>,
     /// What `units` were counted for: the files' state and the units set by hand.
     units_for: Option<u64>,
@@ -614,7 +616,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     app.tree.drawn.options = Some(more.show(ui, |ui| options(ui, app)).0.rect);
     ui.add_space(4.0);
 
-    let plotted: Vec<SeriesKey> = app.pane.model.plotted().collect();
+    let plotted = app.plotted_here();
     let results = &app.post.results;
     let (units, aliases) = (&app.unit_overrides, &app.aliases);
     let by_alias = app.settings.search_aliases;
@@ -643,10 +645,16 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
                 let half = ((ui.available_width() - 1.0) / 2.0).floor();
-                let any = !plotted.is_empty() || !app.geo.on_map().is_empty();
+                let (any, hint) = match app.on_a_page() {
+                    true => (!plotted.is_empty(), "Take every plot off the tab that is open"),
+                    false => (
+                        !plotted.is_empty() || !app.geo.on_map().is_empty(),
+                        "Untick every time series: the plot pane and the map are emptied",
+                    ),
+                };
                 if ui
                     .add_enabled(any, Button::secondary("Remove All").width(half))
-                    .hint("Untick every time series: the plot pane and the map are emptied")
+                    .hint(hint)
                     .clicked()
                 {
                     app.act(Action::RemoveAll);
@@ -662,6 +670,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     }
 
     let rows = std::mem::take(&mut app.tree.rows);
+    let list = ui.available_rect_before_wrap();
+    let mut under = Vec::new();
     // Set out here too: the scroll area takes each row to be as tall as a row and this gap,
     // and laid out closer than that the last rows of a long list were out of its reach.
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -672,11 +682,18 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for row in &rows[range] {
-                draw_row(ui, app, row, ROW_H);
+                let rect = draw_row(ui, app, row, ROW_H);
+                if let Row::Series { key, depth, .. } = row {
+                    under.push((*key, rect, icon_rect(rect, *depth).left()));
+                }
             }
         },
     );
     app.tree.rows = rows;
+    if app.on_a_page() {
+        under.retain(|(key, ..)| app.can_process(*key));
+        post::derive::float(ui, app, &under, list);
+    }
 }
 
 /// No files yet: Carbon's empty state, with the one thing to do.
@@ -701,7 +718,7 @@ fn empty(ui: &mut Ui, app: &mut App) {
 
 /// What Select All would plot now: what the search and options show, less what is plotted.
 pub fn select_all(app: &App) -> Vec<SeriesKey> {
-    let plotted: std::collections::HashSet<SeriesKey> = app.pane.model.plotted().collect();
+    let plotted: std::collections::HashSet<SeriesKey> = app.plotted_here().into_iter().collect();
     app.tree.selectable.iter().copied().filter(|k| !plotted.contains(k)).collect()
 }
 
@@ -908,7 +925,7 @@ fn warning(ui: &Ui, rect: Rect, right: f32) -> Rect {
     r
 }
 
-fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, row_h: f32) {
+fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, row_h: f32) -> Rect {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click_and_drag());
     match row {
@@ -936,6 +953,7 @@ fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, row_h: f32) {
             );
         }
     }
+    rect
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1179,8 +1197,14 @@ fn series_row(
     let Some(ds) = app.dataset(key.file).cloned() else { return };
     let Some(s) = ds.series(key.series) else { return };
     let t = carbon::of(ui);
-    let plotted = app.pane.model.contains(key);
-    let plottable = s.dtype.is_plottable();
+    let kind = app.kind_of(key);
+    let marks = kind == ScriptKind::Highlight;
+    let plotted = match app.result(key.file) {
+        Some(d) if marks => d.shown,
+        _ => app.is_plotted(key),
+    };
+    let numbers = s.dtype.is_plottable();
+    let plottable = app.fits_tab(key) || marks;
     let selected = app.selection == Selection::Series(key);
     row_background(ui, rect, selected, response.hovered());
 
@@ -1195,20 +1219,28 @@ fn series_row(
         ui.painter().rect_filled(box_rect.expand(4.0), 0.0, t.background_hover);
     }
     carbon::paint_checkbox(ui.painter(), t, box_rect, plotted, plottable);
-    if tick.clicked() {
-        app.act(Action::Toggle(key));
-    }
-    let tick = if plottable {
+    let toggle = || match marks {
+        true => Action::ShowHighlights(key.file, !plotted),
+        false => Action::Toggle(key),
+    };
+    let tick = if marks {
+        tick.hint(if plotted { "Hide the highlights" } else { "Show the highlights" })
+    } else if plottable {
         tick.hint(if plotted { "Remove from the plot" } else { "Plot" })
+    } else if numbers {
+        tick.hint("It is not over time: it is drawn in the Analysis tab")
     } else {
         tick.hint(format!("{} values cannot be plotted", s.dtype))
     };
+    if tick.clicked() {
+        app.act(toggle());
+    }
     let _ = tick;
     let mut x = after(box_rect);
 
     // The colour it is drawn in, while it is: in its plot, or on the map alone.
-    let on_map = !plotted && app.geo.on_map().contains(&key);
-    if plotted || on_map {
+    let on_map = !plotted && !app.on_a_page() && app.geo.on_map().contains(&key);
+    if (plotted && !marks) || on_map {
         if let Some(swatch) = if on_map { app.map_swatch(key) } else { app.swatch(key) } {
             swatch.dot(ui.painter(), egui::pos2(x + 4.0, rect.center().y), 4.0);
         }
@@ -1225,13 +1257,23 @@ fn series_row(
     };
     let made = app.result(key.file).map(|d| {
         let has_settings = app.post.script(&d.script).is_some_and(|s| !s.settings.is_empty());
+        let has_settings = has_settings || kind == ScriptKind::Analysis;
         let failure = d.failure.clone().filter(|_| !d.busy());
-        (d.label(), has_settings, d.keeps_waiting(), failure)
+        // What it waits for: Python, or another one.
+        let waits = d.keeps_waiting().then(|| match app.post.doing().filter(|_| d.runs()) {
+            Some(doing) if !doing.says().is_empty() => format!("Being made: {}", doing.says()),
+            Some(_) => "Being made".to_owned(),
+            None => "Waits for its turn".to_owned(),
+        });
+        (d.label(), has_settings, waits, failure)
     });
     if made.is_some() {
         post::ui::remove_button(ui, app, button(), key.file);
     }
-    post::ui::function_button(ui, app, button(), key, plottable);
+    // On a page of the Analysis tab that floats under it.
+    if !marks && !app.on_a_page() {
+        post::ui::function_button(ui, app, button(), key, numbers);
+    }
     if made.as_ref().is_some_and(|(_, has_settings, ..)| *has_settings) {
         post::ui::settings_button(ui, app, button(), key.file);
     }
@@ -1250,8 +1292,10 @@ fn series_row(
         carbon::spinner(ui, 16.0).paint_at(ui, at.shrink(2.0));
         right = at.left() - 4.0;
     } else if let Some((_, _, waits, failure)) = &made {
-        if *waits {
+        if let Some(waits) = waits {
             carbon::spinner(ui, 16.0).paint_at(ui, at.shrink(2.0));
+            let id = ui.scope_id().with(("made", key.file));
+            ui.interact(at, id, Sense::hover()).hint(waits.as_str());
             right = at.left() - 4.0;
         } else if failure.is_some() {
             let (colour, icon, inner) = carbon::Severity::Error.look(t);
@@ -1264,17 +1308,21 @@ fn series_row(
     // called after the script here, its source being the row above.
     let font = carbon::sans(carbon::BODY);
     let (name, ink) = match &made {
-        Some((label, ..)) => (label.as_str(), t.post_process),
+        Some((label, ..)) => (label.as_str(), kind.colour(t)),
         None => (s.name.as_str(), t.text_primary),
     };
     let name = Name::after(app.aliases.of(Named::Series(key)), name);
-    let text_colour = if plottable { ink } else { t.text_disabled };
+    let text_colour = if numbers { ink } else { t.text_disabled };
     app.post.last.names.push((key, egui::pos2(x, rect.center().y), text_colour));
     // The unit shown is the one in force: the file's, or the one assigned to it here. It stays
     // whole, and the name is cut to what it leaves, unless it is so long that it would take
     // more than half of the row.
     let room = (right - x).max(10.0);
-    let unit = units::shown(app.unit_of(key).label());
+    // Highlights have none: how many there are stands there.
+    let unit = match app.result(key.file).filter(|d| marks && d.handle.is_some()) {
+        Some(d) => d.highlights().len().to_string(),
+        None => units::shown(app.unit_of(key).label()),
+    };
     let (unit, unit_w) = match unit.as_str() {
         "" => (unit, 0.0),
         _ => {
@@ -1301,12 +1349,12 @@ fn series_row(
     );
 
     if response.double_clicked() && plottable {
-        app.act(Action::Toggle(key));
+        app.act(toggle());
     } else if response.clicked() {
         app.act(Action::Select(Selection::Series(key)));
     }
-    if response.drag_started() && plottable {
-        app.pane.start_drag(Dragged::Series(key), app.legend(key), app.swatch(key));
+    if response.drag_started() && plottable && !marks {
+        app.start_drag(Dragged::Series(key), app.legend(key), app.swatch(key));
     }
     alias_menu(app, response, Named::Series(key));
     if !response.dragged() {
@@ -1339,7 +1387,35 @@ fn alias_menu(app: &mut App, response: &egui::Response, of: Named) {
             }
         }
         let Named::Series(key) = of else { return };
-        if app.geo.tab != geo::Tab::Geospatial || !app.plottable(key) {
+        if app.can_process(key) {
+            let item = carbon::menu_item(ui, post::ui::OPEN_DERIVED);
+            app.tree.drawn.menu.push((post::ui::OPEN_DERIVED.to_owned(), item.rect));
+            if item.hint(post::ui::DERIVED_HINT).clicked() {
+                app.act(Action::DeriveDialog(key));
+                ui.close();
+            }
+        }
+        if let Some(d) = app.result(key.file).filter(|d| d.kind == ScriptKind::Highlight) {
+            if app.kind_of(d.source) != ScriptKind::TimeSeries {
+                return;
+            }
+            let (id, attached) = (d.id, d.attached());
+            carbon::menu_divider(ui);
+            let (name, hint) = match attached {
+                false => {
+                    ("Attach to Time", "Show them on every plot over time, and on the timeline")
+                }
+                true => ("Detach from Time", "Show them on the plots of their series alone"),
+            };
+            let item = carbon::menu_item(ui, name);
+            app.tree.drawn.menu.push((name.to_owned(), item.rect));
+            if item.hint(hint).clicked() {
+                app.act(Action::AttachHighlights(id, !attached));
+                ui.close();
+            }
+            return;
+        }
+        if app.tab != Tab::Geospatial || !app.plottable(key) {
             return;
         }
         carbon::menu_divider(ui);
