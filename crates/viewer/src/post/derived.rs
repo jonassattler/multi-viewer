@@ -7,12 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use tsmodel::{Dataset, DatasetHandle, SeriesId};
+use tsmodel::{Dataset, DatasetHandle, GroupId, SeriesId, TimeBase, TimeBaseId, Unit};
 
-use super::asked::{Asked, File};
-use super::made::{self, blank, nothing, time_unit, unit_text, Analysis, Highlight, Made, Output};
+use super::asked::{is_in, Asked, File};
+use super::made::{
+    self, blank, nothing, time_unit, unit_text, Analysis, Highlight, Kpi, Made, Output,
+};
 use super::python::{Config, Nobody, Python, Stopper};
-use super::{said, spoken, Changed, Failure, Kind, Registry, Script, ScriptKind};
+use super::{said, spoken, Changed, Failure, Input, Kind, Registry, Script, ScriptKind};
 use crate::app::{App, SeriesData};
 use crate::files::{FileId, Jobs, Msg, SeriesKey};
 use crate::names::Named;
@@ -23,7 +25,40 @@ const PATIENCE: Duration = Duration::from_millis(300);
 /// How long the time window has to stay as it is before what is made of it is made again.
 const STILL: Duration = Duration::from_millis(250);
 
-/// Of which times an analysis is made.
+/// What a script is run on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MadeOf {
+    /// A series of a file, or what another script made.
+    Series(SeriesKey),
+    /// A group of a file with all that is in it, or all of a file: only KPIs are of those.
+    Group(FileId, GroupId),
+    File(FileId),
+}
+
+impl From<SeriesKey> for MadeOf {
+    fn from(key: SeriesKey) -> MadeOf {
+        MadeOf::Series(key)
+    }
+}
+
+impl MadeOf {
+    /// The file it is in, or the result it is.
+    pub fn file(self) -> FileId {
+        match self {
+            MadeOf::Series(key) => key.file,
+            MadeOf::Group(file, _) | MadeOf::File(file) => file,
+        }
+    }
+
+    pub fn series(self) -> Option<SeriesKey> {
+        match self {
+            MadeOf::Series(key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
+/// Of which times an analysis is made, or KPIs are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Range {
     #[default]
@@ -46,7 +81,7 @@ impl Range {
 /// What a script is to make: what is asked for when a result is added.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Order {
-    pub source: SeriesKey,
+    pub source: MadeOf,
     /// The script's key.
     pub script: String,
     /// What is set, where that is not the default.
@@ -58,18 +93,18 @@ pub struct Order {
 
 impl Order {
     /// That of a script with its settings as they are.
-    pub fn new(source: SeriesKey, script: &str) -> Order {
+    pub fn new(source: impl Into<MadeOf>, script: &str) -> Order {
         let settings = Changed::new();
         let (script, alias) = (script.to_owned(), String::new());
-        Order { source, script, settings, range: Range::Whole, alias }
+        Order { source: source.into(), script, settings, range: Range::Whole, alias }
     }
 }
 
-/// What a script makes of a series, or of an analysis.
+/// What a script makes of a series or of an analysis, or of a group or a file.
 pub struct Derived {
     /// Its id, out of the same numbers as the files'.
     pub id: FileId,
-    pub source: SeriesKey,
+    pub source: MadeOf,
     /// The script's key, and its name when it was last read.
     pub script: String,
     pub name: String,
@@ -165,6 +200,14 @@ impl Derived {
         }
     }
 
+    /// The KPIs, once there are any.
+    pub fn kpis(&self) -> Option<&Arc<[Kpi]>> {
+        match &self.output {
+            Output::Kpis(all) => Some(all),
+            _ => None,
+        }
+    }
+
     pub(crate) fn all_highlights(&self) -> Option<&Arc<[Highlight]>> {
         match &self.output {
             Output::Highlights(all) => Some(all),
@@ -224,8 +267,8 @@ fn process_job(jobs: &Jobs, host: &Arc<super::python::Host>, config: Config, req
         let Request { id, stamp, kind, header, mut asked, source, blank } = request;
         let result = host.call(&config, stops, &header, &mut asked).and_then(|answer| {
             let time = || {
-                let time = asked.handle.time_of(asked.source);
-                time.map_err(|e| Failure::new(e.to_string()))
+                let source = asked.source.ok_or_else(|| Failure::new("it has no time"))?;
+                asked.handle.time_of(source).map_err(|e| Failure::new(e.to_string()))
             };
             made::result(kind, blank, &source, time, answer)
         });
@@ -273,17 +316,62 @@ impl App {
         self.result(key.file).map_or(ScriptKind::TimeSeries, |d| d.kind)
     }
 
-    /// The file a result was made from in the end; a file is its own.
-    pub fn root(&self, id: FileId) -> FileId {
-        self.root_series(SeriesKey { file: id, series: SeriesId(0) }).file
+    /// What there is to run a script on; None where nothing can be made of it.
+    fn input_of(&self, source: MadeOf) -> Option<Input> {
+        match source {
+            MadeOf::Series(key) => match self.kind_of(key) {
+                ScriptKind::TimeSeries => Some(Input::Series),
+                ScriptKind::Analysis => Some(Input::Analysis),
+                ScriptKind::Highlight | ScriptKind::Kpi => None,
+            },
+            MadeOf::Group(..) => Some(Input::Group),
+            MadeOf::File(_) => Some(Input::File),
+        }
     }
 
-    /// The series of a file a result was made from in the end.
-    pub fn root_series(&self, mut key: SeriesKey) -> SeriesKey {
-        while let Some(d) = self.result(key.file) {
-            key = d.source;
+    /// The file a result was made from in the end; a file is its own.
+    pub fn root(&self, mut id: FileId) -> FileId {
+        while let Some(d) = self.result(id) {
+            id = d.source.file();
         }
-        key
+        id
+    }
+
+    /// What of a file something was made from in the end.
+    pub fn root_of(&self, mut source: MadeOf) -> MadeOf {
+        while let Some(d) = self.result(source.file()) {
+            source = d.source;
+        }
+        source
+    }
+
+    /// The series of a file a result was made from in the end; None if that was no series.
+    pub fn root_series(&self, key: SeriesKey) -> Option<SeriesKey> {
+        self.root_of(key.into()).series()
+    }
+
+    /// The groups something is in, the outermost first: those of what it was made from in the
+    /// end, with the group itself where it is one.
+    pub fn groups_of(&self, source: MadeOf) -> Vec<&str> {
+        let root = self.root_of(source);
+        let group = match root {
+            MadeOf::Series(key) => self.info(key).and_then(|s| s.group),
+            MadeOf::Group(_, group) => Some(group),
+            MadeOf::File(_) => None,
+        };
+        self.dataset(root.file()).map_or_else(Vec::new, |ds| crate::app::groups_to(ds, group))
+    }
+
+    /// What it is called where it is.
+    pub(crate) fn plain_name(&self, source: MadeOf) -> String {
+        match source {
+            MadeOf::Series(key) => self.info(key).map_or_else(String::new, |s| s.name.clone()),
+            MadeOf::Group(file, group) => {
+                let group = self.dataset(file).and_then(|ds| ds.group(group));
+                group.map_or_else(String::new, |g| g.name.clone())
+            }
+            MadeOf::File(file) => self.file(file).map_or_else(String::new, |f| f.name()),
+        }
     }
 
     /// `id`, a file's or a result's, and every result made from it, directly or not.
@@ -291,7 +379,7 @@ impl App {
         let mut ids = HashSet::from([id]);
         // A result comes after what it was made from.
         for d in &self.post.results {
-            if ids.contains(&d.source.file) {
+            if ids.contains(&d.source.file()) {
                 ids.insert(d.id);
             }
         }
@@ -387,34 +475,81 @@ impl App {
         self.generation += 1;
     }
 
-    /// Whether a script can run on a series, or on what an analysis made of one.
-    pub fn can_process(&self, key: SeriesKey) -> bool {
-        let numbers = self.info(key).is_some_and(|s| s.dtype.is_plottable());
-        numbers && self.kind_of(key) != ScriptKind::Highlight
+    /// Whether a script can run on something: on a series of numbers, on what an analysis made of
+    /// one, or on what has such a series in it.
+    pub fn can_process(&self, source: impl Into<MadeOf>) -> bool {
+        let source = source.into();
+        let numbers = match source {
+            MadeOf::Series(key) => self.info(key).is_some_and(|s| s.dtype.is_plottable()),
+            MadeOf::Group(file, group) => self.dataset(file).is_some_and(|ds| {
+                ds.series.iter().any(|s| s.dtype.is_plottable() && is_in(ds, s, group))
+            }),
+            MadeOf::File(file) => {
+                let ds = self.dataset(file).filter(|_| self.handle_of(file).is_some());
+                ds.is_some_and(|ds| ds.series.iter().any(|s| s.dtype.is_plottable()))
+            }
+        };
+        numbers && self.input_of(source).is_some()
     }
 
-    /// The scripts that take a series, or what an analysis made; and those that cannot be used,
-    /// to say why.
-    pub fn scripts_for(&self, key: SeriesKey) -> Vec<&Script> {
-        let kind = self.kind_of(key);
-        self.post.scripts().iter().filter(|s| s.is_offered() && s.takes(kind)).collect()
+    /// The scripts that take something; and those that cannot be used, to say why.
+    pub fn scripts_for(&self, source: impl Into<MadeOf>) -> Vec<&Script> {
+        let Some(input) = self.input_of(source.into()) else { return Vec::new() };
+        self.post.scripts().iter().filter(|s| s.takes(input)).collect()
     }
 
-    /// The first series of a source's file, but for itself, that a setting's search finds.
-    pub(crate) fn channel_for(&self, source: SeriesKey, find: &str) -> Option<Value> {
+    /// Whether what a script of this kind makes of something can be of the time window alone.
+    pub fn can_be_limited(&self, kind: ScriptKind, source: MadeOf) -> bool {
+        match kind {
+            ScriptKind::Analysis => self.input_of(source) == Some(Input::Series),
+            ScriptKind::Kpi => true,
+            ScriptKind::TimeSeries | ScriptKind::Highlight => false,
+        }
+    }
+
+    /// The series of a source's file out of some that is the nearest to it: in the innermost of the
+    /// groups it is in, and the first of those.
+    pub(crate) fn nearest(
+        &self,
+        source: MadeOf,
+        some: impl Iterator<Item = SeriesId>,
+    ) -> Option<SeriesId> {
+        let root = self.root_of(source);
+        let ds = self.dataset(root.file())?;
+        let up = |group: Option<GroupId>| {
+            let above = |g: &GroupId| ds.group(*g).and_then(|g| g.parent);
+            std::iter::successors(group, above).take(ds.groups.len())
+        };
+        let own: Vec<GroupId> = match root {
+            MadeOf::Series(key) => up(ds.series(key.series)?.group).collect(),
+            MadeOf::Group(_, group) => up(Some(group)).collect(),
+            MadeOf::File(_) => Vec::new(),
+        };
+        // How far out the first group is that both are in; the file is the last one.
+        let far = |id: &SeriesId| {
+            let mut groups = up(ds.series(*id).and_then(|s| s.group));
+            groups.find_map(|g| own.iter().position(|o| *o == g)).unwrap_or(own.len())
+        };
+        some.min_by_key(far)
+    }
+
+    /// The series of a source's file, but for itself, that a setting's search finds: that which is
+    /// the nearest to it.
+    pub(crate) fn channel_for(&self, source: MadeOf, find: &str) -> Option<Value> {
         if find.trim().is_empty() {
             return None;
         }
-        let root = self.root_series(source);
-        let ds = self.dataset(root.file)?;
-        let id = self.file_asked(root.file, true)?.find(find).into_iter().find(|&id| {
-            id != root.series && ds.series(id).is_some_and(|s| s.dtype.is_plottable())
-        })?;
+        let root = self.root_of(source);
+        let own = root.series().map(|key| key.series);
+        let ds = self.dataset(root.file())?;
+        let found = self.file_asked(root.file(), true)?.find(find, None).into_iter();
+        let numbers = |id: &SeriesId| ds.series(*id).is_some_and(|s| s.dtype.is_plottable());
+        let id = self.nearest(source, found.filter(|id| Some(*id) != own && numbers(id)))?;
         Some(super::channel(id, &ds.series(id)?.name))
     }
 
     /// The series the settings of a script name before they are set: they are searched for.
-    pub(crate) fn channels_for(&self, source: SeriesKey, script: &Script) -> Changed {
+    pub(crate) fn channels_for(&self, source: MadeOf, script: &Script) -> Changed {
         let named = script.settings.iter().filter_map(|s| match &s.kind {
             Kind::Channel(find) => Some((s.name.clone(), self.channel_for(source, find)?)),
             _ => None,
@@ -425,12 +560,12 @@ impl App {
     /// Have a script make something; the key of its series.
     pub fn add_result(&mut self, order: Order) -> Option<SeriesKey> {
         let Order { source, script, settings: set, range, alias } = order;
-        let kind = self.kind_of(source);
+        let input = self.input_of(source)?;
         let script = self.post.script(&script).filter(|s| s.error.is_none())?.clone();
-        if !script.is_offered() || !script.takes(kind) || !self.can_process(source) {
+        if !script.takes(input) || !self.can_process(source) {
             return None;
         }
-        let ds = self.dataset(source.file)?;
+        let ds = self.dataset(source.file())?;
         let blank = blank(ds.origin.clone(), ds.start_time_ns, "");
         let mut settings = self.channels_for(source, &script);
         for (name, value) in set {
@@ -439,7 +574,7 @@ impl App {
                 settings.insert(name, value);
             }
         }
-        let limited = script.kind == ScriptKind::Analysis && kind == ScriptKind::TimeSeries;
+        let limited = self.can_be_limited(script.kind, source);
         let id = self.new_id();
         self.post.results.push(Derived {
             id,
@@ -454,11 +589,11 @@ impl App {
             output: Output::Series,
             failure: None,
             shown: true,
-            attach: script.attach && kind == ScriptKind::TimeSeries,
+            attach: script.attach && input == Input::Series,
             version: String::new(),
             window: None,
             alias: None,
-            reads_file: script.dataset,
+            reads_file: script.dataset || source.series().is_none(),
             running: None,
             stamp: 0,
             stale: true,
@@ -487,8 +622,7 @@ impl App {
             if all > 1 {
                 parts.push(format!("{} of {all}", (done + 1).min(all)));
             }
-            let source = self.info(d.source).map(|s| s.name.as_str()).unwrap_or_default();
-            parts.push(format!("{} on {source}", d.name));
+            parts.push(format!("{} on {}", d.name, self.plain_name(d.source)));
         }
         parts.push(doing);
         parts.retain(|p| !p.is_empty());
@@ -534,11 +668,9 @@ impl App {
         self.generation += 1;
     }
 
-    /// Make an analysis of other times.
+    /// Make an analysis or KPIs of other times.
     pub(crate) fn set_range(&mut self, id: FileId, range: Range) {
-        let limited = self.result(id).is_some_and(|d| {
-            d.kind == ScriptKind::Analysis && self.kind_of(d.source) == ScriptKind::TimeSeries
-        });
+        let limited = self.result(id).is_some_and(|d| self.can_be_limited(d.kind, d.source));
         let Some(d) = self.result_mut(id).filter(|d| limited && d.range != range) else { return };
         d.range = range;
         d.spoil();
@@ -554,8 +686,7 @@ impl App {
     /// Show highlights on every plot over time, or on those of their source alone. What an
     /// analysis is over is no time.
     pub(crate) fn attach_highlights(&mut self, id: FileId, yes: bool) {
-        let timed =
-            self.result(id).is_some_and(|d| self.kind_of(d.source) == ScriptKind::TimeSeries);
+        let timed = self.result(id).is_some_and(|d| self.input_of(d.source) == Some(Input::Series));
         let found = self.result_mut(id).filter(|d| timed && d.kind == ScriptKind::Highlight);
         if let Some(d) = found {
             d.attach = yes;
@@ -593,7 +724,7 @@ impl App {
             .iter()
             .zip(roots)
             .map(|(d, file)| {
-                changed(d.source)
+                d.source.series().is_some_and(&changed)
                     || d.channels().any(|series| changed(SeriesKey { file, series }))
                     || (d.reads_file && whole(file))
             })
@@ -613,8 +744,7 @@ impl App {
     /// is the new one.
     fn name_result(&mut self, id: FileId) -> Option<Dataset> {
         let d = self.result(id)?;
-        let source = self.info(d.source).map_or_else(String::new, |s| s.name.clone());
-        let name = format!("{source} › {}", d.label());
+        let name = format!("{} › {}", self.plain_name(d.source), d.label());
         let mut ds = (*d.dataset).clone();
         ds.series[0].name = name;
         let d = self.result_mut(id)?;
@@ -640,12 +770,28 @@ impl App {
         })
     }
 
-    /// The times the plots show, in those of a series; None where all of them are to be taken.
-    fn window_of(&self, key: SeriesKey) -> Option<[f64; 2]> {
+    /// The times the plots show, in those of a series, or of a file as if none of its series was
+    /// moved; None where all of them are to be taken.
+    fn window_of(&self, source: MadeOf) -> Option<[f64; 2]> {
         let [a, b] = self.pane.window()?;
         let offsets = self.file_offsets(self.pane.align_starts);
-        let shift = self.transform(key).shift + offsets.get(&key.file).copied().unwrap_or(0.0);
+        let own = source.series().map_or(0.0, |key| self.transform(key).shift);
+        let shift = own + offsets.get(&source.file()).copied().unwrap_or(0.0);
         Some([a - shift, b - shift])
+    }
+
+    /// By how much the series of a file are moved, for those that are.
+    fn shifts_in(&self, file: FileId) -> Map<String, Value> {
+        let moved = self.transforms.iter().filter(|(k, t)| k.file == file && t.shift != 0.0);
+        moved.map(|(k, t)| (k.series.0.to_string(), json!(t.shift))).collect()
+    }
+
+    /// A series was moved: what was made of the times shown of all of its file is made again.
+    pub(crate) fn series_moved(&mut self, file: FileId) {
+        let of_all = |d: &&mut Derived| {
+            d.range == Range::Window && d.source.series().is_none() && d.source.file() == file
+        };
+        self.post.results.iter_mut().filter(of_all).for_each(Derived::spoil);
     }
 
     /// The times a result is to be made of now.
@@ -658,9 +804,16 @@ impl App {
         let gone = || Failure::new("what it is made from is not there");
         let blank = self.name_result(id).ok_or_else(gone)?;
         let d = self.result(id).ok_or_else(gone)?;
-        let (key, root) = (d.source, self.root_series(d.source));
-        let handle = self.handle_of(key.file).ok_or_else(gone)?;
         let all = d.reads_file || d.channels().next().is_some();
+        let key = match d.source {
+            MadeOf::Series(key) => key,
+            of => {
+                let file = self.file_asked(of.file(), all).ok_or_else(gone)?;
+                return Ok(self.request_of_many(d, of, file, blank));
+            }
+        };
+        let root = self.root_series(key).ok_or_else(gone)?;
+        let handle = self.handle_of(key.file).ok_or_else(gone)?;
         let file = self.file_asked(root.file, all).ok_or_else(gone)?;
         let ds = handle.dataset();
         let series = ds.series(key.series).ok_or_else(gone)?;
@@ -699,10 +852,48 @@ impl App {
             stamp: 0,
             kind: d.kind,
             header,
-            asked: Asked { handle, source: key.series, analysis, file, root: root.series },
+            asked: Asked {
+                handle,
+                source: Some(key.series),
+                analysis,
+                file,
+                root: Some(root.series),
+            },
             source: made::Source { unit, base },
             blank,
         })
+    }
+
+    /// The same for a group, or for all of a file.
+    fn request_of_many(&self, d: &Derived, of: MadeOf, file: File, blank: Dataset) -> Request {
+        let told = match of {
+            MadeOf::Group(_, group) => json!({"kind": "group", "group": group.0, "token": ""}),
+            _ => json!({"kind": "file", "token": ""}),
+        };
+        let header = json!({
+            "op": "process",
+            "script": d.script,
+            "settings": d.settings,
+            "range": self.times_for(d),
+            "shifts": self.shifts_in(of.file()),
+            "epoch": format!("{}.{}", of.file(), self.post.epoch),
+            "length": 0,
+            "source": told,
+        });
+        let Value::Object(header) = header else { unreachable!("made as an object") };
+        let handle = file.handle.clone();
+        Request {
+            id: d.id,
+            stamp: 0,
+            kind: d.kind,
+            header,
+            asked: Asked { handle, source: None, analysis: None, file, root: None },
+            source: made::Source {
+                unit: Unit::none(),
+                base: TimeBase::uniform(TimeBaseId(0), "", 0, 0.0, 1.0),
+            },
+            blank,
+        }
     }
 
     /// Which results anybody looks at: what is plotted, on the map or selected, highlights that
@@ -714,9 +905,14 @@ impl App {
         }
         // Each comes after what it was made from.
         for d in self.post.results.iter_mut().rev() {
-            d.wanted = wanted.contains(&d.id) || (d.kind == ScriptKind::Highlight && d.shown);
+            d.wanted = match d.kind {
+                ScriptKind::Highlight => d.shown,
+                // All of them are in tables.
+                ScriptKind::Kpi => true,
+                ScriptKind::TimeSeries | ScriptKind::Analysis => false,
+            } || wanted.contains(&d.id);
             if d.wanted {
-                wanted.insert(d.source.file);
+                wanted.insert(d.source.file());
             }
         }
     }
@@ -763,7 +959,7 @@ impl App {
                 return;
             }
             let ready =
-                |d: &&Derived| d.busy() && !self.result(d.source.file).is_some_and(Derived::busy);
+                |d: &&Derived| d.busy() && !self.result(d.source.file()).is_some_and(Derived::busy);
             let Some(id) = results.iter().find(ready).map(|d| d.id) else { return };
             match self.request_for(id) {
                 Ok(mut request) => {
@@ -790,6 +986,7 @@ impl App {
             return; // asked for anew since
         }
         let key = d.key();
+        let had_kpis = d.kpis().is_some();
         let mut alias = None;
         let failed = match made {
             Ok(made) => {
@@ -834,5 +1031,8 @@ impl App {
         }
         self.spoil_results(|k| k.file == id);
         self.generation += 1;
+        if self.result(id).is_some_and(|d| d.kpis().is_some()) {
+            self.settle_kpis(key, !had_kpis);
+        }
     }
 }

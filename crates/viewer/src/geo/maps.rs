@@ -392,7 +392,7 @@ const MODAL_W: f32 = 640.0;
 const RENAME_W: f32 = 72.0;
 const REMOVE_W: f32 = 24.0;
 /// How much of the window's height the dialog needs beside its list, and what that has of it.
-const REST_H: f32 = 464.0;
+const REST_H: f32 = 496.0;
 const LIST_H: std::ops::RangeInclusive<f32> = 80.0..=320.0;
 
 /// Options ▸ Maps, if it is open: a dialog over everything else. What is done in it is done.

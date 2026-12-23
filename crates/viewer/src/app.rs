@@ -17,7 +17,11 @@ use tsmodel::{
 };
 
 use crate::advanced;
-use crate::analysis::{self, layout::is_here, AnalysisState};
+use crate::analysis::{
+    self,
+    layout::{is_here, is_table},
+    AnalysisState,
+};
 use crate::colourmap::ColourMap;
 use crate::controls::{self, Controls};
 use crate::export::ui::Of;
@@ -28,11 +32,12 @@ use crate::files::{
     FileKind, Jobs, Msg, OpenFile, Pick, Prepared, SeriesKey, Status,
 };
 use crate::geo::{map::MapState, maps::Maps, Channels, Geo, PathKey};
+use crate::kpi::{self, KpiState};
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
 use crate::names::{Aliases, Named};
 use crate::pane::PaneState;
 use crate::plot_settings;
-use crate::post::{self, Order, Post, ScriptKind};
+use crate::post::{self, MadeOf, Order, Post, ScriptKind};
 use crate::settings::Settings;
 use crate::style::{LineStyle, Styled};
 use crate::tab::Tab;
@@ -144,7 +149,7 @@ pub enum Action {
     /// Ask for the alias of a file or a series.
     AliasDialog(Named),
     /// Open the Derived Menu of a series.
-    DeriveDialog(SeriesKey),
+    DeriveDialog(MadeOf),
     /// What a series' Plot Options set.
     SetStyle(SeriesKey, LineStyle),
     /// The colour a series is drawn in, or another than it has.
@@ -158,9 +163,17 @@ pub enum Action {
     /// The colour of a path on the map.
     SetPathColour(PathKey, LineColour),
     /// Have a script, by its key and as it is, make something of a series, and show it.
-    AddResult(SeriesKey, String),
+    AddResult(MadeOf, String),
     /// The same with its settings set.
     AddOrder(post::Order),
+    /// Several of them, once it is said that so many are meant.
+    AddOrders(Vec<post::Order>),
+    /// Whether KPIs are made of all that is like what they are asked of.
+    ToAll(bool),
+    /// Remove the KPIs that were made of something.
+    RemoveKpis(MadeOf),
+    /// How a table of the KPIs tab is shown.
+    SetView(ItemId, kpi::table::View),
     /// Set a setting of the script that made a result, or with None all to their defaults.
     SetResult(FileId, Option<(String, serde_json::Value)>),
     /// Make an analysis of these times.
@@ -201,6 +214,10 @@ pub enum Action {
     Unpin(Vec<SeriesKey>),
     /// Put a picture of a plot or a group on the clipboard, or into a file.
     CopyPlot(ItemId),
+    /// Write the values of a table as CSV.
+    SaveCsv(ItemId),
+    /// Say that something went to the clipboard.
+    Copied(String),
     SavePlot(ItemId),
     /// Open the Export window for a plot or a group, or for all there are.
     Export(ItemId),
@@ -265,6 +282,8 @@ pub struct App {
     pub pane: PaneState,
     /// The pages of the Analysis tab.
     pub analysis: AnalysisState,
+    /// The pages of the KPIs tab.
+    pub kpi: KpiState,
     /// Which tab of the window is open.
     pub tab: Tab,
     /// Where series were recorded.
@@ -287,6 +306,8 @@ pub struct App {
     pub controls_showing: controls::Showing,
     /// And of Options ▸ Plot Settings.
     pub plot_settings_draft: Option<plot_settings::Draft>,
+    /// And of Options ▸ Table Settings: whether relative values are percentages.
+    pub table_settings_draft: Option<bool>,
     /// The window manager was asked to move or to resize the window, and takes the pointer for it.
     pub pointer_taken: bool,
     /// What is dropped onto the window, where winit does not say it.
@@ -364,6 +385,7 @@ impl App {
             tree: TreeState::default(),
             pane: PaneState::default(),
             analysis: AnalysisState::default(),
+            kpi: KpiState::default(),
             tab: Tab::default(),
             geo: Geo::default(),
             map: MapState::default(),
@@ -375,6 +397,7 @@ impl App {
             controls_draft: None,
             controls_showing: controls::Showing::default(),
             plot_settings_draft: None,
+            table_settings_draft: None,
             pointer_taken: false,
             #[cfg(target_os = "linux")]
             drops: None,
@@ -561,11 +584,13 @@ impl App {
         self.colour_rgba(key).unwrap_or(Rgba::new(0.0, 0.0, 0.0, 1.0))
     }
 
-    /// Every series with a colour of the palette that is seen: in the plots over time, and in those
-    /// of the pages.
+    /// Every series with a colour of the palette that is seen: in the plots over time, in those of
+    /// the pages, and before the rows of tables. Some of them more than once.
     fn coloured(&self) -> impl Iterator<Item = SeriesKey> + '_ {
-        let pages = self.analysis.pages.plotted().into_iter();
-        self.pane.model.plotted().chain(pages.filter(|key| !self.pane.model.contains(*key)))
+        let mut pages = self.analysis.pages.plotted();
+        pages.extend(self.kpi_colours());
+        let there = |key: &SeriesKey| self.pane.model.contains(*key);
+        self.pane.model.plotted().chain(pages.into_iter().filter(move |key| !there(key)))
     }
 
     /// The first place of the palette from `from` on whose colour no other plotted series has,
@@ -602,7 +627,7 @@ impl App {
         self.palette_colour_in(index, self.dark)
     }
 
-    fn palette_colour_in(&self, index: usize, dark: bool) -> Rgba {
+    pub(crate) fn palette_colour_in(&self, index: usize, dark: bool) -> Rgba {
         let palette = &self.palettes[usize::from(dark)];
         palette[index % palette.len()]
     }
@@ -650,7 +675,7 @@ impl App {
         }
         // What was made from a file's series moves with it.
         for d in &self.post.results {
-            if let Some(&offset) = out.get(&d.source.file) {
+            if let Some(&offset) = out.get(&d.source.file()) {
                 out.insert(d.id, offset);
             }
         }
@@ -694,10 +719,11 @@ impl App {
 
     /// Forget everything there is of the series of these files and results: their plots and
     /// what was set for them, and the results themselves.
-    fn forget(&mut self, ids: &HashSet<FileId>) {
+    pub(crate) fn forget(&mut self, ids: &HashSet<FileId>) {
         for &id in ids {
             self.pane.model.remove_file(id);
             self.analysis.pages.remove_file(id);
+            self.kpi.pages.remove_file(id);
         }
         let stays = |k: &SeriesKey| !ids.contains(&k.file);
         self.data.retain(|k, _| stays(k));
@@ -1017,14 +1043,8 @@ impl App {
         let mut out = HashMap::new();
         for (_, keys) in by_name.into_iter().filter(|(_, keys)| keys.len() > 1) {
             // What a script made is in the group of what it was made from.
-            let paths: Vec<Vec<&str>> = keys
-                .iter()
-                .map(|&key| {
-                    let of = self.root_series(key);
-                    let group = self.info(of).and_then(|s| s.group);
-                    self.dataset(of.file).map_or_else(Vec::new, |ds| groups_to(ds, group))
-                })
-                .collect();
+            let paths: Vec<Vec<&str>> =
+                keys.iter().map(|&key| self.groups_of(key.into())).collect();
             let levels = levels_apart(&paths);
             for (key, path) in keys.into_iter().zip(&paths) {
                 let path = &path[path.len().saturating_sub(levels)..];
@@ -1059,7 +1079,20 @@ impl App {
             Action::SetPosition(file, time, channels, others) => {
                 self.set_position(file, time, channels, others);
             }
+            Action::Page(act) if self.on_kpis() => self.act_on_tables(act),
             Action::Page(act) => self.act_on_page(act),
+            Action::SetView(id, view) => _ = self.kpi.views.insert(id, view),
+            Action::RemoveKpis(source) => self.remove_kpis(source),
+            Action::ToAll(yes) => self.post.to_all = yes,
+            Action::AddOrders(orders) => {
+                if orders.len() > crate::tree::SELECT_ALL_ASK {
+                    self.tree.confirm = Some(crate::tree::Confirm::Add(orders));
+                } else {
+                    for order in orders {
+                        self.apply(Action::AddOrder(order));
+                    }
+                }
+            }
             Action::Toggle(key) if self.on_a_page() => match self.is_plotted(key) {
                 true => self.analysis.pages.remove(key),
                 false => self.plot_here(key),
@@ -1073,6 +1106,7 @@ impl App {
             Action::Unplot(key) if self.on_a_page() => self.analysis.pages.remove(key),
             Action::PlotGroup(keys, mode) if self.on_a_page() => self.group_here(&keys, mode),
             Action::RemoveAll if self.on_a_page() => self.clear_page(),
+            Action::RemoveAll if self.on_kpis() => self.clear_tables(),
             Action::Toggle(key) => {
                 if self.pane.model.contains(key) {
                     self.pane.model.remove(key);
@@ -1205,6 +1239,7 @@ impl App {
                     };
                 }
             }
+            Action::RemoveItem(id) if is_table(id) => self.remove_table(id),
             Action::RemoveItem(id) if is_here(id) => self.analysis.pages.remove_item(id),
             Action::Ungroup(id) if is_here(id) => self.ungroup_here(id),
             Action::Detach(id, key) if is_here(id) => self.detach_here(id, key),
@@ -1235,6 +1270,7 @@ impl App {
                 } else {
                     self.transforms.insert(key, t);
                 }
+                self.series_moved(key.file);
             }
             Action::SetConvert(key, c) => {
                 // What the Units menu says for this series' quantity needs no entry, and
@@ -1310,6 +1346,7 @@ impl App {
             Action::SetPathColour(path, colour) => self.geo.set_colour(&path, colour),
             Action::FitAll if self.on_a_page() => self.analysis.fit_all(),
             Action::Equalize if self.on_a_page() => self.analysis.pages.active_mut().equalize(),
+            Action::Equalize if self.on_kpis() => self.kpi.pages.active_mut().equalize(),
             Action::FitAll => self.pane.fit_all(),
             Action::Equalize => self.pane.equalize(),
             Action::MultiCursor(on) => self.settings.multi_cursor = on,
@@ -1321,12 +1358,14 @@ impl App {
             Action::Unpin(of) => {
                 self.pane.pins.retain(|p| !p.everywhere && !of.contains(&p.key));
             }
+            Action::SaveCsv(item) => self.save_csv(item),
+            Action::Copied(what) => self.notify(what, false),
             Action::CopyPlot(item) => self.copy_plot(item, self.pixels_per_point),
             Action::SavePlot(item) => self.save_plot(item, self.pixels_per_point),
             Action::Export(item) => self.open_export(Of::Plot(item)),
             Action::CopyAll => self.copy_all(self.pixels_per_point),
             Action::SaveAll => self.save_all(self.pixels_per_point),
-            Action::ExportAll if self.on_a_page() => self.open_export(Of::Page),
+            Action::ExportAll if self.on_a_page() || self.on_kpis() => self.open_export(Of::Page),
             Action::ExportAll => self.open_export(Of::All),
             Action::CopyMap => self.copy_map(self.pixels_per_point),
             Action::SaveMap => self.save_map(self.pixels_per_point),
@@ -1348,13 +1387,20 @@ impl App {
                 let source = order.source;
                 let Some(key) = self.add_result(order) else { return };
                 // What is not over time is drawn where that can be.
-                if self.kind_of(key) == ScriptKind::Analysis {
-                    self.tab = Tab::Analysis;
+                match self.kind_of(key) {
+                    ScriptKind::Analysis => self.tab = Tab::Analysis,
+                    ScriptKind::Kpi => {
+                        self.tab = Tab::Kpi;
+                        self.place_kpis(key);
+                        return;
+                    }
+                    ScriptKind::TimeSeries | ScriptKind::Highlight => {}
                 }
                 match self.on_a_page() {
                     true => self.plot_here(key),
                     false if self.plottable(key) => {
-                        self.pane.reveal = Some(self.pane.model.add_below(key, source));
+                        let below = source.series().unwrap_or(key);
+                        self.pane.reveal = Some(self.pane.model.add_below(key, below));
                     }
                     false => {}
                 }
@@ -1472,9 +1518,10 @@ impl App {
                 .show(ui, |ui| crate::inspector::show(ui, self));
         }
         egui::CentralPanel::default().frame(frame(crate::pane::MARGIN, 8.0)).show(ui, |ui| {
-            match self.on_a_page() {
-                true => analysis::pane::show(ui, self),
-                false => crate::pane::show(ui, self),
+            match self.tab {
+                Tab::Analysis => analysis::pane::show(ui, self),
+                Tab::Kpi => kpi::pane::show(ui, self),
+                Tab::TimeSeries | Tab::Geospatial => crate::pane::show(ui, self),
             }
         });
 
@@ -1515,6 +1562,18 @@ impl App {
                 Some(true) => self.set_settings(draft.over(&self.settings)),
             }
             self.chrome.plot_settings = Some(geom);
+        }
+        // Options ▸ Table Settings: what KPIs are shown as.
+        self.chrome.table_settings = None;
+        if let Some(mut percent) = self.table_settings_draft.take() {
+            let mut geom = kpi::settings::Geom::default();
+            match kpi::settings::window(ui.ctx(), &mut percent, &mut geom) {
+                None => self.table_settings_draft = Some(percent),
+                Some(false) => {}
+                Some(true) => self
+                    .set_settings(Settings { relative_percent: percent, ..self.settings.clone() }),
+            }
+            self.chrome.table_settings = Some(geom);
         }
         // Options ▸ Advanced: what a time and a position are called.
         self.chrome.advanced = None;

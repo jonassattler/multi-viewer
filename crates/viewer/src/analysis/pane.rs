@@ -6,25 +6,19 @@
 //! axis; those with an x axis each in one window are moved by themselves, all of them at once. A
 //! heat map always has a figure to itself. Under each is what made it, in the colour of the category
 //! of its script.
-//!
-//! What is dragged is dropped beside a plot, on its edges, to split its room; on its middle, to be
-//! one group with it; at the edge of the page, to be beside all there is; and on the name of a
-//! tab, which opens if it is held there.
+//! What is dragged on it is in [`carry`].
 
 use std::collections::{HashMap, HashSet};
 
 use egui::text::LayoutJob;
-use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, Ui,
-    UiBuilder, Vec2,
-};
+use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use plotcore::Figure;
 use plotcore_egui::Strokes;
 
 use super::axes::{named, Along};
-use super::layout::{Divider, Page, PageId, Pages, Place, Refused, Side, LEAST};
+use super::carry::{self, Hand, Room};
+use super::layout::{Divider, Page, PageId, Pages, LEAST};
 use super::tabs::{self, Bar};
-use super::Act;
 use crate::app::{Action, App, Selection, SeriesData};
 use crate::carbon::{self, Hint};
 use crate::controls::{self, Axes, Snap};
@@ -38,21 +32,15 @@ use crate::figure::{
 };
 use crate::files::{FileId, SeriesKey};
 use crate::highlights;
-use crate::layout::{Dragged, GroupMode, Item, ItemId};
+use crate::layout::{GroupMode, Item, ItemId};
 use crate::names::Name;
 use crate::pane::{in_line, settled, Ink, BAR_GAP, BAR_H, GROUP_EDGE, HEADER_H, MARGIN, ROW_GAP};
-use crate::plot_header::{self, paint_dragged, paint_target, plot_menu, Drag, Held, ItemRects};
+use crate::plot_header::{self, plot_menu, Held, ItemRects};
 use crate::post::{ScriptKind, Shape};
 use crate::text;
 
 /// The line under a figure that says what made it.
 const CAPTION_H: f32 = 20.0;
-/// How near to the edge of a page something is dropped to be beside all of it.
-const EDGE: f32 = 16.0;
-/// The part of a plot at each of its sides where something is dropped beside it.
-const QUARTER: f32 = 0.25;
-/// How long something is held over the name of a tab until that opens, in seconds.
-const HOLD: f64 = 0.6;
 
 /// Which plots have one window along x.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -95,14 +83,6 @@ struct Moved {
     from: [f64; 2],
     to: [f64; 2],
     log: bool,
-}
-
-/// Where what is dragged would go, and whether it can.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Aim {
-    pub page: PageId,
-    pub place: Place,
-    pub refused: Option<Refused>,
 }
 
 /// Where everything was drawn last frame.
@@ -154,10 +134,8 @@ pub struct AnalysisState {
     figs: HashMap<RowId, Fig>,
     /// The part of x that is shown, where that is not all of it.
     windows: HashMap<Moves, [f64; 2]>,
-    pub drag: Option<Drag>,
-    pub aim: Option<Aim>,
-    /// The tab something is held over, and since when.
-    over_tab: Option<(PageId, f64)>,
+    /// What is dragged, if something is.
+    pub hand: Hand,
     pub last: Geometry,
     /// Where a button went down for a drag that plotcore is to have.
     pressed: controls::Pressed,
@@ -266,12 +244,6 @@ impl AnalysisState {
         self.waiting > 0
     }
 
-    pub fn start_drag(&mut self, drag: Drag) {
-        self.drag = Some(drag);
-        self.aim = None;
-        self.over_tab = None;
-    }
-
     /// The figure of a row, for tests.
     pub fn figure(&self, row: RowId) -> Option<&Figure> {
         self.figs.get(&row).map(|f| &f.view.figure)
@@ -356,6 +328,7 @@ impl AnalysisState {
         Subject {
             loading: plots.iter().flat_map(|p| &p.rows).any(|r| r.loading),
             plots,
+            tables: Vec::new(),
             map: None,
             page: Some(page.clone()),
             x: None,
@@ -410,8 +383,9 @@ impl AnalysisState {
         // From edge to edge of the panel.
         let bar = Rect::from_min_size(full.min, Vec2::new(full.width(), BAR_H));
         let bar = bar.expand2(Vec2::new(MARGIN, 0.0));
-        let held = self.drag.is_some();
-        self.last.bar = self.bar.show(ui, app, &self.pages, bar, held, acts, &mut self.last.menu);
+        let held = self.hand.drag.is_some();
+        let (pages, menu) = (&self.pages, &mut self.last.menu);
+        self.last.bar = self.bar.show(ui, app, pages, bar, held, acts, menu, tabs::tools);
         let area = full.with_min_y(bar.bottom() + BAR_GAP);
         self.last.area = area;
 
@@ -439,7 +413,7 @@ impl AnalysisState {
         self.show_items(ui, app, &plots, &mut items, &offsets, acts);
         let cursors = self.cursors(ui, app, &plots, &items, &offsets);
         plot_header::copied(ui, &items, acts);
-        self.dividers(ui, &dividers, area);
+        carry::dividers(ui, &mut self.pages, &dividers, area);
         if items.is_empty() {
             let hint = if app.files.is_empty() {
                 "Open files with Open… or drop them onto the window"
@@ -450,7 +424,10 @@ impl AnalysisState {
             carbon::say_in(ui, area, hint);
         }
         self.last = Geometry { items, dividers, cursors, ..std::mem::take(&mut self.last) };
-        self.drag_and_drop(ui, acts);
+        let (last, pages) = (&self.last, &self.pages);
+        let items: Vec<(ItemId, Rect)> = last.items.iter().map(|it| (it.id, it.rect)).collect();
+        let room = Room { pages, area, tabs: &last.bar.tabs, items: &items };
+        self.hand.carry(ui, &room, |_, _| None, acts);
     }
 
     /// Have the figures of these be made of what their series are now, on their axes.
@@ -684,7 +661,7 @@ impl AnalysisState {
             if item.is_group() {
                 ui.painter().rect_filled(it.rect, CornerRadius::ZERO, ink.group);
             }
-            let mut held = Held { drag: &mut self.drag, menu: &mut self.last.menu };
+            let mut held = Held { drag: &mut self.hand.drag, menu: &mut self.last.menu };
             plot_header::header(&mut held, ui, app, item, it, acts);
             for (plot, row) in plots.iter().zip(&mut it.rows) {
                 let Some(fig) = self.figs.get_mut(&row.id) else { continue };
@@ -870,7 +847,7 @@ impl AnalysisState {
         let free =
             |p: Pos2| ui.is_enabled() && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id());
         let pointer = ui.input(|i| i.pointer.latest_pos().filter(|_| !i.pointer.any_down()));
-        let Some(pointer) = pointer.filter(|p| free(*p) && self.drag.is_none()) else {
+        let Some(pointer) = pointer.filter(|p| free(*p) && self.hand.drag.is_none()) else {
             return Vec::new();
         };
         let all: Vec<(&Plot, &RowRects, Rect)> = plots
@@ -931,174 +908,6 @@ impl AnalysisState {
             said.extend(say(ui, &written, row, pane, &[(told, cross)], None, &taken));
         }
         said
-    }
-
-    // --- dividing and dropping -------------------------------------------------------------------
-
-    /// What is between two plots or more: dragged, it gives those on one side of it room from
-    /// those on the other.
-    fn dividers(&mut self, ui: &Ui, dividers: &[Divider], area: Rect) {
-        let t = carbon::of(ui);
-        for divider in dividers {
-            let id =
-                Id::unique(("page divider", self.pages.active().id, &divider.way, divider.after));
-            let response = ui.interact(divider.rect, id, Sense::drag());
-            let hot = response.hovered() || response.dragged();
-            let line = match hot {
-                true => Stroke::new(2.0, t.interactive),
-                false => Stroke::new(1.0, t.border_subtle_00),
-            };
-            let (r, c) = (divider.rect, divider.rect.center());
-            match divider.down {
-                true => _ = ui.painter().hline(r.x_range(), c.y, line),
-                false => _ = ui.painter().vline(c.x, r.y_range(), line),
-            }
-            // By where the pointer is and not by how far it went, or it would run ahead of the
-            // line while that is held back by what is too small.
-            if let Some(p) = response.interact_pointer_pos().filter(|_| response.dragged()) {
-                let by = if divider.down { p.y - c.y } else { p.x - c.x };
-                self.pages.active_mut().move_divider(divider, by, area);
-                ui.ctx().request_repaint();
-            }
-            let cursor = match divider.down {
-                true => CursorIcon::ResizeVertical,
-                false => CursorIcon::ResizeHorizontal,
-            };
-            response.on_hover_cursor(cursor).hint("Drag to give the plots on one side more room");
-        }
-    }
-
-    /// Where something is dropped at `p`: on the name of a tab, or somewhere on the page.
-    fn aim_at(&self, p: Pos2, what: Dragged) -> Option<Aim> {
-        let room = self.last.area;
-        let page = self.pages.active();
-        let on_tab = self.last.bar.tabs.iter().find(|(_, rect, _)| rect.contains(p));
-        let (id, place) = if let Some((id, ..)) = on_tab {
-            (*id, Place::Anywhere)
-        } else if !room.contains(p) {
-            return None;
-        } else if self.last.items.is_empty() {
-            (page.id, Place::Anywhere)
-        } else {
-            let far = |side: Side| match side {
-                Side::Left => p.x - room.left(),
-                Side::Right => room.right() - p.x,
-                Side::Top => p.y - room.top(),
-                Side::Bottom => room.bottom() - p.y,
-            };
-            let edge = Side::ALL.into_iter().filter(|side| far(*side) < EDGE);
-            let edge = edge.min_by(|a, b| far(*a).total_cmp(&far(*b)));
-            let several = self.last.items.len() > 1;
-            let place = match (edge.filter(|_| several), self.last.items.iter()) {
-                (Some(side), _) => Place::Edge(side),
-                (None, mut items) => {
-                    let it = items.find(|it| it.rect.contains(p))?;
-                    let part = (p - it.rect.min) / it.rect.size();
-                    let near = [
-                        (part.x, Side::Left),
-                        (1.0 - part.x, Side::Right),
-                        (part.y, Side::Top),
-                        (1.0 - part.y, Side::Bottom),
-                    ];
-                    let near = near.into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
-                    match near.filter(|(part, _)| *part < QUARTER) {
-                        Some((_, side)) => Place::Beside(it.id, side),
-                        None => Place::Join(it.id),
-                    }
-                }
-            };
-            (page.id, place)
-        };
-        let refused = self.pages.dropped(what, id, place, room.size()).err();
-        Some(Aim { page: id, place, refused })
-    }
-
-    fn drag_and_drop(&mut self, ui: &mut Ui, acts: &mut Vec<Action>) {
-        let Some(drag) = self.drag.clone() else { return };
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            (self.drag, self.aim, self.over_tab) = (None, None, None);
-            return;
-        }
-        let pointer = ui.input(|i| i.pointer.latest_pos());
-        self.aim = pointer.and_then(|p| self.aim_at(p, drag.what));
-        // Held over a tab, that opens: what is dragged can then be put where it is to be.
-        let on_tab = pointer.and_then(|p| {
-            let tab = self.last.bar.tabs.iter().find(|(_, rect, _)| rect.contains(p))?;
-            Some(tab.0).filter(|id| *id != self.pages.active().id)
-        });
-        let now = ui.input(|i| i.time);
-        self.over_tab = match (on_tab, self.over_tab) {
-            (Some(id), Some((was, since))) if id == was => Some((was, since)),
-            (Some(id), _) => Some((id, now)),
-            (None, _) => None,
-        };
-        if let Some((id, since)) = self.over_tab {
-            if now - since >= HOLD {
-                acts.push(Action::Page(Act::Open(id)));
-                self.over_tab = None;
-            } else {
-                let left = std::time::Duration::from_secs_f64(HOLD - (now - since));
-                ui.ctx().request_repaint_after(left);
-            }
-        }
-        let can = self.aim.as_ref().is_some_and(|aim| aim.refused.is_none());
-        ui.ctx().set_cursor_icon(if can { CursorIcon::Grabbing } else { CursorIcon::NoDrop });
-        let painter =
-            ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::unique("page drag")));
-        let t = carbon::of(ui);
-        if let Some(aim) = &self.aim {
-            let area = self.last.area;
-            let of = |id: ItemId| self.last.items.iter().find(|it| it.id == id).map(|it| it.rect);
-            let tab = || self.last.bar.tabs.iter().find(|(id, ..)| *id == aim.page).map(|t| t.1);
-            let (rect, says) = match aim.place {
-                Place::Beside(id, side) => (of(id).map(|rect| side.of(rect, 0.5)), "Split"),
-                Place::Edge(side) => (Some(side.of(area, 0.25)), "Beside all plots"),
-                Place::Join(id) => (of(id), "Group with this plot"),
-                Place::Anywhere
-                    if self.last.items.is_empty() && aim.page == self.pages.active().id =>
-                {
-                    (Some(area), "Plot it here")
-                }
-                Place::Anywhere => (tab(), ""),
-            };
-            let same = aim.refused == Some(Refused::Same);
-            if let Some(rect) = rect.filter(|_| !same) {
-                let says = aim.refused.map_or(says, Refused::says);
-                if aim.refused.is_none() {
-                    paint_target(&painter, t, rect);
-                }
-                let font = carbon::semibold(carbon::BODY);
-                let galley = painter.layout(
-                    says.to_owned(),
-                    font,
-                    t.text_primary,
-                    (rect.width() - 16.0).max(80.0),
-                );
-                // On a ground of its own, as it is over a plot.
-                let size = galley.size() + Vec2::new(16.0, 8.0);
-                let top =
-                    Rect::from_min_size(rect.center_top(), Vec2::ZERO).translate(match aim.place {
-                        Place::Anywhere if rect != area => Vec2::new(0.0, rect.height() + 4.0),
-                        _ => Vec2::new(0.0, 8.0),
-                    });
-                let ground = Align2::CENTER_TOP.anchor_size(top.min, size);
-                if !says.is_empty() {
-                    painter.rect_filled(ground, CornerRadius::ZERO, t.layer_01);
-                    painter.galley(ground.min + Vec2::new(8.0, 4.0), galley, t.text_primary);
-                }
-            }
-        }
-        if let Some(p) = pointer {
-            paint_dragged(ui, &painter, &drag, p);
-        }
-        if ui.input(|i| i.pointer.any_released()) {
-            if let Some(aim) = self.aim.take() {
-                if aim.refused != Some(Refused::Same) {
-                    acts.push(Action::Page(Act::Put(drag.what, aim.page, aim.place)));
-                }
-            }
-            (self.drag, self.over_tab) = (None, None);
-        }
     }
 }
 

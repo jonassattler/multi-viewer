@@ -9,7 +9,7 @@
 //! ten.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -24,7 +24,7 @@ use crate::chrome;
 use crate::files::{FileId, OpenFile, SeriesKey, Status};
 use crate::layout::Dragged;
 use crate::names::{Aliases, Name, Named};
-use crate::post::{self, derive::Rests, Derived, ScriptKind};
+use crate::post::{self, derive::Rests, Derived, MadeOf, Order, ScriptKind};
 use crate::search::Pattern;
 use crate::tab::Tab;
 use crate::text;
@@ -46,8 +46,8 @@ struct Hit {
 
 type Hits = Vec<Hit>;
 
-/// The results to list under each series, a file's or another result.
-type Made = HashMap<SeriesKey, Vec<(SeriesKey, Marks)>>;
+/// The results to list under each series, a file's or another result, and under groups and files.
+type Made = HashMap<MadeOf, Vec<(SeriesKey, Marks)>>;
 
 /// So many series of a file are searched by one thread at a time.
 const AT_ONCE: usize = 8192;
@@ -92,6 +92,15 @@ impl Filters {
             || self.hide_unplottable
             || self.hide_empty
     }
+}
+
+/// What is asked about first where it is more than [`SELECT_ALL_ASK`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Confirm {
+    /// The series Select All plots.
+    Plot(Vec<SeriesKey>),
+    /// The KPIs that are made of all that is called the same.
+    Add(Vec<Order>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,8 +152,8 @@ pub struct TreeState {
     pub matches: usize,
     /// Those of them Select All plots: every one that can be plotted and is not a time.
     pub selectable: Vec<SeriesKey>,
-    /// Series Select All waits to plot until the user says yes.
-    pub confirm: Option<Vec<SeriesKey>>,
+    /// What waits until the user says yes, as it is so much.
+    pub confirm: Option<Confirm>,
     /// The row the pointer rests on, for what floats under it.
     pub rests: Option<Rests>,
     pub units: Vec<(String, usize)>,
@@ -166,6 +175,10 @@ pub struct Drawn {
     pub files: Vec<(FileId, Rect)>,
     pub groups: Vec<(FileId, GroupId, Rect)>,
     pub series: Vec<(SeriesKey, Rect, String)>,
+    /// All of the row of each file, group and series.
+    pub rows: Vec<(MadeOf, Rect)>,
+    /// In the KPIs tab the × that removes the KPIs of a series or a group.
+    pub kpis: Vec<(MadeOf, Rect)>,
     /// What is in the menu a right click opened.
     pub menu: Vec<(String, Rect)>,
     /// The dialog that asks for an alias: its field, and what leaves it and what sets it.
@@ -256,7 +269,7 @@ impl TreeState {
         let mut roots: HashMap<FileId, FileId> = HashMap::new();
         let mut marks: Vec<Marks> = Vec::new();
         for d in results {
-            let root = roots.get(&d.source.file).copied().unwrap_or(d.source.file);
+            let root = roots.get(&d.source.file()).copied().unwrap_or(d.source.file());
             roots.insert(d.id, root);
             let s = &d.dataset.series[0];
             let unit = assigned.get(&d.key()).unwrap_or(&s.unit);
@@ -275,7 +288,7 @@ impl TreeState {
         let mut made = Made::new();
         for (d, marks) in results.iter().zip(marks).rev() {
             // From the last to the first: what is made from this one is in there by now.
-            if marks.is_some() || made.contains_key(&d.key()) {
+            if marks.is_some() || made.contains_key(&d.key().into()) {
                 made.entry(d.source).or_default().insert(0, (d.key(), marks));
             }
         }
@@ -303,7 +316,7 @@ impl TreeState {
                     let named = || Name::found(&pattern, alias, &s.name, by_alias);
                     let matched = passes(f, ds, s, key, unit, plotted, true)
                         && (named() || besides(&pattern, f, s));
-                    if matched || made.contains_key(&key) {
+                    if matched || made.contains_key(&key.into()) {
                         let selectable = matched && s.dtype.is_plottable() && !s.is_master;
                         hits.push(Hit { series: s.id, matched, selectable });
                     }
@@ -324,6 +337,9 @@ impl TreeState {
                 select_made(&mut self.selectable, &made, key);
             }
         }
+        let kpis = results.iter().filter(|d| d.kind == ScriptKind::Kpi).map(|d| d.id);
+        let kpis: HashSet<FileId> = kpis.collect();
+        self.selectable.retain(|key| !kpis.contains(&key.file));
         let auto_open = self.matches < AUTO_OPEN_BELOW;
 
         let mut rows = Vec::new();
@@ -340,21 +356,36 @@ impl TreeState {
             if !open {
                 continue;
             }
-            if hits.is_empty() {
-                rows.push(Row::Empty { file: id, searching: total > 0 });
+            let list = Listing { ds, file: id, made: &made, pattern: &pattern, aliases, by_alias };
+            // The groups with results, and those these are in.
+            let mut kept: HashSet<GroupId> = HashSet::new();
+            for of in made.keys() {
+                if let MadeOf::Group(file, group) = of {
+                    let above = |g: &GroupId| ds.group(*g).and_then(|g| g.parent);
+                    let ways = std::iter::successors(Some(*group).filter(|_| *file == id), above);
+                    kept.extend(ways.take(ds.groups.len()));
+                }
+            }
+            list.results(&mut rows, 1, MadeOf::File(id));
+            if hits.is_empty() && kept.is_empty() {
+                if !made.contains_key(&MadeOf::File(id)) {
+                    rows.push(Row::Empty { file: id, searching: total > 0 });
+                }
                 continue;
             }
             let mut hits = hits;
-            let list = Listing { ds, file: id, made: &made, pattern: &pattern, aliases, by_alias };
             if f.sort_by_name {
                 // By what is read in the row, which begins with the alias.
                 hits.sort_by_cached_key(|hit| list.name(hit.series).text().to_lowercase());
             }
             if f.flat || ds.groups.is_empty() {
+                for g in ds.groups.iter().filter(|g| kept.contains(&g.id)) {
+                    list.results(&mut rows, 1, MadeOf::Group(id, g.id));
+                }
                 list.series(&mut rows, 1, hits);
                 continue;
             }
-            self.group_rows(&mut rows, &list, hits, searching, auto_open);
+            self.group_rows(&mut rows, &list, hits, &kept, [searching, auto_open]);
         }
         self.rows = rows;
     }
@@ -364,8 +395,8 @@ impl TreeState {
         rows: &mut Vec<Row>,
         list: &Listing<'_>,
         hits: Hits,
-        searching: bool,
-        auto_open: bool,
+        kept: &HashSet<GroupId>,
+        [searching, auto_open]: [bool; 2],
     ) {
         let ds = list.ds;
         let mut by_group: HashMap<Option<GroupId>, Hits> = HashMap::new();
@@ -405,16 +436,19 @@ impl TreeState {
             depth: usize,
             children: &HashMap<Option<GroupId>, Vec<GroupId>>,
             by_group: &mut HashMap<Option<GroupId>, Hits>,
+            kept: &HashSet<GroupId>,
             memo: &mut HashMap<GroupId, usize>,
             beside: usize,
             open_default: &dyn Fn(usize, usize) -> bool,
         ) {
             let shown = count(g, children, by_group, memo);
-            if shown == 0 {
+            if shown == 0 && !kept.contains(&g) {
                 return;
             }
             let within = children.get(&Some(g)).map(Vec::as_slice).unwrap_or_default();
-            let groups = within.iter().filter(|&&c| count(c, children, by_group, memo) > 0).count();
+            let there =
+                |&&c: &&GroupId| count(c, children, by_group, memo) > 0 || kept.contains(&c);
+            let groups = within.iter().filter(there).count();
             let file = list.file;
             let open = state
                 .expanded
@@ -425,12 +459,25 @@ impl TreeState {
             if !open {
                 return;
             }
+            list.results(rows, depth + 1, MadeOf::Group(file, g));
             if let Some(series) = by_group.remove(&Some(g)) {
                 list.series(rows, depth + 1, series);
             }
             for &c in within {
-                let depth = depth + 1;
-                emit(state, rows, list, c, depth, children, by_group, memo, groups, open_default);
+                let (depth, groups) = (depth + 1, groups);
+                emit(
+                    state,
+                    rows,
+                    list,
+                    c,
+                    depth,
+                    children,
+                    by_group,
+                    kept,
+                    memo,
+                    groups,
+                    open_default,
+                );
             }
         }
 
@@ -447,10 +494,12 @@ impl TreeState {
             list.series(rows, 1, series);
         }
         let top = children.get(&None).map(Vec::as_slice).unwrap_or_default();
-        let beside = top.iter().filter(|&&g| count(g, &children, &by_group, &mut memo) > 0).count();
+        let mut there =
+            |&&g: &&GroupId| count(g, &children, &by_group, &mut memo) > 0 || kept.contains(&g);
+        let beside = top.iter().filter(|g| there(g)).count();
         for &g in top {
             let (groups, memo) = (&mut by_group, &mut memo);
-            emit(self, rows, list, g, 1, &children, groups, memo, beside, &open_default);
+            emit(self, rows, list, g, 1, &children, groups, kept, memo, beside, &open_default);
         }
     }
 }
@@ -517,21 +566,22 @@ impl Listing<'_> {
             };
             let key = SeriesKey { file: self.file, series };
             rows.push(Row::Series { key, depth, hits });
-            self.results(rows, depth + 1, key);
+            self.results(rows, depth + 1, key.into());
         }
     }
 
-    fn results(&self, rows: &mut Vec<Row>, depth: usize, of: SeriesKey) {
+    /// The rows of what was made from something, each with what was made from that below it.
+    fn results(&self, rows: &mut Vec<Row>, depth: usize, of: MadeOf) {
         for (key, marks) in self.made.get(&of).map(Vec::as_slice).unwrap_or_default() {
             rows.push(Row::Series { key: *key, depth, hits: marks.clone().unwrap_or_default() });
-            self.results(rows, depth + 1, *key);
+            self.results(rows, depth + 1, (*key).into());
         }
     }
 }
 
 /// What was made from `key` and matched, for Select All.
 fn select_made(out: &mut Vec<SeriesKey>, made: &Made, key: SeriesKey) {
-    for (result, marks) in made.get(&key).map(Vec::as_slice).unwrap_or_default() {
+    for (result, marks) in made.get(&key.into()).map(Vec::as_slice).unwrap_or_default() {
         if marks.is_some() {
             out.push(*result);
         }
@@ -644,8 +694,16 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
-                let half = ((ui.available_width() - 1.0) / 2.0).floor();
+                let kpis = app.on_kpis();
+                let half = match kpis {
+                    true => ui.available_width(),
+                    false => ((ui.available_width() - 1.0) / 2.0).floor(),
+                };
                 let (any, hint) = match app.on_a_page() {
+                    _ if kpis => (
+                        app.kpi.pages.active().root.is_some(),
+                        "Remove every table on the tab that is open, and its KPIs",
+                    ),
                     true => (!plotted.is_empty(), "Take every plot off the tab that is open"),
                     false => (
                         !plotted.is_empty() || !app.geo.on_map().is_empty(),
@@ -659,10 +717,12 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 {
                     app.act(Action::RemoveAll);
                 }
-                select_all_button(ui, app, &plotted, half);
+                if !kpis {
+                    select_all_button(ui, app, &plotted, half);
+                }
             });
         });
-    confirm_select_all(ui, app);
+    confirm_many(ui, app);
 
     if app.files.is_empty() {
         empty(ui, app);
@@ -683,15 +743,23 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             ui.spacing_mut().item_spacing.y = 0.0;
             for row in &rows[range] {
                 let rect = draw_row(ui, app, row, ROW_H);
-                if let Row::Series { key, depth, .. } = row {
-                    under.push((*key, rect, icon_rect(rect, *depth).left()));
-                }
+                let (of, depth): (MadeOf, usize) = match row {
+                    Row::Series { key, depth, .. } => ((*key).into(), *depth),
+                    Row::Group { file, group, depth, .. } => {
+                        (MadeOf::Group(*file, *group), *depth + 1)
+                    }
+                    Row::File { file, .. } => (MadeOf::File(*file), 1),
+                    Row::Empty { .. } => continue,
+                };
+                under.push((of, rect, icon_rect(rect, depth).left()));
             }
         },
     );
     app.tree.rows = rows;
-    if app.on_a_page() {
-        under.retain(|(key, ..)| app.can_process(*key));
+    app.tree.drawn.rows = under.iter().map(|(of, rect, _)| (*of, *rect)).collect();
+    if app.on_a_page() || app.on_kpis() {
+        let kpis = app.on_kpis();
+        under.retain(|(of, ..)| (kpis || of.series().is_some()) && app.can_process(*of));
         post::derive::float(ui, app, &under, list);
     }
 }
@@ -735,25 +803,37 @@ fn select_all_button(ui: &mut Ui, app: &mut App, plotted: &[SeriesKey], width: f
     if response.clicked() {
         let keys = select_all(app);
         if keys.len() > SELECT_ALL_ASK {
-            app.tree.confirm = Some(keys);
+            app.tree.confirm = Some(Confirm::Plot(keys));
         } else {
             app.act(Action::PlotAll(keys));
         }
     }
 }
 
-/// Before Select All plots many series: whether it should. Carbon's modal: its title and
-/// text, the buttons across its foot.
-fn confirm_select_all(ui: &mut Ui, app: &mut App) {
-    let Some(n) = app.tree.confirm.as_ref().map(Vec::len) else { return };
+/// Before Select All plots many series, or a script makes the KPIs of as many: whether it should.
+/// Carbon's modal: its title and text, the buttons across its foot.
+fn confirm_many(ui: &mut Ui, app: &mut App) {
+    let (title, text, go) = match &app.tree.confirm {
+        None => return,
+        Some(Confirm::Plot(keys)) => (
+            format!("Plot {} series?", keys.len()),
+            "Each gets a plot of its own. Reading them all may take a while.",
+            format!("Plot All {}", keys.len()),
+        ),
+        Some(Confirm::Add(orders)) => (
+            format!("Add KPIs {} times?", orders.len()),
+            "The script runs once for each of them. That may take a while.",
+            format!("Add All {}", orders.len()),
+        ),
+    };
     let mut answer = None;
     let width = 400.0;
     let modal = carbon::modal(ui.ctx(), "select all", width, |ui| {
-        carbon::modal_body(ui, &format!("Plot {n} series?"), |ui| {
-            ui.label("Each gets a plot of its own. Reading them all may take a while.");
+        carbon::modal_body(ui, &title, |ui| {
+            ui.label(text);
             ui.add_space(8.0);
         });
-        let [cancel, plot] = carbon::modal_buttons(ui, width, "Cancel", &format!("Plot All {n}"));
+        let [cancel, plot] = carbon::modal_buttons(ui, width, "Cancel", &go);
         if cancel.clicked() {
             answer = Some(false);
         }
@@ -762,8 +842,12 @@ fn confirm_select_all(ui: &mut Ui, app: &mut App) {
         }
     });
     if answer.is_some() || carbon::left(&modal) {
-        if let Some(keys) = app.tree.confirm.take().filter(|_| answer == Some(true)) {
-            app.act(Action::PlotAll(keys));
+        match app.tree.confirm.take().filter(|_| answer == Some(true)) {
+            Some(Confirm::Plot(keys)) => app.act(Action::PlotAll(keys)),
+            Some(Confirm::Add(orders)) => orders.into_iter().for_each(|o| {
+                app.act(Action::AddOrder(o));
+            }),
+            None => {}
         }
     }
 }
@@ -1035,7 +1119,11 @@ fn file_row(
     let room = (right - x).max(10.0);
     let font = carbon::semibold(carbon::BODY);
     // While searching, a file with nothing found steps back.
-    let ink = if shown == 0 && app.tree.searching() { t.text_disabled } else { t.text_primary };
+    let ink = match shown == 0 && app.tree.searching() {
+        true => t.text_disabled,
+        false if app.on_kpis() && app.has_kpis(MadeOf::File(id)) => ScriptKind::Kpi.colour(t),
+        false => t.text_primary,
+    };
     let job = name.fitted(ui.ctx(), &font, room).job(&font, ink);
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, ink);
@@ -1083,7 +1171,7 @@ fn file_row(
     } else if response.clicked() {
         app.act(Action::Select(Selection::File(id)));
     }
-    alias_menu(app, response, Named::File(id));
+    row_menu(app, response, MadeOf::File(id));
     response.clone().hint(tooltip);
 }
 
@@ -1167,10 +1255,17 @@ fn group_row(
         t.text_secondary,
     );
     let room = (right - x - 8.0).max(10.0);
-    let name = fitted(ui, &g.name, &carbon::sans(carbon::BODY), room);
-    let font = carbon::sans(carbon::BODY);
+    // One with KPIs in the tables stands out where those are.
+    let of = MadeOf::Group(file, group);
+    let has_kpis = app.on_kpis() && app.has_kpis(of);
+    let (font, ink) = name_look(t, has_kpis, t.text_primary);
+    let name = fitted(ui, &g.name, &font, room);
     let at = egui::pos2(x, rect.center().y);
-    ui.painter().text(at, Align2::LEFT_CENTER, name, font, t.text_primary);
+    ui.painter().text(at, Align2::LEFT_CENTER, name, font, ink);
+    if has_kpis {
+        let h = rect.height();
+        remove_kpis_button(ui, app, rect.with_min_x(rect.right() - h), of);
+    }
     if arrow(ui, arrow_rect, open, ui.scope_id().with(("group arrow", file, group.0))) {
         app.tree.toggle(Node::Group(file, group), open);
         return;
@@ -1180,8 +1275,31 @@ fn group_row(
     } else if response.clicked() {
         app.act(Action::Select(Selection::Group(file, group)));
     }
+    row_menu(app, response, of);
     if let Some(c) = &g.comment {
         response.clone().hint(c);
+    }
+}
+
+/// How the name of a series or a group is set: in the KPIs tab one that has some is in their colour,
+/// and heavier than the others, as not everyone sees that.
+fn name_look(
+    t: &carbon::Tokens,
+    has_kpis: bool,
+    ink: egui::Color32,
+) -> (egui::FontId, egui::Color32) {
+    match has_kpis {
+        true => (carbon::semibold(carbon::BODY), ScriptKind::Kpi.colour(t)),
+        false => (carbon::sans(carbon::BODY), ink),
+    }
+}
+
+/// The × of a series or a group that has KPIs in the tables.
+fn remove_kpis_button(ui: &mut Ui, app: &mut App, rect: Rect, of: MadeOf) {
+    app.tree.drawn.kpis.push((of, rect));
+    let id = egui::Id::unique(("remove kpis", of));
+    if chrome::close_button(ui, rect, id, "Remove its KPIs from the tables").clicked() {
+        app.act(Action::RemoveKpis(of));
     }
 }
 
@@ -1199,48 +1317,60 @@ fn series_row(
     let t = carbon::of(ui);
     let kind = app.kind_of(key);
     let marks = kind == ScriptKind::Highlight;
+    // In the KPIs tab no series is ticked: only KPIs are in the tables.
+    let kpis = app.on_kpis();
+    let has_kpis = kpis && app.has_kpis(key.into());
     let plotted = match app.result(key.file) {
         Some(d) if marks => d.shown,
         _ => app.is_plotted(key),
     };
     let numbers = s.dtype.is_plottable();
-    let plottable = app.fits_tab(key) || marks;
+    let plottable = app.fits_tab(key) || (marks && !kpis);
     let selected = app.selection == Selection::Series(key);
     row_background(ui, rect, selected, response.hovered());
-
-    // The tick box: Carbon's checkbox, below the icon of what the series is in.
-    let box_rect = icon_rect(rect, depth.saturating_sub(1));
-    let tick = ui.interact(
-        box_rect.expand(4.0),
-        ui.scope_id().with(("tick", key.file, key.series.0)),
-        if plottable { Sense::click() } else { Sense::hover() },
-    );
-    if tick.hovered() && plottable {
-        ui.painter().rect_filled(box_rect.expand(4.0), 0.0, t.background_hover);
-    }
-    carbon::paint_checkbox(ui.painter(), t, box_rect, plotted, plottable);
     let toggle = || match marks {
         true => Action::ShowHighlights(key.file, !plotted),
         false => Action::Toggle(key),
     };
-    let tick = if marks {
-        tick.hint(if plotted { "Hide the highlights" } else { "Show the highlights" })
-    } else if plottable {
-        tick.hint(if plotted { "Remove from the plot" } else { "Plot" })
-    } else if numbers {
-        tick.hint("It is not over time: it is drawn in the Analysis tab")
-    } else {
-        tick.hint(format!("{} values cannot be plotted", s.dtype))
-    };
-    if tick.clicked() {
-        app.act(toggle());
+
+    // The tick box: Carbon's checkbox, below the icon of what the series is in.
+    let box_rect = icon_rect(rect, depth.saturating_sub(1));
+    if !kpis {
+        let tick = ui.interact(
+            box_rect.expand(4.0),
+            ui.scope_id().with(("tick", key.file, key.series.0)),
+            if plottable { Sense::click() } else { Sense::hover() },
+        );
+        if tick.hovered() && plottable {
+            ui.painter().rect_filled(box_rect.expand(4.0), 0.0, t.background_hover);
+        }
+        carbon::paint_checkbox(ui.painter(), t, box_rect, plotted, plottable);
+        let tick = if marks {
+            tick.hint(if plotted { "Hide the highlights" } else { "Show the highlights" })
+        } else if plottable {
+            tick.hint(if plotted { "Remove from the plot" } else { "Plot" })
+        } else if kind == ScriptKind::Kpi {
+            tick.hint("KPIs are in the tables of the KPIs tab")
+        } else if numbers {
+            tick.hint("It is not over time: it is drawn in the Analysis tab")
+        } else {
+            tick.hint(format!("{} values cannot be plotted", s.dtype))
+        };
+        if tick.clicked() {
+            app.act(toggle());
+        }
     }
-    let _ = tick;
-    let mut x = after(box_rect);
+    let mut x = if kpis { box_rect.left() } else { after(box_rect) };
 
     // The colour it is drawn in, while it is: in its plot, or on the map alone.
     let on_map = !plotted && !app.on_a_page() && app.geo.on_map().contains(&key);
-    if (plotted && !marks) || on_map {
+    let row = app.result(key.file).filter(|_| kpis && kind == ScriptKind::Kpi);
+    if let Some(colours) = row.map(|d| app.row_colours(d)) {
+        // That of its row.
+        let at = egui::pos2(x + 4.0, rect.center().y);
+        ui.painter().circle_filled(at, 4.0, colours[usize::from(app.dark)]);
+        x += 8.0 + 8.0;
+    } else if !kpis && ((plotted && !marks) || on_map) {
         if let Some(swatch) = if on_map { app.map_swatch(key) } else { app.swatch(key) } {
             swatch.dot(ui.painter(), egui::pos2(x + 4.0, rect.center().y), 4.0);
         }
@@ -1257,7 +1387,7 @@ fn series_row(
     };
     let made = app.result(key.file).map(|d| {
         let has_settings = app.post.script(&d.script).is_some_and(|s| !s.settings.is_empty());
-        let has_settings = has_settings || kind == ScriptKind::Analysis;
+        let has_settings = has_settings || matches!(kind, ScriptKind::Analysis | ScriptKind::Kpi);
         let failure = d.failure.clone().filter(|_| !d.busy());
         // What it waits for: Python, or another one.
         let waits = d.keeps_waiting().then(|| match app.post.doing().filter(|_| d.runs()) {
@@ -1269,9 +1399,11 @@ fn series_row(
     });
     if made.is_some() {
         post::ui::remove_button(ui, app, button(), key.file);
+    } else if has_kpis {
+        remove_kpis_button(ui, app, button(), key.into());
     }
-    // On a page of the Analysis tab that floats under it.
-    if !marks && !app.on_a_page() {
+    // On a page of the Analysis or the KPIs tab that floats under it.
+    if !marks && kind != ScriptKind::Kpi && !app.on_a_page() && !kpis {
         post::ui::function_button(ui, app, button(), key, numbers);
     }
     if made.as_ref().is_some_and(|(_, has_settings, ..)| *has_settings) {
@@ -1306,11 +1438,11 @@ fn series_row(
 
     // The name with what the search matched highlighted, then the unit. What a script made is
     // called after the script here, its source being the row above.
-    let font = carbon::sans(carbon::BODY);
     let (name, ink) = match &made {
         Some((label, ..)) => (label.as_str(), kind.colour(t)),
         None => (s.name.as_str(), t.text_primary),
     };
+    let (font, ink) = name_look(t, has_kpis, ink);
     let name = Name::after(app.aliases.of(Named::Series(key)), name);
     let text_colour = if numbers { ink } else { t.text_disabled };
     app.post.last.names.push((key, egui::pos2(x, rect.center().y), text_colour));
@@ -1318,10 +1450,12 @@ fn series_row(
     // whole, and the name is cut to what it leaves, unless it is so long that it would take
     // more than half of the row.
     let room = (right - x).max(10.0);
-    // Highlights have none: how many there are stands there.
-    let unit = match app.result(key.file).filter(|d| marks && d.handle.is_some()) {
-        Some(d) => d.highlights().len().to_string(),
-        None => units::shown(app.unit_of(key).label()),
+    // Highlights have none, and neither have KPIs: how many there are stands there.
+    let result = app.result(key.file).filter(|d| d.handle.is_some());
+    let unit = match result {
+        Some(d) if marks => d.highlights().len().to_string(),
+        Some(d) if kind == ScriptKind::Kpi => d.kpis().map_or(0, |all| all.len()).to_string(),
+        _ => units::shown(app.unit_of(key).label()),
     };
     let (unit, unit_w) = match unit.as_str() {
         "" => (unit, 0.0),
@@ -1356,7 +1490,7 @@ fn series_row(
     if response.drag_started() && plottable && !marks {
         app.start_drag(Dragged::Series(key), app.legend(key), app.swatch(key));
     }
-    alias_menu(app, response, Named::Series(key));
+    row_menu(app, response, key.into());
     if !response.dragged() {
         let unit = units::shown(app.unit_of(key).label());
         let failure = made.and_then(|(_, _, _, failure)| failure);
@@ -1367,72 +1501,104 @@ fn series_row(
     }
 }
 
-/// The menu a right click on a file or a series opens: its alias, and what puts a series on the
-/// map, or takes it off that, where there is one to see.
-fn alias_menu(app: &mut App, response: &egui::Response, of: Named) {
+/// The menu a right click on a row opens: the alias of a file or a series, what scripts can make of
+/// it, and what puts a series on the map, or takes it off that, where there is one to see.
+fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf) {
+    let named = match source {
+        MadeOf::Series(key) => Some(Named::Series(key)),
+        MadeOf::File(file) => Some(Named::File(file)),
+        MadeOf::Group(..) => None,
+    };
+    let (derives, has_kpis) = (app.can_process(source), app.has_kpis(source));
+    if named.is_none() && !derives && !has_kpis {
+        return;
+    }
     let menu = carbon::context_menu(response);
-    menu.id(egui::Id::unique(("alias menu", of))).show(|ui| {
-        let set = carbon::menu_item(ui, "Set Alias…");
-        app.tree.drawn.menu.push(("Set Alias…".to_owned(), set.rect));
-        if set.hint("Another name for it, shown in italics before its own").clicked() {
-            app.act(Action::AliasDialog(of));
-            ui.close();
+    menu.id(egui::Id::unique(("alias menu", source))).show(|ui| {
+        if let Some(of) = named {
+            alias_items(ui, app, of);
         }
-        if app.aliases.of(of).is_some() {
-            let remove = carbon::menu_item(ui, "Remove Alias");
-            app.tree.drawn.menu.push(("Remove Alias".to_owned(), remove.rect));
-            if remove.clicked() {
-                app.act(Action::SetAlias(of, String::new()));
-                ui.close();
-            }
-        }
-        let Named::Series(key) = of else { return };
-        if app.can_process(key) {
+        if derives {
             let item = carbon::menu_item(ui, post::ui::OPEN_DERIVED);
             app.tree.drawn.menu.push((post::ui::OPEN_DERIVED.to_owned(), item.rect));
             if item.hint(post::ui::DERIVED_HINT).clicked() {
-                app.act(Action::DeriveDialog(key));
+                app.act(Action::DeriveDialog(source));
                 ui.close();
             }
         }
-        if let Some(d) = app.result(key.file).filter(|d| d.kind == ScriptKind::Highlight) {
-            if app.kind_of(d.source) != ScriptKind::TimeSeries {
-                return;
-            }
-            let (id, attached) = (d.id, d.attached());
-            carbon::menu_divider(ui);
-            let (name, hint) = match attached {
-                false => {
-                    ("Attach to Time", "Show them on every plot over time, and on the timeline")
-                }
-                true => ("Detach from Time", "Show them on the plots of their series alone"),
-            };
-            let item = carbon::menu_item(ui, name);
-            app.tree.drawn.menu.push((name.to_owned(), item.rect));
-            if item.hint(hint).clicked() {
-                app.act(Action::AttachHighlights(id, !attached));
+        if has_kpis {
+            let item = carbon::menu_danger_item(ui, REMOVE_KPIS);
+            app.tree.drawn.menu.push((REMOVE_KPIS.to_owned(), item.rect));
+            if item.hint("Take all that were made of it out of the tables").clicked() {
+                app.act(Action::RemoveKpis(source));
                 ui.close();
             }
+        }
+        if let MadeOf::Series(key) = source {
+            series_items(ui, app, key);
+        }
+    });
+}
+
+/// What removes the KPIs of something, in its menu.
+pub const REMOVE_KPIS: &str = "Remove KPIs";
+
+/// What sets and removes an alias.
+fn alias_items(ui: &mut Ui, app: &mut App, of: Named) {
+    let set = carbon::menu_item(ui, "Set Alias…");
+    app.tree.drawn.menu.push(("Set Alias…".to_owned(), set.rect));
+    if set.hint("Another name for it, shown in italics before its own").clicked() {
+        app.act(Action::AliasDialog(of));
+        ui.close();
+    }
+    if app.aliases.of(of).is_some() {
+        let remove = carbon::menu_item(ui, "Remove Alias");
+        app.tree.drawn.menu.push(("Remove Alias".to_owned(), remove.rect));
+        if remove.clicked() {
+            app.act(Action::SetAlias(of, String::new()));
+            ui.close();
+        }
+    }
+}
+
+/// What a series has in its menu besides.
+fn series_items(ui: &mut Ui, app: &mut App, key: SeriesKey) {
+    if let Some(d) = app.result(key.file).filter(|d| d.kind == ScriptKind::Highlight) {
+        let timed = |key| app.kind_of(key) == ScriptKind::TimeSeries;
+        if !d.source.series().is_some_and(timed) {
             return;
         }
-        if app.tab != Tab::Geospatial || !app.plottable(key) {
-            return;
-        }
+        let (id, attached) = (d.id, d.attached());
         carbon::menu_divider(ui);
-        let (name, hint, act) = match app.geo.on_map().contains(&key) {
-            false => {
-                let hint = "Draw it beside its path, in the colors of its values";
-                ("Add to Map", hint, Action::AddToMap(vec![key]))
-            }
-            true => ("Remove from Map", "Its plot stays, if it has one", Action::TakeOffMap(key)),
+        let (name, hint) = match attached {
+            false => ("Attach to Time", "Show them on every plot over time, and on the timeline"),
+            true => ("Detach from Time", "Show them on the plots of their series alone"),
         };
         let item = carbon::menu_item(ui, name);
         app.tree.drawn.menu.push((name.to_owned(), item.rect));
         if item.hint(hint).clicked() {
-            app.act(act);
+            app.act(Action::AttachHighlights(id, !attached));
             ui.close();
         }
-    });
+        return;
+    }
+    if app.tab != Tab::Geospatial || !app.plottable(key) {
+        return;
+    }
+    carbon::menu_divider(ui);
+    let (name, hint, act) = match app.geo.on_map().contains(&key) {
+        false => {
+            let hint = "Draw it beside its path, in the colors of its values";
+            ("Add to Map", hint, Action::AddToMap(vec![key]))
+        }
+        true => ("Remove from Map", "Its plot stays, if it has one", Action::TakeOffMap(key)),
+    };
+    let item = carbon::menu_item(ui, name);
+    app.tree.drawn.menu.push((name.to_owned(), item.rect));
+    if item.hint(hint).clicked() {
+        app.act(act);
+        ui.close();
+    }
 }
 
 /// An alias while it is asked for.

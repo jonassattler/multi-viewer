@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use resvg::tiny_skia::Pixmap;
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::layout::is_here;
+use crate::analysis::layout::{is_here, is_table};
 use crate::app::App;
 use crate::files::{Jobs, Msg, SeriesKey};
 use crate::geo::picture as geo;
@@ -175,7 +175,7 @@ impl Choices {
 
 // --- pages --------------------------------------------------------------------------------------
 
-/// One picture: which of a subject's plots are in it, what of its map is over them if that is in it
+/// One picture: which of a subject's plots or tables are in it, what of its map is over them if that is in it
 /// too, how it looks, and what its file is called.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Page {
@@ -186,9 +186,19 @@ pub struct Page {
 }
 
 impl Page {
-    /// Make it as high as its plots need it to be, if it is not.
+    /// Make it as large as its plots or tables need it to be, if it is not.
     fn grown(mut self, subject: &Subject) -> Page {
         let titled = !self.look.title.text().trim().is_empty();
+        if !subject.tables.is_empty() {
+            let tables = &subject.tables[self.plots.clone()];
+            let [w, h] = self.look.pixels.map(|side| side as f32 / self.look.scale);
+            let size = egui::vec2(w, h);
+            let needs = picture::room_for(tables, subject.page.as_ref(), size, titled);
+            let needs = [needs.x, needs.y].map(|side| (side * self.look.scale - 0.01).ceil());
+            self.look.pixels[0] = self.look.pixels[0].max(needs[0] as u32);
+            self.look.pixels[1] = self.look.pixels[1].max(needs[1] as u32);
+            return self;
+        }
         let map = self.map.map(|map| map.part());
         let (plots, page) = (&subject.plots[self.plots.clone()], subject.page.as_ref());
         let least = picture::least_height(plots, page, map, titled);
@@ -201,6 +211,9 @@ impl Page {
         if !size::fits(self.look.pixels) {
             let [w, h] = self.look.pixels;
             return Err(format!("{w} × {h} pixels are too many for a picture"));
+        }
+        if !subject.tables.is_empty() {
+            return studio.draw_tables(subject, &subject.tables[self.plots.clone()], &self.look);
         }
         studio.draw(subject, &subject.plots[self.plots.clone()], self.map, &self.look)
     }
@@ -342,7 +355,7 @@ pub struct Export {
     pub names: HashMap<SeriesKey, String>,
     /// What is being done besides previews, for the status bar.
     pub doing: Option<String>,
-    /// What that is a picture of: a plot, the map, or a tab.
+    /// What that is a picture of: a plot, the map, a table, or a tab.
     noun: &'static str,
     /// What file dialogs are answered with instead of being shown, for the tests: a file or a
     /// folder, or None to call it off.
@@ -352,8 +365,9 @@ pub struct Export {
 /// What pictures are of, as it is said.
 const PLOT: &str = "plot";
 const MAP: &str = "map";
-/// All plots of a page of the Analysis tab.
+/// All plots of a page of the Analysis tab, or all tables of one of the KPIs tab.
 const TAB: &str = "tab";
+const TABLE: &str = "table";
 
 impl Default for Export {
     fn default() -> Export {
@@ -421,6 +435,8 @@ struct Ask {
     name: Option<String>,
     title: String,
     format: Format,
+    /// Not for a picture, but for the values as text.
+    csv: bool,
     answer: Option<Option<PathBuf>>,
 }
 
@@ -434,8 +450,12 @@ impl Ask {
             dialog = dialog.set_directory(start);
         }
         let Some(name) = self.name else {
-            return dialog.set_title("Export All Plots").pick_folder();
+            return dialog.set_title(self.title).pick_folder();
         };
+        if self.csv {
+            let dialog = dialog.add_filter("CSV", &["csv"]).set_title(self.title);
+            return dialog.set_file_name(format!("{name}.csv")).save_file();
+        }
         // The kind that is wanted first: it is the one that is picked.
         let mut kinds = Format::ALL;
         kinds.sort_by_key(|k| *k != self.format);
@@ -444,6 +464,27 @@ impl Ask {
         }
         let name = format!("{name}.{}", self.format.endings()[0]);
         dialog.set_title(self.title).set_file_name(name).save_file()
+    }
+}
+
+/// Write `text` as a CSV file.
+fn save_text_job(jobs: &Jobs, text: String, ask: Ask) {
+    let work = move |chosen: Option<PathBuf>| -> Result<Option<Vec<PathBuf>>, String> {
+        let Some(mut path) = chosen else { return Ok(None) };
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+            let name = path.file_name().map_or_else(|| "table".into(), |n| n.to_string_lossy());
+            path = free(path.parent().unwrap_or(Path::new("")), &name, "csv");
+        }
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Some(vec![path]))
+    };
+    let done = |result| Msg::Export(Done::Saved(result));
+    // macOS wants its dialogs on the main thread.
+    if cfg!(target_os = "macos") {
+        let chosen = ask.ask();
+        jobs.spawn(move |send| send(done(work(chosen))));
+    } else {
+        jobs.spawn(move |send| send(done(work(ask.ask()))));
     }
 }
 
@@ -505,40 +546,55 @@ impl App {
     fn shown_now(&self, item: ItemId, ppp: f32) -> (Arc<Subject>, Vec<Page>) {
         let subject = self.subject_of(&[item]);
         let look = as_shown(self, self.drawn_size(&subject), ppp);
-        let name = subject.plots.first().map(|p| p.name(look.called).to_string());
-        self.one_page(subject, look, name.unwrap_or_default())
+        let plot = subject.plots.first().map(|p| p.name(look.called).to_string());
+        let table = subject.tables.first().map(|table| table.name.to_string());
+        self.one_page(subject, look, plot.or(table).unwrap_or_default())
     }
 
-    /// All plots of the tab of the Analysis that is open, the same way. None if there are none.
+    /// All plots or tables of the tab of the Analysis or the KPIs that is open, the same way. None
+    /// if there are none.
     fn page_now(&self, ppp: f32) -> Option<(Arc<Subject>, Vec<Page>)> {
         let subject = self.page_subject();
         let look = as_shown(self, self.drawn_size(&subject), ppp);
-        let name = self.analysis.pages.active().name.clone();
-        (!subject.plots.is_empty()).then(|| self.one_page(subject, look, name))
+        let name = subject.page.as_ref().map(|page| page.name.clone()).unwrap_or_default();
+        (!subject.is_empty()).then(|| self.one_page(subject, look, name))
     }
 
     fn one_page(&self, subject: Subject, look: Look, name: String) -> (Arc<Subject>, Vec<Page>) {
-        let page = Page { plots: 0..subject.plots.len(), map: None, look, name }.grown(&subject);
+        let page = Page { plots: 0..subject.count(), map: None, look, name }.grown(&subject);
         (Arc::new(subject), vec![page])
     }
 
     /// What there is to draw of some items, which are on one tab: over time, or on a page.
     pub(crate) fn subject_of(&self, items: &[ItemId]) -> Subject {
-        match items.first().is_some_and(|&id| is_here(id)) {
-            true => self.analysis.subject(self, items),
-            false => self.pane.subject(self, items),
+        match items.first() {
+            Some(&id) if is_here(id) => self.analysis.subject(self, items),
+            Some(&id) if is_table(id) => self.kpi.subject(self, items),
+            _ => self.pane.subject(self, items),
         }
     }
 
-    /// All there is on the page of the Analysis tab that is open.
+    /// All there is on the page of the Analysis or the KPIs tab that is open.
     pub(crate) fn page_subject(&self) -> Subject {
-        let page = self.analysis.pages.active();
+        let page = match self.on_kpis() {
+            true => self.kpi.pages.active(),
+            false => self.analysis.pages.active(),
+        };
         let items: Vec<ItemId> = page.items().into_iter().map(|item| item.id).collect();
-        self.analysis.subject(self, &items)
+        match self.on_kpis() {
+            true => self.kpi.subject(self, &items),
+            false => self.analysis.subject(self, &items),
+        }
     }
 
     /// How large what a subject is of is on the screen: a page, or one plot of it or over time.
     pub(crate) fn drawn_size(&self, subject: &Subject) -> egui::Vec2 {
+        match &subject.tables[..] {
+            [] => {}
+            // Not cut off as it can be there.
+            [one] => return one.as_shown() + egui::Vec2::splat(2.0 * picture::MARGIN),
+            _ => return self.kpi.last.area.size(),
+        }
         match (&subject.page, &subject.plots[..]) {
             (Some(_), all) => self.analysis.drawn_size(match all {
                 [one] => Some(one.item),
@@ -599,7 +655,7 @@ impl App {
             return;
         }
         let (subject, pages) = self.shown_now(item, ppp);
-        self.copy(PLOT, self.order(subject, pages, false));
+        self.copy(noun_of(item), self.order(subject, pages, false));
     }
 
     /// The same of the map, with the plots below it if its pictures have them.
@@ -620,9 +676,13 @@ impl App {
     fn save(&mut self, noun: &'static str, order: Order, name: Option<String>, format: Format) {
         self.export.noun = noun;
         self.export.doing = Some(format!("Saving the {noun}…"));
-        let title = format!("Save {}", capital(noun));
+        let title = match name {
+            Some(_) => format!("Save {}", capital(noun)),
+            None => format!("Export All {}s", capital(noun)),
+        };
         let start = self.settings.export.start();
-        let ask = Ask { start, name, title, format, answer: self.export.answer.clone() };
+        let answer = self.export.answer.clone();
+        let ask = Ask { start, name, title, format, csv: false, answer };
         save_job(&self.jobs, order, ask);
     }
 
@@ -633,7 +693,26 @@ impl App {
         }
         let (subject, pages) = self.shown_now(item, ppp);
         let name = pages.first().map(|p| file_name(&p.name));
-        self.save(PLOT, self.order(subject, pages, false), name, Format::Png);
+        self.save(noun_of(item), self.order(subject, pages, false), name, Format::Png);
+    }
+
+    /// Ask for a file, and write the values of a table there as CSV.
+    pub(crate) fn save_csv(&mut self, item: ItemId) {
+        let subject = self.subject_of(&[item]);
+        let Some(table) = subject.tables.first().filter(|_| self.export.doing.is_none()) else {
+            return;
+        };
+        self.export.noun = TABLE;
+        self.export.doing = Some(format!("Saving the {TABLE}…"));
+        let ask = Ask {
+            start: self.settings.export.start(),
+            name: Some(file_name(table.name.text())),
+            title: "Save as CSV".to_owned(),
+            format: Format::default(),
+            csv: true,
+            answer: self.export.answer.clone(),
+        };
+        save_text_job(&self.jobs, crate::kpi::picture::csv(&table.table), ask);
     }
 
     /// Put a picture of all plots of the tab that is open on the clipboard.
@@ -696,7 +775,7 @@ impl App {
                             self.settings.export.folder = folder.display().to_string();
                         }
                         self.close_export();
-                        self.notify(saved(&paths), false);
+                        self.notify(saved(&paths, noun), false);
                     }
                     Err(e) => match window {
                         Some(window) => window.failed(e),
@@ -713,17 +792,27 @@ fn capital(noun: &str) -> &'static str {
     match noun {
         MAP => "Map",
         TAB => "Tab",
+        TABLE => "Table",
         _ => "Plot",
     }
 }
 
+/// What a picture of an item is of.
+fn noun_of(item: ItemId) -> &'static str {
+    if is_table(item) {
+        TABLE
+    } else {
+        PLOT
+    }
+}
+
 /// What is said of files that were written.
-fn saved(paths: &[PathBuf]) -> String {
+fn saved(paths: &[PathBuf], noun: &str) -> String {
     match paths {
         [one] => format!("Saved as {}", one.display()),
         _ => {
             let folder = paths.first().and_then(|p| p.parent()).unwrap_or(Path::new(""));
-            format!("{} plots saved in {}", paths.len(), folder.display())
+            format!("{} {noun}s saved in {}", paths.len(), folder.display())
         }
     }
 }

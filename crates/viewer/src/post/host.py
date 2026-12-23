@@ -47,7 +47,7 @@ import time
 import traceback
 import types
 
-PROTOCOL = 2
+PROTOCOL = 3
 
 # The folders of the scripts, which say what they make, and what a script of each is called.
 KINDS = {
@@ -59,6 +59,8 @@ KINDS = {
 # What a script says of itself besides what it does.
 DECLARED = ("NAME", "SETTINGS", "INPUT", "ATTACH")
 INPUTS = ("series", "analysis", "any")
+# What KPIs can be of.
+KPI_INPUTS = ("series", "group", "file")
 
 # Samples kept for the next run, in bytes: a setting that is dragged runs a script on the same ones
 # again and again.
@@ -211,11 +213,13 @@ class Series:
 
     kind = "series"
 
-    def __init__(self, viewer, which, known, told=None, window=None):
+    def __init__(self, viewer, which, known, told=None, window=None, empty=False):
         self._viewer = viewer
         self._which = which
         self._known = known
         self._window = window
+        # Whether there may be nothing of it in the window.
+        self._empty = empty
         self._asked = "metadata" in (told or {})
         self.__dict__.update(told or {})
 
@@ -244,7 +248,7 @@ class Series:
             inside = (times >= self._window[0]) & (times <= self._window[1])
             if not inside.all():
                 values, times = values[inside], times[inside]
-                if len(values) == 0:
+                if len(values) == 0 and not self._empty:
                     raise Mistake("the series has no samples in the time window")
         self.__dict__.setdefault("values", values)
         self.__dict__.setdefault("time", times)
@@ -322,12 +326,14 @@ class Analysis:
 
 
 class Group:
-    """A group of a file, and in `series` those directly in it."""
+    """A group of a file, and in `series` and `groups` those directly in it."""
 
-    def __init__(self, viewer, number, told):
-        self._viewer = viewer
+    def __init__(self, dataset, number, told):
+        self._dataset = dataset
+        self._viewer = dataset._viewer
         self._number = number
         self.series = []
+        self.groups = []
         self.__dict__.update(told)
 
     def __getattr__(self, name):
@@ -337,6 +343,24 @@ class Group:
             return self.metadata
         raise AttributeError("a group has no %r" % name)
 
+    def find(self, pattern):
+        """The series that the viewer's own search finds in it and in the groups within it."""
+        return self._dataset._find(pattern, group=self._number)
+
+    def _all(self):
+        yield from self.series
+        for group in self.groups:
+            yield from group._all()
+
+    def __getitem__(self, name):
+        found = next((s for s in self._all() if s.name == name), None)
+        if found is None:
+            raise KeyError("the group has no series called %r" % (name,))
+        return found
+
+    def __contains__(self, name):
+        return any(s.name == name for s in self._all())
+
     def __repr__(self):
         return "<Group %r with %d series>" % (self.name, len(self.series))
 
@@ -344,16 +368,21 @@ class Group:
 class Dataset:
     """The file a series is from, of which nothing is read before it is looked at."""
 
-    def __init__(self, viewer, epoch):
+    def __init__(self, viewer, epoch, window=None, shifts=None):
         self._viewer = viewer
         self._epoch = epoch
+        # The times its series are cut to, and by how much some of them are moved.
+        self._window = window
+        self._shifts = shifts or {}
 
     def __getattr__(self, name):
         if not name.startswith("_") and "series" not in self.__dict__:
             header, _ = self._viewer.ask("file")
-            groups = [Group(self._viewer, i, told) for i, told in enumerate(header.pop("groups"))]
+            groups = [Group(self, i, told) for i, told in enumerate(header.pop("groups"))]
             for g in groups:
-                g.parent = None if g.parent is None else groups[g.parent]
+                if g.parent is not None:
+                    g.parent = groups[g.parent]
+                    g.parent.groups.append(g)
             series = []
             for number, (told, group) in enumerate(zip(header.pop("series"), header.pop("within"))):
                 series.append(self._one(number, told))
@@ -367,12 +396,19 @@ class Dataset:
 
     def _one(self, number, told=None):
         known = "%s/%d" % (self._epoch, number)
-        return Series(self._viewer, {"series": number}, known, told)
+        window = self._window
+        if window is not None:
+            shift = self._shifts.get(str(number), 0.0)
+            window = [t - shift for t in window]
+        return Series(self._viewer, {"series": number}, known, told, window, empty=True)
+
+    def _find(self, pattern, **within):
+        header, _ = self._viewer.ask("find", pattern=str(pattern), **within)
+        return [self.series[number] for number in header["found"]]
 
     def find(self, pattern):
         """The series the viewer's own search finds: `*` is anything, and words may be apart."""
-        header, _ = self._viewer.ask("find", pattern=str(pattern))
-        return [self.series[number] for number in header["found"]]
+        return self._find(pattern)
 
     def __getitem__(self, name):
         found = next((s for s in self.series if s.name == name), None)
@@ -451,19 +487,23 @@ def declared(kind, given, signature, doc):
         raise Mistake("SETTINGS must be a dict of names and defaults")
     settings = [setting(k, v) for k, v in settings.items()]
     takes = given.get("INPUT", "series")
-    if takes not in INPUTS:
-        raise Mistake("INPUT must be one of %s" % ", ".join(map(repr, INPUTS)))
     if takes != "series" and kind == "timeseries":
         raise Mistake("a time series is made of a time series: INPUT is for the other scripts")
-    if takes != "series" and kind == "kpi":
-        raise Mistake("KPIs are made of a whole file: INPUT is for the other scripts")
+    inputs = KPI_INPUTS if kind == "kpi" else INPUTS
+    if takes not in inputs:
+        raise Mistake("INPUT must be one of %s" % ", ".join(map(repr, inputs)))
     attach = given.get("ATTACH")
     if attach is not None and (attach != "time" or kind != "highlights"):
         raise Mistake('ATTACH = "time" is all there is, and only for highlights')
-    # KPIs are those of a file: it is what their scripts are given, in the place of a series.
-    dataset = kind == "kpi" or "dataset" in signature.parameters
+    names = list(signature.parameters)
+    dataset = "dataset" in names
+    if kind == "kpi" and names[:1] == ["dataset"]:
+        # It is what the script is given, and not what it wants besides.
+        if takes != "file":
+            raise Mistake('a KPI script that is given the whole file needs INPUT = "file"')
+        dataset = False
     try:
-        more = {"dataset": None} if dataset and kind != "kpi" else {}
+        more = {"dataset": None} if dataset else {}
         signature.bind(None, **{s["name"]: None for s in settings}, **more)
     except TypeError as e:
         raise Mistake("process%s does not fit SETTINGS: %s" % (signature, e)) from None
@@ -670,7 +710,7 @@ class Script:
             elif s["kind"] == "choice" and value not in s["choices"]:
                 value = s["default"]
             out[s["name"]] = value
-        if self.declared["dataset"] and self.kind != "kpi":
+        if self.declared["dataset"]:
             out["dataset"] = dataset
         return out
 
@@ -1044,13 +1084,17 @@ def process(np, viewer, scripts, header):
     told = header["source"]
     token = told.pop("token")
     window = header.get("range")
-    if told.get("kind", "series") == "series":
+    kind = told.get("kind", "series")
+    dataset = Dataset(viewer, header["epoch"])
+    if kind == "series":
         given = Series(viewer, {"of": "source"}, token, told, window)
+    elif kind in ("group", "file"):
+        # All there is in it is of these times.
+        given = dataset = Dataset(viewer, header["epoch"], window, header.get("shifts"))
+        if kind == "group":
+            given = dataset.groups[told["group"]]
     else:
         given = Analysis(viewer, {"of": "source"}, token, told)
-    dataset = Dataset(viewer, header["epoch"])
-    if script.kind == "kpi":
-        given = dataset
     arguments = script.arguments(header.get("settings", {}), dataset)
     viewer.note("running")
     with scripts.at_work(script):

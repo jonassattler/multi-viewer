@@ -75,16 +75,16 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
 
 /// The tabs, which say what the middle of the window shows: in the middle of the `bar`, or as near
 /// to it as `free` has the room for them; without their names where it has not.
-fn tabs(ui: &mut Ui, app: &mut App, free: Rect, bar: Rect) -> [Rect; 3] {
+fn tabs(ui: &mut Ui, app: &mut App, free: Rect, bar: Rect) -> [Rect; Tab::ALL.len()] {
     let widths = Tab::ALL.map(|tab| carbon::header_tab_width(ui, Some(tab.label())));
     /// What is left free beside them, to drag the window by.
     const APART: f32 = 8.0;
     let named = widths.iter().sum::<f32>() + 2.0 * APART <= free.width();
-    let widths = if named { widths } else { [carbon::header_tab_width(ui, None); 3] };
+    let widths = if named { widths } else { [carbon::header_tab_width(ui, None); Tab::ALL.len()] };
     let all: f32 = widths.iter().sum();
     let most = (free.right() - APART - all).max(free.left());
     let mut x = (bar.center().x - all / 2.0).clamp((free.left() + APART).min(most), most).round();
-    let mut rects = [Rect::NOTHING; 3];
+    let mut rects = [Rect::NOTHING; Tab::ALL.len()];
     for (i, tab) in Tab::ALL.into_iter().enumerate() {
         let size = Vec2::new(widths[i], bar.height());
         let rect = Rect::from_min_size(egui::pos2(x, bar.top()), size);
@@ -283,6 +283,7 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     let mut open_advanced = false;
     let mut open_about = false;
     let mut open_plots = false;
+    let mut open_tables = false;
     let align = &mut app.pane.align_starts;
     let response = carbon::header_item(ui, "Options", true);
     // Where this menu's own widgets were drawn: the self-test clicks by these.
@@ -328,6 +329,13 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         last.controls_item = Some(controls_item.rect);
         open_controls = controls_item.clicked();
         if open_controls {
+            ui.close();
+        }
+        let tables_item = carbon::menu_item(ui, "Table Settings")
+            .hint("What the tables of KPIs show their values as");
+        last.table_settings_item = Some(tables_item.rect);
+        open_tables = tables_item.clicked();
+        if open_tables {
             ui.close();
         }
         // A plain item, not a submenu: the table it opens holds dropdowns, and egui
@@ -406,6 +414,9 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         app.controls_draft = Some(app.settings.controls);
         app.controls_showing = crate::controls::Showing::default();
     }
+    if open_tables {
+        app.table_settings_draft = Some(app.settings.relative_percent);
+    }
     if open_plots {
         app.plot_settings_draft = Some(plot_settings::Draft::new(&app.settings));
     }
@@ -437,7 +448,7 @@ pub struct Last {
     /// The Options button in the header.
     pub options: Option<egui::Rect>,
     /// The tabs in its middle: Time Series and Geospatial.
-    pub tabs: [Rect; 3],
+    pub tabs: [Rect; Tab::ALL.len()],
     /// Minimise, maximise and close, at the header's right.
     pub window_buttons: [Rect; 3],
     /// What files held over the window can be dropped on, while there are any.
@@ -447,6 +458,8 @@ pub struct Last {
     /// The "Plot Settings" item, and the dialog it opens.
     pub plot_settings_item: Option<egui::Rect>,
     pub plot_settings: Option<plot_settings::Geom>,
+    pub table_settings_item: Option<egui::Rect>,
+    pub table_settings: Option<crate::kpi::settings::Geom>,
     /// The Recent menu.
     pub recent: RecentGeom,
     /// The "Units Menu" item of the open menu, and the table it opens.
@@ -477,12 +490,14 @@ impl Default for Last {
     fn default() -> Last {
         Last {
             options: None,
-            tabs: [Rect::NOTHING; 3],
+            tabs: [Rect::NOTHING; Tab::ALL.len()],
             window_buttons: [Rect::NOTHING; 3],
             drop: None,
             only_seconds: None,
             plot_settings_item: None,
             plot_settings: None,
+            table_settings_item: None,
+            table_settings: None,
             recent: RecentGeom::default(),
             units_item: None,
             units: None,
@@ -588,10 +603,13 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
                 .map(|h| h.cache_bytes())
                 .sum();
             let counts = format!(
-                "{} {} · {} plotted · {} cached",
+                "{} {} · {} · {} cached",
                 app.files.len(),
                 if app.files.len() == 1 { "file" } else { "files" },
-                app.plotted_here().len(),
+                match app.on_kpis() {
+                    true => format!("{} KPI results", app.kpi.pages.plotted().len()),
+                    false => format!("{} plotted", app.plotted_here().len()),
+                },
                 text::bytes(cached as u64)
             );
             ui.label(carbon::numbers_in(&counts, carbon::LABEL, t.text_secondary))

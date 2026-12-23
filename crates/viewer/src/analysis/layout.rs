@@ -1,6 +1,7 @@
 //! What the Analysis tab holds, apart from how it is drawn: pages, each a tree of plots and groups
 //! of them that are beside one another or one below the other, and the moves a drag can make in
-//! it.
+//! it. The KPIs tab has pages of the same kind, with tables in the place of the plots: a table is
+//! an item, and its rows are the members of that.
 //!
 //! A tree is kept as simple as it can be: no split has one part, or a part that is split the same
 //! way as it is. A series is at most once on a page, but can be on several.
@@ -20,13 +21,54 @@ pub const LEAST: Vec2 = Vec2::new(220.0, 160.0);
 /// What is between two of them.
 pub const GAP: f32 = 9.0;
 
-/// The items here and those of the time series have no number in common: one says which of the
-/// two it is of.
-const FIRST: ItemId = 1 << 40;
+/// What is on the pages of a tab. The items of each, and those of the time series, have no number in
+/// common: one says which of them it is of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Holds {
+    #[default]
+    Plots,
+    Tables,
+}
 
-/// Whether an item is on a page, and not one of the plots over time.
+impl Holds {
+    const fn first(self) -> ItemId {
+        match self {
+            Holds::Plots => 1 << 40,
+            Holds::Tables => 1 << 41,
+        }
+    }
+
+    /// What a page is called, before its number.
+    fn page(self) -> &'static str {
+        match self {
+            Holds::Plots => "Analysis",
+            Holds::Tables => "KPIs",
+        }
+    }
+
+    pub fn one(self) -> &'static str {
+        match self {
+            Holds::Plots => "plot",
+            Holds::Tables => "table",
+        }
+    }
+
+    pub fn many(self) -> &'static str {
+        match self {
+            Holds::Plots => "plots",
+            Holds::Tables => "tables",
+        }
+    }
+}
+
+/// Whether an item is on a page of the Analysis tab, and not one of the plots over time.
 pub fn is_here(id: ItemId) -> bool {
-    id >= FIRST
+    (Holds::Plots.first()..Holds::Tables.first()).contains(&id)
+}
+
+/// Whether it is a table of the KPIs tab.
+pub fn is_table(id: ItemId) -> bool {
+    id >= Holds::Tables.first()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,16 +126,19 @@ pub enum Refused {
     TooMany,
     TooDeep,
     TooSmall,
+    /// Two tables have KPIs that the other one has not, or a KPI in units that do not convert.
+    Incompatible,
 }
 
 impl Refused {
-    pub fn says(self) -> &'static str {
+    pub fn says(self, of: Holds) -> String {
         match self {
-            Refused::Same => "It is there already",
-            Refused::There => "That tab has it already",
-            Refused::TooMany => "A tab has room for 16 plots",
-            Refused::TooDeep => "Plots can only be split four times in one another",
-            Refused::TooSmall => "There is no room for another plot there",
+            Refused::Same => "It is there already".into(),
+            Refused::There => "That tab has it already".into(),
+            Refused::TooMany => format!("A tab has room for {MOST} {}", of.many()),
+            Refused::TooDeep => "They can only be split four times in one another".into(),
+            Refused::TooSmall => format!("There is no room for another {} there", of.one()),
+            Refused::Incompatible => "They have different KPIs".into(),
         }
     }
 }
@@ -134,17 +179,15 @@ pub struct Page {
 #[derive(Clone, Debug)]
 pub struct Pages {
     pub all: Vec<Page>,
+    pub holds: Holds,
     active: PageId,
     next_page: PageId,
     next_item: ItemId,
 }
 
 impl Default for Pages {
-    /// One page, with nothing on it.
     fn default() -> Pages {
-        let mut pages = Pages { all: Vec::new(), active: 0, next_page: 0, next_item: FIRST };
-        pages.add_page();
-        pages
+        Pages::new(Holds::Plots)
     }
 }
 
@@ -476,6 +519,14 @@ impl Page {
 // --- the pages -----------------------------------------------------------------------------------
 
 impl Pages {
+    /// One page, with nothing on it.
+    pub fn new(holds: Holds) -> Pages {
+        let next_item = holds.first();
+        let mut pages = Pages { all: Vec::new(), holds, active: 0, next_page: 0, next_item };
+        pages.add_page();
+        pages
+    }
+
     pub fn active(&self) -> &Page {
         self.page(self.active).unwrap_or(&self.all[0])
     }
@@ -533,7 +584,8 @@ impl Pages {
         self.next_page += 1;
         let id = self.next_page;
         let free = |name: &String| self.all.iter().all(|page| page.name != *name);
-        let name = (1..).map(|n| format!("Analysis {n}")).find(free).unwrap_or_default();
+        let name =
+            (1..).map(|n| format!("{} {n}", self.holds.page())).find(free).unwrap_or_default();
         self.all.push(Page { id, name, root: None, linked: true });
         self.active = id;
         id

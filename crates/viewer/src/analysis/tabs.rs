@@ -4,7 +4,7 @@
 
 use egui::{CornerRadius, CursorIcon, Id, Key, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 
-use super::layout::{Page, PageId, Pages};
+use super::layout::{Holds, Page, PageId, Pages};
 use super::Act;
 use crate::app::{Action, App};
 use crate::carbon::{self, Hint, Icon};
@@ -12,12 +12,15 @@ use crate::chrome;
 use crate::pane::{BAR_H, MARGIN};
 
 /// Around the name of a tab, and how narrow and how wide one is.
-const PAD: f32 = 12.0;
+const PAD: f32 = 16.0;
 const CLOSE: f32 = 20.0;
 const LEAST: f32 = 88.0;
 const WIDEST: f32 = 220.0;
 /// What moves the tabs along where they are more than there is room for.
 const CHEVRON: f32 = 20.0;
+
+/// The items of the menus that are open, for the tests.
+pub type Menu = Vec<(String, Rect)>;
 
 /// Where it all is, for what is dropped on a tab and for the tests.
 #[derive(Clone, Debug)]
@@ -27,6 +30,8 @@ pub struct Rects {
     pub add: Rect,
     pub fit: Rect,
     pub equalize: Rect,
+    /// It was asked for all that is on the page as text.
+    pub as_text: bool,
     pub linked: Rect,
     pub multi: Rect,
     pub export: Rect,
@@ -42,6 +47,7 @@ impl Default for Rects {
             add: no,
             fit: no,
             equalize: no,
+            as_text: false,
             linked: no,
             multi: no,
             export: no,
@@ -69,7 +75,8 @@ fn width(ui: &Ui, page: &Page) -> f32 {
 }
 
 impl Bar {
-    /// Draw it. `held` is whether something is being dragged that can be dropped on a tab.
+    /// Draw it. `held` is whether something is being dragged that can be dropped on a tab, and
+    /// `tools` draws what is at the right, and says where that begins.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -80,6 +87,7 @@ impl Bar {
         held: bool,
         acts: &mut Vec<Action>,
         menu: &mut Vec<(String, Rect)>,
+        tools: fn(&mut Ui, &App, &Page, Rect, &mut Rects, &mut Vec<Action>, &mut Menu) -> f32,
     ) -> Rects {
         carbon::head_line(ui, bar);
         let mut out = Rects::default();
@@ -209,12 +217,10 @@ impl Bar {
         let over = ui.rect_contains_pointer(rect);
         let hot = response.hovered() || (held && over);
         let p = ui.painter();
-        if hot {
-            p.rect_filled(rect, CornerRadius::ZERO, t.background_hover);
-        }
-        let (font, ink) = match is {
-            true => (carbon::semibold(carbon::BODY), t.text_primary),
-            false => (carbon::sans(carbon::BODY), t.text_secondary),
+        let (font, ink) = match (is, hot) {
+            (true, _) => (carbon::semibold(carbon::BODY), t.text_primary),
+            (_, true) => (carbon::sans(carbon::BODY), t.text_primary),
+            _ => (carbon::sans(carbon::BODY), t.text_secondary),
         };
         let room = rect.width() - 2.0 * PAD - CLOSE + 4.0;
         let name = crate::names::Name::plain(page.name.clone());
@@ -223,17 +229,25 @@ impl Bar {
         let galley = ui.fonts_mut(|f| f.layout_job(shown.job(&font, ink)));
         let at = Pos2::new(rect.left() + PAD, rect.center().y - galley.size().y / 2.0);
         p.galley(at, galley, ink);
-        if is {
-            let line = rect.with_min_y(rect.bottom() - 2.0);
-            p.rect_filled(line, CornerRadius::ZERO, t.post_analysis);
+        // Carbon's line tabs: only the line under one says how it is.
+        let line = match (is, hot, pages.holds) {
+            (true, _, Holds::Plots) => t.post_analysis,
+            (true, _, Holds::Tables) => t.post_kpi,
+            (false, true, _) => t.border_strong_01,
+            (false, false, _) => t.border_subtle_00,
+        };
+        let under = rect.with_min_y(rect.bottom() - 2.0).with_max_x(rect.right() - 1.0);
+        p.rect_filled(under, CornerRadius::ZERO, line);
+        if response.has_focus() {
+            carbon::focus_ring(p, t, rect, false);
         }
         // The × of the one that is open or under the pointer: with one empty tab there is nothing
         // to close.
         let only = pages.all.len() == 1 && page.root.is_none();
         if (is || (response.contains_pointer() && !held)) && !only {
-            let hint = "Close the tab and remove its plots";
+            let hint = format!("Close the tab and remove its {}", pages.holds.many());
             let id = Id::unique(("close tab", page.id));
-            if chrome::close_button(ui, close, id, hint).clicked() {
+            if chrome::close_button(ui, close, id, &hint).clicked() {
                 acts.push(Action::Page(Act::Close(page.id)));
             }
         }
@@ -249,7 +263,8 @@ impl Bar {
                 self.name = Some((page.id, page.name.clone(), true));
                 ui.close();
             }
-            let close = ui.add_enabled_ui(!only, |ui| carbon::menu_item(ui, "Close Tab")).inner;
+            let close = |ui: &mut Ui| carbon::menu_danger_item(ui, "Close Tab");
+            let close = ui.add_enabled_ui(!only, close).inner;
             menu.push(("Close Tab".to_owned(), close.rect));
             if close.clicked() {
                 acts.push(Action::Page(Act::Close(page.id)));
@@ -260,12 +275,13 @@ impl Bar {
             let n = page.items().len();
             let has = match n {
                 0 => "Nothing on it yet".to_owned(),
-                1 => "1 plot".to_owned(),
-                n => format!("{n} plots"),
+                1 => format!("1 {}", pages.holds.one()),
+                n => format!("{n} {}", pages.holds.many()),
             };
             let name = if cut { format!("{}\n", page.name) } else { String::new() };
             response.hint(format!(
-                "{name}{has}. Double click to rename it, drag to move it, and drop plots on it"
+                "{name}{has}. Double click to rename it, drag to move it, and drop {} on it",
+                pages.holds.many()
             ));
         }
     }
@@ -303,7 +319,7 @@ fn tab_id(page: PageId) -> Id {
 /// What is done to all plots of a page, from the right: the menu of its picture, the cursors and
 /// the zoom that go together, and what gives all of them the same room and shows all of them. Where
 /// the first of them begins.
-fn tools(
+pub(crate) fn tools(
     ui: &mut Ui,
     app: &App,
     page: &Page,

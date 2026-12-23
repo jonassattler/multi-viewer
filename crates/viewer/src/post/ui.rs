@@ -16,7 +16,7 @@ use super::python::Stopper;
 use super::source::{scripts_in, Source};
 use super::{
     channel, channel_of, default_folder, default_python, said, Config, Failure, Hello, Kind,
-    PostSettings, Range, Registry, ScriptKind, Setting,
+    MadeOf, Order, PostSettings, Range, Registry, ScriptKind, Setting,
 };
 use crate::app::{Action, App};
 use crate::carbon::{self, Button, Hint, Icon, Severity, Size};
@@ -110,7 +110,8 @@ pub fn function_button(ui: &mut Ui, app: &mut App, rect: Rect, key: SeriesKey, p
     }
     let response = response.hint("Post processing: have a script make something of it");
     let mut acts = Vec::new();
-    let shown = carbon::menu(&response).show(|ui| script_menu(ui, app, key, None, &mut acts));
+    let shown =
+        carbon::menu(&response).show(|ui| script_menu(ui, app, key.into(), None, &mut acts));
     if let Some(menu) = shown {
         app.post.last.items = menu.inner.items;
         app.post.last.says = menu.inner.says;
@@ -157,7 +158,7 @@ pub fn kind_heading(ui: &mut Ui, kind: ScriptKind) {
 
 /// What is said where there are no scripts for something: whether there are none at all, and
 /// where they would have to be.
-pub(super) fn no_scripts(app: &App) -> String {
+fn no_scripts(app: &App) -> String {
     if app.post.scripts().is_empty() {
         let folders = ScriptKind::ALL.map(ScriptKind::folder);
         let [first @ .., last] = &folders;
@@ -168,7 +169,7 @@ pub(super) fn no_scripts(app: &App) -> String {
 }
 
 /// The same where only those of a category are asked for.
-fn none_of(app: &App, only: Option<ScriptKind>) -> String {
+pub(super) fn none_of(app: &App, only: Option<ScriptKind>) -> String {
     match only {
         Some(kind) if app.post.scripts().iter().all(|s| s.kind != kind) => {
             format!("There are no scripts in {} of the folder yet.", kind.folder())
@@ -177,19 +178,40 @@ fn none_of(app: &App, only: Option<ScriptKind>) -> String {
     }
 }
 
-/// The scripts, each of which makes something of `key`, or those of one category; and what is done
+/// The box in a menu of scripts that has KPIs made of all that is like something, in the tests.
+pub const TO_ALL: &str = "Add to All";
+
+/// What that box says of `source`, and what it does; None if there is nothing like it.
+pub(super) fn to_all(app: &App, source: MadeOf) -> Option<(String, String)> {
+    let n = app.others_like(source).len();
+    let of = match source {
+        _ if n == 0 => return None,
+        MadeOf::Series(_) => {
+            let name = crate::text::quoted(app.plain_name(source));
+            (format!("Add to All {} Called {name}", n + 1), "the series of that name in all files")
+        }
+        MadeOf::Group(..) => (format!("Add to All {} Groups Here", n + 1), "the groups beside it"),
+        MadeOf::File(_) => (format!("Add to All {} Files", n + 1), "the other open files"),
+    };
+    Some((of.0, format!("Make the KPIs of {} too, with the same settings", of.1)))
+}
+
+/// The scripts, each of which makes something of `source`, or those of one category; and what is done
 /// with them.
 pub fn script_menu(
     ui: &mut Ui,
     app: &App,
-    key: SeriesKey,
+    source: MadeOf,
     only: Option<ScriptKind>,
     acts: &mut Vec<Action>,
 ) -> ScriptMenu {
     ui.spacing_mut().item_spacing.y = 0.0;
     let registry = &app.post.registry;
-    let mut scripts = app.scripts_for(key);
+    let mut scripts = app.scripts_for(source);
     scripts.retain(|s| only.is_none_or(|kind| s.kind == kind));
+    // What KPIs are made of something can be made of what is like it, too.
+    let (all, any) = (app.post.to_all, scripts.iter().any(|s| s.kind == ScriptKind::Kpi));
+    let to_all = to_all(app, source);
     let mut items = Vec::new();
     let mut item = |ui: &mut Ui, text: &str| {
         let response = carbon::menu_item(ui, text);
@@ -210,6 +232,7 @@ pub fn script_menu(
     match registry {
         Registry::Unknown | Registry::Loading => carbon::in_menu(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.add(carbon::spinner(ui, 16.0));
                 say(ui, "Reading the scripts…");
             });
@@ -251,7 +274,13 @@ pub fn script_menu(
                                 text => response.hint(text),
                             };
                             if response.clicked() {
-                                acts.push(Action::AddResult(key, s.key.clone()));
+                                acts.push(match (s.kind, all) {
+                                    (ScriptKind::Kpi, true) => {
+                                        let order = Order::new(source, &s.key);
+                                        Action::AddOrders(app.orders_for_all(&order))
+                                    }
+                                    _ => Action::AddResult(source, s.key.clone()),
+                                });
                                 ui.close();
                             }
                         }
@@ -260,9 +289,23 @@ pub fn script_menu(
             });
         }
     }
+    if let Some((text, hint)) = to_all.filter(|_| any) {
+        carbon::menu_divider(ui);
+        let mut to_all = all;
+        let tick = carbon::in_menu(ui, |ui| carbon::checkbox(ui, &mut to_all, &text));
+        items.push((TO_ALL.to_owned(), tick.rect));
+        if tick.hint(hint).changed() {
+            acts.push(Action::ToAll(to_all));
+        }
+    }
     carbon::menu_divider(ui);
+    let mut item = |ui: &mut Ui, text: &str| {
+        let response = carbon::menu_item(ui, text);
+        items.push((text.to_owned(), response.rect));
+        response
+    };
     if item(ui, OPEN_DERIVED).hint(DERIVED_HINT).clicked() {
-        acts.push(Action::DeriveDialog(key));
+        acts.push(Action::DeriveDialog(source));
         ui.close();
     }
     let reading = matches!(registry, Registry::Loading);
@@ -351,14 +394,39 @@ pub fn range_field(ui: &mut Ui, salt: impl Hash + Debug, now: Range) -> (Rect, O
 }
 
 fn settings_menu(ui: &mut Ui, app: &mut App, id: FileId) {
-    let Some(d) = app.result(id) else { return };
+    let mut acts = Vec::new();
+    let drawn = settings_fields(ui, app, id, &mut acts);
+    let last = &mut app.post.last;
+    (last.fields, last.options, last.reset) = (drawn.fields, drawn.options, drawn.reset);
+    for act in acts {
+        app.act(act);
+    }
+}
+
+/// Where the settings of a result were drawn.
+#[derive(Default)]
+pub struct SettingsRects {
+    pub fields: Vec<(String, Rect)>,
+    pub options: Vec<(String, Rect)>,
+    pub reset: Option<Rect>,
+}
+
+/// What there is to set of a result, for the menu of its icon and that of its row in a table.
+pub fn settings_fields(
+    ui: &mut Ui,
+    app: &App,
+    id: FileId,
+    acts: &mut Vec<Action>,
+) -> SettingsRects {
+    let Some(d) = app.result(id) else { return SettingsRects::default() };
     let (source, range) = (d.source, d.range);
-    let limited = d.kind == ScriptKind::Analysis && app.kind_of(source) == ScriptKind::TimeSeries;
+    let limited = app.can_be_limited(d.kind, source);
     let (set, failure) = (d.settings.clone(), d.failure.clone().filter(|_| !d.busy()));
     let name = d.name.clone();
     let settings = app.post.script(&d.script).map(|s| s.settings.clone()).unwrap_or_default();
     let mut fields = Vec::new();
     let mut options = Vec::new();
+    let mut done = None;
     carbon::in_menu(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
         ui.set_width(NAME_W + 8.0 + FIELD_W);
@@ -368,14 +436,14 @@ fn settings_menu(ui: &mut Ui, app: &mut App, id: FileId) {
             let (rect, new) = field(ui, app, id, source, s, now, &mut options);
             fields.push((s.name.clone(), rect));
             if let Some(value) = new {
-                app.act(Action::SetResult(id, Some((s.name.clone(), value))));
+                acts.push(Action::SetResult(id, Some((s.name.clone(), value))));
             }
         }
         if limited {
             let (rect, new) = range_field(ui, id, range);
             fields.push(("range".to_owned(), rect));
             if let Some(range) = new {
-                app.act(Action::SetRange(id, range));
+                acts.push(Action::SetRange(id, range));
             }
         }
         if let Some(failure) = &failure {
@@ -385,13 +453,12 @@ fn settings_menu(ui: &mut Ui, app: &mut App, id: FileId) {
         ui.add_space(4.0);
         let reset = Button::ghost("Reset to Defaults").size(Size::Xs);
         let reset = ui.add_enabled(!set.is_empty(), reset);
-        app.post.last.reset = Some(reset.rect);
+        done = Some(reset.rect);
         if reset.clicked() {
-            app.act(Action::SetResult(id, None));
+            acts.push(Action::SetResult(id, None));
         }
     });
-    app.post.last.fields = fields;
-    app.post.last.options = options;
+    SettingsRects { fields, options, reset: done }
 }
 
 /// Over what is said of the running script: all that Python is still to make.
@@ -404,7 +471,7 @@ pub fn queue_popover(over: egui::Response, app: &App) {
         ui.label(carbon::key(ui, "Post Processing"));
         for d in queue.iter().take(QUEUE_MOST) {
             let ink = d.kind.colour(carbon::of(ui));
-            let source = app.info(d.source).map(|s| s.name.as_str()).unwrap_or_default();
+            let source = app.plain_name(d.source);
             let doing = app.post.doing().filter(|_| d.runs()).map(|d| d.says());
             let doing = doing.unwrap_or_else(|| "waits".to_owned());
             ui.horizontal(|ui| {
@@ -448,7 +515,7 @@ pub(super) fn field_name(ui: &mut Ui, name: &str) {
 /// The series of a file a list offers, and what it was made for.
 #[derive(Clone)]
 struct Offered {
-    of: (SeriesKey, u64, u64, String),
+    of: (MadeOf, u64, u64, String),
     series: Arc<Vec<SeriesId>>,
 }
 
@@ -458,12 +525,13 @@ fn channel_field(
     ui: &mut Ui,
     app: &App,
     salt: impl Hash + Debug,
-    source: SeriesKey,
+    source: MadeOf,
     now: &Value,
     options: &mut Vec<(String, Rect)>,
 ) -> (Rect, Option<Value>) {
-    let root = app.root_series(source);
-    let of = |id: SeriesId| SeriesKey { file: root.file, series: id };
+    let root = app.root_of(source);
+    let (file, own) = (root.file(), root.series().map(|key| key.series));
+    let of = |id: SeriesId| SeriesKey { file, series: id };
     let id = Id::unique(("post channel", salt));
     let was = channel_of(now);
     let font = carbon::sans(carbon::BODY);
@@ -487,9 +555,9 @@ fn channel_field(
         let before = ui.data(|d| d.get_temp::<Offered>(id)).filter(|o| o.of == of_list);
         let list = before.map(|o| o.series).unwrap_or_else(|| {
             let pattern = Pattern::new(&of_list.3, false);
-            let all = app.dataset(root.file).into_iter().flat_map(|ds| &ds.series);
+            let all = app.dataset(file).into_iter().flat_map(|ds| &ds.series);
             let found = all.filter(|s| {
-                s.id != root.series
+                Some(s.id) != own
                     && s.dtype.is_plottable()
                     && (pattern.is_empty() || app.finds(&pattern, of(s.id), &s.name))
             });
@@ -529,7 +597,7 @@ pub fn field(
     ui: &mut Ui,
     app: &App,
     id: impl Hash + Debug + Copy,
-    source: SeriesKey,
+    source: MadeOf,
     s: &Setting,
     now: &Value,
     options: &mut Vec<(String, Rect)>,
@@ -695,7 +763,7 @@ const BUTTON_W: f32 = 120.0;
 /// The text of a script: how tall at the most and at the least, and how much of the window's
 /// height the rest of the dialog needs.
 const SOURCE_H: std::ops::RangeInclusive<f32> = 72.0..=240.0;
-const REST_H: f32 = 440.0;
+const REST_H: f32 = 472.0;
 
 /// Options ▸ Post Processing, if it is open: a dialog over everything else.
 pub fn dialog(ctx: &egui::Context, app: &mut App) {

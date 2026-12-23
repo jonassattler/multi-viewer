@@ -54,6 +54,9 @@ pub struct Tokens {
     /// What is selected among tags: the inverse of the ground.
     pub layer_selected_inverse: Color32,
     pub layer_accent_01: Color32,
+    pub layer_accent_hover_01: Color32,
+    /// What floats over a chart.
+    pub layer_02: Color32,
     pub field_01: Color32,
     pub field_hover_01: Color32,
     /// A field on `layer-01` -- in a modal, on a tile -- rather than on the background.
@@ -164,6 +167,8 @@ pub const WHITE: Tokens = Tokens {
     layer_selected_hover_01: hex(0xd1d1d1),
     layer_selected_inverse: hex(0x161616),
     layer_accent_01: hex(0xe0e0e0),
+    layer_accent_hover_01: hex(0xd1d1d1),
+    layer_02: hex(0xffffff),
     field_01: hex(0xf4f4f4),
     field_hover_01: hex(0xe8e8e8),
     field_02: hex(0xffffff),
@@ -242,6 +247,8 @@ pub const G100: Tokens = Tokens {
     layer_selected_hover_01: hex(0x474747),
     layer_selected_inverse: hex(0xf4f4f4),
     layer_accent_01: hex(0x393939),
+    layer_accent_hover_01: hex(0x474747),
+    layer_02: hex(0x393939),
     field_01: hex(0x262626),
     field_hover_01: hex(0x333333),
     field_02: hex(0x393939),
@@ -326,10 +333,11 @@ pub mod header {
     pub const TEXT_HOVER: Color32 = hex(0xf4f4f4);
     pub const FOCUS: Color32 = hex(0xffffff);
     pub const ACCENT: Color32 = hex(0x4589ff);
-    /// The icons of the tabs: Blue 50, Green 40 and Magenta 40.
+    /// The icons of the tabs: Blue 50, Green 40, Magenta 40 and Purple 40.
     pub const TIME_SERIES: Color32 = ACCENT;
     pub const GEOSPATIAL: Color32 = hex(0x42be65);
     pub const ANALYSIS: Color32 = hex(0xff7eb6);
+    pub const KPI: Color32 = hex(0xbe95ff);
     /// The close button's ground under the pointer, and pressed: `button-danger`.
     pub const DANGER: Color32 = hex(0xda1e28);
     pub const DANGER_ACTIVE: Color32 = hex(0x750e13);
@@ -452,6 +460,8 @@ const SANS: &str = "IBM Plex Sans";
 const SEMIBOLD: &str = "IBM Plex Sans SemiBold";
 const ITALIC: &str = "IBM Plex Sans Italic";
 const SEMIBOLD_ITALIC: &str = "IBM Plex Sans SemiBold Italic";
+const CONDENSED: &str = "IBM Plex Sans Condensed";
+const CONDENSED_ITALIC: &str = "IBM Plex Sans Condensed Italic";
 const MONO: &str = "IBM Plex Mono";
 
 /// IBM Plex Sans: a family of its own, and not egui's proportional one, which keeps egui's
@@ -464,11 +474,18 @@ pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
 }
 
-/// The italics of `font`, if that is [`sans`] or [`semibold`]: of another it is itself.
+/// What Carbon Charts sets all in a chart in that is no title: its numbers, names and tooltip.
+pub fn condensed(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(CONDENSED.into()))
+}
+
+/// The italics of `font`, if that is [`sans`], [`semibold`] or [`condensed`]: of another it is
+/// itself.
 pub fn italic(font: &FontId) -> FontId {
     let family = match &font.family {
         FontFamily::Name(name) if **name == *SANS => ITALIC,
         FontFamily::Name(name) if **name == *SEMIBOLD => SEMIBOLD_ITALIC,
+        FontFamily::Name(name) if **name == *CONDENSED => CONDENSED_ITALIC,
         _ => return font.clone(),
     };
     FontId::new(font.size, FontFamily::Name(family.into()))
@@ -493,11 +510,13 @@ pub fn key(ui: &Ui, text: impl Into<String>) -> RichText {
 /// has not.
 pub fn fonts() -> FontDefinitions {
     let mut f = FontDefinitions::default();
-    let faces: [(&str, &'static [u8]); 5] = [
+    let faces: [(&str, &'static [u8]); 7] = [
         (SANS, include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf")),
         (SEMIBOLD, include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf")),
         (ITALIC, include_bytes!("../assets/fonts/IBMPlexSans-Italic.ttf")),
         (SEMIBOLD_ITALIC, include_bytes!("../assets/fonts/IBMPlexSans-SemiBoldItalic.ttf")),
+        (CONDENSED, include_bytes!("../assets/fonts/IBMPlexSansCondensed-Regular.ttf")),
+        (CONDENSED_ITALIC, include_bytes!("../assets/fonts/IBMPlexSansCondensed-Italic.ttf")),
         (MONO, include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")),
     ];
     for (name, bytes) in faces {
@@ -514,6 +533,9 @@ pub fn fonts() -> FontDefinitions {
     f.families.insert(FontFamily::Name(ITALIC.into()), with(&[ITALIC, SANS], &proportional));
     let both = with(&[SEMIBOLD_ITALIC, SEMIBOLD, SANS], &proportional);
     f.families.insert(FontFamily::Name(SEMIBOLD_ITALIC.into()), both);
+    f.families.insert(FontFamily::Name(CONDENSED.into()), with(&[CONDENSED, SANS], &proportional));
+    let both = with(&[CONDENSED_ITALIC, CONDENSED, SANS], &proportional);
+    f.families.insert(FontFamily::Name(CONDENSED_ITALIC.into()), both);
     f.families.insert(FontFamily::Name(MONO.into()), with(&[MONO], &monospace));
     f
 }
@@ -864,6 +886,36 @@ pub fn paint_chevron(painter: &Painter, centre: Pos2, turn: f32, colour: Color32
     painter.line(vec![at(-4.5, -2.25), at(0.0, 2.25), at(4.5, -2.25)], Stroke::new(1.5, colour));
 }
 
+/// How a column of a table is sorted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sorting {
+    Not,
+    Up,
+    Down,
+}
+
+/// How large the arrows of a table's header are.
+pub const SORT_ICON: f32 = 20.0;
+
+/// Carbon's `arrow--up`, `arrow--down` and `arrows--vertical`, in lines: a picture takes no icons.
+pub fn paint_sorting(painter: &Painter, centre: Pos2, sorting: Sorting, colour: Color32) {
+    let stroke = Stroke::new(2.0 * SORT_ICON / 32.0, colour);
+    let arrow = |x: f32, from: f32, to: f32, wing: f32| {
+        let at = |x: f32, y: f32| centre + (vec2(x, y) - Vec2::splat(16.0)) * (SORT_ICON / 32.0);
+        let back = to + wing * (from - to).signum();
+        painter.line_segment([at(x, from), at(x, to)], stroke);
+        painter.line(vec![at(x - wing, back), at(x, to), at(x + wing, back)], stroke);
+    };
+    match sorting {
+        Sorting::Up => arrow(16.0, 28.0, 5.4, 9.3),
+        Sorting::Down => arrow(16.0, 4.0, 26.6, 9.3),
+        Sorting::Not => {
+            arrow(9.0, 28.0, 5.4, 5.3);
+            arrow(23.0, 4.0, 26.6, 5.3);
+        }
+    }
+}
+
 // --- controls ------------------------------------------------------------------------------
 
 /// A painter for `ui` that paints in full colour where `ui` is disabled too: a Carbon control
@@ -877,7 +929,7 @@ fn painter(ui: &Ui) -> Painter {
 }
 
 /// Carbon's focus: a 2 px line inside the control, and a 1 px one inside that.
-fn focus_ring(p: &Painter, t: &Tokens, rect: Rect, inset: bool) {
+pub(crate) fn focus_ring(p: &Painter, t: &Tokens, rect: Rect, inset: bool) {
     p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(2.0, t.focus), StrokeKind::Inside);
     if inset {
         let inner = rect.shrink(2.0);
@@ -903,7 +955,7 @@ pub enum Kind {
     Danger,
 }
 
-/// A Carbon button's height: extra small, small, large.
+/// A Carbon button's height: extra small, small, large, extra large.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Size {
     /// 24 px
@@ -912,6 +964,8 @@ pub enum Size {
     Sm,
     /// 48 px
     Lg,
+    /// 64 px, its text at the top: the foot of a modal.
+    Xl,
 }
 
 /// A Carbon button: a filled rectangle, square corners, no outline, its text at the left and
@@ -970,6 +1024,7 @@ impl Widget for Button {
             Size::Xs => (24.0, 8.0),
             Size::Sm => (32.0, 12.0),
             Size::Lg => (48.0, 16.0),
+            Size::Xl => (64.0, 16.0),
         };
         let galley =
             ui.painter().layout_no_wrap(self.text.clone(), sans(BODY), Color32::PLACEHOLDER);
@@ -1012,10 +1067,15 @@ impl Widget for Button {
             };
             let p = painter(ui);
             p.rect_filled(rect, CornerRadius::ZERO, fill);
-            let at = Pos2::new(rect.left() + pad, rect.center().y - galley.size().y / 2.0);
+            // The largest has its line where that of one of 48 px is.
+            let line = match self.size {
+                Size::Xl => rect.top() + 24.0,
+                _ => rect.center().y,
+            };
+            let at = Pos2::new(rect.left() + pad, line - galley.size().y / 2.0);
             p.galley(at, galley, ink);
             if let Some(icon) = self.icon {
-                let centre = Pos2::new(rect.right() - pad - 8.0, rect.center().y);
+                let centre = Pos2::new(rect.right() - pad - 8.0, line);
                 paint_icon(&p, Rect::from_center_size(centre, Vec2::splat(16.0)), icon, ink);
             }
             if response.has_focus() {
@@ -1083,10 +1143,9 @@ pub fn tool_button(
             (_, false) => Color32::TRANSPARENT,
         };
         p.rect_filled(rect, CornerRadius::ZERO, fill);
-        let (ink, text) = match (enabled, hot) {
-            (false, _) => (t.icon_disabled, t.text_disabled),
-            (true, true) => (t.icon_primary, t.text_primary),
-            (true, false) => (t.icon_secondary, t.text_secondary),
+        let (ink, text) = match enabled {
+            false => (t.icon_disabled, t.text_disabled),
+            true => (t.icon_primary, t.text_primary),
         };
         let x = if name.is_some() { rect.left() + TOOL_PAD + 8.0 } else { rect.center().x };
         let centre = Pos2::new(x, rect.center().y);
@@ -1117,7 +1176,7 @@ pub fn danger_icon_button_at(ui: &mut Ui, rect: Rect, id: Id, icon: Icon) -> Res
         } else if response.is_pointer_button_down_on() {
             (t.button_danger_active, t.text_on_color)
         } else if response.hovered() {
-            (t.button_danger, t.text_on_color)
+            (t.button_danger_hover, t.text_on_color)
         } else {
             (Color32::TRANSPARENT, t.support_error)
         };
@@ -1159,6 +1218,11 @@ pub fn paint_letter(p: &Painter, rect: Rect, letter: &str, font: FontId, ink: Co
 
 /// The look of an icon-only ghost button at `rect`, for a response had elsewhere.
 pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: Icon) {
+    paint_icon_button_of(ui, rect, response, icon, 16.0);
+}
+
+/// The same with an icon that is `size` large.
+fn paint_icon_button_of(ui: &Ui, rect: Rect, response: &Response, icon: Icon, size: f32) {
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -1169,14 +1233,8 @@ pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: Icon) {
     } else if response.hovered() {
         p.rect_filled(rect, CornerRadius::ZERO, t.background_hover);
     }
-    let ink = if !ui.is_enabled() {
-        t.icon_disabled
-    } else if response.hovered() {
-        t.icon_primary
-    } else {
-        t.icon_secondary
-    };
-    paint_icon(p, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, ink);
+    let ink = if ui.is_enabled() { t.icon_primary } else { t.icon_disabled };
+    paint_icon(p, Rect::from_center_size(rect.center(), Vec2::splat(size)), icon, ink);
     if response.has_focus() {
         focus_ring(p, t, rect, false);
     }
@@ -1479,6 +1537,15 @@ pub fn option<V: PartialEq>(
         };
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::ZERO, fill);
+        // A line parts it from the one above, unless one of the two has a ground of its own.
+        let above = Id::unique(("option above", ui.scope_id()));
+        let stands_out = selected || hot;
+        let was: Option<(f32, bool)> = ui.data(|d| d.get_temp(above));
+        if !stands_out && was.is_some_and(|(y, out)| !out && (y - rect.top()).abs() < 0.5) {
+            let across = rect.x_range().shrink(pad);
+            p.hline(across, rect.top() + 0.5, Stroke::new(1.0, t.border_subtle_01));
+        }
+        ui.data_mut(|d| d.insert_temp(above, (rect.bottom(), stands_out)));
         let ink = if selected || hot { t.text_primary } else { t.text_secondary };
         let at = Pos2::new(rect.left() + pad, rect.center().y - galley.size().y / 2.0);
         p.galley(at, galley, ink);
@@ -1739,8 +1806,10 @@ pub trait Hint: Sized {
 
 fn tooltip(ctx: &Context, mut tip: egui::Tooltip<'_>, text: &Name) {
     let t = if ctx.theme() == Theme::Dark { &G100 } else { &WHITE };
-    let frame =
-        egui::Frame::new().fill(t.background_inverse).inner_margin(Margin::symmetric(16, 8));
+    let frame = egui::Frame::new()
+        .fill(t.background_inverse)
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(16, 8));
     tip.popup = tip.popup.frame(frame);
     tip.show(|ui| {
         ui.set_max_width(ui.spacing().tooltip_width - 32.0);
@@ -1753,6 +1822,72 @@ pub fn hint_at_pointer(ui: &Ui, id: egui::Id, text: &Name) {
     let tip =
         egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), id, egui::PopupAnchor::Pointer);
     tooltip(ui.ctx(), tip.gap(12.0), text);
+}
+
+/// `response` as if it were of `rect` alone: what is said under it then is beside that, where it is
+/// for much that is painted.
+pub fn only_at(response: &Response, rect: Rect) -> Response {
+    Response { rect, interact_rect: rect, ..response.clone() }
+}
+
+/// A line in the tooltip of a chart: what it says, of what, and the colour that has there.
+#[derive(Clone, Debug)]
+pub struct TipLine {
+    pub label: String,
+    pub value: Name,
+    pub colour: Option<Color32>,
+}
+
+/// The tooltip of Carbon Charts, beside the pointer: a line for each thing there is to say of what is
+/// under it, on a layer. Where it is.
+pub fn chart_tooltip(ui: &Ui, id: Id, lines: &[TipLine]) -> Option<Rect> {
+    const PAD: f32 = 4.0;
+    const LINE: f32 = 24.0;
+    const BAR: f32 = 4.0;
+    const BETWEEN: f32 = 14.0;
+    const MOST: f32 = 360.0;
+    let t = of(ui);
+    let shadow = egui::Shadow { offset: [0, 1], blur: 6, spread: 0, color: alpha(0x000000, 51) };
+    let anchor = egui::PopupAnchor::Pointer;
+    let tip = egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), id, anchor);
+    let mut tip = tip.gap(10.0);
+    let beside = [egui::RectAlign::LEFT, egui::RectAlign::TOP, egui::RectAlign::BOTTOM];
+    tip.popup = tip.popup.frame(egui::Frame::new().fill(t.layer_02).shadow(shadow));
+    tip.popup = tip.popup.align(egui::RectAlign::RIGHT).align_alternatives(&beside);
+    let shown = tip.show(|ui| {
+        let font = condensed(LABEL);
+        let set = |line: &TipLine| {
+            let value = line.value.fitted(ui.ctx(), &font, MOST).job(&font, t.text_primary);
+            let value = ui.fonts_mut(|f| f.layout_job(value));
+            let p = ui.painter();
+            (p.layout_no_wrap(line.label.clone(), font.clone(), t.text_primary), value)
+        };
+        let set: Vec<_> = lines.iter().map(set).collect();
+        let indent = |line: &TipLine| PAD + if line.colour.is_some() { BAR } else { 0.0 };
+        let wide = lines.iter().zip(&set).map(|(line, (label, value))| {
+            indent(line) + label.size().x + BETWEEN + value.size().x + PAD
+        });
+        let size = vec2(wide.fold(0.0, f32::max).ceil(), LINE * lines.len() as f32);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let p = ui.painter();
+        for (i, (line, (label, value))) in lines.iter().zip(set).enumerate() {
+            let top = rect.top() + i as f32 * LINE;
+            let row = Rect::from_min_size(Pos2::new(rect.left(), top), vec2(rect.width(), LINE));
+            if let Some(colour) = line.colour {
+                p.rect_filled(row.with_max_x(row.left() + BAR), CornerRadius::ZERO, colour);
+            }
+            let y = row.center().y;
+            let left = row.left() + indent(line);
+            let right = row.right() - PAD - value.size().x;
+            p.galley(Pos2::new(left, y - label.size().y / 2.0), label, t.text_primary);
+            p.galley(Pos2::new(right, y - value.size().y / 2.0), value, t.text_primary);
+            if i > 0 {
+                p.hline(row.x_range(), top, Stroke::new(1.0, t.layer_accent_01));
+            }
+        }
+        rect
+    });
+    shown.map(|shown| shown.inner)
 }
 
 impl Hint for Response {
@@ -1796,6 +1931,8 @@ enum Lead {
     Icon,
     /// Nothing, and at its end room for the checkmark of what is picked.
     Pick,
+    /// Nothing, for what removes something: Carbon's danger, under the pointer.
+    Danger,
 }
 
 /// An item of a Carbon menu, as wide as the menu: `lead`, then its text, and a caret if it
@@ -1808,7 +1945,7 @@ fn menu_row(ui: &mut Ui, text: impl Into<WidgetText>, lead: Lead, submenu: bool)
     let whole = Some(TextWrapMode::Extend);
     let galley = text.into_galley(ui, whole, f32::INFINITY, TextStyle::Button);
     let dot = match lead {
-        Lead::Nothing | Lead::Pick => 0.0,
+        Lead::Nothing | Lead::Pick | Lead::Danger => 0.0,
         Lead::Dot(_) => 8.0 + 8.0,
         Lead::Icon => 16.0 + 8.0,
     };
@@ -1824,11 +1961,14 @@ fn menu_row(ui: &mut Ui, text: impl Into<WidgetText>, lead: Lead, submenu: bool)
         };
         let hot = enabled && (response.hovered() || open);
         let p = painter(ui);
+        let danger = matches!(lead, Lead::Danger);
         if hot {
-            p.rect_filled(rect, CornerRadius::ZERO, t.layer_hover_01);
+            let ground = if danger { t.button_danger } else { t.layer_hover_01 };
+            p.rect_filled(rect, CornerRadius::ZERO, ground);
         }
         let ink = match (enabled, hot) {
             (false, _) => t.text_disabled,
+            (true, true) if danger => t.text_on_color,
             (true, true) => t.text_primary,
             (true, false) => t.text_secondary,
         };
@@ -1859,6 +1999,11 @@ const MENU_LEAST: f32 = 160.0;
 /// An item of a Carbon menu.
 pub fn menu_item(ui: &mut Ui, text: &str) -> Response {
     menu_row(ui, text, Lead::Nothing, false)
+}
+
+/// One that removes something: red under the pointer, for what a click does to be said before it.
+pub fn menu_danger_item(ui: &mut Ui, text: &str) -> Response {
+    menu_row(ui, text, Lead::Danger, false)
 }
 
 /// One with an icon before its text, which `paint` draws where it is told to.
@@ -2234,7 +2379,7 @@ pub fn modal<R>(
 pub fn modal_body<R>(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     modal_close(ui);
     egui::Frame::new()
-        .inner_margin(Margin { left: 16, right: 16, top: 16, bottom: 32 })
+        .inner_margin(Margin { left: 16, right: 16, top: 16, bottom: 48 })
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             modal_heading(ui, heading);
@@ -2244,7 +2389,7 @@ pub fn modal_body<R>(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui) -> R)
 }
 
 /// How large the × of a modal is.
-pub const MODAL_CLOSE: f32 = 40.0;
+pub const MODAL_CLOSE: f32 = 48.0;
 
 /// The × in the corner of a modal that nothing is in yet: it leaves everything as it is, as Escape
 /// does, and [`left`] says so.
@@ -2252,7 +2397,9 @@ pub fn modal_close(ui: &mut Ui) {
     let at = ui.cursor().min + vec2(ui.available_width() - MODAL_CLOSE, 0.0);
     let rect = Rect::from_min_size(at, Vec2::splat(MODAL_CLOSE));
     let id = ui.scope_id().with("close the modal");
-    if icon_button_at(ui, rect, id, Icon::Close).hint("Close").clicked() {
+    let response = ui.interact(rect, id, Sense::click());
+    paint_icon_button_of(ui, rect, &response, Icon::Close, 20.0);
+    if response.hint("Close").clicked() {
         ui.close();
     }
 }
@@ -2306,7 +2453,7 @@ pub fn button_row<const N: usize>(
             // The last takes what is left of a pixel's fraction.
             let wide = if n == N { room } else { each };
             room -= wide + 1.0;
-            ui.add_enabled(enabled, button.size(Size::Lg).width(wide))
+            ui.add_enabled(enabled, button.size(Size::Xl).width(wide))
         })
     })
     .inner
@@ -2385,9 +2532,50 @@ pub fn notification<R>(ui: &mut Ui, severity: Severity, add: impl FnOnce(&mut Ui
     shown.inner
 }
 
-/// Carbon's loading indicator, small: egui's spinner in the interactive blue.
-pub fn spinner(ui: &Ui, size: f32) -> egui::Spinner {
-    egui::Spinner::new().size(size).color(of(ui).interactive)
+/// Carbon's loading indicator: a part of a ring that goes around on all of it.
+#[must_use = "add it with ui.add(…), or paint it with .paint_at(…)"]
+pub struct Spinner {
+    size: f32,
+}
+
+pub fn spinner(_ui: &Ui, size: f32) -> Spinner {
+    Spinner { size }
+}
+
+impl Spinner {
+    /// In the middle of `rect`, as large as that lets it be.
+    pub fn paint_at(&self, ui: &Ui, rect: Rect) {
+        /// How long it goes around once, in seconds.
+        const TURN: f64 = 0.69;
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        ui.ctx().request_repaint();
+        let t = of(ui);
+        let across = rect.size().min_elem();
+        // The small one is thicker, and less of it goes around.
+        let (thick, part) = if across <= 16.0 { (0.16, 0.48) } else { (0.10, 0.81) };
+        let stroke = |ink| Stroke::new(across * thick, ink);
+        let radius = across * (1.0 - thick) / 2.0;
+        let p = ui.painter();
+        p.circle_stroke(rect.center(), radius, stroke(t.layer_accent_01));
+        let from = (ui.input(|i| i.time) / TURN).fract() as f32 * 2.0 * PI;
+        const STEPS: usize = 32;
+        let at = |i: usize| {
+            let angle = from + part * 2.0 * PI * i as f32 / STEPS as f32;
+            rect.center() + radius * Vec2::angled(angle)
+        };
+        p.line((0..=STEPS).map(at).collect(), stroke(t.interactive));
+    }
+}
+
+impl Widget for Spinner {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(self.size), Sense::hover());
+        response.widget_info(|| WidgetInfo::new(Role::ProgressIndicator));
+        self.paint_at(ui, rect);
+        response
+    }
 }
 
 // --- the header ----------------------------------------------------------------------------
@@ -2584,6 +2772,19 @@ pub fn numbers_in(text: &str, size: f32, colour: Color32) -> egui::text::LayoutJ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_font_has_a_face_of_its_own_and_its_italics_another() {
+        let first = |font: &FontId| {
+            let faces = faces(&font.family);
+            (**faces.first().expect("a face")).as_ref().as_ptr()
+        };
+        let fonts = [sans(BODY), semibold(BODY), condensed(BODY)];
+        let all: Vec<_> = fonts.iter().flat_map(|f| [first(f), first(&italic(f))]).collect();
+        for (i, face) in all.iter().enumerate() {
+            assert!(!all[..i].contains(face), "font {i} is one of those before it");
+        }
+    }
 
     #[test]
     fn every_icon_rasterises() {

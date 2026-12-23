@@ -202,7 +202,7 @@ impl Rig {
 
     /// Make something of a series, on the page that is open.
     fn run(&mut self, source: SeriesKey, script: &str) -> SeriesKey {
-        self.act(Action::AddResult(source, script.to_owned()));
+        self.act(Action::AddResult(source.into(), script.to_owned()));
         let d = self.app.post.results.last().expect("a result");
         assert!(d.failure.is_none(), "{script}: {:?}", d.failure);
         d.key()
@@ -382,7 +382,7 @@ fn the_derived_menu_sets_everything_before_anything_is_made() {
     assert!(rig.row(result).1.starts_with("Order 2"), "{}", rig.row(result).1);
 
     // Left with Escape, nothing is made.
-    rig.act(Action::DeriveDialog(key));
+    rig.act(Action::DeriveDialog(key.into()));
     assert!(rig.app.post.last.derive.is_some());
     rig.key(egui::Key::Escape);
     assert!(rig.app.post.last.derive.is_none() && rig.app.post.results.len() == 1);
@@ -432,7 +432,7 @@ fn a_plot_is_dropped_beside_another_on_it_or_on_a_tab() {
     let whole = rig.rect(a);
     let start = from(&rig, b);
     rig.drag_to(start, whole.right_center() - Vec2::new(40.0, 0.0));
-    let aim = rig.app.analysis.aim.clone().expect("somewhere to drop it");
+    let aim = rig.app.analysis.hand.aim.clone().expect("somewhere to drop it");
     assert_eq!((aim.place, aim.refused), (Place::Beside(rig.item_of(a), Side::Right), None));
     rig.button(whole.right_center() - Vec2::new(40.0, 0.0), PointerButton::Primary, false);
     rig.settle();

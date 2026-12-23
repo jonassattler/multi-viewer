@@ -1,10 +1,10 @@
 //! What scripts return, as the viewer keeps it: a time series, an analysis -- a line over
-//! something other than time, a histogram, a heat map -- or highlights; each out of the answer of
-//! `host.py`, which has checked it.
+//! something other than time, a histogram, a heat map --, highlights or KPIs; each out of the answer
+//! of `host.py`, which has checked it.
 //!
 //! All of them have a dataset of one series, so that whatever the app does with a series works
 //! for them: its unit is that of the values, and its time base holds what they are over. Only the
-//! series of highlights is empty.
+//! series of highlights and of KPIs are empty.
 
 use std::sync::Arc;
 
@@ -96,6 +96,23 @@ impl Highlight {
     }
 }
 
+/// A number with a name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kpi {
+    pub name: String,
+    /// None where the script says that there is no value.
+    pub value: Option<f64>,
+    pub unit: Unit,
+}
+
+impl Kpi {
+    fn from_json(value: &Value, source: &Source) -> Option<Kpi> {
+        let name = crate::text::quoted(value.get(0)?.as_str()?.trim());
+        let unit = source.unit_of(value.get(2).and_then(Value::as_str));
+        Some(Kpi { name, value: value.get(1).and_then(Value::as_f64), unit })
+    }
+}
+
 /// What a result is, besides its dataset.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Output {
@@ -104,6 +121,7 @@ pub enum Output {
     Series,
     Analysis(Arc<Analysis>),
     Highlights(Arc<[Highlight]>),
+    Kpis(Arc<[Kpi]>),
 }
 
 /// A result.
@@ -159,7 +177,7 @@ fn seconds(unit: &str) -> Option<f64> {
     units::base_factor(unit.ucum.as_deref()?)
 }
 
-/// What a script was run on, as far as its result depends on it.
+/// What a script was run on, as far as its result depends on it. A group and a file have neither.
 pub struct Source {
     /// The unit of its values, the one assigned to it by hand if there is one, and what they are
     /// over.
@@ -203,7 +221,12 @@ pub fn result(
             let all: Arc<[Highlight]> = given.collect();
             (keep(nothing(&ds), Vec::new(), None)?, Output::Highlights(all))
         }
-        ScriptKind::Kpi => return Err(Failure::new("KPIs are not shown yet")),
+        ScriptKind::Kpi => {
+            let given = answer.header.get("kpis").and_then(Value::as_array);
+            let given = given.into_iter().flatten();
+            let all: Arc<[Kpi]> = given.filter_map(|k| Kpi::from_json(k, source)).collect();
+            (keep(nothing(&ds), Vec::new(), None)?, Output::Kpis(all))
+        }
     };
     Ok(Made { handle, output, alias })
 }

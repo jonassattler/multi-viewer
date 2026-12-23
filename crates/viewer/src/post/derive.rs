@@ -2,30 +2,32 @@
 //! alias, all set before anything is made.
 //!
 //! And in the Analysis tab what floats under the row of a series once the pointer rests on it: to
-//! add a time series, an analysis or highlights made from it, each with the menu of its scripts.
+//! add a time series, an analysis or highlights made from it, each with the menu of its scripts. In
+//! the KPIs tab it is KPIs alone, and of a group or a file as well.
 
 use std::time::Duration;
 
 use egui::{vec2, Color32, CornerRadius, Id, Rect, RichText, Sense, Ui, UiBuilder, Vec2};
 use serde_json::Value;
 
-use super::ui::{field, field_name, no_scripts, range_field, script_menu, sentence, FIELD_W};
-use super::{Changed, Order, Range, Registry, Script, ScriptKind};
+use super::ui::{field, field_name, none_of, range_field, script_menu, sentence, to_all, FIELD_W};
+use super::{Changed, MadeOf, Order, Range, Registry, Script, ScriptKind};
 use crate::app::{Action, App};
 use crate::carbon::{self, Button, Hint, Icon, Severity};
-use crate::files::SeriesKey;
 use crate::names::Name;
 use crate::search::Pattern;
 
 /// The dialog while it is open.
 pub struct Derive {
-    source: SeriesKey,
+    source: MadeOf,
     search: String,
     /// The script that is picked, by its key.
     pub script: Option<String>,
     settings: Changed,
     range: Range,
     alias: String,
+    /// Whether KPIs are made of all that is like the source.
+    to_all: bool,
     /// Not shown yet: its search takes the keys once it is.
     fresh: bool,
 }
@@ -40,6 +42,8 @@ pub struct Geom {
     pub fields: Vec<(String, Rect)>,
     pub options: Vec<(String, Rect)>,
     pub alias: Rect,
+    /// The box that has KPIs made of all that is like the source, where there is anything.
+    pub to_all: Option<Rect>,
     pub cancel: Rect,
     pub add: Rect,
 }
@@ -51,7 +55,7 @@ const BODY_H: f32 = 360.0;
 const ROW_H: f32 = 32.0;
 
 impl Derive {
-    pub fn new(source: SeriesKey) -> Derive {
+    pub fn new(source: MadeOf) -> Derive {
         Derive {
             source,
             search: String::new(),
@@ -59,6 +63,7 @@ impl Derive {
             settings: Changed::new(),
             range: Range::Whole,
             alias: String::new(),
+            to_all: false,
             fresh: true,
         }
     }
@@ -86,7 +91,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     app.post.last.derive = None;
     let Some(mut draft) = app.post.derive.take() else { return };
     // Its file was closed while it was open.
-    if app.info(draft.source).is_none() {
+    if !app.can_process(draft.source) {
         return;
     }
     let mut geom = Geom {
@@ -95,17 +100,18 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
         fields: Vec::new(),
         options: Vec::new(),
         alias: Rect::NOTHING,
+        to_all: None,
         cancel: Rect::NOTHING,
         add: Rect::NOTHING,
     };
     let mut answer = None;
     let mut acts = Vec::new();
     let width = WIDTH.min(ctx.content_rect().width() - 32.0);
-    let height = BODY_H.min(ctx.content_rect().height() - 200.0).max(160.0);
+    let height = BODY_H.min(ctx.content_rect().height() - 232.0).max(160.0);
     let app_ref = &*app;
     let modal = carbon::modal(ctx, "derived menu", width, |ui| {
         carbon::modal_body(ui, "Derived Menu", |ui| {
-            let of = app_ref.series_name(draft.source);
+            let of = app_ref.source_name(draft.source);
             ui.label(of.job(&carbon::sans(carbon::BODY), carbon::of(ui).text_secondary));
             let (rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
@@ -144,7 +150,11 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     match answer {
         Some(true) => {
             if let Some(order) = draft.order() {
-                app.act(Action::AddOrder(order));
+                let kind = app.post.script(&order.script).map(|s| s.kind);
+                app.act(match draft.to_all && kind == Some(ScriptKind::Kpi) {
+                    true => Action::AddOrders(app.orders_for_all(&order)),
+                    false => Action::AddOrder(order),
+                });
             }
         }
         Some(false) => {}
@@ -167,6 +177,7 @@ fn scripts(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom, acts: &m
         Registry::Unknown | Registry::Loading => {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.add(carbon::spinner(ui, 16.0));
                 ui.label("Reading the scripts…");
             });
@@ -179,10 +190,11 @@ fn scripts(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom, acts: &m
         }
         Registry::Loaded(_) => {}
     }
-    let all = app.scripts_for(draft.source);
+    let mut all = app.scripts_for(draft.source);
+    all.retain(|s| !app.on_kpis() || s.kind == ScriptKind::Kpi);
     if all.is_empty() {
         ui.add_space(8.0);
-        ui.label(no_scripts(app));
+        ui.label(none_of(app, app.on_kpis().then_some(ScriptKind::Kpi)));
         ui.add_space(8.0);
         let add = ui.add(Button::secondary("Add Example Scripts"));
         geom.scripts.push(("Add Example Scripts".to_owned(), add.rect));
@@ -224,7 +236,8 @@ fn scripts(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom, acts: &m
             let response = ui.interact(rect, id, Sense::click());
             let picked = draft.script.as_ref() == Some(&s.key);
             let ground = match (picked, response.hovered()) {
-                (true, _) => t.layer_selected_01,
+                (true, true) => t.layer_selected_hover_01,
+                (true, false) => t.layer_selected_01,
                 (false, true) => t.layer_hover_01,
                 (false, false) => Color32::TRANSPARENT,
             };
@@ -275,7 +288,7 @@ fn script(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom) {
             sentence(ui, &s.description);
         }
         ui.add_space(8.0);
-        let salt = ("derive", draft.source.file, draft.source.series.0);
+        let salt = ("derive", draft.source);
         for setting in &s.settings {
             let now = draft.settings.get(&setting.name).unwrap_or(&setting.default).clone();
             let (rect, new) = field(ui, app, salt, draft.source, setting, &now, &mut geom.options);
@@ -284,8 +297,7 @@ fn script(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom) {
                 set(&mut draft.settings, &setting.name, value, &setting.default);
             }
         }
-        let over_time = app.kind_of(draft.source) == ScriptKind::TimeSeries;
-        if s.kind == ScriptKind::Analysis && over_time {
+        if app.can_be_limited(s.kind, draft.source) {
             let (rect, new) = range_field(ui, salt, draft.range);
             geom.fields.push(("range".to_owned(), rect));
             draft.range = new.unwrap_or(draft.range);
@@ -298,6 +310,13 @@ fn script(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom) {
             geom.alias = alias.rect;
             alias.hint("Another name for it, shown in italics before its own");
         });
+        if let Some((text, hint)) = to_all(app, draft.source).filter(|_| s.kind == ScriptKind::Kpi)
+        {
+            ui.add_space(4.0);
+            let tick = carbon::checkbox(ui, &mut draft.to_all, text);
+            geom.to_all = Some(tick.rect);
+            tick.hint(hint);
+        }
     });
 }
 
@@ -318,7 +337,7 @@ const REST: f64 = 0.3;
 /// The row the pointer is on in the tree, and since when it rests there.
 #[derive(Clone, Copy, Debug)]
 pub struct Rests {
-    key: SeriesKey,
+    key: MadeOf,
     row: Rect,
     since: f64,
     /// Whether it floats.
@@ -326,13 +345,16 @@ pub struct Rests {
 }
 
 /// What is added under a row of the tree, and is said there.
-fn offered(kind: ScriptKind) -> &'static [(ScriptKind, &'static str)] {
+fn offered(kind: ScriptKind, kpis: bool) -> &'static [(ScriptKind, &'static str)] {
     const ALL: &[(ScriptKind, &str)] = &[
         (ScriptKind::TimeSeries, "Add Derived Time Series"),
         (ScriptKind::Analysis, "Add Derived Analysis"),
         (ScriptKind::Highlight, "Add Highlights"),
     ];
     match kind {
+        // In the KPIs tab nothing else can be added.
+        ScriptKind::TimeSeries if kpis => &[(ScriptKind::Kpi, "Add KPIs")],
+        _ if kpis => &[],
         ScriptKind::TimeSeries => ALL,
         // It is not over time, and neither is what is made of it.
         ScriptKind::Analysis => &ALL[1..],
@@ -341,9 +363,9 @@ fn offered(kind: ScriptKind) -> &'static [(ScriptKind, &'static str)] {
 }
 
 /// In the Analysis tab, under the row of a series that the pointer rests on: what can be made of
-/// it. `rows` are those in sight with a series that can be processed, `left` where the checkbox of
-/// what is made from it would be, and `list` where the tree is.
-pub fn float(ui: &Ui, app: &mut App, rows: &[(SeriesKey, Rect, f32)], list: Rect) {
+/// it. In the KPIs tab under that of a group or a file, too. `rows` are those in sight with what can
+/// be processed and where the checkbox of what is made from it would be, `list` where the tree is.
+pub fn float(ui: &Ui, app: &mut App, rows: &[(MadeOf, Rect, f32)], list: Rect) {
     app.post.last.adds.clear();
     let ctx = ui.ctx();
     let now = ui.input(|i| i.time);
@@ -384,7 +406,8 @@ pub fn float(ui: &Ui, app: &mut App, rows: &[(SeriesKey, Rect, f32)], list: Rect
         return;
     }
     let Some(&(key, row, left)) = rows.iter().find(|(key, ..)| *key == rests.key) else { return };
-    let kinds = offered(app.kind_of(key));
+    let kind = key.series().map_or(ScriptKind::TimeSeries, |key| app.kind_of(key));
+    let kinds = offered(kind, app.on_kpis());
     // Above it where there is no room below.
     let height = row.height() * kinds.len() as f32;
     let top = match row.bottom() + height > list.bottom() && row.top() - height >= list.top() {
@@ -441,7 +464,7 @@ pub fn float(ui: &Ui, app: &mut App, rows: &[(SeriesKey, Rect, f32)], list: Rect
     if let Some(items) = items {
         (app.post.last.items, app.post.last.says) = (items, says);
     }
-    if !acts.is_empty() {
+    if acts.iter().any(|act| !matches!(act, Action::ToAll(_))) {
         app.tree.rests = None;
     }
     for act in acts {

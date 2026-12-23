@@ -1209,7 +1209,7 @@ fn geospatial(walk: &mut Walk, dir: &Path) {
     };
     walk.act(Action::Plot(speed));
     let before = walk.app.pane.last.stack;
-    let [plots, map, _] = walk.app.chrome.tabs;
+    let [plots, map, ..] = walk.app.chrome.tabs;
     walk.click(map.center(), PointerButton::Primary);
     let last = walk.app.map.last.clone();
     walk.check(
@@ -2527,10 +2527,11 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let names: Vec<String> = walk.app.post.scripts().iter().map(|s| s.name.clone()).collect();
     let is_script = |(name, _): &&(&str, &str)| name.ends_with(".py") && !name.contains("/_");
     let scripts = crate::post::EXAMPLES.iter().filter(is_script).count();
+    // One takes what an analysis made, one a group, and one a file.
     let of_it: Vec<String> = walk.app.scripts_for(source).iter().map(|s| s.name.clone()).collect();
     let listed = of_it.iter().all(|n| walk.app.post.last.items.iter().any(|(i, _)| i == n));
     walk.check(
-        added && names.len() == scripts && of_it.len() == names.len() - 1 && listed,
+        added && names.len() == scripts && of_it.len() == names.len() - 3 && listed,
         &format!("the examples are added from the icon's menu, which lists them: {names:?}"),
     );
 
@@ -2689,7 +2690,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     walk.act(Action::RemoveAll);
     walk.act(Action::PlotGroup(vec![source, other], GroupMode::Shared));
     walk.act(Action::Plot(made));
-    walk.act(Action::AddResult(other, "timeseries/derivative".into()));
+    walk.act(Action::AddResult(other.into(), "timeseries/derivative".into()));
     let second = walk.app.post.results.last().map(|d| d.key()).unwrap_or(source);
     walk.check(
         members(walk) == [vec![source, other], vec![second], vec![made]],
@@ -2765,6 +2766,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.act(Action::RemoveResult(id));
     }
     analyses(walk, source, other);
+    kpis(walk, source, other);
     finish(walk);
 }
 
@@ -2772,7 +2774,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
 /// beside one another, and a picture of them.
 fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let left = PointerButton::Primary;
-    let [plots, _, tab] = walk.app.chrome.tabs;
+    let [plots, _, tab, _] = walk.app.chrome.tabs;
     walk.click(tab.center(), left);
     walk.check(
         walk.app.tab == Tab::Analysis && walk.app.analysis.last.items.is_empty(),
@@ -2817,7 +2819,7 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     );
 
     // The Derived Menu: nothing is made before Add.
-    walk.act(Action::DeriveDialog(source));
+    walk.act(Action::DeriveDialog(source.into()));
     let script = |walk: &Walk, key: &str| {
         let geom = walk.app.post.last.derive.as_ref()?;
         geom.scripts.iter().find(|(of, _)| of == key).map(|(_, rect)| rect.center())
@@ -2881,6 +2883,112 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     walk.act(Action::RemoveAll);
     walk.click(plots.center(), left);
     walk.check(walk.app.tab == Tab::TimeSeries, "…and the Time Series tab is back");
+}
+
+/// The KPIs tab, with the example scripts: a table of two rows, made relative to one of them and
+/// drawn as bars and as donuts in both themes, and what is copied of it.
+fn kpis(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
+    use crate::kpi::table::{By, Shown};
+    let left = PointerButton::Primary;
+    let [plots, .., tab] = walk.app.chrome.tabs;
+    walk.click(tab.center(), left);
+    walk.check(
+        walk.app.tab == Tab::Kpi && walk.app.kpi.last.tables.is_empty(),
+        "the KPIs tab opens, with nothing in it",
+    );
+    // The pointer rests on a series: only KPIs are made of it here, and nothing is ticked.
+    let mut rows = walk.app.tree.drawn.rows.iter();
+    let row = rows.find(|(of, _)| *of == source.into()).map(|(_, rect)| *rect);
+    if let Some(rect) = row {
+        walk.frame(vec![Event::PointerMoved(rect.left_center() + vec2(100.0, 0.0))]);
+        for _ in 0..40 {
+            walk.frame(vec![]);
+        }
+    }
+    let adds = walk.app.post.last.adds.clone();
+    walk.check(adds.len() == 1, "a series the pointer rests on has only KPIs to add");
+    if let Some((_, rect)) = adds.first() {
+        walk.click(rect.center(), left);
+    }
+    let items = walk.app.post.last.items.clone();
+    if let Some((_, rect)) = items.iter().find(|(name, _)| name == "Statistics") {
+        walk.click(rect.center(), left);
+    }
+    // The other one is in a unit that does not convert into that of the first.
+    walk.act(Action::AddResult(other.into(), "kpi/statistics".into()));
+    let tables = walk.app.kpi.last.tables.len();
+    walk.check(tables == 2, "KPIs in a unit that does not convert have a table of their own");
+    if let Some(id) = walk.app.post.results.last().map(|d| d.id) {
+        walk.act(Action::RemoveResult(id));
+    }
+    walk.act(Action::AddResult(source.into(), "kpi/statistics".into()));
+    let ids: Vec<FileId> = walk.app.post.results.iter().map(|d| d.id).collect();
+    let table = walk.app.kpi.last.tables.first().cloned();
+    let Some(table) = table.filter(|table| ids.len() == 2 && table.labels.len() == 2) else {
+        walk.check(false, "two results with the same KPIs are one table");
+        walk.click(plots.center(), left);
+        return;
+    };
+    walk.check(
+        walk.app.kpi.last.tables.len() == 1 && table.heads[0].0.starts_with("Minimum ["),
+        &format!("two results with the same KPIs are one table: {:?}", table.heads),
+    );
+    walk.act(Action::CopyPlot(table.id));
+    let ink = |walk: &Walk, id: FileId| {
+        let d = walk.app.result(id)?;
+        Some(walk.app.row_colours(d)[usize::from(walk.app.dark)])
+    };
+    let inks: Vec<_> = ids.iter().filter_map(|&id| ink(walk, id)).collect();
+    let picture = copied(walk);
+    let there = |picture: &Option<([usize; 2], Vec<u8>)>, inks: &[egui::Color32]| {
+        picture.as_ref().is_some_and(|(_, rgba)| inks.iter().all(|&ink| has(rgba, ink)))
+    };
+    walk.check(there(&picture, &inks), "a table is copied as a picture, with a color for each row");
+
+    // Relative to a row, from the menu of its label.
+    walk.click(table.labels[0].2.center(), PointerButton::Secondary);
+    let menu = walk.app.kpi.last.menu.clone();
+    if let Some((_, rect)) = menu.iter().find(|(name, _)| name == crate::kpi::pane::RELATIVE) {
+        walk.click(rect.center(), left);
+    }
+    let table = walk.app.kpi.last.tables[0].clone();
+    let ones = table.cells.iter().filter(|(id, ..)| *id == table.labels[0].0);
+    walk.check(
+        table.relative.is_some() && ones.clone().all(|(.., text, _)| text == "1" || text == "NaN"),
+        "…and everything is relative to a row by a right click on it",
+    );
+
+    // As charts, in both themes. The donuts are of what is positive: how the values are spread.
+    let settings = walk.app.settings.clone();
+    for theme in [Theme::Light, Theme::Dark] {
+        walk.app.set_settings(crate::settings::Settings { theme, ..settings.clone() });
+        walk.settle();
+        for (shown, by) in
+            [(Shown::Bars, By::Row), (Shown::Bars, By::Kpi), (Shown::Donuts, By::Kpi)]
+        {
+            let view = crate::kpi::table::View { shown, by, ..Default::default() };
+            walk.act(Action::SetView(table.id, view));
+            let drawn = walk.app.kpi.last.tables[0].cells.len();
+            walk.act(Action::CopyPlot(table.id));
+            let picture = copied(walk);
+            let inks: Vec<_> = match by {
+                By::Row => vec![walk.app.column_colours(0)[usize::from(walk.app.dark)]],
+                By::Kpi => ids.iter().filter_map(|&id| ink(walk, id)).collect(),
+            };
+            walk.check(
+                drawn > 0 && there(&picture, &inks),
+                &format!("the KPIs are drawn as a {}, {}, {theme:?}", shown.label(), by.label()),
+            );
+        }
+    }
+    walk.app.set_settings(settings);
+    walk.settle();
+    walk.act(Action::RemoveAll);
+    walk.check(
+        walk.app.post.results.is_empty() && walk.app.kpi.last.tables.is_empty(),
+        "Remove All takes the tables away, and the KPIs with them",
+    );
+    walk.click(plots.center(), left);
 }
 
 /// A plot's colour, from the menu a right click on it opens: another, one of the palette, and one

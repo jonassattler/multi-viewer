@@ -33,6 +33,7 @@ use crate::figure::{self, Built, Dress, Named, OwnX, Paint, Pin, Recipe, RowId, 
 use crate::files::SeriesKey;
 use crate::geo::picture::{self as geo, Chart};
 use crate::highlights::{self, Group};
+use crate::kpi::picture::{self as kpi, Drawn, With};
 use crate::layout::ItemId;
 use crate::names::{self, Name};
 use crate::pane;
@@ -46,9 +47,11 @@ use crate::watermark::{self, Watermark};
 /// What there is to draw, as it was shown when it was asked for.
 pub struct Subject {
     pub plots: Vec<Plot>,
+    /// The tables of the KPIs tab, where it is those a picture was asked of. There are no plots then.
+    pub tables: Vec<Drawn>,
     /// The map over them, where it is that which a picture was asked of.
     pub map: Option<Chart>,
-    /// The page of the Analysis tab they are on, by which each has its place.
+    /// The page of the Analysis or the KPIs tab they are on, by which each has its place.
     pub page: Option<layout::Page>,
     /// The time window the plots show, and all there is of time.
     pub x: Option<[f64; 2]>,
@@ -146,6 +149,15 @@ impl LineLook {
 }
 
 impl Subject {
+    /// How many plots or tables there are.
+    pub fn count(&self) -> usize {
+        self.plots.len().max(self.tables.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count() == 0 && self.map.is_none()
+    }
+
     /// Every series there is, with its name and colour, from top to bottom.
     pub fn series(&self) -> impl Iterator<Item = (SeriesKey, &LineLook)> {
         self.plots.iter().flat_map(|p| &p.rows).flat_map(Row::series)
@@ -343,6 +355,8 @@ pub struct Studio {
     fonts: Fonts,
     figures: HashMap<RowId, Kept>,
     map: geo::Kit,
+    /// What says where the axes of charts of KPIs are numbered.
+    ruler: Option<Figure>,
 }
 
 /// The pixels a point has for the painter. It places letters on them, though there are none here:
@@ -365,7 +379,8 @@ impl Default for Studio {
         ctx.set_fonts(carbon::fonts());
         // Its fonts are there after its first frame.
         ctx.run_ui(input(vec2(100.0, 100.0)), |_| {}).drop_without_applying_deltas();
-        Studio { ctx, fonts: Fonts::default(), figures: HashMap::new(), map: geo::Kit::default() }
+        let (fonts, map) = (Fonts::default(), geo::Kit::default());
+        Studio { ctx, fonts, figures: HashMap::new(), map, ruler: None }
     }
 }
 
@@ -391,6 +406,27 @@ impl Gutters {
     fn near(&self, other: &Gutters) -> bool {
         self.0.iter().zip(&other.0).all(|(a, b)| (a - b).abs() < 0.25)
     }
+}
+
+/// How large a picture has to be, in units, for all of some tables to be in it where it is to be
+/// `size`.
+pub(super) fn room_for(
+    tables: &[Drawn],
+    page: Option<&layout::Page>,
+    size: Vec2,
+    title: bool,
+) -> Vec2 {
+    let head = if title { TITLE + TITLE_GAP + 4.0 } else { 0.0 };
+    let around = Vec2::splat(2.0 * MARGIN) + vec2(0.0, head);
+    kpi::needs(tables, page, (size - around).max(Vec2::splat(1.0))) + around
+}
+
+/// An empty sheet that looks like that.
+fn sheet_of(look: &Look) -> Sheet {
+    let mut sheet = Sheet::new(look.pixels, look.scale, look.extent);
+    sheet.title = look.title.text().trim().to_owned();
+    sheet.ground = (!look.transparent).then_some(carbon::tokens(look.dark).background);
+    sheet
 }
 
 impl Studio {
@@ -420,22 +456,14 @@ impl Studio {
         }
         // The watermark first: without it, there is to be no picture.
         let image = look.watermark.as_ref().map(watermark::image_of).transpose()?.flatten();
-
-        let mut sheet = Sheet::new(look.pixels, look.scale, look.extent);
-        sheet.title = look.title.text().trim().to_owned();
         let t = carbon::tokens(look.dark);
-        sheet.ground = (!look.transparent).then_some(t.background);
+        let mut sheet = sheet_of(look);
 
         for (n, row) in rows.iter().enumerate() {
             self.dress(subject, row, look, n + 1 == rows.len());
         }
         let whole = sheet.rect().shrink(MARGIN);
-        let title = (!sheet.title.is_empty()).then(|| {
-            let mut job = look.title.job(&carbon::semibold(TITLE), t.text_primary);
-            job.wrap.max_width = whole.width();
-            job.halign = egui::Align::Center;
-            self.ctx.fonts_mut(|f| f.layout_job(job))
-        });
+        let title = self.title(look, whole.width());
         let head = title.as_ref().map_or(0.0, |g| g.size().y + TITLE_GAP);
         let mut room = whole.with_min_y(whole.top() + head);
         let map = map.map(|(choices, chart)| {
@@ -497,6 +525,57 @@ impl Studio {
                     one.paint_legend(&p, look, corner, boxes);
                 }
                 one.paint_made_by(&p, look);
+            }
+        });
+        sheet.take(output.shapes.clone(), &mut self.fonts);
+        output.drop_without_applying_deltas();
+        if let Some(mark) = &look.watermark {
+            let fonts = &mut self.fonts;
+            watermark::onto(&mut sheet, mark, image, look.dark, look.scale / look.screen, fonts);
+        }
+        Ok(sheet)
+    }
+
+    /// What is over a picture that has a title.
+    fn title(&self, look: &Look, wide: f32) -> Option<Arc<egui::Galley>> {
+        let there = !look.title.text().trim().is_empty();
+        there.then(|| {
+            let ink = carbon::tokens(look.dark).text_primary;
+            let mut job = look.title.job(&carbon::semibold(TITLE), ink);
+            job.wrap.max_width = wide;
+            job.halign = egui::Align::Center;
+            self.ctx.fonts_mut(|f| f.layout_job(job))
+        })
+    }
+
+    /// Draw `tables`, some of a subject's: where they are on their page, or one that has all of it.
+    pub fn draw_tables(
+        &mut self,
+        subject: &Subject,
+        tables: &[Drawn],
+        look: &Look,
+    ) -> Result<Sheet, String> {
+        let image = look.watermark.as_ref().map(watermark::image_of).transpose()?.flatten();
+        let t = carbon::tokens(look.dark);
+        let mut sheet = sheet_of(look);
+        let whole = sheet.rect().shrink(MARGIN);
+        let title = self.title(look, whole.width());
+        let head = title.as_ref().map_or(0.0, |g| g.size().y + TITLE_GAP);
+        let room = whole.with_min_y(whole.top() + head);
+        let with = With { legend: look.legend.is_some(), grid: look.grid };
+        let ruler = self.ruler.get_or_insert_with(figure::base_figure);
+        let mut once = true;
+        let output = self.ctx.run_ui(input(sheet.rect().size()), |ui| {
+            // egui may ask for a frame twice.
+            if !std::mem::take(&mut once) {
+                return;
+            }
+            let p = ui.painter().with_clip_rect(sheet.rect());
+            if let Some(title) = title.clone() {
+                p.galley(whole.center_top(), title, t.text_primary);
+            }
+            for (table, at) in kpi::cells(tables, subject.page.as_ref(), room) {
+                table.paint(&p, t, ruler, at, with);
             }
         });
         sheet.take(output.shapes.clone(), &mut self.fonts);

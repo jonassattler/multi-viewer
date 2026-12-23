@@ -285,7 +285,7 @@ impl App {
     /// The time a series has, of the file it is in or was made from in the end: what a script
     /// makes of a series was recorded where that was.
     pub fn time_of(&self, key: SeriesKey) -> Option<(FileId, TimeBaseId)> {
-        let root = self.root_series(key);
+        let root = self.root_series(key)?;
         Some((root.file, self.info(root)?.time_base))
     }
 

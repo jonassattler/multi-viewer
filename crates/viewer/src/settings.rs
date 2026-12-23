@@ -170,6 +170,8 @@ pub struct Settings {
     pub units_in_readout: bool,
     /// What the legends of plots say, over them and in their pictures.
     pub legend: Legend,
+    /// Options > Table Settings: what KPIs are relative to is 100 %, and not 1.
+    pub relative_percent: bool,
     /// The files that were opened last, the last one first.
     pub recent: Vec<Recent>,
     /// The right panel is a bar with a button that opens it.
@@ -212,6 +214,7 @@ impl Default for Settings {
             multi_cursor: false,
             units_in_readout: true,
             legend: Legend::default(),
+            relative_percent: false,
             recent: Vec::new(),
             info_collapsed: false,
             map_share: crate::geo::map::SHARE,

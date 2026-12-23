@@ -31,11 +31,14 @@ of them was sampled at.
   ones you choose, for each quantity or for a single series.
 - **Shift, offset and scale** of a series, typed or by dragging its plot.
 - **Post processing in Python.** A script in a folder of yours makes something of a series:
-  another series, an analysis or highlights, with settings the viewer shows. See
+  another series, an analysis, KPIs or highlights, with settings the viewer shows. See
   [how a script is written](crates/viewer/assets/scripts/README.md).
 - **Analyses:** spectra, histograms, heat maps, one series over another, and whatever else a
   script makes that is not over time. They have a tab of their own, in which plots are put beside
   and below one another by dragging them.
+- **KPIs:** numbers with names that a script makes of a series, of a group such as one run of
+  several, or of a whole file. They are put side by side in tables, shown relative to one another,
+  and drawn as bars or donuts.
 - **Highlights:** points, lines and stretches that a script finds, marked on the plots, the
   timeline and the map.
 - **Aliases.** A file or a series can be given another name, which is shown in italics
@@ -48,7 +51,8 @@ of them was sampled at.
   and a y that the file has. What the plots show is highlighted on it, and time series can be
   drawn beside the path in the colours of their values.
 - **Cursors** in one plot or all of them, which can be pinned.
-- **Plots and maps as pictures:** copied to the clipboard, or saved as PNG, JPG, SVG or PDF.
+- **Plots, maps and tables as pictures:** copied to the clipboard, or saved as PNG, JPG, SVG or
+  PDF. Tables of KPIs are copied as text or saved as CSV, too.
 
 Files are opened read-only.
 
@@ -194,6 +198,7 @@ colour and with an icon that say what it is:
 |---|---|
 | Blue | A time series, plotted wherever the series can be |
 | Magenta | An analysis, plotted in the *Analysis* tab |
+| Purple | KPIs, in the tables of the *KPIs* tab |
 | Teal | Highlights, drawn on what they were made from |
 
 In the *Analysis* tab, rest the pointer on a series and the ways to go on appear below it. *Open
@@ -214,6 +219,31 @@ alias set before anything is made. An analysis can be made of the whole series o
 - ***Export*** at the right of the tabs copies or saves the whole tab as one picture.
 
 Below each plot is what made it, with those of its settings that are not as the script has them.
+
+### KPIs
+
+In the *KPIs* tab, rest the pointer on a series, a group or a file and *Add KPIs* appears below it,
+with the scripts that take that. With *Add to All* the same KPIs are made of every series of that name
+in all open files, of all groups beside a group, or of all files. What has KPIs has its name in purple
+in the list, with an × that removes them.
+
+- **Tables.** Every result is a row, and every KPI a column. Results with the same KPIs, or with some
+  of those of the others, are in one table; what a row has no value for is empty. Others, and those
+  whose units do not convert into one another, have a table of their own. A row is dragged into
+  another table by its label, or beside one, and tables are dragged and put on tabs as plots are.
+- ***Hide Repeating*** leaves out of the labels what all rows have in common. An … stands where
+  something is missing, and the header says what it is.
+- ***Relative to This*,** with a right click on a value, a column or a row, divides everything by that:
+  all values by the one, those of each row by the one in that column, or those of each column by the
+  one in that row. What is divided by zero is NaN. *Options ▸ Table Settings* has them as percentages.
+- **Sorting.** A click on the name of a column sorts by it: up, down, and as the rows were added.
+- **Charts.** The list over a table draws it as bars or as donuts, *By Row*, with a color for each KPI,
+  or *By KPI*, with a color for each row. What is in different units is not put together. A donut
+  shows parts of a sum, and is not drawn where values are negative.
+- **Export.** The menu over a table copies its values for a spreadsheet, as Ctrl+C does over it, saves
+  them as CSV, or makes a picture of it.
+- **The time window.** Like an analysis, KPIs of the time that the *Time Series* tab shows are made
+  with *Range* set to *Time Window*.
 
 ### Getting a map
 

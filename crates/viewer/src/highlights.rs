@@ -87,23 +87,24 @@ impl App {
     ) -> Vec<Group> {
         let over = members.iter().any(|&key| self.is_grid(key));
         let group = |d: &Derived| {
-            let here = members.contains(&d.source);
+            let source = d.source.series()?;
+            let here = members.contains(&source);
             if !(here || (timed && d.attached())) {
                 return None;
             }
-            let t = self.transform(d.source);
-            let by = t.scale * self.conversion(d.source).map_or(1.0, |c| c.factor);
+            let t = self.transform(source);
+            let by = t.scale * self.conversion(source).map_or(1.0, |c| c.factor);
             // What is over a heat map is where that has its y, and not at one of its values.
-            let y = match self.is_grid(d.source) {
-                true => [self.y_axis(d.source).by, 0.0],
+            let y = match self.is_grid(source) {
+                true => [self.y_axis(source).by, 0.0],
                 false => [by, t.offset * by],
             };
             Some(Group {
                 of: d.id,
                 all: d.all_highlights()?.clone(),
-                on: here.then_some(d.source),
+                on: here.then_some(source),
                 over,
-                x: [self.x_axis(d.source).by, self.time_shift(d.source, offsets)],
+                x: [self.x_axis(source).by, self.time_shift(source, offsets)],
                 y,
             })
         };
@@ -119,15 +120,16 @@ impl App {
         offsets: &HashMap<FileId, f64>,
     ) -> Vec<Group> {
         let group = |d: &Derived| {
-            let timed = self.kind_of(d.source) == ScriptKind::TimeSeries;
-            let here = timed && self.path_of(d.source).as_ref() == Some(path);
+            let source = d.source.series()?;
+            let timed = self.kind_of(source) == ScriptKind::TimeSeries;
+            let here = timed && self.path_of(source).as_ref() == Some(path);
             (here || d.attached()).then_some(())?;
             Some(Group {
                 of: d.id,
                 all: d.all_highlights()?.clone(),
                 on: None,
                 over: false,
-                x: [1.0, self.time_shift(d.source, offsets) - offset],
+                x: [1.0, self.time_shift(source, offsets) - offset],
                 y: [1.0, 0.0],
             })
         };
@@ -143,7 +145,7 @@ impl App {
     pub(crate) fn highlight_says(&self, (of, n): (FileId, usize)) -> Option<Name> {
         let d = self.result(of)?;
         let h = d.highlights().get(n)?;
-        let source = self.label(d.source).to_string();
+        let source = self.label(d.source.series()?).to_string();
         let found = format!("{} · {source}", d.name);
         let lines = [h.label.as_str(), h.note.as_str(), found.as_str()];
         let lines: Vec<&str> = lines.into_iter().filter(|l| !l.is_empty()).collect();

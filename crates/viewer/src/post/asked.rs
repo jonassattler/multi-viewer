@@ -37,6 +37,13 @@ fn groups_of(ds: &Dataset, group: Option<GroupId>) -> Vec<&str> {
     crate::app::groups_to(ds, group)
 }
 
+/// Whether a series is in a group, or in one within that.
+pub fn is_in(ds: &Dataset, s: &SeriesInfo, group: GroupId) -> bool {
+    let above = |g: &GroupId| ds.group(*g).and_then(|g| g.parent);
+    // No more than there are groups: a file that is wrong could have them in one another.
+    std::iter::successors(s.group, above).take(ds.groups.len()).any(|g| g == group)
+}
+
 /// The file at the end of what a script runs on, as the user has it.
 #[derive(Clone)]
 pub struct File {
@@ -55,8 +62,13 @@ impl File {
     /// What a script is told of a series without asking.
     fn brief(&self, s: &SeriesInfo) -> Map<String, Value> {
         let alias = self.aliases.get(&s.id).map(String::as_str).unwrap_or_default();
-        let told =
-            [("name", json!(s.name)), ("alias", json!(alias)), ("unit", json!(self.unit(s)))];
+        let told = [
+            ("name", json!(s.name)),
+            ("alias", json!(alias)),
+            ("unit", json!(self.unit(s))),
+            ("is_number", json!(s.dtype.is_plottable())),
+            ("is_time", json!(s.is_master)),
+        ];
         told.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
     }
 
@@ -131,13 +143,15 @@ impl File {
         Reply { header, arrays: Vec::new() }
     }
 
-    /// The series a search finds by their names or their aliases, in the order of the file.
-    pub fn find(&self, pattern: &str) -> Vec<SeriesId> {
+    /// The series a search finds by their names or their aliases, in the order of the file; with a
+    /// group only those in that, or in a group within it.
+    pub fn find(&self, pattern: &str, within: Option<GroupId>) -> Vec<SeriesId> {
         let pattern = Pattern::new(pattern, false);
         let ds = self.handle.dataset();
         let found = |s: &&SeriesInfo| {
             let alias = self.aliases.get(&s.id).map(String::as_str);
-            pattern.is_empty() || Name::found(&pattern, alias, &s.name, true)
+            within.is_none_or(|group| is_in(&ds, s, group))
+                && (pattern.is_empty() || Name::found(&pattern, alias, &s.name, true))
         };
         ds.series.iter().filter(found).map(|s| s.id).collect()
     }
@@ -162,13 +176,16 @@ fn samples(handle: &DatasetHandle, id: SeriesId) -> Result<Reply, String> {
 /// What a script runs on.
 pub struct Asked {
     pub handle: Arc<DatasetHandle>,
-    pub source: SeriesId,
+    /// None where it is a group or the file: what is in those is asked for by itself.
+    pub source: Option<SeriesId>,
     /// What an analysis made of it, if one did.
     pub analysis: Option<Arc<Analysis>>,
     pub file: File,
     /// The series of the file it was made from in the end.
-    pub root: SeriesId,
+    pub root: Option<SeriesId>,
 }
+
+const NO_SOURCE: &str = "it is not of one series";
 
 impl Asked {
     /// What the source and an analysis of it say besides what they say of a series.
@@ -198,7 +215,7 @@ impl Asked {
     }
 
     fn own_samples(&self) -> Result<Reply, String> {
-        let mut reply = samples(&self.handle, self.source)?;
+        let mut reply = samples(&self.handle, self.source.ok_or(NO_SOURCE)?)?;
         match self.analysis.as_deref().map(|a| &a.shape) {
             Some(Shape::Bins { edges }) => {
                 reply.arrays.truncate(1);
@@ -231,14 +248,16 @@ impl Viewer for Asked {
                 None => self.own_samples(),
             },
             "about" if header.contains_key("of") => {
-                let of = [("series".to_owned(), json!(self.root.0))];
+                let of = [("series".to_owned(), json!(self.root.ok_or(NO_SOURCE)?.0))];
                 self.file.about(&of.into_iter().collect())
             }
             "about" => self.file.about(header),
             "file" => Ok(self.file.all()),
             "find" => {
                 let pattern = header.get("pattern").and_then(Value::as_str).unwrap_or_default();
-                let found: Vec<u32> = self.file.find(pattern).iter().map(|id| id.0).collect();
+                let within = header.get("group").and_then(Value::as_u64);
+                let found = self.file.find(pattern, within.map(|n| GroupId(n as u32)));
+                let found: Vec<u32> = found.iter().map(|id| id.0).collect();
                 let header = [("found".to_owned(), json!(found))].into_iter().collect();
                 Ok(Reply { header, arrays: Vec::new() })
             }
@@ -249,7 +268,7 @@ impl Viewer for Asked {
     fn reads(&self, ask: &str, header: &Map<String, Value>) -> Option<String> {
         let (handle, id) = match Asked::series(header) {
             Some(id) => (&self.file.handle, id),
-            None => (&self.handle, self.source),
+            None => (&self.handle, self.source?),
         };
         let there = ask != "samples" || handle.is_cached(id);
         (!there).then(|| handle.dataset().series(id).map(|s| s.name.clone())).flatten()

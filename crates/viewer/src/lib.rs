@@ -35,6 +35,7 @@ pub mod files;
 pub mod geo;
 pub mod highlights;
 pub mod inspector;
+pub mod kpi;
 pub mod layout;
 pub mod lettering;
 pub mod names;

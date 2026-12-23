@@ -2,7 +2,7 @@ multi-viewer is under the BSD 3-Clause License, see LICENSE. It contains the
 following fonts, icons and libraries, under the licences given with each.
 
 ================================================================================
-IBM Plex Sans and IBM Plex Mono (https://github.com/IBM/plex)
+IBM Plex Sans, IBM Plex Sans Condensed and IBM Plex Mono (https://github.com/IBM/plex)
 
 Copyright © 2017 IBM Corp. with Reserved Font Name "Plex"
 

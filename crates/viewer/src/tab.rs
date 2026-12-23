@@ -14,16 +14,19 @@ pub enum Tab {
     Geospatial,
     /// What scripts made of the series over an x of its own, on pages that are divided freely.
     Analysis,
+    /// Tables of the KPIs that scripts make, on such pages too.
+    Kpi,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::TimeSeries, Tab::Geospatial, Tab::Analysis];
+    pub const ALL: [Tab; 4] = [Tab::TimeSeries, Tab::Geospatial, Tab::Analysis, Tab::Kpi];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::TimeSeries => "Time Series",
             Tab::Geospatial => "Geospatial",
             Tab::Analysis => "Analysis",
+            Tab::Kpi => "KPIs",
         }
     }
 
@@ -32,6 +35,7 @@ impl Tab {
             Tab::TimeSeries => "The plots",
             Tab::Geospatial => "The plots, and a map of where they were recorded",
             Tab::Analysis => "Spectra, histograms and whatever else scripts make of the series",
+            Tab::Kpi => "Tables and charts of the key figures that scripts make",
         }
     }
 
@@ -40,6 +44,7 @@ impl Tab {
             Tab::TimeSeries => Icon::ChartLine,
             Tab::Geospatial => Icon::Map,
             Tab::Analysis => Icon::ChartHistogram,
+            Tab::Kpi => Icon::Meter,
         }
     }
 
@@ -49,11 +54,12 @@ impl Tab {
             Tab::TimeSeries => header::TIME_SERIES,
             Tab::Geospatial => header::GEOSPATIAL,
             Tab::Analysis => header::ANALYSIS,
+            Tab::Kpi => header::KPI,
         }
     }
 
     /// Whether the plots are shown that stand over one time.
     pub fn has_plots(self) -> bool {
-        self != Tab::Analysis
+        matches!(self, Tab::TimeSeries | Tab::Geospatial)
     }
 }

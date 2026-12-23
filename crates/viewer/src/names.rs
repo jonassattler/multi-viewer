@@ -14,6 +14,7 @@ use tsmodel::SeriesInfo;
 use crate::app::App;
 use crate::carbon;
 use crate::files::{FileId, OpenFile, SeriesKey};
+use crate::post::MadeOf;
 use crate::search::Pattern;
 use crate::text;
 use crate::units;
@@ -21,7 +22,7 @@ use crate::units;
 /// Between an alias and the name it stands for.
 const APART: &str = " • ";
 /// Between a file, the groups in it, and a series of those.
-const WITHIN: &str = " › ";
+pub(crate) const WITHIN: &str = " › ";
 
 /// A text in which some is an alias, and in italics wherever it is shown.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -412,6 +413,15 @@ impl App {
         Name::after(self.aliases.of(Named::Series(key)), name)
     }
 
+    /// What a script is run on, after its alias. A group has none.
+    pub fn source_name(&self, source: MadeOf) -> Name {
+        match source {
+            MadeOf::Series(key) => self.series_name(key),
+            MadeOf::Group(..) => Name::plain(self.plain_name(source)),
+            MadeOf::File(file) => self.file_name(file),
+        }
+    }
+
     /// A series' name with its unit, after its alias and the groups that tell it from another
     /// plotted series of that name.
     pub fn label(&self, key: SeriesKey) -> Name {
@@ -451,7 +461,7 @@ impl App {
             return Name::alias(alias);
         }
         let name = self.info(key).map_or("", |s| s.name.as_str());
-        let source = self.result(key.file).map(|d| d.source);
+        let source = self.result(key.file).and_then(|d| d.source.series());
         let of_source = source.and_then(|source| {
             let rest = name.strip_prefix(self.info(source)?.name.as_str())?;
             Some(self.short_name(source).with(rest))

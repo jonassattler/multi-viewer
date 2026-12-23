@@ -18,7 +18,7 @@ const MODAL_W: f32 = 720.0;
 const TEXT: f32 = 12.0;
 const ROW_H: f32 = 16.0;
 /// What of the dialog is not the licences: in a low window those are shown in less.
-const AROUND: f32 = 268.0;
+const AROUND: f32 = 300.0;
 /// How many characters of IBM Plex Mono at [`TEXT`] go beside the scroll bar.
 const COLUMNS: usize = 90;
 

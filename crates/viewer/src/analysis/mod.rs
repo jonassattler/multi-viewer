@@ -1,10 +1,12 @@
 //! The Analysis tab: plots whose x is anything, on pages that can be split as one likes.
 //!
 //! [`layout`] is what is on which page and where; it knows nothing of how that is drawn. [`axes`]
-//! is what the plots are over, [`pane`] draws a page and what is done to it with the mouse, and
-//! [`tabs`] is the bar over it, with a tab for each.
+//! is what the plots are over, [`pane`] draws a page and what is done to it with the mouse, [`carry`]
+//! is how something is dragged on it, and [`tabs`] is the bar over it, with a tab for each. The KPIs
+//! tab ([`crate::kpi`]) has pages too, and shares all of these but the plots.
 
 pub mod axes;
+pub mod carry;
 pub mod layout;
 pub mod pane;
 pub mod tabs;
@@ -14,7 +16,7 @@ use egui::Vec2;
 use crate::app::App;
 use crate::files::SeriesKey;
 use crate::layout::{Dragged, GroupMode, Item, ItemId};
-use layout::{Page, PageId, Pages, Place};
+use layout::{Holds, Page, PageId, Pages, Place};
 pub use pane::AnalysisState;
 
 /// What is done to the pages: [`crate::app::Action::Page`].
@@ -47,12 +49,14 @@ impl App {
 
     /// Whether a series can be plotted in the tab that is open: over time only what is over time.
     pub fn fits_tab(&self, key: SeriesKey) -> bool {
-        self.plottable(key) || (self.on_a_page() && self.drawable(key))
+        !self.on_kpis() && (self.plottable(key) || (self.on_a_page() && self.drawable(key)))
     }
 
-    /// Whether a series is plotted in the tab that is open.
+    /// Whether a series is plotted in the tab that is open; in that of the KPIs whether it has any,
+    /// or is some.
     pub fn is_plotted(&self, key: SeriesKey) -> bool {
         match self.on_a_page() {
+            _ if self.on_kpis() => self.has_kpis(key.into()) || self.kpi.pages.contains(key),
             true => self.analysis.pages.active().contains(key),
             false => self.pane.model.contains(key),
         }
@@ -61,6 +65,13 @@ impl App {
     /// What is plotted in the tab that is open.
     pub fn plotted_here(&self) -> Vec<SeriesKey> {
         match self.on_a_page() {
+            _ if self.on_kpis() => {
+                let mut all = self.kpi.pages.plotted();
+                let of = |key: &SeriesKey| self.result(key.file)?.source.series();
+                let sources: Vec<SeriesKey> = all.iter().filter_map(of).collect();
+                all.extend(sources);
+                all
+            }
             true => self.analysis.pages.active().plotted(),
             false => self.pane.model.plotted().collect(),
         }
@@ -74,7 +85,7 @@ impl App {
         colour: Option<crate::colourmap::Swatch>,
     ) {
         match self.on_a_page() {
-            true => self.analysis.start_drag(crate::plot_header::Drag { what, label, colour }),
+            true => self.analysis.hand.take(crate::plot_header::Drag { what, label, colour }),
             false => self.pane.start_drag(what, label, colour),
         }
     }
@@ -100,9 +111,10 @@ impl App {
         }
     }
 
-    /// Whether a series can be drawn at all: it is of numbers, and no highlights.
+    /// Whether a series can be drawn at all: it is of numbers, and no highlights or KPIs.
     pub(crate) fn drawable(&self, key: SeriesKey) -> bool {
-        self.kind_of(key) != crate::post::ScriptKind::Highlight
+        use crate::post::ScriptKind::{Analysis, TimeSeries};
+        matches!(self.kind_of(key), TimeSeries | Analysis)
             && self.info(key).is_some_and(|s| s.dtype.is_plottable())
     }
 
@@ -128,14 +140,14 @@ impl App {
     pub(crate) fn detach_here(&mut self, id: ItemId, key: SeriesKey) {
         let room = self.analysis.room().unwrap_or(ROOM);
         if let Err(why) = self.analysis.pages.detach(id, key, room) {
-            self.notify(why.says(), false);
+            self.notify(why.says(Holds::Plots), false);
         }
     }
 
     pub(crate) fn ungroup_here(&mut self, id: ItemId) {
         let room = self.analysis.room().unwrap_or(ROOM);
         if let Err(why) = self.analysis.pages.ungroup(id, room) {
-            self.notify(why.says(), false);
+            self.notify(why.says(Holds::Plots), false);
         }
     }
 
@@ -165,7 +177,7 @@ impl App {
                 }
                 match self.analysis.pages.drop(what, page, place, room) {
                     Ok(id) => self.tell_x_apart(id),
-                    Err(why) => self.notify(why.says(), false),
+                    Err(why) => self.notify(why.says(Holds::Plots), false),
                 }
             }
             Act::XMode(id, mode) => pages.set_x_mode(id, mode),

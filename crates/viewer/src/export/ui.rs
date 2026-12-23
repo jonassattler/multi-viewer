@@ -10,7 +10,7 @@ use std::sync::Arc;
 use egui::{pos2, vec2, Color32, Context, Mesh, Rect, RichText, Sense, Ui, Vec2};
 
 use super::size::{self, Ratio, Size, Unit};
-use super::{file_name, preview_job, MAP, PLOT, TAB};
+use super::{file_name, noun_of, preview_job, MAP, PLOT, TAB, TABLE};
 use super::{AxisNames, Choices, Corner, Format, Look, Page, Subject};
 use crate::app::App;
 use crate::carbon::{self, Button, Dropdown, Hint as _, Severity};
@@ -30,7 +30,7 @@ pub enum Of {
     Plot(ItemId),
     /// All plots over time.
     All,
-    /// All plots of the tab of the Analysis that is open.
+    /// All plots or tables of the tab of the Analysis or the KPIs that is open.
     Page,
     /// The map, alone or with the plots below it.
     Map,
@@ -164,8 +164,18 @@ impl Default for Geom {
 impl Window {
     /// Whether a file is written for each plot.
     fn each(&self) -> bool {
-        let several = matches!(self.of, Of::All | Of::Page) && self.subject.plots.len() > 1;
+        let several = matches!(self.of, Of::All | Of::Page) && self.subject.count() > 1;
         several && self.choices.each
+    }
+
+    /// Whether it is of tables of KPIs.
+    fn tables(&self) -> bool {
+        !self.subject.tables.is_empty()
+    }
+
+    /// Whether some of them are bars or donuts.
+    fn charts(&self) -> bool {
+        self.subject.tables.iter().any(|table| table.is_chart())
     }
 
     /// Whether there are plots in it.
@@ -175,7 +185,7 @@ impl Window {
 
     fn count(&self) -> usize {
         if self.each() {
-            self.subject.plots.len()
+            self.subject.count()
         } else {
             1
         }
@@ -188,15 +198,18 @@ impl Window {
         let plots = match (each, self.plots()) {
             (true, _) => n..n + 1,
             (false, true) => 0..self.subject.plots.len(),
+            (false, false) if self.tables() => 0..self.subject.count(),
             (false, false) => 0..0,
         };
         let map = self.subject.map.as_ref().filter(|_| self.of == Of::Map);
-        let name = match (map, &self.subject.plots[plots.clone()]) {
+        let there = if self.tables() { 0..0 } else { plots.clone() };
+        let name = match (map, &self.subject.plots[there]) {
             (Some(map), _) => map.name(),
             (None, _) if self.of == Of::Page && !each => {
                 let page = self.subject.page.as_ref();
                 Name::plain(page.map_or("", |page| page.name.as_str()))
             }
+            (None, _) if self.tables() => self.subject.tables[plots.start].name.clone(),
             (None, [one]) => one.name(self.called),
             (None, all) => Name::plain(format!("{} plots", all.len())),
         };
@@ -264,7 +277,7 @@ impl App {
     /// Open the Export window for an item, for all of them, or for the map.
     pub(crate) fn open_export(&mut self, of: Of) {
         let subject = self.export_subject(of);
-        if subject.plots.is_empty() && subject.map.is_none() {
+        if subject.is_empty() {
             return;
         }
         let drawn = match (of, &subject.map) {
@@ -335,7 +348,7 @@ pub fn dialog(ctx: &Context, app: &mut App) {
             window.preview.asked = None;
         }
     }
-    if window.subject.plots.is_empty() && window.subject.map.is_none() {
+    if window.subject.is_empty() {
         app.close_export();
         return;
     }
@@ -363,6 +376,8 @@ pub fn dialog(ctx: &Context, app: &mut App) {
             let noun = match window.of {
                 Of::Map => MAP,
                 Of::Page if !window.each() => TAB,
+                Of::Plot(item) => noun_of(item),
+                _ if window.tables() => TABLE,
                 _ => PLOT,
             };
             match doing {
@@ -411,19 +426,21 @@ const GAP: f32 = 24.0;
 /// A field's height: Carbon's small.
 const FIELD: f32 = 32.0;
 /// What is in the window besides its two columns: the margins, the heading and the buttons.
-const REST: f32 = 16.0 + 28.0 + 8.0 + 16.0 + 48.0;
+const REST: f32 = 16.0 + 28.0 + 8.0 + 16.0 + 64.0;
 
 fn show(ctx: &Context, window: &mut Window, busy: bool, geom: &mut Geom) -> Option<Answer> {
     let mut answer = None;
     let room = ctx.content_rect().size() - Vec2::splat(48.0);
     let width = room.x.clamp(640.0, 1120.0).floor();
     let height = (room.y - REST).clamp(200.0, 640.0).floor();
-    let many = window.subject.plots.len();
+    let many = window.subject.count();
+    let noun = if window.tables() { TABLE } else { PLOT };
     let heading = match window.of {
+        Of::Plot(_) if window.tables() => "Export Table".to_owned(),
         Of::Plot(_) => "Export Plot".to_owned(),
         Of::Map => "Export Map".to_owned(),
-        Of::Page if many == 1 => "Export Tab: 1 plot".to_owned(),
-        Of::Page => format!("Export Tab: {many} plots"),
+        Of::Page if many == 1 => format!("Export Tab: 1 {noun}"),
+        Of::Page => format!("Export Tab: {many} {noun}s"),
         Of::All if many == 1 => "Export All: 1 plot".to_owned(),
         Of::All => format!("Export All: {many} plots"),
     };
@@ -473,7 +490,7 @@ fn show(ctx: &Context, window: &mut Window, busy: bool, geom: &mut Geom) -> Opti
             }
         }
         if !one {
-            copy.hint_disabled("One picture can be copied, not a file for each plot");
+            copy.hint_disabled(format!("One picture can be copied, not a file for each {noun}"));
         }
     });
     if answer.is_none() && carbon::left(&modal) {
@@ -490,7 +507,9 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
         map_of(ui, window, width, geom);
         ui.add_space(4.0);
     }
-    if matches!(window.of, Of::All | Of::Page) && window.subject.plots.len() > 1 {
+    let tables = window.tables();
+    let noun = if tables { TABLE } else { PLOT };
+    if matches!(window.of, Of::All | Of::Page) && window.subject.count() > 1 {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
             let each = &mut window.choices.each;
@@ -498,10 +517,12 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
             let all = carbon::radio_value(ui, each, true, "One file each");
             geom.each = [one.rect, all.rect];
             one.hint(match window.of {
-                Of::Page => "All plots where they are on the tab",
-                _ => "All plots below one another, on one time axis",
+                Of::Page => format!("All {noun}s where they are on the tab"),
+                _ => "All plots below one another, on one time axis".to_owned(),
             });
-            all.hint("A file for every plot, in a folder, numbered and with the plot's name");
+            all.hint(format!(
+                "A file for every {noun}, in a folder, numbered and with the {noun}'s name"
+            ));
         });
         ui.add_space(4.0);
     }
@@ -525,7 +546,8 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
     ui.add_space(4.0);
 
     if window.each() {
-        let titles = carbon::checkbox(ui, &mut window.choices.titles, "Plot Name as Title");
+        let name = if tables { "Table Name as Title" } else { "Plot Name as Title" };
+        let titles = carbon::checkbox(ui, &mut window.choices.titles, name);
         geom.title = titles.rect;
     } else {
         ui.label(carbon::key(ui, "Title"));
@@ -534,6 +556,43 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
     }
     ui.add_space(4.0);
 
+    if window.charts() {
+        geom.legend = carbon::checkbox(ui, &mut window.choices.legend, "Legend").rect;
+        ui.add_space(4.0);
+    }
+    if !tables {
+        legend_of(ui, window, width, geom);
+    }
+
+    let theme = match window.of {
+        Of::Map => "Theme of the Map",
+        _ if tables => "Theme of the Table",
+        _ => "Theme of the Plot",
+    };
+    ui.label(carbon::key(ui, theme));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        geom.themes = [(false, "Light"), (true, "Dark")]
+            .map(|(dark, name)| carbon::radio_value(ui, &mut window.choices.dark, dark, name).rect);
+    });
+    ui.add_space(4.0);
+
+    let mark = carbon::checkbox(ui, &mut window.watermark, "Watermark");
+    geom.watermark = mark.rect;
+    mark.hint(
+        "The one that is set in Options › Watermarking, whether it is switched on there or not",
+    );
+    ui.add_space(4.0);
+
+    let (more, _) = carbon::accordion("More Options").show(ui, |ui| match tables {
+        true => options_of_tables(ui, window, geom),
+        false => options(ui, window, geom),
+    });
+    geom.more = more.rect;
+}
+
+/// What a legend is there for, and where it is.
+fn legend_of(ui: &mut Ui, window: &mut Window, width: f32, geom: &mut Geom) {
     ui.horizontal(|ui| {
         ui.set_min_height(FIELD);
         let legend = carbon::checkbox(ui, &mut window.choices.legend, "Legend");
@@ -557,73 +616,67 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
         names(ui, window, width, geom);
     }
     ui.add_space(4.0);
+}
 
-    let theme = if window.of == Of::Map { "Theme of the Map" } else { "Theme of the Plot" };
-    ui.label(carbon::key(ui, theme));
+/// Whether what is behind it all is left out, where the file can have that.
+fn transparent(ui: &mut Ui, choices: &mut Choices) -> egui::Response {
+    let sees = choices.format.sees_through();
+    let through = ui.add_enabled_ui(sees, |ui| {
+        let mut none = false;
+        let value = if sees { &mut choices.transparent } else { &mut none };
+        carbon::checkbox(ui, value, "Transparent Background")
+    });
+    through.inner.hint_disabled("A JPG has no transparent parts")
+}
+
+/// What else there is to set for tables: bars have a grid behind them.
+fn options_of_tables(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
+    if window.charts() {
+        geom.options[0] = carbon::checkbox(ui, &mut window.choices.grid, "Grid").rect;
+    }
+    geom.options[3] = transparent(ui, &mut window.choices).rect;
+}
+
+/// And for plots.
+fn options(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
+    let plots = window.plots();
+    let Window { choices, subject, .. } = window;
+    let pinned = subject.pinned() && plots;
+    // A map of the Earth has neither.
+    let has_axes = plots || subject.map.as_ref().is_some_and(|map| !map.is_earth());
+    let boxes = ui.add_enabled_ui(has_axes, |ui| {
+        let grid = carbon::checkbox(ui, &mut choices.grid, "Grid");
+        (grid, carbon::checkbox(ui, &mut choices.axes, "Axis Names"))
+    });
+    let (grid, axes) = boxes.inner;
+    let pins = ui.add_enabled_ui(pinned, |ui| {
+        let mut none = false;
+        let value = if pinned { &mut choices.pins } else { &mut none };
+        carbon::checkbox(ui, value, "Pinned Cursors")
+    });
+    let marked = subject.highlighted();
+    let marks = ui.add_enabled_ui(marked, |ui| {
+        let mut none = false;
+        let value = if marked { &mut choices.highlights } else { &mut none };
+        carbon::checkbox(ui, value, "Highlights")
+    });
+    geom.highlights = marks.inner.rect;
+    marks.inner.hint("What highlight scripts found").hint_disabled("Nothing is highlighted in it");
+    let through = transparent(ui, choices);
+    geom.options = [grid.rect, axes.rect, pins.inner.rect, through.rect];
+    const NONE: &str = "A map of the Earth has no axes";
+    grid.hint_disabled(NONE);
+    axes.hint("The time, and the unit of the values").hint_disabled(NONE);
+    pins.inner.hint_disabled(match plots {
+        true => "None is pinned. A right click on a plot pins one",
+        false => "There are no plots in it",
+    });
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        geom.themes = [(false, "Light"), (true, "Dark")]
-            .map(|(dark, name)| carbon::radio_value(ui, &mut window.choices.dark, dark, name).rect);
+        let value = egui::DragValue::new(&mut choices.wider).range(super::WIDER).speed(0.02);
+        let value = value.max_decimals(2).suffix(" ×").update_while_editing(false);
+        number(ui, 80.0, value);
+        ui.label("Line Width").hint("As many times as wide as on the screen");
     });
-    ui.add_space(4.0);
-
-    let mark = carbon::checkbox(ui, &mut window.watermark, "Watermark");
-    geom.watermark = mark.rect;
-    mark.hint(
-        "The one that is set in Options › Watermarking, whether it is switched on there or not",
-    );
-    ui.add_space(4.0);
-
-    let (more, _) = carbon::accordion("More Options").show(ui, |ui| {
-        let plots = window.plots();
-        let Window { choices, subject, .. } = window;
-        let pinned = subject.pinned() && plots;
-        // A map of the Earth has neither.
-        let has_axes = plots || subject.map.as_ref().is_some_and(|map| !map.is_earth());
-        let boxes = ui.add_enabled_ui(has_axes, |ui| {
-            let grid = carbon::checkbox(ui, &mut choices.grid, "Grid");
-            (grid, carbon::checkbox(ui, &mut choices.axes, "Axis Names"))
-        });
-        let (grid, axes) = boxes.inner;
-        let pins = ui.add_enabled_ui(pinned, |ui| {
-            let mut none = false;
-            let value = if pinned { &mut choices.pins } else { &mut none };
-            carbon::checkbox(ui, value, "Pinned Cursors")
-        });
-        let marked = subject.highlighted();
-        let marks = ui.add_enabled_ui(marked, |ui| {
-            let mut none = false;
-            let value = if marked { &mut choices.highlights } else { &mut none };
-            carbon::checkbox(ui, value, "Highlights")
-        });
-        geom.highlights = marks.inner.rect;
-        marks
-            .inner
-            .hint("What highlight scripts found")
-            .hint_disabled("Nothing is highlighted in it");
-        let through = ui.add_enabled_ui(choices.format.sees_through(), |ui| {
-            let mut none = false;
-            let value =
-                if choices.format.sees_through() { &mut choices.transparent } else { &mut none };
-            carbon::checkbox(ui, value, "Transparent Background")
-        });
-        geom.options = [grid.rect, axes.rect, pins.inner.rect, through.inner.rect];
-        const NONE: &str = "A map of the Earth has no axes";
-        grid.hint_disabled(NONE);
-        axes.hint("The time, and the unit of the values").hint_disabled(NONE);
-        pins.inner.hint_disabled(match plots {
-            true => "None is pinned. A right click on a plot pins one",
-            false => "There are no plots in it",
-        });
-        through.inner.hint_disabled("A JPG has no transparent parts");
-        ui.horizontal(|ui| {
-            let value = egui::DragValue::new(&mut choices.wider).range(super::WIDER).speed(0.02);
-            let value = value.max_decimals(2).suffix(" ×").update_while_editing(false);
-            number(ui, 80.0, value);
-            ui.label("Line Width").hint("As many times as wide as on the screen");
-        });
-    });
-    geom.more = more.rect;
 }
 
 /// What there is to be in a picture of the map, and what of the map.
@@ -905,7 +958,9 @@ fn picture(ui: &mut Ui, window: &mut Window, geom: &mut Geom, height: f32) {
     window.shown = window.shown.min(count - 1);
     if window.each() {
         let called = |n: usize| {
-            let name = window.subject.plots[n].name(window.called);
+            let Subject { plots, tables, .. } = &*window.subject;
+            let table = tables.get(n).map(|table| table.name.clone());
+            let name = table.unwrap_or_else(|| plots[n].name(window.called));
             let name = Name::plain(format!("{}. ", n + 1)).and(&name);
             name.job(&carbon::sans(carbon::BODY), Color32::PLACEHOLDER)
         };
@@ -992,6 +1047,9 @@ fn said_of(window: &Window, page: &Page) -> Vec<(Severity, String)> {
         out.push((Severity::Error, format!("{w} × {h} pixels are too many for a picture")));
     } else if let Some(why) = &window.preview.failure {
         out.push((Severity::Error, text::quoted(format!("It cannot be drawn: {why}"))));
+    } else if window.tables() && (w > asked[0] || h > asked[1]) {
+        let text = "Made larger than asked for, so that all of it is there";
+        out.push((Severity::Info, text.to_owned()));
     } else if h > asked[1] {
         let text = match window.of {
             Of::Map => "Made higher than asked for, so that all of it can be read",

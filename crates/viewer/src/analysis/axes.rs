@@ -80,15 +80,19 @@ impl App {
 
     /// A unit as the Units menu has it shown, and what a value in it is multiplied by. The values
     /// of a series can be converted one by one; what they are over is as the menu says.
-    fn unit_along(&self, unit: &Unit) -> (String, f64) {
+    pub(crate) fn unit_shown(&self, unit: &Unit) -> (Unit, f64) {
         let converted = || {
             let measure = units::classify(unit).filter(|m| m.is_menu())?;
             let prefs = self.settings.units.prefs(measure).filter(|p| p.auto)?;
             let factor = units::convert_factor(unit.ucum.as_deref()?, &prefs.pick)?;
-            Some((prefs.pick.label(), factor))
+            Some((units::unit_for(&prefs.pick), factor))
         };
-        let (label, by) = converted().unwrap_or_else(|| (unit.label().to_owned(), 1.0));
-        (units::shown(&label), by)
+        converted().unwrap_or_else(|| (unit.clone(), 1.0))
+    }
+
+    fn unit_along(&self, unit: &Unit) -> (String, f64) {
+        let (unit, by) = self.unit_shown(unit);
+        (units::shown(unit.label()), by)
     }
 
     /// The x axis of a series in the Analysis tab.
@@ -140,9 +144,9 @@ impl App {
     pub(crate) fn time_shift(&self, key: SeriesKey, offsets: &HashMap<FileId, f64>) -> f64 {
         let own = self.transform(key).shift;
         own + match self.result(key.file) {
-            Some(d) if d.kind == ScriptKind::Analysis => match self.x_axis(key).time {
-                true => self.time_shift(d.source, offsets),
-                false => 0.0,
+            Some(d) if d.kind == ScriptKind::Analysis => match d.source.series() {
+                Some(source) if self.x_axis(key).time => self.time_shift(source, offsets),
+                _ => 0.0,
             },
             _ => offsets.get(&key.file).copied().unwrap_or(0.0),
         }

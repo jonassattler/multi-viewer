@@ -153,7 +153,7 @@ const MODAL_W: f32 = 640.0;
 const NAME_W: f32 = 96.0;
 const FIELD_H: f32 = 32.0;
 /// What of the dialog is not its fields: in a window too short for both, those scroll.
-const AROUND: f32 = 258.0;
+const AROUND: f32 = 290.0;
 
 /// Options ▸ Advanced: a dialog over everything else. The terms once they are to be applied,
 /// and None in their place when they are to be thrown away.

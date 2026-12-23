@@ -8,7 +8,7 @@ returns is shown under that series in the list. The folder says what it makes:
 | [`timeseries`](timeseries/README.md) | Another time series: a filter, a derivative | blue | Plotted wherever the series can be |
 | [`analysis`](analysis/README.md) | A line, a histogram or a heat map over anything: a spectrum | magenta | Plotted in the *Analysis* tab |
 | [`highlights`](highlights/README.md) | Marks on what it was given: peaks, stretches beyond a limit | teal | Drawn on the plots, the timeline and the map |
-| [`kpi`](kpi/README.md) | Numbers with names | purple | Not shown yet |
+| [`kpi`](kpi/README.md) | Numbers with names, of a series, a group or a whole file | purple | In tables and charts in the *KPIs* tab |
 
 Files beside these folders are no scripts, and neither are files whose name starts with `_`: put
 there what several scripts of a folder import, as `from _evenly import evenly`.
@@ -38,8 +38,8 @@ def process(series, seconds):
     return series.values - np.nanmean(series.values[first])
 ```
 
-Save it, and it is in the menu of the function icon beside every series. In the *Analysis* tab rest
-the pointer on a series instead, and pick from what appears below it. *Open Derived Menu*, with a
+Save it, and it is in the menu of the function icon beside every series. In the *Analysis* and *KPIs*
+tabs rest the pointer on a series instead, and pick from what appears below it. *Open Derived Menu*, with a
 right click on a series, shows all scripts that take it, and has their settings and an alias set
 before anything is made.
 
@@ -50,7 +50,7 @@ before anything is made.
 | `NAME` | What the menus call it. Required. |
 | `process(series, ...)` | What makes the result. Required. Each setting is an argument of it. |
 | `SETTINGS` | A dict of the settings and their defaults. |
-| `INPUT` | What it takes: `"series"`, a time series, unless it says otherwise; `"analysis"`, what an analysis made; or `"any"`. For analyses and highlights. |
+| `INPUT` | What it takes: `"series"`, a time series, unless it says otherwise; `"analysis"`, what an analysis made; or `"any"`. For analyses and highlights. [KPI scripts](kpi/README.md) take a `"series"`, a `"group"` or a `"file"`. |
 | `ATTACH` | `"time"`: its highlights are shown on every plot over time. For [highlights](highlights/README.md). |
 | The docstring | Its first paragraph says in the menus what the script does. |
 
@@ -105,6 +105,8 @@ def process(series, times):
 | `series.groups` | The names of the groups it is in, the outermost first. |
 | `series.file` | The name of the file. |
 | `series.metadata` | Everything else the file says of the series, a dict. |
+| `series.is_number` | Whether its values are numbers. Reading those of one that has none, but texts, is an error. |
+| `series.is_time` | Whether it is the time that others are over |
 | `series.start_time` | When the recording began, in seconds since 1970 (UTC), or `None`. |
 | `series.at(times)` | Its values at other times, on the line between two samples. `between="previous"` holds each value until the next one, and `between="nearest"` takes the nearest. NaN before the first sample and after the last. |
 | `series.kind` | `"series"`. For `INPUT = "any"` it also has `x`, `y` and `x_unit`, which are its time, its values and the unit of the time. |
@@ -112,7 +114,7 @@ def process(series, times):
 The values are the file's. What *Transform Data* does to the plot of a series -- shift, offset,
 scale, another unit -- a script does not see. A result has a *Transform Data* of its own.
 
-An analysis of a time series can be limited to the times that the plots of the *Time Series* tab show:
+An analysis or the KPIs of a time series can be limited to the times that the plots of the *Time Series* tab show:
 set *Range* to *Time Window*. The script is then given those samples only, and runs again whenever
 other times are shown. Other series that it reads, through a `Channel` or the `dataset`, it has whole.
 
@@ -140,7 +142,7 @@ A script with an argument called `dataset` is given the file that the series is 
 | `dataset.series` | All its series, each as above. `for series in dataset` goes through them, too. |
 | `dataset["VehicleSpeed"]` | The first one called exactly that, and `"VehicleSpeed" in dataset` whether there is one |
 | `dataset.find("eng*temp")` | Those that the viewer's own search finds, by their names and their aliases |
-| `dataset.groups` | The groups, each with `name`, `path`, `comment`, `metadata`, `parent` and the `series` directly in it |
+| `dataset.groups` | The groups, each with `name`, `path`, `comment`, `metadata`, `parent` and the `series` and `groups` directly in it |
 | `dataset.name`, `dataset.format` | The name of the file, and what it is |
 | `dataset.metadata`, `dataset.start_time` | What the file says of itself, and when the recording began |
 

@@ -1,5 +1,5 @@
 //! Post processing: what the user's own Python scripts make of time series -- others, analyses
-//! such as a spectrum, and highlights on their plots.
+//! such as a spectrum, highlights on their plots, and KPIs, which are numbers with names.
 //!
 //! A script is a Python file in a folder of the user's, and in which of the folders in that says
 //! what it makes ([`ScriptKind`]); `assets/scripts/README.md` says what it holds. The scripts run
@@ -34,8 +34,8 @@ use tsmodel::SeriesId;
 use crate::carbon::{Icon, Tokens};
 use crate::files::FileId;
 use crate::text::quoted;
-pub use derived::{Derived, Order, Range};
-pub use made::{Analysis, Highlight, Output, Shape, Span};
+pub use derived::{Derived, MadeOf, Order, Range};
+pub use made::{Analysis, Highlight, Kpi, Output, Shape, Span};
 pub use python::{default_python, Config, Failure, Hello};
 
 // --- what a script is ----------------------------------------------------------------------
@@ -98,13 +98,17 @@ impl ScriptKind {
     }
 }
 
-/// What a script takes.
+/// What a script takes; and, but for the one that is either, what there is to be taken.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Input {
     #[default]
     Series,
     Analysis,
+    /// A series or an analysis.
     Any,
+    /// A group of a file, or all of it, which only KPIs can be of.
+    Group,
+    File,
 }
 
 /// What a setting of a script can be set to.
@@ -230,6 +234,8 @@ impl Script {
             input: match value.get("input").and_then(Value::as_str) {
                 Some("analysis") => Input::Analysis,
                 Some("any") => Input::Any,
+                Some("group") => Input::Group,
+                Some("file") => Input::File,
                 _ => Input::Series,
             },
             attach: is("attach"),
@@ -248,18 +254,10 @@ impl Script {
         })
     }
 
-    /// Whether it can be run on what is of this kind.
-    pub fn takes(&self, kind: ScriptKind) -> bool {
-        match kind {
-            ScriptKind::TimeSeries => self.input != Input::Analysis,
-            ScriptKind::Analysis => self.input != Input::Series,
-            ScriptKind::Highlight | ScriptKind::Kpi => false,
-        }
-    }
-
-    /// Whether there is anywhere to show what it makes.
-    pub fn is_offered(&self) -> bool {
-        self.kind != ScriptKind::Kpi
+    /// Whether it can be run on this.
+    pub fn takes(&self, given: Input) -> bool {
+        let either = matches!(given, Input::Series | Input::Analysis);
+        self.input == given || (self.input == Input::Any && either)
     }
 }
 
@@ -301,6 +299,8 @@ pub struct Post {
     pub(crate) waits: Option<Duration>,
     /// The result whose settings are open in a menu.
     pub open: Option<FileId>,
+    /// Whether KPIs are made of all that is like what they are asked of.
+    pub to_all: bool,
     /// The dialog of Options ▸ Post Processing, while it is open.
     pub draft: Option<ui::Draft>,
     /// The Derived Menu, while it is open.
@@ -425,7 +425,7 @@ macro_rules! example {
 }
 
 /// The scripts that come with the viewer, and what is said of writing one.
-pub const EXAMPLES: [(&str, &str); 20] = [
+pub const EXAMPLES: [(&str, &str); 24] = [
     example!("README.md"),
     example!("timeseries/README.md"),
     example!("timeseries/clip.py"),
@@ -446,6 +446,10 @@ pub const EXAMPLES: [(&str, &str); 20] = [
     example!("highlights/gaps.py"),
     example!("highlights/peaks.py"),
     example!("kpi/README.md"),
+    example!("kpi/most.py"),
+    example!("kpi/overview.py"),
+    example!("kpi/statistics.py"),
+    example!("kpi/time_in_zones.py"),
 ];
 
 /// Make the folders of the scripts and write the examples into them. A file that is there already
@@ -521,7 +525,6 @@ mod tests {
         let broken = Script::from_json(&broken).unwrap();
         let error = Failure { text: "SyntaxError".into(), detail: "line 1".into() };
         assert_eq!((broken.name.as_str(), &broken.error), ("b", &Some(error)));
-        assert!(!broken.is_offered(), "KPIs have nowhere to be shown yet");
         assert!(Script::from_json(&json!({"key": "b", "name": "b"})).is_none());
     }
 
@@ -530,11 +533,13 @@ mod tests {
         let takes = |input: &str| {
             let s = json!({"key": "analysis/a", "input": input});
             let s = Script::from_json(&s).unwrap();
-            ScriptKind::ALL.map(|kind| s.takes(kind))
+            [Input::Series, Input::Analysis, Input::Group, Input::File].map(|of| s.takes(of))
         };
         assert_eq!(takes("series"), [true, false, false, false]);
         assert_eq!(takes("analysis"), [false, true, false, false]);
         assert_eq!(takes("any"), [true, true, false, false]);
+        assert_eq!(takes("group"), [false, false, true, false]);
+        assert_eq!(takes("file"), [false, false, false, true]);
     }
 
     #[test]

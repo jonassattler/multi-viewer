@@ -408,7 +408,7 @@ pub(crate) fn plot_menu(
                 acts.push(Action::WantScripts);
             }
             if let [key] = *members {
-                seen.extend(post::ui::script_menu(ui, app, key, None, acts).items);
+                seen.extend(post::ui::script_menu(ui, app, key.into(), None, acts).items);
                 return;
             }
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -417,7 +417,7 @@ pub(crate) fn plot_menu(
                 let name = app.label(key);
                 let item = in_menu(ui, &name);
                 let of = carbon::submenu(ui, item, app.swatch(key), |ui| {
-                    seen.extend(post::ui::script_menu(ui, app, key, None, acts).items);
+                    seen.extend(post::ui::script_menu(ui, app, key.into(), None, acts).items);
                 });
                 seen.push((name.to_string(), of.rect));
             }
@@ -805,22 +805,26 @@ impl Held<'_> {
 /// Ctrl+C with the pointer over a plot copies it, or the group it is in: unless a text is
 /// written or selected somewhere, which is what is meant then.
 pub(crate) fn copied(ui: &Ui, items: &[ItemRects], acts: &mut Vec<Action>) {
+    let items: Vec<(ItemId, Rect)> = items.iter().map(|it| (it.id, it.rect)).collect();
+    acts.extend(copied_over(ui, &items).map(Action::CopyPlot));
+}
+
+/// Which of `items` that is over, if it was pressed.
+pub(crate) fn copied_over(ui: &Ui, items: &[(ItemId, Rect)]) -> Option<ItemId> {
     if !ui.is_enabled() || !ui.input(|i| i.events.contains(&egui::Event::Copy)) {
-        return;
+        return None;
     }
     let selected = || {
         let state = ui.ctx().plugin_opt::<egui::text_selection::LabelSelectionState>();
         state.is_some_and(|s| s.lock().has_selection())
     };
     if ui.ctx().text_edit_focused() || selected() {
-        return;
+        return None;
     }
     let over = ui
         .input(|i| i.pointer.latest_pos())
         .filter(|&p| ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id()));
-    if let Some(item) = over.and_then(|p| items.iter().find(|i| i.rect.contains(p))) {
-        acts.push(Action::CopyPlot(item.id));
-    }
+    over.and_then(|p| items.iter().find(|(_, rect)| rect.contains(p))).map(|(id, _)| *id)
 }
 
 /// `rect` as where a drag would drop what it holds.

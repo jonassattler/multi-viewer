@@ -481,6 +481,7 @@ impl PaneState {
         let loading = plots.iter().flat_map(|p| &p.rows).any(|r| r.loading);
         Subject {
             plots,
+            tables: Vec::new(),
             map: None,
             page: None,
             x: self.x_view.or(self.extent),

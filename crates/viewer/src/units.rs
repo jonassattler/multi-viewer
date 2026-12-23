@@ -675,6 +675,45 @@ pub fn convert_factor(code: &str, pick: &UnitPick) -> Option<f64> {
     Some(base_factor(code)? / target)
 }
 
+/// What to multiply values in one unit by to have them in another: 1 where the two are the same,
+/// whatever they are; None where they are of two quantities, or nothing is known of one of them.
+pub fn factor_between(from: &Unit, to: &Unit) -> Option<f64> {
+    if from.label() == to.label() || (from.ucum.is_some() && from.ucum == to.ucum) {
+        return Some(1.0);
+    }
+    // What has no unit is a number, as what is in `1` or in percent is.
+    let code = |unit: &Unit| match unit.is_none() {
+        true => Some("1".to_owned()),
+        false => unit.ucum.clone(),
+    };
+    let (from, to) = (code(from)?, code(to)?);
+    if dim_of(&from)? != dim_of(&to)? {
+        return None;
+    }
+    Some(base_factor(&from)? / base_factor(&to)?)
+}
+
+/// The unit of a value in one unit divided by one in another.
+pub fn quotient(of: &Unit, by: &Unit) -> Unit {
+    let text = |unit: &Unit| match unit.ucum.as_deref().filter(|_| unit.is_known()) {
+        Some(code) => code.to_owned(),
+        None => unit.label().to_owned(),
+    };
+    let (of, by) = (text(of), text(by));
+    let one = |unit: &str| unit.is_empty() || unit == "1";
+    // All that is after a slash is divided by, and only up to the next sign.
+    let by = match by.contains(['/', '.']) {
+        true => format!("({by})"),
+        false => by,
+    };
+    match (one(&of), one(&by)) {
+        (true, true) => Unit::none(),
+        (false, true) => Unit::from_raw(&of),
+        (true, false) => Unit::from_raw(&format!("1/{by}")),
+        (false, false) => Unit::from_raw(&format!("{of}/{by}")),
+    }
+}
+
 // --- what the user turns on per series ----------------------------------------------------
 
 /// The right panel's "Convert to": this series, into these units.
@@ -1192,6 +1231,19 @@ mod tests {
 
     fn u(raw: &str) -> Unit {
         Unit::from_raw(raw)
+    }
+
+    #[test]
+    fn a_unit_is_weighed_against_another_and_divided_by_it() {
+        let by = |a: &str, b: &str| factor_between(&u(a), &u(b));
+        let is = |a: &str, b: &str, f: f64| by(a, b).is_some_and(|x| (x / f - 1.0).abs() < 1e-12);
+        assert!(is("km/h", "m/s", 1.0 / 3.6) && is("m/s", "km/h", 3.6) && is("%", "", 0.01));
+        assert!(is("laps", "laps", 1.0) && is("Cel", "Cel", 1.0) && is("", "", 1.0));
+        assert!(by("km/h", "bar").is_none() && by("laps", "m").is_none() && by("m", "").is_none());
+        let over = |a: &str, b: &str| quotient(&u(a), &u(b)).label().to_owned();
+        assert_eq!([over("km", "h"), over("km", ""), over("", "h")], ["km/h", "km", "1/h"]);
+        assert_eq!(over("km/h", "m/s"), "km/h/(m/s)");
+        assert_eq!([over("", ""), over("laps", "h")], ["", "laps/h"]);
     }
 
     #[test]

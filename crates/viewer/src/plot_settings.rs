@@ -108,7 +108,7 @@ const MODAL_W: f32 = 752.0;
 const LEFT_W: f32 = 312.0;
 const COLUMN_GAP: f32 = 32.0;
 /// What of the dialog is not these: in a window too short for them, they scroll.
-const AROUND: f32 = 188.0;
+const AROUND: f32 = 220.0;
 /// Between two parts of a column.
 const PART_GAP: f32 = 16.0;
 const FIELD_W: f32 = 72.0;

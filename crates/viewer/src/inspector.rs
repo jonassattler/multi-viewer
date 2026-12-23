@@ -29,7 +29,7 @@ use crate::files::{DbcSource, FileId, FileKind, OpenFile, SeriesKey, Status};
 use crate::geo::{dialog, distance};
 use crate::layout::GroupMode;
 use crate::names::{Name, Named};
-use crate::post::{self, Failure};
+use crate::post::{self, Failure, MadeOf, ScriptKind};
 use crate::text;
 use crate::units;
 
@@ -399,8 +399,9 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     // Transform Data as tall as it is, unless that leaves the Information less than its
     // least: then it scrolls too. Each header stays above what scrolls under it. This one has
     // the line of the name above it, and needs none of its own.
+    let kpis = app.result(key.file).is_some_and(|d| d.kind == ScriptKind::Kpi);
     let top = ui.cursor().min.y;
-    section_title(ui, "Transform Data");
+    section_title(ui, if kpis { "KPIs" } else { "Transform Data" });
     let header_h = ui.cursor().min.y - top + 6.0;
     // Below it: a gap, the Information's header (a line taller than this one) and its least.
     let gap = ui.spacing().item_spacing.y + 4.0;
@@ -411,7 +412,10 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         .max_height(room.max(40.0))
         .min_scrolled_height(40.0)
         .auto_shrink([false, true])
-        .show(ui, |ui| transform(ui, app, key));
+        .show(ui, |ui| match kpis {
+            true => kpi_values(ui, app, key.file),
+            false => transform(ui, app, key),
+        });
     // Its inner rectangle is what it may take; it shrinks to what it holds.
     let bottom = ui.cursor().min.y - ui.spacing().item_spacing.y;
     let taken = egui::Rect::from_x_y_ranges(shown.inner_rect.x_range(), top..=bottom);
@@ -425,6 +429,35 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         issues(ui, app, &ds, key, s);
     });
     app.inspector.information = Some((shown.inner_rect, shown.content_size.y));
+}
+
+/// The values a KPI script returned, in the units they are shown in.
+fn kpi_values(ui: &mut Ui, app: &App, id: FileId) {
+    let Some(d) = app.result(id) else { return };
+    let Some(kpis) = d.kpis().filter(|kpis| !kpis.is_empty()) else {
+        let says = match (&d.failure, d.keeps_waiting()) {
+            (Some(_), _) => "The script failed",
+            (_, true) => "Being made…",
+            _ => "The script returned none",
+        };
+        ui.label(RichText::new(says).color(carbon::of(ui).text_helper));
+        return;
+    };
+    table(ui, |ui| {
+        for kpi in kpis.iter() {
+            let (unit, by) = app.unit_shown(&kpi.unit);
+            match kpi.value {
+                None => {
+                    row(ui, &kpi.name, RichText::new("empty").color(carbon::of(ui).text_helper))
+                }
+                Some(v) if unit.label().is_empty() => nrow(ui, &kpi.name, &text::number(v * by)),
+                Some(v) => {
+                    let unit = crate::units::shown(unit.label());
+                    nrow(ui, &kpi.name, &format!("{} {unit}", text::number(v * by)));
+                }
+            }
+        }
+    });
 }
 
 /// What is wrong with a series, or missing, and how it is set right. Nothing, if nothing is.
@@ -464,6 +497,10 @@ fn issues(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesIn
 /// be read, nor the user. What a script has not made yet has nothing a unit could be missing
 /// from.
 fn lacks_unit(app: &App, key: SeriesKey, s: &SeriesInfo) -> bool {
+    // Each KPI has its own.
+    if app.result(key.file).is_some_and(|d| d.kind == ScriptKind::Kpi) {
+        return false;
+    }
     let there = app.handle_of(key.file).is_some() || app.result(key.file).is_none();
     let assigned = app.unit_overrides.contains_key(&key);
     there && s.dtype.is_plottable() && !assigned && units::says_nothing(&app.unit_of(key))
@@ -540,7 +577,7 @@ fn script_issue(ui: &mut Ui, app: &mut App, id: FileId, failure: &Failure) {
 fn time_issue(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &TimeBase) {
     if app.result(key.file).is_some() {
         // It is its source's time, and set there.
-        let root = app.root_series(key);
+        let Some(root) = app.root_series(key) else { return };
         carbon::notification(ui, Severity::Warning, |ui| {
             ui.label(RichText::new("Unclear time").font(carbon::semibold(VALUE)));
             ui.label("The time of the series it was made from could not be clearly identified.");
@@ -780,14 +817,19 @@ fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
         .map(|s| (s.title(), post::said(d.settings.get(&s.name).unwrap_or(&s.default))))
         .collect();
     let file = app.settings.post.folder().join(format!("{}.py", d.script));
-    let from = named(&app.series_name(source));
+    let from = named(&app.source_name(source));
     row(ui, "Script", script);
     if let Some(text) = description.filter(|d| !d.is_empty()) {
         row(ui, "Description", text);
     }
     let key = carbon::key(ui, "Made from");
-    if cells(ui, key, 1.0, |ui| ui.link(from)).1.hint("Go to that series").clicked() {
-        app.act(Action::Select(Selection::Series(source)));
+    let (hint, there) = match source {
+        MadeOf::Series(key) => ("Go to that series", Selection::Series(key)),
+        MadeOf::Group(file, group) => ("Go to that group", Selection::Group(file, group)),
+        MadeOf::File(file) => ("Go to that file", Selection::File(file)),
+    };
+    if cells(ui, key, 1.0, |ui| ui.link(from)).1.hint(hint).clicked() {
+        app.act(Action::Select(there));
     }
     for (name, value) in settings {
         nrow(ui, &name, &value);
@@ -806,7 +848,8 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
     let handle = app.handle_of(key.file);
     let stats = handle.as_ref().and_then(|h| h.stats(key.series));
     // There is nothing to say of the samples and the time of a result there is not.
-    let missing = handle.is_none() && app.result(key.file).is_some();
+    let result = app.result(key.file);
+    let missing = result.is_some_and(|d| handle.is_none() || d.kind == ScriptKind::Kpi);
     table(ui, |ui| {
         row(ui, "Name", s.name.as_str());
         alias_row(ui, app, Named::Series(key));

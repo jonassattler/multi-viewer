@@ -1228,7 +1228,7 @@ fn the_tabs_change_the_middle_alone() {
     run.app.pane.x_view = Some([10.0, 20.0]);
     run.app.pane.x_follow = false;
     run.settle();
-    let [plots, map, _] = run.app.chrome.tabs;
+    let [plots, map, ..] = run.app.chrome.tabs;
     run.click(map.center());
     assert_eq!(run.app.tab, Tab::Geospatial);
     assert_eq!(run.window(), [10.0, 20.0]);

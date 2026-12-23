@@ -13,8 +13,9 @@ use multi_viewer::export::{Look, Studio};
 use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::geo::{guess::guess, Kind};
 use multi_viewer::layout::GroupMode;
-use multi_viewer::post::asked::{Asked, File};
-use multi_viewer::post::{self, Derived, PostSettings, Range, Registry, ScriptKind, Shape, Span};
+use multi_viewer::post::{
+    self, Derived, Input, MadeOf, PostSettings, Range, Registry, ScriptKind, Shape, Span,
+};
 use multi_viewer::settings::Settings;
 use multi_viewer::tab::Tab;
 use multi_viewer::tree::Row;
@@ -47,6 +48,9 @@ impl Drop for Rig {
         let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
+
+/// A KPI: its name, its value and its unit.
+type Said<'a> = (&'a str, Option<f64>, &'a str);
 
 impl Rig {
     /// The app with a file open and these scripts in a folder of its own; None without Python.
@@ -129,12 +133,16 @@ impl Rig {
     }
 
     /// Process a series with a script; the result's id.
-    fn run(&mut self, source: SeriesKey, script: &str) -> FileId {
-        let script = placed(script);
+    fn run(&mut self, source: impl Into<MadeOf>, script: &str) -> FileId {
+        let (source, script) = (source.into(), placed(script));
         self.act(Action::AddResult(source, script.clone()));
         let d = self.app.post.results.last().expect("a result");
         assert_eq!((d.source, &d.script), (source, &script));
-        d.id
+        let id = d.id;
+        if d.kind == ScriptKind::Kpi {
+            self.act(Action::Select(Selection::Series(self.result(id).key())));
+        }
+        id
     }
 
     fn set(&mut self, id: FileId, name: &str, value: Value) {
@@ -155,6 +163,18 @@ impl Rig {
                 Ok((values, h.time_of(SeriesId(0)).unwrap().to_vec()))
             }
             (None, Some(failure)) => Err(failure.text.clone()),
+            other => panic!("{:?}", other.1),
+        }
+    }
+
+    /// What a KPI script found, with the units, or why it did not.
+    fn kpis(&self, id: FileId) -> Result<Vec<Said<'_>>, &str> {
+        let d = self.result(id);
+        match (d.kpis(), &d.failure) {
+            (Some(all), None) => {
+                Ok(all.iter().map(|k| (k.name.as_str(), k.value, k.unit.label())).collect())
+            }
+            (None, Some(failure)) => Err(&failure.text),
             other => panic!("{:?}", other.1),
         }
     }
@@ -343,7 +363,7 @@ fn a_script_that_cannot_be_used_is_listed_with_why() {
     assert!(found[9].error.is_none());
     // One of them makes nothing.
     let key = rig.series(0);
-    rig.act(Action::AddResult(key, placed("a")));
+    rig.act(Action::AddResult(key.into(), placed("a")));
     assert!(rig.app.post.results.is_empty());
 }
 
@@ -464,7 +484,7 @@ fn a_script_that_never_ends_is_stopped() {
     };
     let key = rig.series(0);
     for script in ["forever", "double"] {
-        rig.app.act(Action::AddResult(key, placed(script)));
+        rig.app.act(Action::AddResult(key.into(), placed(script)));
         for _ in 0..30 {
             rig.frame();
             std::thread::sleep(Duration::from_millis(10));
@@ -846,9 +866,9 @@ fn what_a_script_says_of_itself_is_checked() {
     let plain = "\"\"\"Said first.\n\nAnd more.\"\"\"\nfrom multi_viewer import Channel\n\
                  import multi_viewer as mv\nNAME = 'Plain'\n\
                  SETTINGS = {'a': Channel('sp*'), 'b': mv.Channel(), 'n': -1, 'c': ('x', 'y')}\n\
-                 def process(dataset, a: 'Series', b, n=2, *, c): pass\n";
+                 def process(series, a: 'Series', b, n=2, *, c, dataset): pass\n";
     all.extend([("odd.py", odd), ("kpi/plain.py", plain), ("kpi/README.md", "")]);
-    let Some(mut rig) = Rig::new("says", &all) else { return };
+    let Some(rig) = Rig::new("says", &all) else { return };
     for (name, _, says) in &scripts {
         let script = rig.app.post.script(name.trim_end_matches(".py")).expect(name);
         let error = &script.error.as_ref().expect(name).text;
@@ -863,49 +883,114 @@ fn what_a_script_says_of_itself_is_checked() {
     let channel = |find: &str| post::Kind::Channel(find.into());
     let choice = post::Kind::Choice(vec!["x".into(), "y".into()]);
     assert_eq!(kinds, [channel("sp*"), channel(""), post::Kind::Int, choice]);
-    // KPIs are read, and nowhere to be picked yet.
-    let key = rig.series(0);
-    assert!(rig.app.scripts_for(key).iter().all(|s| s.kind != ScriptKind::Kpi));
-    rig.act(Action::AddResult(key, "kpi/plain".into()));
-    assert!(rig.app.post.results.is_empty());
 }
 
 #[test]
 fn a_kpi_script_s_numbers_are_checked() {
-    use post::python::{Host, Nobody};
-    let Some(python) = python() else { return };
-    let folder = std::env::temp_dir().join(format!("multi-viewer kpi {}", std::process::id()));
-    std::fs::create_dir_all(folder.join("kpi")).unwrap();
-    let host = Host::default();
-    let config = post::Config { python, folder: folder.clone() };
-    let mut n = 0;
-    let mut run = |returned: &str| {
-        n += 1;
-        let text = format!("NAME = 'K'\ndef process(dataset): return {returned}\n");
-        std::fs::write(folder.join(format!("kpi/k{n}.py")), text).unwrap();
-        let header = json!({
-            "op": "process", "script": format!("kpi/k{n}"), "epoch": "1", "length": 0,
-            "source": {"token": "1/0", "metadata": {}},
-        });
-        let answer = host.call(&config, 0, header.as_object().unwrap(), &mut Nobody);
-        answer.map(|m| m.header["kpis"].clone()).map_err(|e| e.text)
-    };
-    assert_eq!(
-        run("{'Most': (3, 'km/h'), 'Count': 7, 'Not there': None}"),
-        Ok(json!([["Most", 3.0, "km/h"], ["Count", 7.0, null], ["Not there", null, null]]))
-    );
-    for (returned, says) in [
+    let there = "{'Most': (3, 'km/h'), 'Count': 7, 'Not there': None}";
+    let wrong = [
         ("3", "returned int: a KPI script returns {name: number}"),
         ("{'a': 'b'}", "the KPI 'a' must be a number"),
         ("{'a': (1, 2)}", "the unit of 'a' must be a string"),
         ("{3: 1}", "3 cannot be the name of a KPI"),
         ("{'a': float('inf')}", "must be finite"),
-    ] {
-        let error = run(returned).unwrap_err();
+    ];
+    let returned = [there].into_iter().chain(wrong.iter().map(|(text, _)| *text));
+    let text = |text: &str| format!("NAME = 'K'\ndef process(series): return {text}\n");
+    let texts: Vec<_> =
+        returned.enumerate().map(|(n, t)| (format!("kpi/k{n}.py"), text(t))).collect();
+    let all: Vec<(&str, &str)> = texts.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    let Some(mut rig) = Rig::new("kpi", &all) else { return };
+    let key = rig.series(0);
+    let id = rig.run(key, "kpi/k0");
+    let found = [("Most", Some(3.0), "km/h"), ("Count", Some(7.0), ""), ("Not there", None, "")];
+    assert_eq!(rig.kpis(id), Ok(found.to_vec()));
+    // It is no series, and nothing is made of it.
+    let made = rig.result(id).key();
+    assert!(!rig.app.can_process(made) && rig.app.scripts_for(made).is_empty());
+    for (n, (returned, says)) in wrong.iter().enumerate() {
+        let id = rig.run(key, &format!("kpi/k{}", n + 1));
+        let error = rig.kpis(id).unwrap_err();
         assert!(error.contains(says), "{returned}: {error}");
     }
-    host.stop();
-    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// What it was given, in numbers.
+const GIVEN: &str = r#"
+NAME = "Given"
+INPUT = "%"
+
+def process(given):
+    series = given.find("*") if "%" != "series" else [given]
+    return {"Series": len(series), "Samples": sum(len(s.values) for s in series if s.is_number)}
+"#;
+
+#[test]
+fn kpis_are_of_a_series_a_group_or_a_file() {
+    let given = ["series", "group", "file"].map(|of| GIVEN.replace('%', of));
+    let within = "NAME = 'Within'\nINPUT = 'group'\ndef process(group, dataset):\n    \
+                  return {'Groups': len(group.groups), 'Direct': len(group.series),\n            \
+                  'All': len(dataset.series), 'Odd': len(group['odd'].values),\n            \
+                  'Missing': int('nothing' in group)}\n";
+    let wrong = "NAME = 'Wrong'\nINPUT = 'any'\ndef process(series): return {}\n";
+    let old = "NAME = 'Old'\ndef process(dataset): return {}\n";
+    let all = [
+        ("kpi/series.py", given[0].as_str()),
+        ("kpi/group.py", &given[1]),
+        ("kpi/file.py", &given[2]),
+        ("kpi/within.py", within),
+        ("kpi/wrong.py", wrong),
+        ("kpi/old.py", old),
+    ];
+    let Some(mut rig) = Rig::new("kpi of", &all) else { return };
+    for (key, says) in [("kpi/wrong", "'series', 'group', 'file'"), ("kpi/old", "INPUT = \"file\"")]
+    {
+        let error = &rig.app.post.script(key).unwrap().error.as_ref().expect(key).text;
+        assert!(error.contains(says), "{key}: {error}");
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    rig.file = rig.app.open(root.join("testdata/generated/hdf5/runs.h5"));
+    rig.settle();
+    let ds = rig.app.dataset(rig.file).unwrap().clone();
+    let run = ds.groups.iter().find(|g| g.name == "run_1").unwrap();
+    let engine = ds.groups.iter().find(|g| g.parent == Some(run.id)).unwrap();
+    let odd = ds.series.iter().find(|s| s.name == "odd" && s.group == Some(engine.id)).unwrap();
+    let of_run = MadeOf::Group(rig.file, run.id);
+    let names = |rig: &Rig, of: MadeOf| -> Vec<String> {
+        rig.app.scripts_for(of).iter().map(|s| s.name.clone()).collect()
+    };
+    let key = SeriesKey { file: rig.file, series: odd.id };
+    assert_eq!(names(&rig, of_run), ["Given", "Within"]);
+    assert_eq!(names(&rig, MadeOf::File(rig.file)), ["Given"]);
+    // What cannot be used is listed with those of a series, to say why.
+    assert!(names(&rig, key.into()).contains(&"Given".to_owned()));
+
+    let id = rig.run(key, "kpi/series");
+    assert_eq!(rig.kpis(id).unwrap()[1], ("Samples", Some(odd.len as f64), ""));
+    // All that is in the group, also what is in another one within it.
+    let above = |g: tsmodel::GroupId| ds.group(g).and_then(|g| g.parent);
+    let within = |s: &&tsmodel::SeriesInfo| {
+        std::iter::successors(s.group, |g| above(*g)).any(|g| g == run.id)
+    };
+    let there = ds.series.iter().filter(within).count();
+    let id = rig.run(of_run, "kpi/group");
+    assert_eq!(rig.kpis(id).unwrap()[0], ("Series", Some(there as f64), ""));
+    assert_eq!(rig.result(id).dataset.series[0].name, "run_1 › Given");
+    let id = rig.run(MadeOf::Group(rig.file, run.id), "kpi/within");
+    let groups = ds.groups.iter().filter(|g| g.parent == Some(run.id)).count();
+    let direct = ds.series.iter().filter(|s| s.group == Some(run.id)).count();
+    let values: Vec<f64> = rig.kpis(id).unwrap().iter().filter_map(|k| k.1).collect();
+    assert_eq!(values, [groups, direct, ds.series.len(), odd.len as usize, 0].map(|n| n as f64));
+    let id = rig.run(MadeOf::File(rig.file), "kpi/file");
+    assert_eq!(rig.kpis(id).unwrap()[0], ("Series", Some(ds.series.len() as f64), ""));
+    // A script of one is not run on the other.
+    let before = rig.app.post.results.len();
+    rig.act(Action::AddResult(of_run, "kpi/series".into()));
+    rig.act(Action::AddResult(key.into(), "kpi/file".into()));
+    assert_eq!(rig.app.post.results.len(), before);
+    // The file takes all of them with it.
+    rig.act(Action::CloseFile(rig.file));
+    assert!(rig.app.post.results.is_empty());
 }
 
 /// The scripts that a page of the guide has, by the names it gives them.
@@ -922,7 +1007,7 @@ fn written_in(page: &str) -> Vec<(String, String)> {
 fn every_script_in_the_guide_runs() {
     let pages = post::EXAMPLES.iter().filter(|(name, _)| name.ends_with(".md"));
     let written: Vec<(String, String)> = pages.flat_map(|(_, page)| written_in(page)).collect();
-    assert_eq!(written.len(), 10);
+    assert_eq!(written.len(), 12);
     let all: Vec<(&str, &str)> = written.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
     let Some(mut rig) = Rig::new("guide", &all) else { return };
     // A file with several series that have something to do with one another.
@@ -933,38 +1018,27 @@ fn every_script_in_the_guide_runs() {
     let ds = handle.dataset();
     let speed = ds.series.iter().find(|s| s.name == "VehicleSpeed").unwrap().id;
     let speed = SeriesKey { file: rig.file, series: speed };
+    let group = ds.series(speed.series).unwrap().group.unwrap();
     for (name, _) in &all {
         let key = name.trim_end_matches(".py");
         let script = rig.app.post.script(key).expect(key).clone();
         assert_eq!(script.error, None, "{name}");
         assert!(!script.description.is_empty(), "{name}");
-        if script.kind == ScriptKind::Kpi {
-            // No menu has them yet: asked for as other results are.
-            let python = rig.app.settings.post.python.clone();
-            let config = post::Config { python, folder: rig.folder.clone() };
-            let (units, aliases) = Default::default();
-            let file = File { handle: handle.clone(), name: "a.mf4".into(), units, aliases };
-            let handle = handle.clone();
-            let (source, root) = (speed.series, speed.series);
-            let mut asked = Asked { handle, source, analysis: None, file, root };
-            let header = json!({
-                "op": "process", "script": key, "epoch": "1", "length": 0,
-                "source": {"token": "1/0", "metadata": {}},
-            });
-            let host = post::python::Host::default();
-            let kpis = host.call(&config, 0, header.as_object().unwrap(), &mut asked);
-            let kpis = kpis.map(|m| m.header["kpis"].to_string()).map_err(|e| e.text);
-            assert!(kpis.as_ref().is_ok_and(|k| k.contains("Most VehicleSpeed")), "{kpis:?}");
-            host.stop();
-            continue;
-        }
-        let made = rig.run(speed, key);
+        let source = match script.input {
+            Input::File => MadeOf::File(rig.file),
+            Input::Group => MadeOf::Group(rig.file, group),
+            _ => speed.into(),
+        };
+        let made = rig.run(source, key);
         if key == "highlights/standstill" {
             // It stands still only for a moment.
             rig.set(made, "at_least", json!(0.0));
         }
         let d = rig.result(made);
         assert!(d.failure.is_none() && !d.busy(), "{name}: {:?}", d.failure);
+        if script.kind == ScriptKind::Kpi {
+            assert!(d.kpis().is_some_and(|all| !all.is_empty()), "{name} found nothing");
+        }
         if script.kind == ScriptKind::Highlight {
             assert!(!d.highlights().is_empty(), "{name} found nothing");
         }
@@ -1240,7 +1314,7 @@ fn a_script_says_how_far_it_is() {
                 return series.values\n";
     let Some(mut rig) = Rig::new("progress", &[("slow.py", slow)]) else { return };
     let key = rig.series(0);
-    rig.app.act(Action::AddResult(key, placed("slow")));
+    rig.app.act(Action::AddResult(key.into(), placed("slow")));
     let start = Instant::now();
     loop {
         rig.frame();
