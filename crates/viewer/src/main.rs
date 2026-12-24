@@ -13,7 +13,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use multi_viewer::{about, app, carbon, console, self_test, settings};
+use multi_viewer::{about, app, carbon, console, i18n, self_test, settings};
 
 /// The logo, for the window's entry in a task bar: `packaging/multi-viewer.svg` at 256 px.
 const ICON: &[u8] = include_bytes!("../../../packaging/multi-viewer.png");
@@ -72,6 +72,7 @@ fn main() -> eframe::Result {
         eprintln!("multi-viewer: unknown option {bad}\n\n{USAGE}");
         std::process::exit(2);
     }
+    i18n::set_system();
     let paths: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
     let icon = eframe::icon_data::from_png_bytes(ICON).expect("the logo is a PNG");
     let options = eframe::NativeOptions {

@@ -40,12 +40,14 @@ use crate::export::{Board, Choices, Format};
 use crate::files::{DbcSource, FileId, SeriesKey, Status};
 use crate::geo::maps::Colours;
 use crate::geo::Kind;
+use crate::i18n::{self, Decimal, Lang, Locale, Pick};
 use crate::layout::{Dragged, GroupMode};
 use crate::names::{FilePart, Legend, Named, SeriesPart};
 use crate::pane::rows_of;
 use crate::settings::{LineMode, Side, Theme};
 use crate::style::{self, Interp, LineStyle, Marks};
 use crate::tab::Tab;
+use crate::tr;
 use crate::tree::Row;
 use crate::units::{self, UnitConvert};
 
@@ -69,6 +71,14 @@ struct Walk {
     holds_file: bool,
     /// Texts that were painted with a mark for a quote that is not a straight one.
     misquoted: BTreeSet<String>,
+    /// What is spoken in it.
+    lang: Lang,
+    /// The app's own texts, but for what is told by numbers and names, and those of them that were
+    /// shortened, or cut off at the edge of what they are in.
+    own: BTreeSet<&'static str>,
+    cut_off: BTreeSet<&'static str>,
+    /// Texts that were written over one another, two and two.
+    overlapping: BTreeSet<[String; 2]>,
 }
 
 /// The texts in a shape that quote with anything but ' and ".
@@ -78,6 +88,65 @@ fn misquoted(shape: &egui::Shape, out: &mut BTreeSet<String>) {
         egui::Shape::Text(t) if t.galley.text().contains(['`', '´', '‘', '’', '“', '”']) =>
         {
             out.insert(t.galley.text().to_owned());
+        }
+        _ => {}
+    }
+}
+
+/// Those of `own` in a shape that are not to be read whole: shortened, or wider than `clip`.
+fn cut_off(
+    shape: &egui::Shape,
+    clip: Rect,
+    own: &BTreeSet<&'static str>,
+    out: &mut BTreeSet<&'static str>,
+) {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| cut_off(s, clip, own, out)),
+        egui::Shape::Text(t) => {
+            let Some(text) = own.get(t.galley.job.text.as_str()) else { return };
+            let rect = t.visual_bounding_rect();
+            // One that scrolls into view is out of it for a while.
+            let over = rect.width() > clip.width() + 1.5 && rect.intersects(clip);
+            if t.galley.elided || over {
+                out.insert(text);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Find texts that are over others, line by line. `before` are those that can still be seen where a
+/// shape is drawn: what is filled hides them, also while it fades in.
+fn overlapping(
+    shape: &egui::Shape,
+    clip: Rect,
+    before: &mut Vec<(Rect, String)>,
+    out: &mut BTreeSet<[String; 2]>,
+) {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| overlapping(s, clip, before, out)),
+        egui::Shape::Rect(r) if r.fill.a() > 0 => {
+            let hides = r.rect.intersect(clip);
+            before.retain(|(rect, _)| !rect.intersects(hides));
+        }
+        egui::Shape::Text(t) if t.angle == 0.0 && !t.galley.job.text.trim().is_empty() => {
+            let text = &t.galley.job.text;
+            let from = before.len();
+            for row in &t.galley.rows {
+                let row =
+                    row.row.visuals.mesh_bounds.translate(t.pos.to_vec2() + row.pos.to_vec2());
+                let rect = row.intersect(clip);
+                if !rect.is_positive() {
+                    continue;
+                }
+                for (other, says) in &before[..from] {
+                    let both = rect.intersect(*other);
+                    if both.width() > 3.0 && both.height() > 5.0 && says != text {
+                        out.insert([says.clone(), text.clone()]);
+                    }
+                }
+                before.push((rect, text.clone()));
+            }
         }
         _ => {}
     }
@@ -102,6 +171,11 @@ fn texts(shape: &egui::Shape, out: &mut Vec<(String, String)>) {
 }
 
 impl Walk {
+    /// What the names of its files and folders end in: there may be a walk in each language at once.
+    fn mark(&self) -> String {
+        format!("{} {}", self.lang.is().code, std::process::id())
+    }
+
     /// What the next frame writes: each text, and what of it is in italics.
     fn written(&mut self) -> Vec<(String, String)> {
         let input = RawInput {
@@ -117,6 +191,18 @@ impl Walk {
     }
 
     fn frame(&mut self, events: Vec<Event>) {
+        // The settings are set in more than one place, and by default they have the system's.
+        let mut locale = self.app.settings.locale;
+        locale.language = Pick::Of(self.lang);
+        // With the comma where that is usual, though it does not come with the language.
+        locale.decimal = match self.lang {
+            Lang::ENGLISH => Decimal::Point,
+            _ => Decimal::Comma,
+        };
+        if self.app.settings.locale != locale {
+            let settings = crate::settings::Settings { locale, ..self.app.settings.clone() };
+            self.app.set_settings(settings);
+        }
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             events,
@@ -127,6 +213,11 @@ impl Walk {
         let output = self.ctx.run_ui(input, |ui| app.draw(ui));
         self.cursor = output.platform_output.cursor_icon;
         output.shapes.iter().for_each(|s| misquoted(&s.shape, &mut self.misquoted));
+        let mut before = Vec::new();
+        for s in &output.shapes {
+            cut_off(&s.shape, s.clip_rect, &self.own, &mut self.cut_off);
+            overlapping(&s.shape, s.clip_rect, &mut before, &mut self.overlapping);
+        }
         output.drop_without_applying_deltas();
     }
 
@@ -369,8 +460,14 @@ impl Walk {
     }
 }
 
+/// Every feature in every language; how much of it failed.
 pub fn run(dir: &Path) -> usize {
     println!("multi-viewer self-test, data from {}", dir.display());
+    Lang::all().map(|lang| run_in(dir, lang)).sum()
+}
+
+fn run_in(dir: &Path, lang: Lang) -> usize {
+    println!("in {}", lang.is().english);
     let ctx = egui::Context::default();
     // A character no font can draw would show as a box: fail on it instead.
     ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Panic);
@@ -382,6 +479,10 @@ pub fn run(dir: &Path) -> usize {
         cursor: Default::default(),
         holds_file: false,
         misquoted: BTreeSet::new(),
+        lang,
+        own: i18n::with(Locale { lang, ..Locale::ENGLISH }, i18n::own),
+        cut_off: BTreeSet::new(),
+        overlapping: BTreeSet::new(),
     };
     // What whoever runs this has on the clipboard stays there.
     walk.app.export.board = Arc::new(Mutex::new(Board::Own(None)));
@@ -1121,7 +1222,7 @@ pub fn run(dir: &Path) -> usize {
         (walk.series(rpc, 0), walk.series(rpc, 1), walk.series(mdf, 0))
     {
         pins(&mut walk, [a, b, c]);
-        let dir = format!("multi-viewer pictures {}", std::process::id());
+        let dir = format!("multi-viewer pictures {}", walk.mark());
         let dir = std::env::temp_dir().join(dir);
         let made = std::fs::create_dir_all(dir.join("all"));
         walk.check(made.is_ok(), &format!("there is a folder for pictures: {made:?}"));
@@ -1181,6 +1282,12 @@ pub fn run(dir: &Path) -> usize {
         "closing a file removes its plots",
     );
 
+    // The search says in a narrow panel only how what it finds can be written begins.
+    let mut cut_off = std::mem::take(&mut walk.cut_off);
+    cut_off.remove(tr!("tree-search"));
+    walk.check(cut_off.is_empty(), &format!("no text of the app's own is cut off: {cut_off:?}"));
+    let over = std::mem::take(&mut walk.overlapping);
+    walk.check(over.is_empty(), &format!("no text is written over another one: {over:?}"));
     let misquoted = std::mem::take(&mut walk.misquoted);
     walk.check(
         misquoted.is_empty(),
@@ -1223,12 +1330,16 @@ fn geospatial(walk: &mut Walk, dir: &Path) {
     );
     let says: Vec<String> = walk.written().into_iter().map(|(text, _)| text).collect();
     walk.check(
-        says.iter().any(|t| t == "No position")
-            && says.iter().any(|t| t.starts_with("VehicleSpeed: it has no position")),
+        says.iter().any(|t| t == tr!("map-position-none"))
+            && says
+                .iter()
+                .any(|t| t.starts_with(&format!("VehicleSpeed: {}", tr!("map-no-position")))),
         "…which the plot says too",
     );
 
     // Another latitude, from the list, by its name; and back.
+    let no_angle = tr!("map-no-angle", name = "", unit = "m/s²");
+    let no_angle = no_angle.split("m/s²").last().unwrap_or_default().to_owned();
     let Some(asks) = walk.app.geo.last.map.clone() else { return };
     let latitude = asks.fields[1][0].center();
     walk.click(latitude, PointerButton::Primary);
@@ -1256,7 +1367,7 @@ fn geospatial(walk: &mut Walk, dir: &Path) {
     walk.check(
         walk.app.path_of(speed).is_some()
             && walk.app.map.last.dialog.is_some()
-            && says.iter().any(|t| t.contains("no angle")),
+            && says.iter().any(|t| t.contains(no_angle.trim())),
         "an acceleration is no latitude, which is said",
     );
     // What it says now is longer, and the field further down.
@@ -1422,8 +1533,8 @@ fn geospatial(walk: &mut Walk, dir: &Path) {
 /// shown; one is used where it is; and all are cleared, but for the files they came from.
 fn maps(walk: &mut Walk, dir: &Path) {
     let left = PointerButton::Primary;
-    let folder =
-        std::env::temp_dir().join(format!("multi-viewer self-test maps {}", std::process::id()));
+    let before = walk.app.notices.len();
+    let folder = std::env::temp_dir().join(format!("multi-viewer self-test maps {}", walk.mark()));
     let _ = std::fs::remove_dir_all(&folder);
     walk.act(Action::RemoveAll);
     walk.app.keep_maps_in(&folder);
@@ -1589,7 +1700,7 @@ fn maps(walk: &mut Walk, dir: &Path) {
     );
     walk.act(Action::ClearMaps);
     walk.check(walk.app.maps.list.is_empty(), "…and is deleted as any other");
-    let failure = walk.app.notices.iter().find(|n| n.text.contains("map")).cloned();
+    let failure = walk.app.notices.iter().skip(before).find(|n| n.error).cloned();
     walk.check(failure.is_none(), &format!("nothing went wrong with the maps: {failure:?}"));
     walk.act(Action::ShowTab(Tab::TimeSeries));
     walk.act(Action::CloseFile(file));
@@ -2061,7 +2172,7 @@ fn long_series(walk: &mut Walk) {
     let ramp: Vec<f64> = (0..n).map(|i| (i % 1000) as f64 / 100.0).collect();
     let chans = [rpc3::writer::WriteChannel { name: "long", unit: "V", data: &ramp }];
     let o = rpc3::writer::WriteOptions { delta_t: 0.001, ..Default::default() };
-    let dir = std::env::temp_dir().join(format!("multi-viewer-self-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("multi-viewer-self-test-{}", walk.mark()));
     let path = dir.join("long.rsp");
     let written = std::fs::create_dir_all(&dir)
         .map_err(|e| e.to_string())
@@ -2190,9 +2301,10 @@ fn controls_menu(walk: &mut Walk) {
     let g = geom(walk);
     let says = |what: &str| g.table.iter().find(|(k, _)| k == what).map(|(_, d)| *d);
     walk.check(
-        says("Shift + Left Mouse") == Some("Drag View only in Vertical Direction")
-            && says("Scrollwheel") == Some("Zoom View")
-            && says("Ctrl + Scrollwheel") == Some("Zoom View only in Horizontal Direction"),
+        says(&with("options-key-shift", "options-mouse-left")) == Some(tr!("options-drag-view-y"))
+            && says(tr!("options-mouse-wheel")) == Some(tr!("options-zoom-view"))
+            && says(&with("options-key-ctrl", "options-mouse-wheel"))
+                == Some(tr!("options-zoom-view-x")),
         "…and the table says so, and what the wheel does now",
     );
     walk.click(g.discard.center(), PointerButton::Primary);
@@ -2218,8 +2330,9 @@ fn controls_menu(walk: &mut Walk) {
         walk.click(at.center(), PointerButton::Primary);
         items.into_iter().map(|(text, _)| text).collect::<Vec<_>>().join(" ")
     });
+    let all = [Key::Ctrl, Key::Shift, Key::Alt].map(Key::label).join(" ");
     walk.check(
-        opened && offered == ["Ctrl Shift Alt", "Ctrl Shift Alt", "Ctrl Shift Alt X"],
+        opened && offered == [all.clone(), all.clone(), format!("{all} X")],
         &format!("X can be picked for the transform modifier alone: {offered:?}"),
     );
     pick(walk, 2, Key::X);
@@ -2227,7 +2340,7 @@ fn controls_menu(walk: &mut Walk) {
     let d = walk.app.controls_draft.unwrap_or_default();
     walk.check(
         d == Controls { transform: Key::X, ..want }
-            && g.table.iter().any(|(k, _)| k == "X + Left Mouse"),
+            && g.table.iter().any(|(k, _)| *k == format!("X + {}", tr!("options-mouse-left"))),
         &format!("…and the table names it: {d:?}"),
     );
     pick(walk, 2, Key::Alt);
@@ -2241,23 +2354,30 @@ fn controls_menu(walk: &mut Walk) {
     let tab = before.tabs.get(1).copied().unwrap_or(Rect::NOTHING);
     walk.click(tab.center(), PointerButton::Primary);
     let g = geom(walk);
+    let turned = with("options-key-shift", "options-mouse-wheel");
     walk.check(
-        g.table
-            .iter()
-            .any(|(k, does)| k == "Shift + Scrollwheel" && does.starts_with("Rotate Map"))
-            && (g.rect.height() - before.rect.height()).abs() < 2.0
+        g.table.iter().any(|(k, does)| {
+            *k == turned
+                && [tr!("options-rotate-center"), tr!("options-rotate-cursor")].contains(does)
+        }) && (g.rect.height() - before.rect.height()).abs() < 2.0
             && g.tabs == before.tabs,
-        &format!("the Geospatial tab lists what the mouse does on a map: {:?}", g.rect),
+        &format!(
+            "the Geospatial tab lists what the mouse does on a map: {:?} after {:?}, {:?}",
+            g.rect, before.rect, g.table
+        ),
     );
     walk.click(g.rotate.button.center(), PointerButton::Primary);
     let items = geom(walk).rotate.items;
-    if let Some((_, r)) = items.iter().find(|(text, _)| text == "Ctrl") {
+    if let Some((_, r)) = items.iter().find(|(text, _)| text == Key::Ctrl.label()) {
         walk.click(r.center(), PointerButton::Primary);
     }
     walk.check(
         items.len() == 2
             && walk.app.controls_draft.map(|d| d.rotate) == Some(Key::Ctrl)
-            && geom(walk).table.iter().any(|(k, _)| k == "Ctrl + Scrollwheel"),
+            && geom(walk)
+                .table
+                .iter()
+                .any(|(k, _)| *k == with("options-key-ctrl", "options-mouse-wheel")),
         "…and has Shift or Ctrl for turning it",
     );
     let first = geom(walk).tabs.first().copied().unwrap_or(Rect::NOTHING);
@@ -2270,7 +2390,7 @@ fn controls_menu(walk: &mut Walk) {
     }
     let said: Vec<&str> = items.iter().map(|(text, _)| text.as_str()).collect();
     walk.check(
-        said == ["Cursor Snaps to Nearest", "Cursor Snaps to Time"]
+        said == [tr!("options-snap-nearest"), tr!("options-snap-time")]
             && walk.app.controls_draft.map(|d| d.snap) == Some(Snap::Time),
         &format!("the sample the cursor is on can be picked there: {said:?}"),
     );
@@ -2441,8 +2561,7 @@ fn about_menu(walk: &mut Walk) {
 /// plotted, its settings, a result of the result, and the ×.
 fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let left = PointerButton::Primary;
-    let folder =
-        std::env::temp_dir().join(format!("multi-viewer self-test {}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("multi-viewer self-test {}", walk.mark()));
     let _ = std::fs::remove_dir_all(&folder);
     let python = std::env::var("MULTI_VIEWER_PYTHON").unwrap_or_default();
 
@@ -2525,7 +2644,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.settle();
         let _ = std::fs::remove_dir_all(&folder);
     };
-    let added = pick(walk, source, "Add Example Scripts");
+    let added = pick(walk, source, tr!("post-add-examples"));
     if !matches!(answer, Some(Ok(_))) {
         let says = walk.app.post.last.says.clone().unwrap_or_default();
         walk.check(
@@ -2535,14 +2654,14 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.frame(vec![key(egui::Key::Escape)]);
         return finish(walk);
     }
-    let names: Vec<String> = walk.app.post.scripts().iter().map(|s| s.name.clone()).collect();
+    let names: Vec<String> = walk.app.post.scripts().iter().map(|s| s.name.to_string()).collect();
     let is_script = |(name, _): &&(&str, &str)| name.ends_with(".py") && !name.contains("/_");
     let scripts = crate::post::EXAMPLES.iter().filter(is_script).count();
     // One takes what an analysis made, one a group, and one a file.
     let of_it = walk.app.scripts_for(source);
     let all = of_it.len() == names.len() - 3;
     let mut series = of_it.iter().filter(|s| s.kind == crate::post::ScriptKind::TimeSeries);
-    let listed = series.all(|s| walk.app.post.last.items.iter().any(|(i, _)| *i == s.name));
+    let listed = series.all(|s| walk.app.post.last.items.iter().any(|(i, _)| i == &*s.name));
     walk.check(
         added && names.len() == scripts && all && listed,
         &format!(
@@ -2551,7 +2670,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     );
 
     // --- a result
-    pick(walk, source, "Moving average");
+    pick(walk, source, &called(walk, "timeseries/moving_average"));
     let Some(id) = walk.app.post.results.first().map(|d| d.id) else {
         walk.check(false, "a script picked from the menu makes a result");
         return finish(walk);
@@ -2611,8 +2730,14 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.settle();
     }
     let label = walk.app.result(id).map(|d| d.label()).unwrap_or_default();
+    let mean = walk.app.post.script("timeseries/moving_average").cloned();
+    let told = |name: &str, value: serde_json::Value| {
+        let setting = mean.iter().flat_map(|s| s.settings.iter()).find(|s| s.name == name);
+        setting.map(|s| s.told(&value)).unwrap_or_default()
+    };
+    let name = called(walk, "timeseries/moving_average");
     walk.check(
-        label == "Moving average (window = 5)" && samples(walk, result) != first,
+        label == format!("{name} ({})", told("window", 5.into())) && samples(walk, result) != first,
         &format!("a setting written there makes it anew: {label}"),
     );
     if let Some(ends) = field(walk, "ends") {
@@ -2622,7 +2747,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     }
     let label = walk.app.result(id).map(|d| d.label()).unwrap_or_default();
     walk.check(
-        label.contains("ends = cut") && field(walk, "window").is_some(),
+        label.contains(&told("ends", "cut".into())) && field(walk, "window").is_some(),
         &format!("one is picked from its list, and the menu stays open: {label}"),
     );
     if let Some(reset) = walk.app.post.last.reset {
@@ -2630,14 +2755,14 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     }
     let label = walk.app.result(id).map(|d| d.label()).unwrap_or_default();
     walk.check(
-        label == "Moving average" && samples(walk, result) == first,
+        label == name && samples(walk, result) == first,
         "Reset to defaults makes it what it was",
     );
     walk.click(Pos2::new(walk.size.x * 0.5, walk.size.y * 0.5), left);
     walk.check(field(walk, "window").is_none(), "a click beside the menu closes it");
 
     // --- a result of it, and the end of both
-    pick(walk, result, "Derivative");
+    pick(walk, result, &called(walk, "timeseries/derivative"));
     let second = walk.app.post.results.get(1).map(|d| d.key());
     let deeper = match (at(walk, result), second.and_then(|k| at(walk, k))) {
         (Some((_, a, _)), Some((_, b, _))) => b.x > a.x && b.y > a.y,
@@ -2688,7 +2813,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.app.pane.model.items.iter().map(|i| i.members.clone()).collect()
     };
     let name = walk.app.label(source).to_string();
-    let ran = from_chip(walk, source, &["Post Processing", "Clip"]);
+    let ran = from_chip(walk, source, &[tr!("chrome-post"), &called(walk, "timeseries/clip")]);
     let made = walk.app.post.results.last().map(|d| d.key()).unwrap_or(source);
     walk.check(
         ran && members(walk) == [vec![source], vec![made], vec![other]] && made != source,
@@ -2708,7 +2833,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     if let Some(at) = pane {
         walk.click(at, PointerButton::Secondary);
         let menu = walk.app.pane.last.menu.clone();
-        if let Some((_, r)) = menu.iter().find(|(text, _)| text == "Post Processing") {
+        if let Some((_, r)) = menu.iter().find(|(text, _)| text == tr!("chrome-post")) {
             walk.frame(vec![Event::PointerMoved(r.center())]);
             walk.settle();
         }
@@ -2811,7 +2936,9 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.click(rect.center(), left);
     }
     let items = walk.app.post.last.items.clone();
-    if let Some((_, rect)) = items.iter().find(|(name, _)| name == "Spectrum") {
+    if let Some((_, rect)) =
+        items.iter().find(|(name, _)| *name == called(walk, "analysis/spectrum"))
+    {
         walk.click(rect.center(), left);
     }
     let made = |walk: &Walk, n: usize| {
@@ -2827,7 +2954,8 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let name = walk.app.legend(spectrum);
     let says: Vec<_> = name.of_scripts().collect();
     walk.check(
-        plotted && says == [("Spectrum", crate::post::ScriptKind::Analysis)],
+        plotted
+            && says == [(&*called(walk, "analysis/spectrum"), crate::post::ScriptKind::Analysis)],
         &format!("…and a spectrum picked there is plotted, with its name in its color: {says:?}"),
     );
 
@@ -2921,7 +3049,8 @@ fn kpis(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.click(rect.center(), left);
     }
     let items = walk.app.post.last.items.clone();
-    if let Some((_, rect)) = items.iter().find(|(name, _)| name == "Statistics") {
+    if let Some((_, rect)) = items.iter().find(|(name, _)| *name == called(walk, "kpi/statistics"))
+    {
         walk.click(rect.center(), left);
     }
     // The other one is in a unit that does not convert into that of the first.
@@ -2959,7 +3088,7 @@ fn kpis(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     // Relative to a row, from the menu of its label.
     walk.click(table.labels[0].2.center(), PointerButton::Secondary);
     let menu = walk.app.kpi.last.menu.clone();
-    if let Some((_, rect)) = menu.iter().find(|(name, _)| name == crate::kpi::pane::RELATIVE) {
+    if let Some((_, rect)) = menu.iter().find(|(name, _)| name == tr!("kpi-relative")) {
         walk.click(rect.center(), left);
     }
     let table = walk.app.kpi.last.tables[0].clone();
@@ -3018,7 +3147,7 @@ fn plot_colours(walk: &mut Walk, [a, b]: [SeriesKey; 2]) {
         walk.click(pane.center(), PointerButton::Secondary);
     }
     // The menus down to the colours, then what is clicked in them.
-    for name in ["Plot Settings", "Different Color"] {
+    for name in [tr!("plots-settings"), tr!("plots-other-color")] {
         if let Some(r) = item(walk, name) {
             walk.click(r.center(), left);
         }
@@ -3032,11 +3161,11 @@ fn plot_colours(walk: &mut Walk, [a, b]: [SeriesKey; 2]) {
             && colour(walk, b) == other,
         &format!("Different Color gives a plot a colour no other has: {first:?}, {different:?}"),
     );
-    if let Some(r) = item(walk, "Choose Color") {
+    if let Some(r) = item(walk, tr!("plots-choose-color")) {
         walk.click(r.center(), left);
     }
     let choices = walk.app.colour_choices();
-    let order: Vec<f32> = std::iter::once("Custom")
+    let order: Vec<f32> = std::iter::once(tr!("plots-custom"))
         .chain(choices.iter().map(|(name, ..)| name.as_str()))
         .filter_map(|name| item(walk, name))
         .map(|r| r.top())
@@ -3050,11 +3179,11 @@ fn plot_colours(walk: &mut Walk, [a, b]: [SeriesKey; 2]) {
         walk.click(r.center(), left);
     }
     walk.check(colour(walk, a) == want, &format!("…and one of them is taken by a click: {name}"));
-    if let Some(r) = item(walk, "Custom") {
+    if let Some(r) = item(walk, tr!("plots-custom")) {
         walk.click(r.center(), left);
         walk.frame(vec![]);
     }
-    if let Some(r) = item(walk, "Custom color") {
+    if let Some(r) = item(walk, tr!("plots-custom-color")) {
         walk.drag(r.center(), r.center() + Vec2::new(20.0, 20.0));
     }
     let own = colour(walk, a);
@@ -3097,7 +3226,9 @@ fn colour_maps(walk: &mut Walk, key: SeriesKey) {
     if let Some(pane) = pane {
         walk.click(pane.center(), PointerButton::Secondary);
     }
-    let there = click(walk, "Plot Settings") && click(walk, "Color Map") && click(walk, "Plasma");
+    let there = click(walk, tr!("plots-settings"))
+        && click(walk, tr!("plots-color-map"))
+        && click(walk, "Plasma");
     let map = walk.app.colour_map(key);
     let thick = line(walk);
     let wide = |of: Option<(f64, usize)>| of.map_or(0.0, |(width, _)| width);
@@ -3114,7 +3245,7 @@ fn colour_maps(walk: &mut Walk, key: SeriesKey) {
         walk.drawn(key).zip(pane).is_some_and(|((now, _), was)| now.width() < was.width());
     walk.check(narrower, "…which a bar beside the numbers of its axis says the values of");
     let whole = walk.app.plot_scale(key).map(|s| s.range);
-    click(walk, "Range to");
+    click(walk, tr!("plots-range-until"));
     walk.frame(vec![Event::Text("1".into())]);
     walk.frame(vec![self::key(egui::Key::Enter)]);
     walk.settle();
@@ -3123,13 +3254,13 @@ fn colour_maps(walk: &mut Walk, key: SeriesKey) {
         range.is_some_and(|[_, to]| (to - 1.0).abs() < 1e-9),
         &format!("the values they stand for are typed: {range:?} in place of {whole:?}"),
     );
-    click(walk, "Whole Series");
+    click(walk, tr!("plots-whole-series"));
     walk.check(
         walk.app.colour_map(key).range.is_none()
             && walk.app.plot_scale(key).map(|s| s.range) == whole,
         "…and those of the whole series again",
     );
-    click(walk, "One Color");
+    click(walk, tr!("plots-one-color"));
     walk.check(
         line(walk) == thin && !walk.app.colour_map(key).in_plot,
         "One Color draws it as it was",
@@ -3528,7 +3659,7 @@ fn pins(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
     walk.frame(vec![]);
     let cursor = walk.app.pane.last.cursors.first().cloned();
     walk.click(at, right);
-    let pin = entry(walk, "Pin Cursor");
+    let pin = entry(walk, tr!("plots-pin"));
     walk.click(pin, left);
     away(walk);
     let pinned = walk.app.pane.last.pinned.clone();
@@ -3550,7 +3681,7 @@ fn pins(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
 
     walk.act(Action::MultiCursor(true));
     walk.click(over(walk, b, 0.7), right);
-    let pin = entry(walk, "Pin Cursor");
+    let pin = entry(walk, tr!("plots-pin"));
     walk.click(pin, left);
     walk.act(Action::MultiCursor(false));
     away(walk);
@@ -3568,7 +3699,7 @@ fn pins(walk: &mut Walk, [a, b, c]: [SeriesKey; 3]) {
     walk.check(apart, "…and what two of them say is not on top of one another");
 
     walk.click(over(walk, b, 0.5), right);
-    let remove = entry(walk, "Remove Pinned Cursors");
+    let remove = entry(walk, tr!("plots-unpin"));
     walk.click(remove, left);
     away(walk);
     walk.check(
@@ -3641,10 +3772,10 @@ fn copies(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], dir: &Path) {
     walk.click(items[0].export.center(), left);
     let names: Vec<String> = walk.app.pane.last.menu.iter().map(|(n, _)| n.clone()).collect();
     walk.check(
-        names == ["Copy Plot", "Save Plot", "Export Plot"],
+        names == [tr!("plots-copy"), tr!("plots-save"), tr!("plots-export")],
         &format!("its menu copies, saves and exports: {names:?}"),
     );
-    let copy = entry(walk, "Copy Plot");
+    let copy = entry(walk, tr!("plots-copy"));
     walk.click(copy, left);
     let dark = walk.app.dark;
     let ink = walk.app.colour_of(a).unwrap_or_default();
@@ -3667,7 +3798,7 @@ fn copies(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], dir: &Path) {
         ),
     );
     walk.check(
-        walk.app.notices.last().is_some_and(|n| !n.error && n.text.starts_with("Plot copied")),
+        walk.app.notices.last().is_some_and(|n| !n.error && n.text.contains(" × ")),
         "…and the status bar says so",
     );
 
@@ -3707,7 +3838,7 @@ fn copies(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], dir: &Path) {
     ] {
         walk.app.export.answer = Some(Some(dir.join(name)));
         walk.click(items[0].export.center(), left);
-        let save = entry(walk, "Save Plot");
+        let save = entry(walk, tr!("plots-save"));
         walk.click(save, left);
         let read = picture_in(&dir.join(file));
         let right = read.as_ref().is_ok_and(|(size, p)| {
@@ -3727,7 +3858,9 @@ fn copies(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], dir: &Path) {
     walk.act(Action::SavePlot(items[0].id));
     let last = walk.app.notices.last().cloned();
     walk.check(
-        last.as_ref().is_some_and(|n| n.error && n.text.starts_with("The plot was not saved")),
+        last.as_ref().is_some_and(|n| {
+            n.error && n.text.starts_with(&tr!("export-not-saved", noun = "plot", e = ""))
+        }),
         &format!("a file that cannot be written is said: {last:?}"),
     );
     walk.app.export.answer = Some(None);
@@ -3740,7 +3873,7 @@ fn export_window(walk: &mut Walk, [a, b, _]: [SeriesKey; 3], dir: &Path) {
     let open = |walk: &mut Walk, n: usize| {
         let at = walk.app.pane.last.items[n].export.center();
         walk.click(at, left);
-        let export = entry(walk, "Export Plot");
+        let export = entry(walk, tr!("plots-export"));
         walk.click(export, left);
         walk.app.chrome.export.clone().unwrap_or_default()
     };
@@ -4049,7 +4182,7 @@ fn aliases(walk: &mut Walk, a: SeriesKey) {
         entry.is_some()
     };
 
-    let asked = pick(walk, Named::Series(a), "Set Alias…");
+    let asked = pick(walk, Named::Series(a), tr!("tree-set-alias"));
     walk.frame(vec![Event::Text("Front left".into())]);
     walk.frame(vec![key(egui::Key::Enter)]);
     walk.settle();
@@ -4059,7 +4192,7 @@ fn aliases(walk: &mut Walk, a: SeriesKey) {
             && walk.app.tree.drawn.alias.is_none(),
         "a right click on a series' row asks for its alias, and Enter sets it",
     );
-    pick(walk, Named::File(a.file), "Set Alias…");
+    pick(walk, Named::File(a.file), tr!("tree-set-alias"));
     walk.frame(vec![Event::Text("Monday".into())]);
     let set = walk.app.tree.drawn.alias.map_or(Pos2::ZERO, |[.., set]| set.center());
     walk.click(set, left);
@@ -4099,7 +4232,7 @@ fn aliases(walk: &mut Walk, a: SeriesKey) {
     );
 
     // The dialog holds what there is, all of it selected, and leaves it when it is called off.
-    pick(walk, Named::Series(a), "Set Alias…");
+    pick(walk, Named::Series(a), tr!("tree-set-alias"));
     walk.frame(vec![Event::Text("Not this".into())]);
     walk.frame(vec![key(egui::Key::Escape)]);
     walk.settle();
@@ -4128,7 +4261,7 @@ fn aliases(walk: &mut Walk, a: SeriesKey) {
     }
     walk.frame(vec![key(egui::Key::Escape)]);
     walk.act(Action::SetAlias(Named::File(a.file), "Monday".into()));
-    let removed = pick(walk, Named::Series(a), "Remove Alias");
+    let removed = pick(walk, Named::Series(a), tr!("tree-remove-alias"));
     walk.check(
         removed && named(walk, Named::Series(a)).is_none(),
         "the menu takes an alias away again",
@@ -4162,19 +4295,24 @@ fn legends(walk: &mut Walk, [a, b]: [SeriesKey; 2]) {
     };
     let (mut files, mut series) = (Vec::new(), Vec::new());
     plot_settings(walk, |walk| {
-        files = choose(walk, 0, "File Name");
-        series = choose(walk, 1, "Series Name");
+        files = choose(walk, 0, tr!("options-legend-file-name"));
+        series = choose(walk, 1, tr!("options-legend-series-name"));
     });
     let names = walk.app.legend(a).to_string();
     walk.check(
-        files == ["None", "File Name", "File Alias"]
-            && series == ["Series Name", "Series Alias"]
+        files
+            == [
+                tr!("options-legend-file-none"),
+                tr!("options-legend-file-name"),
+                tr!("options-legend-file-alias"),
+            ]
+            && series == [tr!("options-legend-series-name"), tr!("options-legend-series-alias")]
             && names == format!("{file} › {name}{unit}"),
         &format!("Plot Settings has legends say the names: {names}"),
     );
     plot_settings(walk, |walk| {
-        choose(walk, 0, "File Alias");
-        choose(walk, 1, "Series Alias");
+        choose(walk, 0, tr!("options-legend-file-alias"));
+        choose(walk, 1, tr!("options-legend-series-alias"));
     });
     let both = [a, b].map(|k| walk.app.legend(k).to_string());
     walk.check(
@@ -4185,7 +4323,7 @@ fn legends(walk: &mut Walk, [a, b]: [SeriesKey; 2]) {
     // A picture starts with that, and can say something else.
     let at = walk.app.pane.last.items[0].export.center();
     walk.click(at, left);
-    let export = entry(walk, "Export Plot");
+    let export = entry(walk, tr!("plots-export"));
     walk.click(export, left);
     let called = |walk: &Walk| walk.app.export.window.as_ref().map(|w| w.called);
     let geom = |walk: &Walk| walk.app.chrome.export.clone().unwrap_or_default();
@@ -4196,7 +4334,8 @@ fn legends(walk: &mut Walk, [a, b]: [SeriesKey; 2]) {
         copied(walk)
     };
     let before = picture(walk);
-    for (n, what) in [(0, "None"), (1, "Series Name")] {
+    for (n, what) in [(0, tr!("options-legend-file-none")), (1, tr!("options-legend-series-name"))]
+    {
         let field = geom(walk).called[n].center();
         walk.click(field, left);
         let list = geom(walk).list;
@@ -4359,8 +4498,7 @@ fn ai_chat(walk: &mut Walk, series: SeriesKey) {
     use serde_json::json;
 
     let left = PointerButton::Primary;
-    let folder =
-        std::env::temp_dir().join(format!("multi-viewer self-test ai {}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("multi-viewer self-test ai {}", walk.mark()));
     let _ = std::fs::remove_dir_all(&folder);
     let before = walk.app.settings.clone();
     let mut own = before.clone();
@@ -4577,8 +4715,7 @@ fn watermark(walk: &mut Walk, key: SeriesKey) {
     }
     walk.check(walk.app.pane.model.contains(key), "with it on, a series is ticked as ever");
     // Written here, as a packaged app has no source tree to read one from.
-    let logo =
-        std::env::temp_dir().join(format!("multi-viewer self-test {}.png", std::process::id()));
+    let logo = std::env::temp_dir().join(format!("multi-viewer self-test {}.png", walk.mark()));
     let written = std::fs::write(&logo, include_bytes!("../../../packaging/multi-viewer.png"));
     walk.check(written.is_ok(), &format!("an image is written: {written:?}"));
     for there in [true, false] {
@@ -4919,16 +5056,30 @@ fn changed(before: [f64; 4], after: [f64; 4]) -> [bool; 2] {
     [axis(0), axis(2)]
 }
 
+/// What a script is called in the menus.
+fn called(walk: &Walk, script: &str) -> String {
+    walk.app.post.script(script).map(|s| s.name.to_string()).unwrap_or_default()
+}
+
+/// A key with what is done with the mouse, as the lists of the Controls dialog have it.
+fn with(key: &'static str, does: &'static str) -> String {
+    format!("{} + {}", i18n::text(key), i18n::text(does))
+}
+
 /// The gestures of the view that `controls` lists, one after the other on a series' plot.
 fn view_gestures(walk: &mut Walk, key: SeriesKey, controls: &Controls) {
     let [view, _] = controls.table();
+    let up = ["options-drag-view-y", "options-zoom-view-y", "options-region-y", "options-fit-y"];
+    let across =
+        ["options-drag-view-x", "options-zoom-view-x", "options-region-x", "options-fit-x"];
+    let (up, across) = (up.map(i18n::text), across.map(i18n::text));
     walk.act(Action::FitAll);
     let whole = walk.view_of(key);
     let turn = if controls.reverse_scroll { -2.0 } else { 2.0 };
     for (n, (gesture, does)) in view.into_iter().enumerate() {
         let want = match does {
-            d if d.ends_with("only in Vertical Direction") => [false, true],
-            d if d.ends_with("only in Horizontal Direction") => [true, false],
+            d if up.contains(&d) => [false, true],
+            d if across.contains(&d) => [true, false],
             _ => [true, true],
         };
         let m = match n % 3 {
@@ -5068,10 +5219,21 @@ fn moved_by_hand(walk: &mut Walk, key: SeriesKey, what: &str, axes: Axes) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_viewer_walks_through_every_feature() {
+    use super::*;
+
+    fn walk_in(lang: Lang) {
         // Tests run in the crate's folder.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        assert_eq!(super::run(&root.join(super::default_dir())), 0);
+        assert_eq!(run_in(&root.join(default_dir()), lang), 0);
+    }
+
+    #[test]
+    fn the_viewer_walks_through_every_feature() {
+        walk_in(Lang::ENGLISH);
+    }
+
+    #[test]
+    fn the_viewer_walks_through_every_feature_in_german() {
+        walk_in(Lang::GERMAN);
     }
 }

@@ -34,6 +34,7 @@ pub use settings::AiSettings;
 use crate::app::App;
 use crate::post::MadeOf;
 use crate::settings::Side;
+use crate::tr;
 use chat::{Chat, Decision, ASK};
 use settings::{Key, Server};
 use store::{Head, Kept};
@@ -221,7 +222,7 @@ fn link(server: &Server, key: Result<Option<String>, String>) -> Linked {
         Ok(models) => Ok((provider, Ok(models))),
         // It is there, and has no list of them.
         Err(Error::Refused { status: 404 | 405 | 501, .. }) => {
-            Ok((provider, Err("The server does not say which models it has.".to_owned())))
+            Ok((provider, Err(tr!("ai-no-list").to_owned())))
         }
         Err(e) => Err(sentence(&e.to_string())),
     }
@@ -302,7 +303,7 @@ impl App {
         let (folder, head, kept) = (self.settings.ai.folder(), chat.head.clone(), chat.kept());
         self.jobs.spawn_quietly(move |send| {
             if let Err(why) = store::save(&folder, &head, &kept) {
-                send(crate::files::Msg::Ai(Done::Failed(format!("The chat is not kept: {why}"))));
+                send(crate::files::Msg::Ai(Done::Failed(tr!("ai-chat-not-kept", why = why))));
             }
         });
     }
@@ -396,7 +397,7 @@ impl App {
                     self.ai_leave(None);
                 }
                 if let Err(why) = store::delete(&self.settings.ai.folder(), &id) {
-                    self.notify(format!("The chat cannot be deleted: {why}"), true);
+                    self.notify(tr!("ai-chat-not-deleted", why = why), true);
                 }
                 self.ai.deleting = None;
                 self.read_scripts();
@@ -534,9 +535,7 @@ impl App {
                     Err(why) => draft.state = setup::State::Failed(why),
                     Ok((_, Err(why))) if draft.model.trim().is_empty() => {
                         draft.no_list = true;
-                        draft.state = setup::State::Failed(format!(
-                            "{why} Write the name of the one to use."
-                        ));
+                        draft.state = setup::State::Failed(tr!("ai-name-it", why = why));
                     }
                     Ok(linked) => {
                         let mut model = draft.model.trim().to_owned();
@@ -568,7 +567,7 @@ impl App {
                     self.notify(wrong, true);
                 }
             }
-            Done::Opened(Err(why)) => self.notify(format!("The chat cannot be read: {why}"), true),
+            Done::Opened(Err(why)) => self.notify(tr!("ai-chat-unread", why = why), true),
             Done::Failed(why) => self.notify(why, true),
         }
     }

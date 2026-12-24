@@ -1,6 +1,8 @@
-//! Small text helpers for labels.
+//! Small text helpers for labels. Numbers have the decimal separator that is set.
 
 use std::ops::Range;
+
+use crate::i18n::{localised, plain, to_decimals};
 
 /// `text` shortened in the middle to fit `width`, keeping its beginning and its end:
 /// `measurement_run_2024…_0003.mf4`. `measure` gives a string's width.
@@ -87,12 +89,17 @@ pub fn bytes(n: u64) -> String {
     if unit == 0 {
         format!("{n} B")
     } else {
-        format!("{value:.1} {}", UNITS[unit])
+        format!("{} {}", to_decimals(value, 1), UNITS[unit])
     }
 }
 
 /// A number short enough for a label, without losing what matters: 0.001, 12.5, 1.25e6.
 pub fn number(x: f64) -> String {
+    localised(pointed(x))
+}
+
+/// [`number`], with a decimal point.
+fn pointed(x: f64) -> String {
     if !x.is_finite() {
         return format!("{x}");
     }
@@ -119,7 +126,7 @@ pub fn reading(x: f64) -> String {
         return number(x);
     }
     let decimals = (5 - a.log10().floor() as i32).max(0) as usize;
-    trimmed(&format!("{x:.decimals$}")).to_owned()
+    localised(trimmed(&format!("{x:.decimals$}")).to_owned())
 }
 
 /// A time in seconds as the app writes times: as a clock, `1:02:05.5`, which under a minute is
@@ -146,7 +153,7 @@ pub fn time_about(seconds: f64, only_seconds: bool, apart: f64, trim: bool) -> S
     let text = if trim { trimmed(&text) } else { &text };
     // Nothing is ever written as minus nothing.
     let nothing = text.starts_with('-') && !text.contains(|c: char| ('1'..='9').contains(&c));
-    format!("{} s", if nothing { &text[1..] } else { text })
+    localised(format!("{} s", if nothing { &text[1..] } else { text }))
 }
 
 /// The seconds that a time is, as somebody writes it: `75.5`, `75.5 s`, `1:15.5` or `1:02:05`.
@@ -163,8 +170,7 @@ pub fn seconds(text: &str) -> Option<f64> {
     }
     let mut all = 0.0;
     for part in parts {
-        let digits = part.replace(',', ".");
-        let n = digits.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)?;
+        let n = plain(part).parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)?;
         all = all * 60.0 + n;
     }
     Some(less * all)
@@ -209,12 +215,13 @@ fn clock(seconds: f64, decimals: usize, trim: bool) -> String {
     if h == 0.0 && m == 0.0 {
         text.push_str(" s");
     }
-    text
+    localised(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::{self, Decimal, Locale};
 
     fn width(s: &str) -> f32 {
         s.chars().count() as f32
@@ -253,6 +260,27 @@ mod tests {
         assert_eq!(time(-65.5, false), "-1:05.5");
         assert_eq!(time(1.5e6, false), "416:40:00");
         assert_eq!(time(3725.5, true), "3725.5 s");
+    }
+
+    #[test]
+    fn all_of_them_have_the_decimal_separator_that_is_set() {
+        let comma = Locale { decimal: Decimal::Comma, ..Locale::ENGLISH };
+        i18n::with(comma, || {
+            assert_eq!((number(-12.5), number(1.25e6)), ("-12,5".into(), "1,25e6".into()));
+            assert_eq!(
+                (reading(-0.847_643_4), reading(23236.0)),
+                ("-0,847643".into(), "23236".into())
+            );
+            assert_eq!(
+                (time(3725.5, false), time(3725.5, true)),
+                ("1:02:05,5".into(), "3725,5 s".into())
+            );
+            assert_eq!(time_about(10.0, true, 0.0155, false), "10,00 s");
+            assert_eq!(bytes(1536), "1,5 KiB");
+            for t in [0.123, -65.5, 90061.25] {
+                assert_eq!((seconds(&time(t, false)), seconds(&time(t, true))), (Some(t), Some(t)));
+            }
+        });
     }
 
     #[test]

@@ -29,3 +29,28 @@ def process(series, times_the_usual_step):
         }
         for i in np.flatnonzero(steps > usual * max(times_the_usual_step, 1.0))
     ]
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Lücken",
+        "description": (
+            "Wo nichts aufgezeichnet wurde: Abtastwerte mit größerem Abstand als üblich oder ohne "
+            "Wert."
+        ),
+        "notes": (
+            "Eine Lücke betrifft die Zeit und nicht die Werte: Sie wird in allem angezeigt, was "
+            "über derselben Zeit dargestellt ist."
+        ),
+        "settings": {
+            "times_the_usual_step": {
+                "name": "Abstandsfaktor",
+                "description": (
+                    "Ab dem Wievielfachen des üblichen Abstands zweier Abtastwerte eine Lücke "
+                    "vorliegt."
+                ),
+            },
+        },
+        "results": {"Gap": "Lücke", "Nothing for {}": "Keine Daten für {}"},
+    },
+}

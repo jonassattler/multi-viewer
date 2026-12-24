@@ -9,7 +9,9 @@
 use egui::{Pos2, Rect, Vec2};
 
 use crate::files::{FileId, SeriesKey};
+use crate::i18n::{self, Lang, Locale};
 use crate::layout::{Arrangement, Dragged, Item, ItemId};
+use crate::tr;
 
 pub type PageId = u64;
 
@@ -42,19 +44,13 @@ impl Holds {
     /// What a page is called, before its number.
     fn page(self) -> &'static str {
         match self {
-            Holds::Plots => "Analysis",
-            Holds::Tables => "KPIs",
+            Holds::Plots => tr!("chrome-tab-analysis"),
+            Holds::Tables => tr!("chrome-tab-kpis"),
         }
     }
 
-    pub fn one(self) -> &'static str {
-        match self {
-            Holds::Plots => "plot",
-            Holds::Tables => "table",
-        }
-    }
-
-    pub fn many(self) -> &'static str {
+    /// Which it is, for the texts that say it.
+    pub fn key(self) -> &'static str {
         match self {
             Holds::Plots => "plots",
             Holds::Tables => "tables",
@@ -134,12 +130,14 @@ pub enum Refused {
 impl Refused {
     pub fn says(self, of: Holds) -> String {
         match self {
-            Refused::Same => "It is there already".into(),
-            Refused::There => "That tab has it already".into(),
-            Refused::TooMany => format!("A tab has room for {MOST} {}", of.many()),
-            Refused::TooDeep => "They can only be split four times in one another".into(),
-            Refused::TooSmall => format!("There is no room for another {} there", of.one()),
-            Refused::Incompatible => "They have different KPIs".into(),
+            Refused::Same => tr!("analysis-refused-same").into(),
+            Refused::There => tr!("analysis-refused-there").into(),
+            Refused::TooMany => {
+                tr!("analysis-refused-many", most = MOST, holds = of.key())
+            }
+            Refused::TooDeep => tr!("analysis-refused-deep").into(),
+            Refused::TooSmall => tr!("analysis-refused-small", holds = of.key()),
+            Refused::Incompatible => tr!("analysis-refused-kpis").into(),
         }
     }
 }
@@ -572,6 +570,18 @@ impl Pages {
         let mut pages = Pages { all: Vec::new(), holds, active: 0, next_page: 0, next_item };
         pages.add_page();
         pages
+    }
+
+    /// Name the pages in the language that is spoken now that have the name they began with in the one
+    /// before. Those that somebody named stay.
+    pub fn renamed(&mut self, before: Lang) {
+        let was = i18n::with(Locale { lang: before, ..Locale::ENGLISH }, || self.holds.page());
+        for page in &mut self.all {
+            let number = page.name.strip_prefix(was).and_then(|n| n.strip_prefix(' '));
+            if let Some(number) = number.filter(|n| n.chars().all(|c| c.is_ascii_digit())) {
+                page.name = format!("{} {number}", self.holds.page());
+            }
+        }
     }
 
     pub fn active(&self) -> &Page {

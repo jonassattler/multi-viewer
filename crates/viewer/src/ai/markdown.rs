@@ -9,6 +9,7 @@ use egui::{Align, Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke, 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::carbon::{self, Hint, Icon, Tokens};
+use crate::tr;
 
 /// A piece of text that looks the same throughout.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -354,7 +355,8 @@ fn text_of(ui: &mut Ui, runs: &[Run], size: f32, width: f32, align: Align) -> Re
     Rect::from_min_size(at, room)
 }
 
-/// A program, or whatever else is to be seen as it is, with a button that copies it.
+/// A program, or whatever else is to be seen as it is, with a button that copies it. Python is in
+/// colours.
 pub fn code(ui: &mut Ui, language: &str, text: &str) {
     let t = carbon::of(ui);
     let fill = ui.visuals().widgets.inactive.weak_bg_fill;
@@ -368,7 +370,7 @@ pub fn code(ui: &mut Ui, language: &str, text: &str) {
         ui.painter().text(at, egui::Align2::LEFT_CENTER, language, name, t.text_helper);
         let copy = head.with_min_x(head.right() - 24.0);
         if carbon::icon_button_at(ui, copy, ui.scope_id().with("copy"), Icon::Copy)
-            .hint("Copy this")
+            .hint(tr!("ai-copy.hint"))
             .clicked()
         {
             ui.ctx().copy_text(text.to_owned());
@@ -377,8 +379,12 @@ pub fn code(ui: &mut Ui, language: &str, text: &str) {
         area.show(ui, |ui| {
             let margin = Margin { left: 8, right: 8, top: 0, bottom: 8 };
             egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-                let text = RichText::new(text).font(carbon::mono(carbon::LABEL));
-                let label = egui::Label::new(text.color(t.text_primary)).selectable(true);
+                let font = carbon::mono(carbon::LABEL);
+                let text: egui::WidgetText = match crate::code::is_python(language) {
+                    true => crate::code::python(ui, ui.scope_id(), text, &font).into(),
+                    false => RichText::new(text).font(font).color(t.text_primary).into(),
+                };
+                let label = egui::Label::new(text).selectable(true);
                 ui.add(label.wrap_mode(egui::TextWrapMode::Extend));
             });
         });

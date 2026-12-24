@@ -138,7 +138,7 @@ pub(super) fn paint(
                 }
             }
             out.push(Drawn { path: s.key.clone(), of, at, label: None });
-            says.push((way, group.label(highlights::short(h))));
+            says.push((way, Cow::Owned(group.label(&highlights::short(h)).into_owned())));
         }
     }
     let mut taken: Vec<Rect> = Vec::new();

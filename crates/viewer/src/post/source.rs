@@ -8,6 +8,7 @@ use egui::{CornerRadius, Margin, RichText, Ui};
 
 use super::ScriptKind;
 use crate::carbon;
+use crate::tr;
 
 /// A file longer than this is not shown.
 const MOST: u64 = 256 * 1024;
@@ -45,7 +46,8 @@ impl Source {
             return;
         }
         self.of = Some((path.to_owned(), version));
-        self.text = text_of(path).map_err(|e| format!("{} cannot be read: {e}", path.display()));
+        self.text =
+            text_of(path).map_err(|e| tr!("post-source-unread", path = path.display(), e = e));
     }
 
     /// A text that is in no file as it is.
@@ -92,9 +94,17 @@ impl Source {
                 .auto_shrink([false, shrink])
                 .show(ui, |ui| match self.text() {
                     Ok(mut text) => {
+                        let font = carbon::mono(carbon::LABEL);
+                        let known = ui.scope_id().with(id);
+                        let mut coloured = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
+                            let mut job = crate::code::python(ui, known, text.as_str(), &font);
+                            job.wrap.max_width = width;
+                            ui.fonts_mut(|f| f.layout_job(job))
+                        };
                         let view = egui::TextEdit::multiline(&mut text)
                             .id_salt(id)
-                            .font(carbon::mono(carbon::LABEL))
+                            .font(font.clone())
+                            .layouter(&mut coloured)
                             .desired_width(f32::INFINITY)
                             .desired_rows(1)
                             .frame(egui::Frame::new().inner_margin(inside));
@@ -125,7 +135,7 @@ fn text_of(path: &Path) -> Result<String, String> {
     let mut bytes = Vec::new();
     file.take(MOST + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MOST {
-        return Err(format!("it is longer than {}", crate::text::bytes(MOST)));
+        return Err(tr!("post-source-long", most = crate::text::bytes(MOST)));
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }

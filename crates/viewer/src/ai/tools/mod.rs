@@ -24,6 +24,7 @@ use super::own::Own;
 use crate::app::App;
 use crate::files::{FileId, SeriesKey};
 use crate::post::MadeOf;
+use crate::tr;
 
 /// What a tool is about, which decides whether it has to be allowed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -131,7 +132,12 @@ pub fn tool(name: &str) -> Option<&'static Tool> {
 impl Tool {
     pub fn spec(&self) -> ToolSpec {
         let input = (self.input)().schema();
-        ToolSpec { name: self.name.to_owned(), description: self.about.to_owned(), input }
+        ToolSpec { name: self.name.to_owned(), description: self.described(), input }
+    }
+
+    /// What it is for, with the names of buttons as the user has them.
+    pub fn described(&self) -> String {
+        self.about.replace("{save_script}", tr!("ai-save-script"))
     }
 }
 
@@ -555,9 +561,17 @@ pub fn called(app: &App, id: &str) -> String {
 pub fn all_called(app: &App, ids: &[String]) -> String {
     let names: Vec<String> = ids.iter().take(3).map(|id| called(app, id)).collect();
     match ids.len() {
-        0 => "nothing".to_owned(),
-        n if n > 3 => format!("{} and {} more", names.join(", "), n - 3),
+        0 => tr!("ai-nothing").to_owned(),
+        n if n > 3 => tr!("ai-and-more", names = names.join(", "), n = n - 3),
         _ => names.join(", "),
+    }
+}
+
+/// What a tool says after what it does, where that is shown on the map as well.
+fn and_on_the_map(input: &Input) -> String {
+    match input.flag("on_map") {
+        Some(true) => format!(", {}", tr!("ai-does-and-map")),
+        _ => String::new(),
     }
 }
 

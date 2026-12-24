@@ -20,7 +20,6 @@ use egui::text::TextFormat;
 use egui::{Align2, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
 use tsmodel::{Dataset, GroupId, GroupKind, SeriesId, SeriesInfo, Unit};
 
-use crate::ai::pane::{ASK_AI, ASK_AI_HINT};
 use crate::app::{Action, App, Selection, SeriesData};
 use crate::carbon::{self, Button, Hint, Icon, Size};
 use crate::chrome;
@@ -35,6 +34,7 @@ use crate::post::{self, Derived, MadeOf, Order, ScriptKind};
 use crate::search::Pattern;
 use crate::tab::Tab;
 use crate::text;
+use crate::tr;
 use crate::units::{self, QuantityFilter};
 
 /// What of a result's name to highlight; None for one that did not match and is listed for what
@@ -750,7 +750,7 @@ fn after(icon: Rect) -> f32 {
 pub fn show(ui: &mut Ui, app: &mut App) {
     app.tree.drawn = Drawn::default();
     search_field(ui, app);
-    let more = carbon::accordion("Additional Options").id_salt("tree options").no_line();
+    let more = carbon::accordion(tr!("tree-options")).id_salt("tree options").no_line();
     app.tree.drawn.options = Some(more.show(ui, |ui| options(ui, app)).0.rect);
     ui.add_space(4.0);
 
@@ -776,30 +776,36 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     .map(|d| d.series.len())
                     .sum();
                 let total = total + app.post.results.len();
-                let text = format!("{} of {} series", app.tree.matches, total);
+                let text = tr!("tree-count", shown = app.tree.matches, all = total);
                 ui.label(carbon::numbers_in(&text, carbon::LABEL, t.text_secondary));
                 ui.add_space(4.0);
             }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 1.0;
-                let kpis = app.on_kpis();
-                let half = match kpis {
-                    true => ui.available_width(),
-                    false => ((ui.available_width() - 1.0) / 2.0).floor(),
-                };
+            let kpis = app.on_kpis();
+            // Side by side, or one over the other where that is too narrow for what they say.
+            let half = ((ui.available_width() - 1.0) / 2.0).floor();
+            let need = [tr!("tree-remove-all"), tr!("tree-select-all")]
+                .map(|text| Button::primary(text).least_width(ui));
+            let beside = !kpis && need.iter().all(|need| *need <= half);
+            let half = if beside { half } else { ui.available_width() };
+            let layout = match beside {
+                true => egui::Layout::left_to_right(egui::Align::Center),
+                false => egui::Layout::top_down(egui::Align::Min),
+            };
+            let size = egui::vec2(ui.available_width(), 0.0);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::splat(1.0);
                 let (any, hint) = match app.on_a_page() {
-                    _ if kpis => (
-                        app.kpi.pages.active().root.is_some(),
-                        "Remove every table on the tab that is open, and its KPIs",
-                    ),
-                    true => (!plotted.is_empty(), "Take every plot off the tab that is open"),
+                    _ if kpis => {
+                        (app.kpi.pages.active().root.is_some(), tr!("tree-remove-all-tables"))
+                    }
+                    true => (!plotted.is_empty(), tr!("tree-remove-all-page")),
                     false => (
                         !plotted.is_empty() || !app.geo.on_map().is_empty(),
-                        "Untick every time series: the plot pane and the map are emptied",
+                        tr!("tree-remove-all-plots"),
                     ),
                 };
                 if ui
-                    .add_enabled(any, Button::secondary("Remove All").width(half))
+                    .add_enabled(any, Button::secondary(tr!("tree-remove-all")).width(half))
                     .hint(hint)
                     .clicked()
                 {
@@ -959,15 +965,10 @@ fn empty(ui: &mut Ui, app: &mut App) {
     ui.add_space(32.0);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        ui.label(RichText::new("No files open").font(carbon::semibold(carbon::BODY)));
-        ui.label(
-            RichText::new(
-                "Open MDF, RPC III, Parquet, HDF5 or CSV files, or drop them onto the window.",
-            )
-            .color(t.text_secondary),
-        );
+        ui.label(RichText::new(tr!("tree-empty")).font(carbon::semibold(carbon::BODY)));
+        ui.label(RichText::new(tr!("tree-empty.hint")).color(t.text_secondary));
         ui.add_space(8.0);
-        if ui.add(Button::primary("Open Files").icon(Icon::FolderOpen)).clicked() {
+        if ui.add(Button::primary(tr!("tree-open-files")).icon(Icon::FolderOpen)).clicked() {
             app.act(Action::OpenDialog);
         }
     });
@@ -982,13 +983,14 @@ pub fn select_all(app: &App) -> Vec<SeriesKey> {
 /// Select All: tick every series listed -- with a search, every one found.
 fn select_all_button(ui: &mut Ui, app: &mut App, plotted: &[SeriesKey], width: f32) {
     let any = app.tree.selectable.iter().any(|k| !plotted.contains(k));
-    let what = if app.tree.searching() { "series found" } else { "series" };
+    let (hint, disabled) = match app.tree.searching() {
+        true => (tr!("tree-select-all.hint-found"), tr!("tree-select-all.disabled-found")),
+        false => (tr!("tree-select-all.hint"), tr!("tree-select-all.disabled")),
+    };
     let response = ui
-        .add_enabled(any, Button::primary("Select All").width(width))
-        .hint(format!(
-            "Tick every one of the {what} that can be plotted: each gets a plot of its own"
-        ))
-        .hint_disabled(format!("Every one of the {what} that can be plotted is ticked"));
+        .add_enabled(any, Button::primary(tr!("tree-select-all")).width(width))
+        .hint(hint)
+        .hint_disabled(disabled);
     if response.clicked() {
         let keys = select_all(app);
         if keys.len() > SELECT_ALL_ASK {
@@ -1005,14 +1007,14 @@ fn confirm_many(ui: &mut Ui, app: &mut App) {
     let (title, text, go) = match &app.tree.confirm {
         None => return,
         Some(Confirm::Plot(keys)) => (
-            format!("Plot {} series?", keys.len()),
-            "Each gets a plot of its own. Reading them all may take a while.",
-            format!("Plot All {}", keys.len()),
+            tr!("tree-confirm-plot", n = keys.len()),
+            tr!("tree-confirm-plot.text"),
+            tr!("tree-confirm-plot.go", n = keys.len()),
         ),
         Some(Confirm::Add(orders)) => (
-            format!("Add KPIs {} times?", orders.len()),
-            "The script runs once for each of them. That may take a while.",
-            format!("Add All {}", orders.len()),
+            tr!("tree-confirm-kpis", n = orders.len()),
+            tr!("tree-confirm-kpis.text"),
+            tr!("tree-confirm-kpis.go", n = orders.len()),
         ),
     };
     let mut answer = None;
@@ -1022,7 +1024,7 @@ fn confirm_many(ui: &mut Ui, app: &mut App) {
             ui.label(text);
             ui.add_space(8.0);
         });
-        let [cancel, plot] = carbon::modal_buttons(ui, width, "Cancel", &go);
+        let [cancel, plot] = carbon::modal_buttons(ui, width, tr!("common-cancel"), &go);
         if cancel.clicked() {
             answer = Some(false);
         }
@@ -1050,11 +1052,9 @@ fn search_field(ui: &mut Ui, app: &mut App) {
     let head = Rect::from_min_size(row.min, Vec2::new(row.width(), carbon::HEAD_H));
     app.tree.drawn.head = Some(head);
     let mut ui_head = ui.new_child(UiBuilder::new().max_rect(head.expand2(Vec2::new(MARGIN, 0.0))));
-    let hint = "Search: eng*temp, speed …";
-    carbon::search(&mut ui_head, &mut app.tree.search, "tree search", hint, carbon::HEAD_H).hint(
-        "Wildcards: * any text, ? any one character.\n\
-         Several words: a series must match all of them.",
-    );
+    let hint = tr!("tree-search");
+    carbon::search(&mut ui_head, &mut app.tree.search, "tree search", hint, carbon::HEAD_H)
+        .hint(tr!("tree-search.hint"));
     // What is below it follows without a gap.
     let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
     ui.advance_cursor_after_rect(head);
@@ -1080,22 +1080,22 @@ fn options(ui: &mut Ui, app: &mut App) {
     let width = ui.available_width();
     ui.spacing_mut().item_spacing.y = 4.0;
     let label = match &f.unit {
-        None => "Any unit".to_owned(),
-        Some(u) if u.is_empty() => "(no unit)".to_owned(),
+        None => tr!("tree-any-unit").to_owned(),
+        Some(u) if u.is_empty() => tr!("tree-no-unit").to_owned(),
         Some(u) => u.clone(),
     };
     let units = &app.tree.units;
-    dropdown(ui, "Unit", "unit filter", label, width, |ui| {
-        carbon::option(ui, &mut f.unit, None, "Any unit");
+    dropdown(ui, tr!("tree-unit"), "unit filter", label, width, |ui| {
+        carbon::option(ui, &mut f.unit, None, tr!("tree-any-unit"));
         for (u, n) in units {
-            let text = if u.is_empty() { "(no unit)".to_owned() } else { u.clone() };
+            let text = if u.is_empty() { tr!("tree-no-unit").to_owned() } else { u.clone() };
             carbon::option(ui, &mut f.unit, Some(u.clone()), format!("{text}  ({n})"));
         }
     });
     // The physical quantity, as units.rs lists it: the six, Other and Unknown, the rest.
-    let label = f.quantity.map_or("Any quantity", QuantityFilter::label).to_owned();
-    dropdown(ui, "Quantity", "quantity filter", label, width, |ui| {
-        carbon::option(ui, &mut f.quantity, None, "Any quantity");
+    let label = f.quantity.map_or(tr!("tree-any-quantity"), QuantityFilter::label).to_owned();
+    dropdown(ui, tr!("tree-quantity"), "quantity filter", label, width, |ui| {
+        carbon::option(ui, &mut f.quantity, None, tr!("tree-any-quantity"));
         let any = Pattern::new("", false);
         units::quantity_options(ui, &any, &mut f.quantity, true);
     });
@@ -1105,37 +1105,30 @@ fn options(ui: &mut Ui, app: &mut App) {
         name.job(&carbon::sans(carbon::BODY), egui::Color32::PLACEHOLDER).into()
     };
     let one = f.file.and_then(|id| app.files.iter().find(|x| x.id == id));
-    let label = one.map_or_else(|| "All files".into(), called);
+    let label = one.map_or_else(|| tr!("tree-all-files").into(), called);
     let files = &app.files;
-    dropdown(ui, "File", "file filter", label, width, |ui| {
-        carbon::option(ui, &mut f.file, None, "All files");
+    dropdown(ui, tr!("tree-file"), "file filter", label, width, |ui| {
+        carbon::option(ui, &mut f.file, None, tr!("tree-all-files"));
         for file in files {
             carbon::option(ui, &mut f.file, Some(file.id), called(file));
         }
     });
-    carbon::checkbox(ui, &mut f.case_sensitive, "Match Case");
+    carbon::checkbox(ui, &mut f.case_sensitive, tr!("tree-match-case"));
     let aliases = &mut app.settings.search_aliases;
-    let by_alias = carbon::checkbox(ui, aliases, "Search Aliases Too");
+    let by_alias = carbon::checkbox(ui, aliases, tr!("tree-search-aliases"));
     app.tree.drawn.by_alias = Some(by_alias.rect);
-    by_alias.hint(
-        "A file or a series is found by the alias it was given and by its name; off, by its name \
-         alone. In the lists channels are picked from, too",
-    );
-    carbon::checkbox(ui, &mut f.search_comments, "Search Comments and Units Too");
-    carbon::checkbox(ui, &mut f.only_plotted, "Only Plotted Series");
-    carbon::checkbox(ui, &mut f.only_unclear, "Only Series with Unclear Time");
-    carbon::checkbox(
-        ui,
-        &mut f.hide_unplottable,
-        "Hide series that cannot be plotted (text, bytes)",
-    );
-    carbon::checkbox(ui, &mut f.hide_empty, "Hide Empty Series");
+    by_alias.hint(tr!("tree-search-aliases.hint"));
+    carbon::checkbox(ui, &mut f.search_comments, tr!("tree-search-comments"));
+    carbon::checkbox(ui, &mut f.only_plotted, tr!("tree-only-plotted"));
+    carbon::checkbox(ui, &mut f.only_unclear, tr!("tree-only-unclear"));
+    carbon::checkbox(ui, &mut f.hide_unplottable, tr!("tree-hide-text"));
+    carbon::checkbox(ui, &mut f.hide_empty, tr!("tree-hide-empty"));
     let mut groups = !f.flat;
-    carbon::checkbox(ui, &mut groups, "Show Groups");
+    carbon::checkbox(ui, &mut groups, tr!("tree-show-groups"));
     f.flat = !groups;
-    carbon::checkbox(ui, &mut f.sort_by_name, "Sort by Name");
+    carbon::checkbox(ui, &mut f.sort_by_name, tr!("tree-sort"));
     ui.add_space(4.0);
-    let reset = Button::ghost("Reset Options").size(Size::Xs);
+    let reset = Button::ghost(tr!("tree-reset")).size(Size::Xs);
     let changed = *f != Filters::default() || !*aliases;
     if ui.add_enabled(changed, reset).clicked() {
         *f = Filters::default();
@@ -1217,11 +1210,7 @@ fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, rect: Rect) {
             series_row(ui, app, rect, &response, *key, *depth, hits)
         }
         Row::Empty { searching, .. } => {
-            let text = if *searching {
-                "No series match the search and options"
-            } else {
-                "No time series in this file"
-            };
+            let text = if *searching { tr!("tree-nothing-found") } else { tr!("tree-file-empty") };
             ui.painter().text(
                 egui::pos2(after(icon_rect(rect, 0)), rect.center().y),
                 Align2::LEFT_CENTER,
@@ -1263,12 +1252,12 @@ fn file_row(
     let (tail, tail_colour) = match &file.status {
         Status::Opening => {
             let tail = match file.progress.found() {
-                0 => "opening…".to_owned(),
-                found => format!("{found} datasets…"),
+                0 => tr!("tree-opening").to_owned(),
+                found => tr!("tree-found", found = found),
             };
             (tail, t.text_secondary)
         }
-        Status::Loading => ("reading…".to_owned(), t.text_secondary),
+        Status::Loading => (tr!("tree-reading").to_owned(), t.text_secondary),
         Status::Failed(_) => ("failed".to_owned(), t.text_error),
         Status::Ready if app.tree.searching() => (format!("{shown}/{total}"), t.text_secondary),
         Status::Ready => (total.to_string(), t.text_secondary),
@@ -1285,10 +1274,8 @@ fn file_row(
     let unclear = file.unclear;
     if unclear > 0 {
         let r = warning(ui, rect, right);
-        ui.interact(r, ui.scope_id().with(("file warn", id)), Sense::hover()).hint(format!(
-            "{unclear} series have a time that was guessed or is missing.\n\
-             Select one to check it or to set it."
-        ));
+        ui.interact(r, ui.scope_id().with(("file warn", id)), Sense::hover())
+            .hint(tr!("tree-unclear", unclear = unclear));
         right = r.left() - 8.0;
     }
 
@@ -1337,7 +1324,8 @@ fn file_row(
             t.push_str(v);
         }
         if let Status::Failed(e) = &file.status {
-            t.push_str(&format!("\n\nCould not open: {e}"));
+            t.push_str("\n\n");
+            t.push_str(&tr!("tree-not-opened", error = e));
         }
         t
     };
@@ -1345,7 +1333,7 @@ fn file_row(
 
     // The close button.
     let close =
-        chrome::close_button(ui, close_rect, ui.scope_id().with(("close", id)), "Close the file");
+        chrome::close_button(ui, close_rect, ui.scope_id().with(("close", id)), tr!("tree-close"));
     if close.clicked() {
         app.act(Action::CloseFile(id));
         return;
@@ -1393,17 +1381,15 @@ fn dbc_button(ui: &mut Ui, file: &OpenFile, rect: Rect) -> egui::Response {
     }
     let mut hint = if loaded {
         let names: Vec<&str> = file.dbcs.iter().map(|d| d.name.as_str()).collect();
-        format!("Decoded with {}.\nClick to load another DBC file.", names.join(", "))
+        tr!("tree-decoded", files = names.join(", "))
     } else {
-        "The file holds CAN frames: click to load a DBC file that decodes them.".to_owned()
+        tr!("tree-has-can").to_owned()
     };
     if busy {
-        hint = "Decoding the CAN frames…".to_owned();
+        hint = tr!("tree-decoding").to_owned();
     } else if !loaded && !file.embedded_dbcs.is_empty() {
-        hint.push_str(match file.embedded_dbcs.len() {
-            1 => "\nA DBC file is attached to it: select the file to apply it.",
-            _ => "\nDBC files are attached to it: select the file to apply them.",
-        });
+        hint.push('\n');
+        hint.push_str(&tr!("tree-dbc-attached", n = file.embedded_dbcs.len()));
     }
     response.hint(hint)
 }
@@ -1493,7 +1479,7 @@ fn name_look(
 fn remove_kpis_button(ui: &mut Ui, app: &mut App, rect: Rect, of: MadeOf) {
     app.tree.drawn.kpis.push((of, rect));
     let id = egui::Id::unique(("remove kpis", of));
-    if chrome::close_button(ui, rect, id, "Remove its KPIs from the tables").clicked() {
+    if chrome::close_button(ui, rect, id, tr!("tree-remove-kpis-row")).clicked() {
         app.act(Action::RemoveKpis(of));
     }
 }
@@ -1542,15 +1528,19 @@ fn series_row(
         }
         carbon::paint_checkbox(ui.painter(), t, box_rect, plotted, plottable);
         let tick = if marks {
-            tick.hint(if plotted { "Hide the highlights" } else { "Show the highlights" })
+            tick.hint(if plotted {
+                tr!("tree-highlights-hide")
+            } else {
+                tr!("tree-highlights-show")
+            })
         } else if plottable {
-            tick.hint(if plotted { "Remove from the plot" } else { "Plot" })
+            tick.hint(if plotted { tr!("tree-unplot") } else { tr!("tree-plot") })
         } else if kind == ScriptKind::Kpi {
-            tick.hint("KPIs are in the tables of the KPIs tab")
+            tick.hint(tr!("tree-kpis-elsewhere"))
         } else if numbers {
-            tick.hint("It is not over time: it is drawn in the Analysis tab")
+            tick.hint(tr!("tree-analysis-elsewhere"))
         } else {
-            tick.hint(format!("{} values cannot be plotted", s.dtype))
+            tick.hint(tr!("tree-cannot-plot", kind = s.dtype.to_string()))
         };
         if tick.clicked() {
             app.act(toggle());
@@ -1586,9 +1576,11 @@ fn series_row(
         let failure = d.failure.clone().filter(|_| !d.busy());
         // What it waits for: Python, or another one.
         let waits = d.keeps_waiting().then(|| match app.post.doing().filter(|_| d.runs()) {
-            Some(doing) if !doing.says().is_empty() => format!("Being made: {}", doing.says()),
-            Some(_) => "Being made".to_owned(),
-            None => "Waits for its turn".to_owned(),
+            Some(doing) if !doing.says().is_empty() => {
+                tr!("tree-being-made-with", doing = doing.says())
+            }
+            Some(_) => tr!("tree-being-made").to_owned(),
+            None => tr!("tree-waits").to_owned(),
         });
         (listed_as(d, &app.tree.elsewhere), has_settings, waits, failure)
     });
@@ -1742,32 +1734,32 @@ fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf) {
             alias_items(ui, app, of);
         }
         if derives {
-            let item = carbon::menu_item(ui, post::ui::START);
-            app.tree.drawn.menu.push((post::ui::START.to_owned(), item.rect));
-            if item.hint(post::ui::START_HINT).clicked() {
+            let item = carbon::menu_item(ui, tr!("post-start"));
+            app.tree.drawn.menu.push((tr!("post-start").to_owned(), item.rect));
+            if item.hint(tr!("post-start.hint")).clicked() {
                 app.act(Action::DeriveDialog(source, None));
                 ui.close();
             }
         }
-        let item = carbon::menu_item(ui, ASK_AI);
-        app.tree.drawn.menu.push((ASK_AI.to_owned(), item.rect));
-        if item.hint(ASK_AI_HINT).clicked() {
+        let item = carbon::menu_item(ui, tr!("ai-ask"));
+        app.tree.drawn.menu.push((tr!("ai-ask").to_owned(), item.rect));
+        if item.hint(tr!("ai-ask.hint")).clicked() {
             app.act(Action::AskAi(vec![source]));
             ui.close();
         }
         if let Some(d) = app.result(source.file()).filter(|d| app.is_elsewhere(d.id)) {
             let (id, of) = (d.id, d.source);
-            let item = carbon::menu_item(ui, MOVE_BACK);
-            app.tree.drawn.menu.push((MOVE_BACK.to_owned(), item.rect));
-            if item.hint("List it under what it was made from again").clicked() {
+            let item = carbon::menu_item(ui, tr!("tree-move-back"));
+            app.tree.drawn.menu.push((tr!("tree-move-back").to_owned(), item.rect));
+            if item.hint(tr!("tree-move-back.hint")).clicked() {
                 app.act(Action::PlaceResult(id, Spot::Into(of)));
                 ui.close();
             }
         }
         if has_kpis {
-            let item = carbon::menu_danger_item(ui, REMOVE_KPIS);
-            app.tree.drawn.menu.push((REMOVE_KPIS.to_owned(), item.rect));
-            if item.hint("Take all that were made of it out of the tables").clicked() {
+            let item = carbon::menu_danger_item(ui, tr!("tree-remove-kpis"));
+            app.tree.drawn.menu.push((tr!("tree-remove-kpis").to_owned(), item.rect));
+            if item.hint(tr!("tree-remove-kpis.hint")).clicked() {
                 app.act(Action::RemoveKpis(source));
                 ui.close();
             }
@@ -1778,23 +1770,17 @@ fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf) {
     });
 }
 
-/// What lists a result under its source again, in its menu.
-pub const MOVE_BACK: &str = "Move Back to Its Source";
-
-/// What removes the KPIs of something, in its menu.
-pub const REMOVE_KPIS: &str = "Remove KPIs";
-
 /// What sets and removes an alias.
 fn alias_items(ui: &mut Ui, app: &mut App, of: Named) {
-    let set = carbon::menu_item(ui, "Set Alias…");
-    app.tree.drawn.menu.push(("Set Alias…".to_owned(), set.rect));
-    if set.hint("Another name for it, shown in italics before its own").clicked() {
+    let set = carbon::menu_item(ui, tr!("tree-set-alias"));
+    app.tree.drawn.menu.push((tr!("tree-set-alias").to_owned(), set.rect));
+    if set.hint(tr!("tree-set-alias.hint")).clicked() {
         app.act(Action::AliasDialog(of));
         ui.close();
     }
     if app.aliases.of(of).is_some() {
-        let remove = carbon::menu_item(ui, "Remove Alias");
-        app.tree.drawn.menu.push(("Remove Alias".to_owned(), remove.rect));
+        let remove = carbon::menu_item(ui, tr!("tree-remove-alias"));
+        app.tree.drawn.menu.push((tr!("tree-remove-alias").to_owned(), remove.rect));
         if remove.clicked() {
             app.act(Action::SetAlias(of, String::new()));
             ui.close();
@@ -1812,8 +1798,8 @@ fn series_items(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         let (id, attached) = (d.id, d.attached());
         carbon::menu_divider(ui);
         let (name, hint) = match attached {
-            false => ("Attach to Time", "Show them on every plot over time, and on the timeline"),
-            true => ("Detach from Time", "Show them on the plots of their series alone"),
+            false => (tr!("tree-attach"), tr!("tree-attach.hint")),
+            true => (tr!("tree-detach"), tr!("tree-detach.hint")),
         };
         let item = carbon::menu_item(ui, name);
         app.tree.drawn.menu.push((name.to_owned(), item.rect));
@@ -1829,10 +1815,10 @@ fn series_items(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     carbon::menu_divider(ui);
     let (name, hint, act) = match app.geo.on_map().contains(&key) {
         false => {
-            let hint = "Draw it beside its path, in the colors of its values";
-            ("Add to Map", hint, Action::AddToMap(vec![key]))
+            let hint = tr!("tree-add-to-map.hint");
+            (tr!("tree-add-to-map"), hint, Action::AddToMap(vec![key]))
         }
-        true => ("Remove from Map", "Its plot stays, if it has one", Action::TakeOffMap(key)),
+        true => (tr!("tree-off-map"), tr!("tree-off-map.hint"), Action::TakeOffMap(key)),
     };
     let item = carbon::menu_item(ui, name);
     app.tree.drawn.menu.push((name.to_owned(), item.rect));
@@ -1861,8 +1847,8 @@ impl AliasDraft {
 pub fn alias_dialog(ctx: &egui::Context, app: &mut App) {
     let Some(mut draft) = app.alias_draft.take() else { return };
     let (heading, name) = match draft.of {
-        Named::File(id) => ("Alias of the File", app.file(id).map(OpenFile::name)),
-        Named::Series(key) => ("Alias of the Series", app.info(key).map(|s| s.name.clone())),
+        Named::File(id) => (tr!("tree-alias-of-file"), app.file(id).map(OpenFile::name)),
+        Named::Series(key) => (tr!("tree-alias-of-series"), app.info(key).map(|s| s.name.clone())),
     };
     // It can be closed, or run anew by a script, behind the dialog.
     let Some(name) = name else { return };
@@ -1872,9 +1858,14 @@ pub fn alias_dialog(ctx: &egui::Context, app: &mut App) {
         let field = carbon::modal_body(ui, heading, |ui| {
             ui.label(carbon::key(ui, name));
             let size = Vec2::new(WIDTH - 32.0, 40.0);
-            carbon::name_field(ui, &mut draft.alias, "alias", "None", size, |text| {
-                Name::alias(text)
-            })
+            carbon::name_field(
+                ui,
+                &mut draft.alias,
+                "alias",
+                tr!("tree-alias-none"),
+                size,
+                |text| Name::alias(text),
+            )
         });
         if std::mem::take(&mut draft.fresh) {
             field.request_focus();
@@ -1890,7 +1881,8 @@ pub fn alias_dialog(ctx: &egui::Context, app: &mut App) {
         if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             answer = Some(true);
         }
-        let [cancel, set] = carbon::modal_buttons(ui, WIDTH, "Cancel", "Set Alias");
+        let [cancel, set] =
+            carbon::modal_buttons(ui, WIDTH, tr!("common-cancel"), tr!("tree-alias-go"));
         if cancel.clicked() {
             answer = Some(false);
         }
@@ -1931,12 +1923,8 @@ fn series_tooltip(
     if !path.is_empty() {
         ui.label(carbon::key(ui, path.join(" › ")));
     }
-    let facts = format!(
-        "{} · {} samples{}",
-        s.dtype,
-        s.len,
-        if unit.is_empty() { String::new() } else { format!(" · {unit}") }
-    );
+    let unit = if unit.is_empty() { String::new() } else { format!(" · {unit}") };
+    let facts = tr!("tree-facts", type = s.dtype.to_string(), n = s.len, unit = unit);
     ui.label(carbon::numbers_in(&facts, carbon::BODY, t.text_primary));
     if let Some(c) = &s.comment {
         ui.label(c);
@@ -1948,15 +1936,15 @@ fn series_tooltip(
         if let Some(tb) = ds.time_base(s.time_base) {
             carbon::warning_label(
                 ui,
-                RichText::new(text::quoted(tb.note.as_deref().unwrap_or("The time is a guess")))
+                RichText::new(text::quoted(tb.note.as_deref().unwrap_or(tr!("tree-time-guess"))))
                     .color(t.text_warning),
             );
         }
     }
     let hint = if !s.dtype.is_plottable() {
-        "Not plottable; select it to see its details."
+        tr!("tree-tooltip-not-plottable")
     } else {
-        "Tick or double-click to plot · drag into the plot pane"
+        tr!("tree-tooltip-plot")
     };
     ui.label(carbon::key(ui, hint));
 }

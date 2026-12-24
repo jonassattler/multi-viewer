@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 use super::chat::Entry;
 use super::tools::{self, Rule, Rules};
 use crate::files::replace;
+use crate::{i18n, tr};
 
 const README: &str = include_str!("../../assets/llm/README.md");
 const FOLDERS: [&str; 5] = ["knowledge", "tools", "chats", "drafts", "scratch"];
@@ -32,7 +33,7 @@ pub fn prepare(folder: &Path) -> Result<(), String> {
         Ok::<(), String>(())
     };
     write("README.md", README, false)?;
-    write("TOOLS.md", &reference(), true)?;
+    write("TOOLS.md", &i18n::in_english(reference), true)?;
     let all = tools::all().map(|t| (t.name.to_owned(), json!(Rule::Default)));
     let all = serde_json::to_string_pretty(&Value::Object(all.collect())).unwrap_or_default();
     write("tools.json", &format!("{all}\n"), false)
@@ -50,7 +51,7 @@ fn reference() -> String {
         }
         out.push_str(&format!("\n## {}\n", kind.title()));
         for tool in of {
-            out.push_str(&format!("\n### {}\n\n{}\n", tool.name, tool.about));
+            out.push_str(&format!("\n### {}\n\n{}\n", tool.name, tool.described()));
             if tool.always {
                 out.push_str("\nAlways asks, unless `tools.json` allows it.\n");
             }
@@ -83,10 +84,7 @@ pub fn rules(folder: &Path) -> Result<Rules, String> {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let rule = |(name, v): (String, Value)| match serde_json::from_value(v.clone()) {
         Ok(rule) => Ok((name, rule)),
-        Err(_) => Err(format!(
-            "{}: \"{name}\" has to be \"default\", \"off\", \"ask\" or \"allow\", and not {v}",
-            path.display()
-        )),
+        Err(_) => Err(tr!("ai-rule-wrong", path = path.display(), name = name, v = v.to_string())),
     };
     all.into_iter().map(rule).collect()
 }

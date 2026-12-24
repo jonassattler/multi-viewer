@@ -9,6 +9,7 @@ use crate::export::ui::legend_fields;
 use crate::files::DISTINCT_MOST;
 use crate::names::Legend;
 use crate::settings::{LineMode, LineWidths, Settings};
+use crate::tr;
 
 /// What is picked in the dialog, not applied yet.
 #[derive(Clone, Debug, PartialEq)]
@@ -122,7 +123,7 @@ const SWATCHES: usize = 10;
 pub fn window(ctx: &Context, draft: &mut Draft, dark: bool, geom: &mut Geom) -> Option<bool> {
     let mut answer = None;
     let modal = carbon::modal(ctx, "plot settings", MODAL_W, |ui| {
-        carbon::modal_body(ui, "Plot Settings", |ui| {
+        carbon::modal_body(ui, tr!("chrome-plot-settings"), |ui| {
             let most = (ui.ctx().content_rect().height() - AROUND).max(120.0);
             egui::ScrollArea::vertical().max_height(most).show(ui, |ui| {
                 ui.horizontal_top(|ui| {
@@ -137,7 +138,8 @@ pub fn window(ctx: &Context, draft: &mut Draft, dark: bool, geom: &mut Geom) -> 
                 });
             });
         });
-        let [discard, apply] = carbon::modal_buttons(ui, MODAL_W, "Discard", "Apply");
+        let [discard, apply] =
+            carbon::modal_buttons(ui, MODAL_W, tr!("common-discard"), tr!("common-apply"));
         if discard.clicked() {
             answer = Some(false);
         }
@@ -155,26 +157,17 @@ pub fn window(ctx: &Context, draft: &mut Draft, dark: bool, geom: &mut Geom) -> 
 
 /// How lines are drawn.
 fn of_lines(ui: &mut Ui, draft: &mut Draft, dark: bool, geom: &mut Geom) {
-    ui.label(carbon::key(ui, "Line Width"));
+    ui.label(carbon::key(ui, tr!("options-line-width")));
     let one = crate::app::palette(&draft.palette, dark).first().copied();
     let one = one.map_or(ui.visuals().text_color(), plotcore_egui::colour);
     let rows = [
-        (
-            &mut draft.lines.one,
-            "One Color",
-            "How wide the line of a plot is. Pictures that are exported start from it",
-        ),
-        (
-            &mut draft.lines.mapped,
-            "Color Map",
-            "How wide it is when it has the color of its values: in a thin line those are hard to \
-             tell apart",
-        ),
+        (&mut draft.lines.one, tr!("plots-one-color"), tr!("options-line-one.hint")),
+        (&mut draft.lines.mapped, tr!("plots-color-map"), tr!("options-line-mapped.hint")),
     ];
     for (n, (width, name, hint)) in rows.into_iter().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            let value = egui::DragValue::new(width)
+            let value = carbon::number(width)
                 .range(LineWidths::RANGE)
                 .speed(0.02)
                 .max_decimals(2)
@@ -195,7 +188,7 @@ fn of_lines(ui: &mut Ui, draft: &mut Draft, dark: bool, geom: &mut Geom) {
         });
     }
     ui.add_space(PART_GAP - 8.0);
-    ui.label(carbon::key(ui, "Lines"));
+    ui.label(carbon::key(ui, tr!("options-lines")));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
         geom.modes = LineMode::ALL.map(|m| {
@@ -207,24 +200,19 @@ fn of_lines(ui: &mut Ui, draft: &mut Draft, dark: bool, geom: &mut Geom) {
     });
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
-        let value = egui::DragValue::new(&mut draft.few_values)
+        let value = carbon::number(&mut draft.few_values)
             .range(0..=DISTINCT_MOST)
             .speed(1.0)
             .update_while_editing(false);
         let field = carbon::number_field(ui, Vec2::new(FIELD_W, FIELD_H), value);
         geom.few_values = field.rect;
-        let hint = "A series that has no more different values than this is drawn as a staircase: \
-                    each value is held until the next one. Integers are, however many they have. \
-                    The Plot Options of a plot change it for that one. 0: only integers";
+        let hint = tr!("options-staircase.hint");
         field.hint(hint);
-        ui.add(egui::Label::new("Staircase Up to This Many Values").extend()).hint(hint);
+        ui.add(egui::Label::new(tr!("options-staircase")).extend()).hint(hint);
     });
-    let smooth = carbon::checkbox(ui, &mut draft.antialias, "Antialiasing");
+    let smooth = carbon::checkbox(ui, &mut draft.antialias, tr!("options-smooth"));
     geom.antialias = smooth.rect;
-    smooth.hint(
-        "Smooth edges, which egui feathers; off, plotcore's own triangles, sharper and a little \
-         cheaper with very many lines",
-    );
+    smooth.hint(tr!("options-smooth.hint"));
 }
 
 /// A line in the colours of its values, from the first to the last.
@@ -235,17 +223,13 @@ fn mapped_line(ui: &Ui, rect: Rect, colours: &[Color32], width: f32) {
 
 /// What plots show of their values, and what they say.
 fn of_values(ui: &mut Ui, draft: &mut Draft, geom: &mut Geom) {
-    ui.label(carbon::key(ui, "Values"));
-    let fit = carbon::checkbox(ui, &mut draft.auto_fit_other, "Auto Fit Other");
+    ui.label(carbon::key(ui, tr!("options-values")));
+    let fit = carbon::checkbox(ui, &mut draft.auto_fit_other, tr!("options-fit-others"));
     geom.auto_fit_other = fit.rect;
-    fit.hint(
-        "When a plot is zoomed or moved, the other plots fit their y axis to the time they now \
-         show. Off, they keep their y axis. Their time follows either way, and the plot under the \
-         pointer never refits.",
-    );
-    let units = carbon::checkbox(ui, &mut draft.units_in_readout, "Show Units in Readout");
+    fit.hint(tr!("options-fit-others.hint"));
+    let units = carbon::checkbox(ui, &mut draft.units_in_readout, tr!("options-readout-units"));
     geom.units_in_readout = units.rect;
-    units.hint("Off, the cursors say values without their units");
+    units.hint(tr!("options-readout-units.hint"));
     ui.add_space(PART_GAP - 8.0);
     let width = (LEFT_W - 8.0) / 2.0;
     geom.legend = legend_fields(ui, &mut draft.legend, width, false, &mut geom.legend_list);
@@ -254,7 +238,7 @@ fn of_values(ui: &mut Ui, draft: &mut Draft, geom: &mut Geom) {
 /// The palettes that plots take their colours from, one under the other.
 fn palettes(ui: &mut Ui, draft: &mut Draft, dark: bool, geom: &mut Geom) {
     ui.spacing_mut().item_spacing.y = 4.0;
-    ui.label(carbon::key(ui, "Colors"));
+    ui.label(carbon::key(ui, tr!("plots-colors")));
     let right = ui.max_rect().right();
     for name in crate::app::palette_names() {
         let colours = crate::app::palette(&name, dark);
@@ -277,8 +261,8 @@ fn palettes(ui: &mut Ui, draft: &mut Draft, dark: bool, geom: &mut Geom) {
 /// (colour-blind).
 fn palette_label(name: &str) -> String {
     match name {
-        "safe" => "Safe (color-blind, both themes)".to_owned(),
-        "carbon" => "Carbon (default)".to_owned(),
+        "safe" => tr!("options-palette-safe").to_owned(),
+        "carbon" => tr!("options-palette-carbon").to_owned(),
         "okabe-ito" => "Okabe-Ito".to_owned(),
         _ => {
             let mut c = name.chars();

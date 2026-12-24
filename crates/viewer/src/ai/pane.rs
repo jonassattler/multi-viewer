@@ -20,10 +20,7 @@ use super::{markdown, setup, Act, AiSettings, Link, Saving};
 use crate::app::App;
 use crate::carbon::{self, Button, Dropdown, Hint, Icon, Severity, Size};
 use crate::post::source::Source;
-
-/// What the menus of what is open have, to ask something about it.
-pub const ASK_AI: &str = "Ask AI About This";
-pub const ASK_AI_HINT: &str = "Point at it in the AI Chat, and write what you want to know";
+use crate::tr;
 
 /// The panel's margins at the left and the right.
 pub const MARGIN: f32 = 12.0;
@@ -115,21 +112,20 @@ fn head(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
         (rect, response.hint(hint).clicked())
     };
     if app.settings.ai.server.is_some() {
-        let (rect, clicked) =
-            button(ui, Icon::Settings, "settings", "The server, its key, and chats");
+        let (rect, clicked) = button(ui, Icon::Settings, "settings", tr!("ai-settings.hint"));
         drawn.settings = Some(rect);
         if clicked {
             let open = app.ai.setup.is_none();
             app.ai.act(Act::Setup(open));
         }
         if app.ai.setup.is_none() {
-            let (rect, clicked) = button(ui, Icon::Recent, "chats", "Earlier chats");
+            let (rect, clicked) = button(ui, Icon::Recent, "chats", tr!("ai-chats.hint"));
             drawn.chats = Some(rect);
             if clicked {
                 let open = app.ai.chats.is_none();
                 app.ai.act(Act::List(open));
             }
-            let (rect, clicked) = button(ui, Icon::Add, "new", "New chat");
+            let (rect, clicked) = button(ui, Icon::Add, "new", tr!("ai-new.hint"));
             drawn.new = Some(rect);
             if clicked {
                 app.ai.act(Act::List(false));
@@ -142,7 +138,7 @@ fn head(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
     let label = Rect::from_center_size(middle, Vec2::splat(carbon::AI_XS));
     let title = app.ai.chat.as_ref().map(|c| c.head.title.as_str()).filter(|t| !t.is_empty());
     let title = title.filter(|_| app.ai.chats.is_none() && app.ai.setup.is_none());
-    let title = title.unwrap_or("AI Chat").to_owned();
+    let title = title.unwrap_or(tr!("ai-title")).to_owned();
     let room = (label.left() - row.left() - 8.0).max(16.0);
     let font = carbon::semibold(16.0);
     let text = RichText::new(&title).font(font);
@@ -163,18 +159,17 @@ fn head(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
 
 /// What the label of the chat says.
 fn about(ui: &mut Ui, model: Option<&str>, server: Option<&Server>) {
-    let says = "A language model answers here. It looks at your files and works the viewer with \
-                tools, and each one it uses has a line in the chat. It can be wrong: check what \
-                matters.";
-    let place = server.map(Server::place).filter(|h| !h.is_empty());
-    let goes = place.map(|h| {
-        let goes = if h == super::settings::HERE { "stays on" } else { "goes to" };
-        format!("What you write, and what it looks at to answer, {goes} {h}.")
+    let says = tr!("ai-about");
+    let goes = server.map(|s| s.connection(None)).filter(|c| !c.host().is_empty()).map(|c| match c
+        .is_here()
+    {
+        true => tr!("ai-about-here").to_owned(),
+        false => tr!("ai-about-goes", host = c.host()),
     });
     let says: Vec<&str> = std::iter::once(says).chain(goes.as_deref()).collect();
-    explained(ui, "AI Chat", &says, model);
+    explained(ui, tr!("ai-title"), &says, model);
     if let Some(name) = server.map(|s| s.name.trim()).filter(|name| !name.is_empty()) {
-        fact(ui, "Connection", name);
+        fact(ui, tr!("ai-connection"), name);
     }
 }
 
@@ -182,14 +177,14 @@ fn about(ui: &mut Ui, model: Option<&str>, server: Option<&Server>) {
 fn explained(ui: &mut Ui, title: &str, says: &[&str], model: Option<&str>) {
     let t = carbon::of(ui);
     ui.spacing_mut().item_spacing.y = 4.0;
-    ui.label(RichText::new("AI Explained").size(carbon::LABEL).color(t.text_secondary));
+    ui.label(RichText::new(tr!("ai-explained")).size(carbon::LABEL).color(t.text_secondary));
     ui.label(RichText::new(title).font(carbon::sans(carbon::HEADING)));
     for says in says {
         ui.add_space(8.0);
         ui.label(*says);
     }
     if let Some(model) = model {
-        fact(ui, "Model", model);
+        fact(ui, tr!("ai-model"), model);
     }
 }
 
@@ -211,10 +206,9 @@ fn chats(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
         ui.add_space(8.0);
         if all.is_empty() {
             let text = match app.settings.ai.keep_chats {
-                true => "There are no earlier chats.",
+                true => tr!("ai-no-chats"),
                 false => {
-                    "There are no earlier chats: they are not kept, as is set in the settings \
-                          of the chat."
+                    tr!("ai-no-chats-kept")
                 }
             };
             ui.label(RichText::new(text).color(carbon::of(ui).text_secondary));
@@ -233,13 +227,13 @@ fn chats(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
                         .max_rect(rect)
                         .layout(Layout::left_to_right(Align::Center)),
                 );
-                row.label("Delete this chat?");
-                let delete = row.add(Button::danger("Delete"));
-                let hint = "With the scripts it wrote that you did not save";
+                row.label(tr!("ai-delete-sure"));
+                let delete = row.add(Button::danger(tr!("ai-delete")));
+                let hint = tr!("ai-delete.hint");
                 if delete.clone().hint(hint).clicked() {
                     acts.push(Act::Delete(head.id.clone()));
                 }
-                if row.add(Button::ghost("Cancel")).clicked() {
+                if row.add(Button::ghost(tr!("common-cancel"))).clicked() {
                     deleting = None;
                 }
                 drawn.listed.push((head.id.clone(), rect, delete.rect));
@@ -270,7 +264,7 @@ fn chats(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
                 acts.push(if here { Act::List(false) } else { Act::Open(head.id.clone()) });
             }
             let gone = carbon::danger_icon_button_at(ui, trash, id.with("delete"), Icon::TrashCan);
-            if gone.hint("Delete this chat…").clicked() {
+            if gone.hint(tr!("ai-delete-chat.hint")).clicked() {
                 deleting = Some(head.id.clone());
             }
             drawn.listed.push((head.id.clone(), rect, trash));
@@ -294,7 +288,7 @@ fn stamp(entry: &Entry, width: f32, under: impl Hash) -> u64 {
         }
         Entry::Note(note) => (4, note.text.len(), note.goes_on).hash(&mut h),
     }
-    (width as u32, under).hash(&mut h);
+    (width as u32, under, crate::i18n::current()).hash(&mut h);
     h.finish()
 }
 
@@ -371,14 +365,8 @@ fn hello(ui: &mut Ui, app: &mut App) {
     let t = carbon::of(ui);
     ui.spacing_mut().item_spacing.y = 8.0;
     ui.add_space(24.0);
-    ui.label(RichText::new("Ask about your data").font(carbon::sans(GREETING)));
-    ui.label(
-        RichText::new(
-            "It can look at the files that are open, plot, mark and derive for you, and write \
-             scripts where none fits.",
-        )
-        .color(t.text_secondary),
-    );
+    ui.label(RichText::new(tr!("ai-begin")).font(carbon::sans(GREETING)));
+    ui.label(RichText::new(tr!("ai-begin-about")).color(t.text_secondary));
     ui.add_space(16.0);
     // What can be asked of what is open; a click writes it, to be changed and sent.
     let series = match app.selection {
@@ -386,9 +374,9 @@ fn hello(ui: &mut Ui, app: &mut App) {
         _ => "…".to_owned(),
     };
     let asks = [
-        "What is in the files that are open?".to_owned(),
-        format!("Where are large values in {series}?"),
-        format!("Compare {series} with …"),
+        tr!("ai-try-files").to_owned(),
+        tr!("ai-try-large", series = series),
+        tr!("ai-try-compare", series = series),
     ];
     for ask in asks {
         if carbon::chat_button(ui, &ask).clicked() {
@@ -415,7 +403,7 @@ fn entry(
         }
         Entry::Thought(text) => {
             let now = last && chat.at_work();
-            let name = if now { "Thinking" } else { "Thought" };
+            let name = if now { tr!("ai-thinking") } else { tr!("ai-thought") };
             let (rect, open) = line(ui, None, name, false);
             if now {
                 carbon::processing(ui, state_at(rect).expand(8.0));
@@ -561,13 +549,14 @@ fn did(ui: &mut Ui, did: &Did, drawn: &mut Drawn) {
     let t = carbon::of(ui);
     let icon = Some((icon_of(did.kind), t.icon_secondary));
     let after = match did.stage {
-        Stage::Denied => " · not allowed".to_owned(),
-        Stage::Stopped => " · stopped".to_owned(),
-        Stage::Waits => " · waits".to_owned(),
+        Stage::Denied => Some(tr!("ai-denied")),
+        Stage::Stopped => Some(tr!("ai-stopped-here")),
+        Stage::Waits => Some(tr!("ai-waits-here")),
         // What the user answered.
-        Stage::Done if did.tool == ASK => format!(" · {}", did.returned),
-        _ => String::new(),
+        Stage::Done if did.tool == ASK => Some(did.returned.as_str()),
+        _ => None,
     };
+    let after = after.map_or(String::new(), |after| format!(" · {after}"));
     let (rect, open) = line(ui, icon, &format!("{}{after}", did.says), did.stage == Stage::Failed);
     let state = state_at(rect);
     match did.stage {
@@ -583,7 +572,7 @@ fn did(ui: &mut Ui, did: &Did, drawn: &mut Drawn) {
     }
     drawn.did.push(rect);
     if let Some(script) = &did.saved {
-        let text = format!("Saved as {script}");
+        let text = tr!("ai-saved-as", script = script);
         opened(ui, |ui| _ = carbon::helper(ui, text));
     }
     // What it saw the user sees as well.
@@ -594,7 +583,11 @@ fn did(ui: &mut Ui, did: &Did, drawn: &mut Drawn) {
         opened(ui, |ui| {
             given(ui, did);
             if !did.returned.is_empty() {
-                let name = if did.stage == Stage::Failed { "What went wrong" } else { "Returned" };
+                let name = if did.stage == Stage::Failed {
+                    tr!("ai-went-wrong")
+                } else {
+                    tr!("ai-returned")
+                };
                 ui.label(carbon::key(ui, name));
                 let text = pretty(&did.returned);
                 Source::of_text(text).show(ui, "returned", 280.0, true);
@@ -605,7 +598,7 @@ fn did(ui: &mut Ui, did: &Did, drawn: &mut Drawn) {
 
 /// What a tool was called with: programs as they are, and the rest by name.
 fn given(ui: &mut Ui, did: &Did) {
-    ui.label(carbon::key(ui, format!("Tool: {}", did.tool)));
+    ui.label(carbon::key(ui, tr!("ai-tool", tool = did.tool)));
     let Some(input) = did.input.as_object().filter(|input| !input.is_empty()) else { return };
     for (name, v) in input {
         match v {
@@ -679,59 +672,50 @@ fn viewer_asks(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
 /// What the AI wants to do, for the user to allow or not.
 fn card(ui: &mut Ui, app: &App, did: &Did, acts: &mut Vec<Act>, drawn: &mut Drawn) {
     let title = match did.kind {
-        Kind::Code if did.tool == WRITE_SCRIPT => "Use this script?",
-        Kind::Code if did.tool.starts_with("my_") => "Run your tool?",
-        Kind::Code => "Run this code?",
-        Kind::Talk => "Write this down?",
-        _ => "Allow this?",
+        Kind::Code if did.tool == WRITE_SCRIPT => tr!("ai-ask-script"),
+        Kind::Code if did.tool.starts_with("my_") => tr!("ai-ask-own"),
+        Kind::Code => tr!("ai-ask-code"),
+        Kind::Talk => tr!("ai-ask-note"),
+        _ => tr!("ai-ask-other"),
     };
     let what = match did.kind {
         Kind::Code if did.tool == WRITE_SCRIPT => {
-            "A language model wrote this script. It is not used before you allow it, and what it \
-             makes has the AI label."
+            tr!("ai-ask-script-about")
         }
         Kind::Code if did.tool.starts_with("my_") => {
-            "A language model wants to run this tool of yours, with what it wrote here. Nothing \
-             runs before you allow it."
+            tr!("ai-ask-own-about")
         }
-        Kind::Code => "A language model wrote this code. Nothing of it runs before you allow it.",
+        Kind::Code => tr!("ai-ask-code-about"),
         Kind::Talk => {
-            "A language model wrote this text. It is not kept before you allow it, and later chats \
-             can read it then."
+            tr!("ai-ask-note-about")
         }
-        _ => "A language model wants to do this. Nothing changes before you allow it.",
+        _ => tr!("ai-ask-other-about"),
     };
     ai_asks(ui, app, title, what, |ui| {
         ui.add(egui::Label::new(&did.says).wrap());
         given(ui, did);
         if did.kind == Kind::Code {
-            carbon::helper(
-                ui,
-                "It runs with your rights, and can read, change and send whatever you can. Read it \
-                 first.",
-            );
+            carbon::helper(ui, tr!("ai-rights"));
         }
         ui.horizontal(|ui| {
-            let allow = ui.add(Button::primary("Allow"));
+            let allow = ui.add(Button::primary(tr!("ai-allow")));
             if allow.clicked() {
                 acts.push(Act::Decide(Decision::Allow));
             }
-            let deny = ui.add(Button::secondary("Do Not Allow"));
+            let deny = ui.add(Button::secondary(tr!("ai-deny")));
             if deny.clicked() {
                 acts.push(Act::Decide(Decision::Deny(String::new())));
             }
             (drawn.allow, drawn.deny) = (Some(allow.rect), Some(deny.rect));
         });
-        carbon::helper(ui, "Or write below what it should do instead");
+        carbon::helper(ui, tr!("ai-deny-about"));
     });
 }
 
 /// What the AI asks.
 fn asked(ui: &mut Ui, app: &App, question: &Question, acts: &mut Vec<Act>, drawn: &mut Drawn) {
-    let what =
-        "A language model needs to know this to go on. It gets what you answer, and nothing \
-                else.";
-    ai_asks(ui, app, "The AI asks", what, |ui| {
+    let what = tr!("ai-asks-about");
+    ai_asks(ui, app, tr!("ai-asks"), what, |ui| {
         markdown::show(ui, &question.text);
         ui.add_space(4.0);
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -753,16 +737,16 @@ fn asked(ui: &mut Ui, app: &App, question: &Question, acts: &mut Vec<Act>, drawn
         }
         if question.several {
             let any = !app.ai.picked.is_empty();
-            let answer = ui.add_enabled(any, Button::primary("Answer"));
+            let answer = ui.add_enabled(any, Button::primary(tr!("ai-answer")));
             if answer.clicked() {
                 acts.push(Act::Decide(Decision::Answer(app.ai.picked.join(", "))));
             }
             drawn.allow = Some(answer.rect);
         }
         let or = if question.options.is_empty() {
-            "Write the answer below"
+            tr!("ai-answer-below")
         } else {
-            "Or write an answer below"
+            tr!("ai-answer-below-or")
         };
         carbon::helper(ui, or);
     });
@@ -772,10 +756,8 @@ fn asked(ui: &mut Ui, app: &App, question: &Question, acts: &mut Vec<Act>, drawn
 fn save_as(ui: &mut Ui, entry: usize, acts: &mut Vec<Act>, drawn: &mut Drawn) {
     ui.horizontal(|ui| {
         ui.add_space(16.0);
-        let button = Button::ghost("Save to Scripts…").size(Size::Sm).icon(Icon::Save);
-        let hint =
-            "It is a draft, and goes with this chat when that is deleted. Saved, it is among \
-                    your own scripts";
+        let button = Button::ghost(tr!("ai-save-script")).size(Size::Sm).icon(Icon::Save);
+        let hint = tr!("ai-save-script.hint");
         let button = ui.add(button).hint(hint);
         if button.clicked() {
             acts.push(Act::SaveAs(Some(entry)));
@@ -794,14 +776,20 @@ fn save(
     drawn: &mut Drawn,
 ) -> Saving {
     let kind = crate::post::bare(&saving.draft).split('/').next().unwrap_or_default().to_owned();
-    viewer_asks(ui, "Save to Scripts", |ui| {
+    viewer_asks(ui, tr!("ai-save-script-title"), |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         let size = Vec2::new(ui.available_width(), 32.0);
-        ui.label(carbon::key(ui, "Name of the file"));
+        ui.label(carbon::key(ui, tr!("ai-file-name")));
         let name = carbon::text_field(ui, &mut saving.name, "save as name", "", size);
         ui.add_space(4.0);
-        ui.label(carbon::key(ui, format!("Folder in {kind}")));
-        let folder = carbon::text_field(ui, &mut saving.folder, "save as folder", "None", size);
+        ui.label(carbon::key(ui, tr!("ai-folder-in", kind = kind)));
+        let folder = carbon::text_field(
+            ui,
+            &mut saving.folder,
+            "save as folder",
+            tr!("export-title-none"),
+            size,
+        );
         // Those there are, to be picked.
         let of = |s: &&crate::post::Script| s.kind.folder() == kind && !s.is_draft();
         let folders = app.post.scripts().iter().filter(of).map(|s| s.folders().join("/"));
@@ -823,21 +811,17 @@ fn save(
             let text = RichText::new(wrong).color(carbon::of(ui).text_error);
             ui.add(egui::Label::new(text).wrap());
         }
-        carbon::helper(
-            ui,
-            "It keeps its AI label. Once you have checked it, take that away under Options > Post \
-             Processing.",
-        );
+        carbon::helper(ui, tr!("ai-keeps-label"));
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let can = !saving.name.trim().is_empty();
-            let save = ui.add_enabled(can, Button::primary("Save"));
+            let save = ui.add_enabled(can, Button::primary(tr!("export-save")));
             let enter = (name.lost_focus() || folder.lost_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if save.clicked() || (enter && can) {
                 acts.push(Act::Save);
             }
-            let cancel = ui.add(Button::secondary("Cancel"));
+            let cancel = ui.add(Button::secondary(tr!("common-cancel")));
             if cancel.clicked() {
                 acts.push(Act::SaveAs(None));
             }
@@ -851,20 +835,20 @@ fn save(
 /// What was changed of what is seen can be taken back, and had again.
 fn undo(ui: &mut Ui, at: usize, can: Can, asks: bool, acts: &mut Vec<Act>, drawn: &mut Drawn) {
     if asks {
-        let title =
-            if can == Can::Undo { "Undo more than this?" } else { "Lose what was changed since?" };
+        let title = if can == Can::Undo { tr!("ai-undo-more") } else { tr!("ai-undo-since") };
         viewer_asks(ui, title, |ui| {
-            let text =
-                "Plots, the map or what was derived were changed since. That is taken back as \
-                        well.";
+            let text = tr!("ai-undo-about");
             ui.add(egui::Label::new(text).wrap());
             ui.horizontal(|ui| {
-                let all =
-                    ui.add(Button::primary(if can == Can::Undo { "Undo All" } else { "Redo" }));
+                let all = ui.add(Button::primary(if can == Can::Undo {
+                    tr!("ai-undo-all")
+                } else {
+                    tr!("ai-redo")
+                }));
                 if all.clicked() {
                     acts.push(Act::Undo(at, true));
                 }
-                let none = ui.add(Button::secondary("Cancel"));
+                let none = ui.add(Button::secondary(tr!("common-cancel")));
                 if none.clicked() {
                     acts.push(Act::KeepChanges);
                 }
@@ -876,16 +860,12 @@ fn undo(ui: &mut Ui, at: usize, can: Can, asks: bool, acts: &mut Vec<Act>, drawn
     }
     ui.horizontal(|ui| {
         let (name, hint) = match can {
-            Can::Undo => (
-                "Undo Changes",
-                "Have the plots, the map and what was derived as they were before. Files stay open \
-                 or closed as they are",
-            ),
-            Can::Redo => ("Redo", "Have what the AI changed again"),
+            Can::Undo => (tr!("ai-undo"), tr!("ai-undo.hint")),
+            Can::Redo => (tr!("ai-redo"), tr!("ai-redo.hint")),
             Can::Nothing => ("", ""),
         };
         if can != Can::Undo {
-            carbon::helper(ui, "Undone");
+            carbon::helper(ui, tr!("ai-undone"));
         }
         if !name.is_empty() {
             let button = Button::ghost(name).size(Size::Sm);
@@ -928,12 +908,12 @@ fn doing(ui: &mut Ui, chat: &Chat) {
     let writes_code = prepares == Some(Kind::Code);
     let text = match (&chat.waits, &chat.preparing, chat.entries.last()) {
         (Some(waits), ..) => waits.clone(),
-        (_, Some(tool), _) if tool == ASK => "Is about to ask something".to_owned(),
-        (_, Some(_), _) if writes_code => "Is writing code".to_owned(),
-        (_, Some(_), _) => "Is about to use a tool".to_owned(),
+        (_, Some(tool), _) if tool == ASK => tr!("ai-prepares-question").to_owned(),
+        (_, Some(_), _) if writes_code => tr!("ai-writes-code").to_owned(),
+        (_, Some(_), _) => tr!("ai-prepares-tool").to_owned(),
         (_, _, Some(Entry::Did(did))) if !did.stage.is_over() => return,
         (_, _, Some(Entry::Said(_) | Entry::Thought(_))) => return,
-        _ => "Waits for the model".to_owned(),
+        _ => tr!("ai-waits").to_owned(),
     };
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
@@ -965,18 +945,21 @@ fn below(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
     ui.add_space(4.0);
     // Said only where it has a name: the address is in the settings of the chat.
     let server = app.settings.ai.server.as_ref().map(|s| s.name.trim());
-    let to = server.filter(|name| !name.is_empty()).map(|name| format!(" to {name}"));
-    let to = to.unwrap_or_default();
+    let to = server.filter(|name| !name.is_empty()).map(str::to_owned);
     match &app.ai.link {
         Link::Failed(why) => {
             let why = why.clone();
             carbon::notification(ui, Severity::Error, |ui| {
-                ui.add(egui::Label::new(format!("There is no connection{to}. {why}")).wrap());
+                let says = match &to {
+                    Some(name) => tr!("ai-unconnected-to", name = name, why = why),
+                    None => tr!("ai-unconnected", why = why),
+                };
+                ui.add(egui::Label::new(says).wrap());
                 ui.horizontal(|ui| {
-                    if ui.add(Button::ghost("Try Again")).clicked() {
+                    if ui.add(Button::ghost(tr!("ai-again"))).clicked() {
                         app.ai.act(Act::Connect);
                     }
-                    if ui.add(Button::ghost("Settings")).clicked() {
+                    if ui.add(Button::ghost(tr!("kpi-settings"))).clicked() {
                         app.ai.act(Act::Setup(true));
                     }
                 });
@@ -985,7 +968,10 @@ fn below(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
         Link::Connecting => {
             ui.horizontal(|ui| {
                 ui.add(carbon::spinner(ui, 16.0));
-                ui.label(format!("Connecting{to}"));
+                ui.label(match &to {
+                    Some(name) => tr!("ai-connecting-to", name = name),
+                    None => tr!("ai-connecting").to_owned(),
+                });
             });
         }
         _ => {}
@@ -1007,34 +993,29 @@ fn approvals(ui: &mut Ui, app: &mut App, width: f32, drawn: &mut Drawn) {
         carbon::in_menu(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.spacing_mut().interact_size.y = 24.0;
-            let code = carbon::checkbox(ui, &mut set.ask_code, "Ask before running code").hint(
-                "Python that the AI writes, and your own tools, only run once you allowed it",
-            );
-            let view = carbon::checkbox(ui, &mut set.ask_ui, "Ask before changing the UI")
-                .hint("Plots, tabs, scripts and settings only change once you allowed it");
+            let code = carbon::checkbox(ui, &mut set.ask_code, tr!("ai-set-ask-code"))
+                .hint(tr!("ai-set-ask-code.hint"));
+            let view = carbon::checkbox(ui, &mut set.ask_ui, tr!("ai-set-ask-ui"))
+                .hint(tr!("ai-set-ask-ui.hint"));
             boxes = vec![code.rect, view.rect];
             ui.add_space(4.0);
             // Not stretched from edge to edge, as the lines of a menu are.
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                carbon::helper(
-                    ui,
-                    "It always asks before it opens or closes a file, and before it writes \
-                     something down for later chats.",
-                );
+                carbon::helper(ui, tr!("ai-always-asks"));
             });
         });
         ui.add_space(8.0);
     });
     drawn.asks = boxes;
-    drawn.approvals = Some(field.hint("What the AI has to ask you before it does it").rect);
+    drawn.approvals = Some(field.hint(tr!("ai-approvals.hint")).rect);
 }
 
 fn says_what_it_asks(set: &AiSettings) -> &'static str {
     match (set.ask_code, set.ask_ui) {
-        (true, true) => "Asks before both",
-        (true, false) => "Asks before code",
-        (false, true) => "Asks before UI",
-        (false, false) => "Does not ask",
+        (true, true) => tr!("ai-asks-both"),
+        (true, false) => tr!("ai-asks-code"),
+        (false, true) => tr!("ai-asks-ui"),
+        (false, false) => tr!("ai-asks-nothing"),
     }
 }
 
@@ -1077,8 +1058,7 @@ fn prompt(ui: &mut Ui, app: &mut App, asks: Option<bool>, drawn: &mut Drawn) {
                 if let Some(full) = full {
                     let text = RichText::new(format!("{:.0} %", full * 100.0)).size(carbon::LABEL);
                     let text = text.color(carbon::of(ui).text_helper);
-                    let hint = "So much of what the model can take is used by this chat. Near the \
-                                end the chat is summed up, and goes on with that";
+                    let hint = tr!("ai-full.hint");
                     ui.add(egui::Label::new(text).selectable(false)).hint(hint);
                 }
             });
@@ -1116,10 +1096,13 @@ fn pointed_at(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
             ui.painter().rect_filled(rect, TALL / 2.0, t.tag_gray.background);
             let at = egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0);
             ui.painter().galley(at, galley, t.text_primary);
-            tag.hint(format!("You point at {name}"));
+            tag.hint(tr!("ai-pointing.hint", name = name));
             let close = Rect::from_min_max(egui::pos2(rect.right() - TALL, rect.top()), rect.max);
             let id = ui.scope_id().with(("pointed at", of));
-            if carbon::icon_button_at(ui, close, id, Icon::Close).hint("Not about this").clicked() {
+            if carbon::icon_button_at(ui, close, id, Icon::Close)
+                .hint(tr!("ai-pointing-off.hint"))
+                .clicked()
+            {
                 gone = Some(of);
             }
             drawn.about.push(close);
@@ -1140,9 +1123,9 @@ fn write(ui: &mut Ui, app: &mut App, asks: Option<bool>, drawn: &mut Drawn) -> b
     // Enter sends, and Shift+Enter is another line.
     let enter = ui.memory(|m| m.has_focus(id)) && ui.input_mut(entered);
     let hint = match asks {
-        Some(true) => "Write an answer",
-        Some(false) => "Say what it should do instead",
-        None => "Ask about your data",
+        Some(true) => tr!("ai-write-answer"),
+        Some(false) => tr!("ai-write-instead"),
+        None => tr!("ai-write"),
     };
     let frame = egui::Frame::new().inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 4 });
     let shown = frame.show(ui, |ui| {
@@ -1173,14 +1156,14 @@ fn send(ui: &mut Ui, app: &mut App, asks: Option<bool>, enter: bool, drawn: &mut
     // While something goes on it can be stopped, unless there is something to say to it.
     let t = carbon::of(ui);
     let button = if works && !can {
-        let stop = sends(ui, Icon::Stop, "Stop", t.icon_primary, true);
-        if stop.clone().hint("Stop what the AI does").clicked() {
+        let stop = sends(ui, Icon::Stop, tr!("chrome-status-stop"), t.icon_primary, true);
+        if stop.clone().hint(tr!("ai-stop.hint")).clicked() {
             app.ai.act(Act::Stop);
         }
         stop
     } else {
-        let send = sends(ui, Icon::Send, "Send", t.interactive, can);
-        let send = send.hint("Send: Enter. Shift+Enter begins a new line");
+        let send = sends(ui, Icon::Send, tr!("ai-send"), t.interactive, can);
+        let send = send.hint(tr!("ai-send.hint"));
         if (can && send.clicked()) || (enter && can) {
             app.ai.act(Act::Say);
         }
@@ -1225,7 +1208,7 @@ fn entered(input: &mut egui::InputState) -> bool {
 
 fn models(ui: &mut Ui, app: &mut App, width: f32, drawn: &mut Drawn) {
     let now = app.ai.model(&app.settings.ai);
-    let name = now.as_ref().map_or("Choose a model", |m| m.label()).to_owned();
+    let name = now.as_ref().map_or(tr!("ai-choose-model"), |m| m.label()).to_owned();
     let mut id = now.map(|m| m.id).unwrap_or_default();
     let was = id.clone();
     let can = app.ai.link == Link::Ready && !app.ai.models.is_empty();
@@ -1241,7 +1224,7 @@ fn models(ui: &mut Ui, app: &mut App, width: f32, drawn: &mut Drawn) {
             }
         })
     });
-    let hint = "The model that answers, of those the server has";
+    let hint = tr!("ai-model.hint");
     drawn.model = Some(field.inner.hint(hint).rect);
     if id != was {
         app.ai.act(Act::Pick(id));

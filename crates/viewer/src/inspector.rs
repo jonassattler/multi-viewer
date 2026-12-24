@@ -19,6 +19,7 @@ use std::sync::Arc;
 use egui::{RichText, Ui, WidgetText};
 
 use crate::carbon::{self, Button, Hint, Icon, Severity, Size};
+use crate::tr;
 use tsmodel::{
     meta::format_utc_ns, Confidence, Dataset, GroupId, Item, MetaValue, Metadata, Quantity,
     SeriesId, SeriesInfo, TimeBase, TimeKind, TimeOverride, UcumStatus, Values,
@@ -29,7 +30,7 @@ use crate::files::{DbcSource, FileId, FileKind, OpenFile, SeriesKey, Status};
 use crate::geo::{dialog, distance};
 use crate::layout::GroupMode;
 use crate::names::{Name, Named};
-use crate::post::{self, Failure, MadeOf, ScriptKind};
+use crate::post::{Failure, MadeOf, ScriptKind};
 use crate::text;
 use crate::units;
 
@@ -221,13 +222,8 @@ fn details(ui: &mut Ui, app: &mut App) {
     styles.insert(egui::TextStyle::Button, carbon::sans(VALUE));
     match app.selection {
         Selection::None => {
-            title(ui, app, &"Nothing selected".into());
-            ui.label(
-                RichText::new(
-                    "Select a file or a time series on the left to see its details here.",
-                )
-                .color(carbon::of(ui).text_secondary),
-            );
+            title(ui, app, &tr!("info-nothing").into());
+            ui.label(RichText::new(tr!("info-nothing.hint")).color(carbon::of(ui).text_secondary));
         }
         Selection::Series(key) => series(ui, app, key),
         Selection::File(id) => file(ui, app, id),
@@ -323,9 +319,11 @@ fn named(name: &Name) -> egui::text::LayoutJob {
 fn alias_row(ui: &mut Ui, app: &mut App, of: Named) {
     let mut alias = app.aliases.typed(of).to_owned();
     let size = egui::vec2((ui.available_width() - KEY_W - KEY_GAP).max(48.0), 24.0);
-    let key = carbon::key(ui, "Alias");
+    let key = carbon::key(ui, tr!("common-alias"));
     let (_, field) = cells(ui, key, FIELD, |ui| {
-        carbon::name_field(ui, &mut alias, ("alias of", of), "None", size, |a| Name::alias(a))
+        carbon::name_field(ui, &mut alias, ("alias of", of), tr!("tree-alias-none"), size, |a| {
+            Name::alias(a)
+        })
     });
     app.inspector.alias = Some(field.rect);
     if field.changed() {
@@ -411,7 +409,7 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     // the line of the name above it, and needs none of its own.
     let kpis = app.result(key.file).is_some_and(|d| d.kind == ScriptKind::Kpi);
     let top = ui.cursor().min.y;
-    section_title(ui, if kpis { "KPIs" } else { "Transform Data" });
+    section_title(ui, if kpis { tr!("chrome-tab-kpis") } else { tr!("info-transform") });
     let header_h = ui.cursor().min.y - top + 6.0;
     // Below it: a gap, the Information's header (a line taller than this one) and its least.
     let gap = ui.spacing().item_spacing.y + 4.0;
@@ -431,7 +429,7 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let taken = egui::Rect::from_x_y_ranges(shown.inner_rect.x_range(), top..=bottom);
     app.inspector.transform = Some((taken, shown.content_size.y));
     ui.add_space(4.0);
-    section_header(ui, "Information");
+    section_header(ui, tr!("info-information"));
     let scroll = egui::ScrollArea::vertical().id_salt(("information", key)).auto_shrink(false);
     let shown = scroll.show(ui, |ui| {
         information(ui, app, &ds, key, s);
@@ -446,9 +444,9 @@ fn kpi_values(ui: &mut Ui, app: &App, id: FileId) {
     let Some(d) = app.result(id) else { return };
     let Some(kpis) = d.kpis().filter(|kpis| !kpis.is_empty()) else {
         let says = match (&d.failure, d.keeps_waiting()) {
-            (Some(_), _) => "The script failed",
-            (_, true) => "Being made…",
-            _ => "The script returned none",
+            (Some(_), _) => tr!("info-kpis-failed"),
+            (_, true) => tr!("info-kpis-waiting"),
+            _ => tr!("info-kpis-none"),
         };
         ui.label(RichText::new(says).color(carbon::of(ui).text_helper));
         return;
@@ -457,9 +455,11 @@ fn kpi_values(ui: &mut Ui, app: &App, id: FileId) {
         for kpi in kpis.iter() {
             let (unit, by) = app.unit_shown(&kpi.unit);
             match kpi.value {
-                None => {
-                    row(ui, &kpi.name, RichText::new("empty").color(carbon::of(ui).text_helper))
-                }
+                None => row(
+                    ui,
+                    &kpi.name,
+                    RichText::new(tr!("kpi-empty-value")).color(carbon::of(ui).text_helper),
+                ),
                 Some(v) if unit.label().is_empty() => nrow(ui, &kpi.name, &text::number(v * by)),
                 Some(v) => {
                     let unit = crate::units::shown(unit.label());
@@ -481,7 +481,7 @@ fn issues(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesIn
     }
     // The line over it is that of the last row above.
     ui.add_space(4.0);
-    let header = section_title(ui, "Issues");
+    let header = section_title(ui, tr!("info-issues"));
     if let Some(failure) = &failure {
         script_issue(ui, app, key.file, failure);
         ui.add_space(8.0);
@@ -518,7 +518,7 @@ fn lacks_unit(app: &App, key: SeriesKey, s: &SeriesInfo) -> bool {
 
 /// A link to the Issues, which can be out of sight below.
 fn issues_link(ui: &mut Ui, text: &str) {
-    if ui.link(text).hint("Go to the Issues").clicked() {
+    if ui.link(text).hint(tr!("info-issues.hint")).clicked() {
         ui.ctx().data_mut(|d| d.insert_temp(jump_to_issues(), true));
     }
 }
@@ -527,11 +527,13 @@ fn issues_link(ui: &mut Ui, text: &str) {
 fn unit_issue(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     // No fault of the series, and nothing is drawn wrong for it: it is not marked in the tree.
     let given = app.unit_of(key).raw.clone();
-    let title =
-        given.map_or_else(|| "No unit".to_owned(), |raw| format!("No known unit: \"{raw}\""));
+    let title = given.map_or_else(
+        || tr!("info-unit-none").to_owned(),
+        |raw| tr!("info-unit-unknown", unit = raw),
+    );
     carbon::notification(ui, Severity::Info, |ui| {
         ui.label(RichText::new(title).font(carbon::semibold(VALUE)));
-        ui.label("Assign one to label the axis with it and to convert the values.");
+        ui.label(tr!("info-unit-assign"));
     });
     ui.add_space(4.0);
     if app.assign.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -546,7 +548,7 @@ fn unit_issue(ui: &mut Ui, app: &mut App, key: SeriesKey) {
         // was, under another name.
         let unit = units::unit_for(&draft.pick);
         let ready = draft.measure.is_some() && !unit.is_none();
-        let go = ui.add_enabled(ready, Button::primary("Assign").size(Size::Xs));
+        let go = ui.add_enabled(ready, Button::primary(tr!("info-assign")).size(Size::Xs));
         button = go.rect;
         if go.clicked() {
             assign = Some(unit);
@@ -562,7 +564,7 @@ fn unit_issue(ui: &mut Ui, app: &mut App, key: SeriesKey) {
 /// Why a script made nothing: the error, where in the script it was raised, and another try.
 fn script_issue(ui: &mut Ui, app: &mut App, id: FileId, failure: &Failure) {
     carbon::notification(ui, Severity::Error, |ui| {
-        ui.label(RichText::new("The script made nothing").font(carbon::semibold(VALUE)));
+        ui.label(RichText::new(tr!("info-made-nothing")).font(carbon::semibold(VALUE)));
         ui.add(egui::Label::new(&failure.text).wrap());
     });
     if !failure.detail.is_empty() {
@@ -572,11 +574,11 @@ fn script_issue(ui: &mut Ui, app: &mut App, id: FileId, failure: &Failure) {
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        if ui.add(Button::primary("Run Again").size(Size::Xs)).clicked() {
+        if ui.add(Button::primary(tr!("info-run-again")).size(Size::Xs)).clicked() {
             app.act(Action::RunResult(id));
         }
-        let reload = ui.add(Button::ghost("Reload Scripts").size(Size::Xs));
-        if reload.hint("Read the scripts again, once one was changed").clicked() {
+        let reload = ui.add(Button::ghost(tr!("info-reload")).size(Size::Xs));
+        if reload.hint(tr!("info-reload.hint")).clicked() {
             app.act(Action::ReloadScripts);
         }
     });
@@ -589,22 +591,21 @@ fn time_issue(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Tim
         // It is its source's time, and set there.
         let Some(root) = app.root_series(key) else { return };
         carbon::notification(ui, Severity::Warning, |ui| {
-            ui.label(RichText::new("Unclear time").font(carbon::semibold(VALUE)));
-            ui.label("The time of the series it was made from could not be clearly identified.");
+            ui.label(RichText::new(tr!("info-time-unclear")).font(carbon::semibold(VALUE)));
+            ui.label(tr!("info-time-unclear-source"));
         });
         ui.add_space(4.0);
-        let go = ui.add(Button::primary("Go to That Series").size(Size::Xs));
-        if go.hint("Its time is checked and set there").clicked() {
+        let go = ui.add(Button::primary(tr!("info-go-there")).size(Size::Xs));
+        if go.hint(tr!("info-go-there.hint")).clicked() {
             app.act(Action::Select(Selection::Series(root)));
         }
         return;
     }
     carbon::notification(ui, Severity::Warning, |ui| {
-        ui.label(RichText::new("Unclear time").font(carbon::semibold(VALUE)));
-        ui.label(format!(
-            "The time could not be clearly identified: {}. Check it, and set it below if it \
-             is wrong.",
-            text::quoted(tb.note.as_deref().unwrap_or(confidence(tb.confidence)))
+        ui.label(RichText::new(tr!("info-time-unclear")).font(carbon::semibold(VALUE)));
+        ui.label(tr!(
+            "info-time-unclear-because",
+            why = text::quoted(tb.note.as_deref().unwrap_or(confidence(tb.confidence)))
         ));
     });
     ui.add_space(4.0);
@@ -616,7 +617,7 @@ fn time_issue(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Tim
 fn position_issue(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let Some((file, time)) = app.time_of(key) else { return };
     let failure = dialog::failure(app, key);
-    dialog::notice(ui, failure.as_deref(), &"It is not drawn beside the map.".into());
+    dialog::notice(ui, failure.as_deref(), &tr!("info-not-on-map").into());
     ui.add_space(4.0);
     app.geo.last.panel = dialog::editor(ui, app, "issues", file, time);
 }
@@ -626,9 +627,9 @@ fn position(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let Some((file, time)) = app.time_of(key) else { return };
     let unplaced = app.unplaced(key).is_some();
     let path = app.path_of(key);
-    let (row, body) = carbon::accordion("Position").shared("position").show(ui, |ui| {
+    let (row, body) = carbon::accordion(tr!("info-position")).shared("position").show(ui, |ui| {
         if unplaced {
-            issues_link(ui, "Missing: see Issues below");
+            issues_link(ui, tr!("info-position-missing"));
             return;
         }
         if let Some(path) = &path {
@@ -640,10 +641,10 @@ fn position(ui: &mut Ui, app: &mut App, key: SeriesKey) {
                 name_row(ui, x, &names[0]);
                 // It is known once the map is shown.
                 let Some(track) = app.geo.track(path) else { return };
-                nrow(ui, "Length", &distance(track.length(), app.geo.in_metres(path)));
-                nrow(ui, "Positions", &track.len().to_string());
+                nrow(ui, tr!("info-length"), &distance(track.length(), app.geo.in_metres(path)));
+                nrow(ui, tr!("info-positions"), &track.len().to_string());
                 if track.gaps() > 0 {
-                    nrow(ui, "Gaps", &track.gaps().to_string());
+                    nrow(ui, tr!("info-gaps"), &track.gaps().to_string());
                 }
             });
             ui.add_space(4.0);
@@ -675,33 +676,33 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let mut convert = None;
     table(ui, |ui| {
         let usual = Transform::default();
-        let shift = egui::DragValue::new(&mut t.shift).speed(0.01).suffix(" s").max_decimals(9);
+        let shift = carbon::number(&mut t.shift).speed(0.01).suffix(" s").max_decimals(9);
         let changed = before.shift != usual.shift;
-        let (shift_key, reset) = cells(ui, carbon::key(ui, "Shift"), FIELD, |ui| {
-            resettable(ui, shift, changed, "Back to no shift")
+        let (shift_key, reset) = cells(ui, carbon::key(ui, tr!("info-shift")), FIELD, |ui| {
+            resettable(ui, shift, changed, tr!("info-shift-reset"))
         });
-        shift_key.hint("Moves the series along the time axis: t' = t + shift");
+        shift_key.hint(tr!("info-shift.hint"));
         resets[0] = Some((reset.rect, changed));
         if reset.clicked() {
             t.shift = usual.shift;
         }
         let suffix = if unit.is_empty() { String::new() } else { format!(" {unit}") };
-        let offset = egui::DragValue::new(&mut t.offset).speed(0.01).suffix(suffix).max_decimals(9);
+        let offset = carbon::number(&mut t.offset).speed(0.01).suffix(suffix).max_decimals(9);
         let changed = before.offset != usual.offset;
-        let (offset_key, reset) = cells(ui, carbon::key(ui, "Offset"), FIELD, |ui| {
-            resettable(ui, offset, changed, "Back to no offset")
+        let (offset_key, reset) = cells(ui, carbon::key(ui, tr!("info-offset")), FIELD, |ui| {
+            resettable(ui, offset, changed, tr!("info-offset-reset"))
         });
-        offset_key.hint("Moves the series up and down, before scaling: y' = (y + offset) · scale");
+        offset_key.hint(tr!("info-offset.hint"));
         resets[1] = Some((reset.rect, changed));
         if reset.clicked() {
             t.offset = usual.offset;
         }
-        let scale = egui::DragValue::new(&mut t.scale).speed(0.001).max_decimals(9);
+        let scale = carbon::number(&mut t.scale).speed(0.001).max_decimals(9);
         let changed = before.scale != usual.scale;
-        let (scale_key, reset) = cells(ui, carbon::key(ui, "Scale"), FIELD, |ui| {
-            resettable(ui, scale, changed, "Back to a scale of 1")
+        let (scale_key, reset) = cells(ui, carbon::key(ui, tr!("info-scale")), FIELD, |ui| {
+            resettable(ui, scale, changed, tr!("info-scale-reset"))
         });
-        scale_key.hint("Multiplies the values, after the offset: y' = (y + offset) · scale");
+        scale_key.hint(tr!("info-scale.hint"));
         resets[2] = Some((reset.rect, changed));
         if reset.clicked() {
             t.scale = usual.scale;
@@ -714,20 +715,18 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
             ui.add_space(KEY_W + KEY_GAP);
             if !converts {
                 let mut off = false;
-                let tick = carbon::Checkbox::new(&mut off, "Convert to");
+                let tick = carbon::Checkbox::new(&mut off, tr!("info-convert"));
                 let why = if can == units::Converts::NeedsUnit {
-                    "This series has no unit to convert from: one needs to be assigned to it \
-                     first, in the Issues below"
-                        .to_owned()
+                    tr!("info-convert-no-unit").to_owned()
                 } else {
-                    format!("There is no other unit to show {unit} in")
+                    tr!("info-convert-no-other", unit = unit)
                 };
                 let tick = ui.add_enabled(false, tick).hint_disabled(why);
                 convert = Some((tick.rect, false));
                 return;
             }
-            let tick = carbon::checkbox(ui, &mut conv.enabled, "Convert to")
-                .hint("Show this series in another unit, after the scale");
+            let tick = carbon::checkbox(ui, &mut conv.enabled, tr!("info-convert"))
+                .hint(tr!("info-convert.hint"));
             convert = Some((tick.rect, true));
             beside = ui.available_width() >= units::convert_width(measure);
             if beside {
@@ -746,13 +745,13 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     (app.inspector.resets, app.inspector.convert) = (resets, convert);
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        let reset = Button::ghost("Reset All").size(Size::Xs);
+        let reset = Button::ghost(tr!("info-reset-all")).size(Size::Xs);
         let converted = conv.enabled && converts;
         if ui.add_enabled(!t.is_identity() || converted, reset).clicked() {
             t = Transform::default();
             conv.enabled = false;
         }
-        carbon::helper(ui, "Applied in order: shift, offset, scale, unit.");
+        carbon::helper(ui, tr!("info-order"));
     });
     if !t.shift.is_finite() || !t.offset.is_finite() || !t.scale.is_finite() {
         t = before;
@@ -771,11 +770,11 @@ pub(crate) fn group_path(ds: &Dataset, g: Option<GroupId>) -> String {
 
 fn ucum_text(status: UcumStatus) -> &'static str {
     match status {
-        UcumStatus::None => "no unit",
-        UcumStatus::Exact => "as written",
-        UcumStatus::Mapped => "mapped from the file's spelling",
-        UcumStatus::Annotated => "not understood: kept as an annotation",
-        UcumStatus::Unknown => "not understood",
+        UcumStatus::None => tr!("info-ucum-none"),
+        UcumStatus::Exact => tr!("info-ucum-exact"),
+        UcumStatus::Mapped => tr!("info-ucum-mapped"),
+        UcumStatus::Annotated => tr!("info-ucum-annotated"),
+        UcumStatus::Unknown => tr!("info-ucum-unknown"),
     }
 }
 
@@ -785,21 +784,22 @@ fn unit_rows(ui: &mut Ui, app: &mut App, key: SeriesKey, s: &SeriesInfo) {
     let assigned = app.unit_overrides.contains_key(&key);
     let unit = app.unit_of(key).into_owned();
     if lacks_unit(app, key, s) {
-        let given = unit.raw.as_deref().map_or_else(|| "None".to_owned(), units::shown);
-        let text = format!("{given}: see Issues below");
-        cells(ui, carbon::key(ui, "Unit"), 1.0, |ui| issues_link(ui, &text));
+        let given =
+            unit.raw.as_deref().map_or_else(|| tr!("info-unit-missing").to_owned(), units::shown);
+        let text = tr!("info-unit-see", given = given);
+        cells(ui, carbon::key(ui, tr!("info-unit")), 1.0, |ui| issues_link(ui, &text));
     } else {
-        row(ui, "Unit", unit.raw.as_deref().map_or_else(|| "—".into(), units::shown));
+        row(ui, tr!("info-unit"), unit.raw.as_deref().map_or_else(|| "—".into(), units::shown));
     }
     if unit.status != UcumStatus::None {
         let note = match unit.status {
-            _ if assigned => "assigned",
-            UcumStatus::Mapped if app.result(key.file).is_some() => "mapped from the spelling",
+            _ if assigned => tr!("info-ucum-assigned"),
+            UcumStatus::Mapped if app.result(key.file).is_some() => tr!("info-ucum-spelling"),
             status => ucum_text(status),
         };
         row(ui, "UCUM", format!("{} ({})", unit.ucum.as_deref().unwrap_or("—"), note));
     }
-    if assigned && ui.add(Button::ghost("Remove Unit").size(Size::Xs)).clicked() {
+    if assigned && ui.add(Button::ghost(tr!("info-unit-remove")).size(Size::Xs)).clicked() {
         app.act(Action::SetUnit(key, None));
     }
 }
@@ -812,7 +812,7 @@ fn made_by(ui: &mut Ui, app: &mut App, id: FileId) {
     if app.result(id).is_none() {
         return;
     }
-    let accordion = carbon::accordion("Post Processing").shared("made by");
+    let accordion = carbon::accordion(tr!("chrome-post")).shared("made by");
     let (row, body) = accordion.show(ui, |ui| table(ui, |ui| made_by_rows(ui, app, id)));
     app.inspector.folds[0] = Some((row.rect, body.is_some()));
 }
@@ -821,25 +821,25 @@ fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
     let Some(d) = app.result(id) else { return };
     let (script, source, waits) = (d.name.clone(), d.source, d.keeps_waiting());
     let description = app.post.script(&d.script).map(|s| s.description.clone());
-    let declared = app.post.script(&d.script).map(|s| s.settings.as_slice()).unwrap_or_default();
+    let declared = app.post.script(&d.script).map(|s| &s.settings[..]).unwrap_or_default();
     let settings: Vec<(String, String)> = declared
         .iter()
-        .map(|s| (s.title(), post::said(d.settings.get(&s.name).unwrap_or(&s.default))))
+        .map(|s| (s.title.to_string(), s.shown(d.settings.get(&s.name).unwrap_or(&s.default))))
         .collect();
     let file = app.script_file(&d.script);
     let from = named(&app.source_name(source));
-    row(ui, "Script", script);
+    row(ui, tr!("info-script"), script.as_str());
     if let Some(mark) = app.ai_mark(id) {
         let mut acts = Vec::new();
-        cells(ui, carbon::key(ui, "Written by"), 1.0, |ui| {
+        cells(ui, carbon::key(ui, tr!("info-written-by")), 1.0, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 carbon::ai_label(ui, carbon::AI_MINI, |ui| {
                     crate::ai::label::about(ui, app, id, &mut acts);
                 });
                 let by = match (&mark.through, mark.by.as_str()) {
-                    (Some(_), _) => "An AI had a part in what it is made from".to_owned(),
-                    (None, "") => "An AI".to_owned(),
+                    (Some(_), _) => tr!("info-written-through").to_owned(),
+                    (None, "") => tr!("info-written-ai").to_owned(),
                     (None, by) => by.to_owned(),
                 };
                 ui.add(egui::Label::new(by).wrap());
@@ -848,13 +848,13 @@ fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
         acts.into_iter().for_each(|act| app.act(act));
     }
     if let Some(text) = description.filter(|d| !d.is_empty()) {
-        row(ui, "Description", text);
+        row(ui, tr!("info-description"), text.as_str());
     }
-    let key = carbon::key(ui, "Made from");
+    let key = carbon::key(ui, tr!("info-made-from"));
     let (hint, there) = match source {
-        MadeOf::Series(key) => ("Go to that series", Selection::Series(key)),
-        MadeOf::Group(file, group) => ("Go to that group", Selection::Group(file, group)),
-        MadeOf::File(file) => ("Go to that file", Selection::File(file)),
+        MadeOf::Series(key) => (tr!("info-made-from-series"), Selection::Series(key)),
+        MadeOf::Group(file, group) => (tr!("info-made-from-group"), Selection::Group(file, group)),
+        MadeOf::File(file) => (tr!("info-made-from-file"), Selection::File(file)),
     };
     if cells(ui, key, 1.0, |ui| ui.link(from)).1.hint(hint).clicked() {
         app.act(Action::Select(there));
@@ -863,9 +863,9 @@ fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
         nrow(ui, &name, &value);
     }
     if waits {
-        row(ui, "State", "the script is running…");
+        row(ui, tr!("info-state"), tr!("info-state-running"));
     }
-    row(ui, "File", file.display().to_string());
+    row(ui, tr!("info-file"), file.display().to_string());
     ui.add_space(4.0);
     app.post.read_source(&file);
     let by_ai = app.ai_mark(id).is_some_and(|mark| mark.through.is_none());
@@ -880,48 +880,60 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
     let result = app.result(key.file);
     let missing = result.is_some_and(|d| handle.is_none() || d.kind == ScriptKind::Kpi);
     table(ui, |ui| {
-        row(ui, "Name", s.name.as_str());
+        row(ui, tr!("info-name"), s.name.as_str());
         alias_row(ui, app, Named::Series(key));
-        name_row(ui, "File", &app.file_name(app.root(key.file)));
+        name_row(ui, tr!("info-file"), &app.file_name(app.root(key.file)));
         if missing {
             return;
         }
         let path = group_path(ds, s.group);
         if !path.is_empty() {
-            row(ui, "Group", path);
+            row(ui, tr!("info-group"), path);
         }
         unit_rows(ui, app, key, s);
-        row(ui, "Type", s.dtype.name());
-        nrow(ui, "Samples", &s.len.to_string());
+        row(ui, tr!("info-type"), s.dtype.name());
+        nrow(ui, tr!("info-samples"), &s.len.to_string());
         if let Some(st) = stats {
-            nrow(ui, "Minimum", &text::number(st.min));
-            nrow(ui, "Maximum", &text::number(st.max));
-            nrow(ui, "Mean", &text::number(st.mean));
+            nrow(ui, tr!("info-minimum"), &text::number(st.min));
+            nrow(ui, tr!("info-maximum"), &text::number(st.max));
+            nrow(ui, tr!("info-mean"), &text::number(st.mean));
             if st.valid != st.count {
-                nrow(ui, "Valid", &format!("{} of {}", st.valid, st.count));
+                nrow(
+                    ui,
+                    tr!("info-valid"),
+                    &tr!("info-valid-of", valid = st.valid, count = st.count),
+                );
             }
         } else if s.dtype.is_plottable() {
-            row(ui, "Statistics", RichText::new("when read").color(carbon::of(ui).text_helper));
+            row(
+                ui,
+                tr!("info-statistics"),
+                RichText::new(tr!("info-statistics-later")).color(carbon::of(ui).text_helper),
+            );
         }
         if s.has_invalidation {
-            row(ui, "Invalid samples", "may occur (drawn as gaps)");
+            row(ui, tr!("info-invalid"), tr!("info-invalid-gaps"));
         }
         if let Some(c) = &s.conversion {
-            nrow(ui, "Conversion", c.as_str());
+            nrow(ui, tr!("info-conversion"), c.as_str());
         }
         if let Some(c) = &s.comment {
-            row(ui, "Comment", c.as_str());
+            row(ui, tr!("info-comment"), c.as_str());
         }
         if s.is_master {
-            row(ui, "Role", "the time (master) of its group");
+            row(ui, tr!("info-role"), tr!("info-role-master"));
         }
         if let Some(p) = s.parent.and_then(|p| ds.series(p)) {
-            name_row(ui, "Part of", &app.series_name(SeriesKey { file: key.file, series: p.id }));
+            name_row(
+                ui,
+                tr!("info-part-of"),
+                &app.series_name(SeriesKey { file: key.file, series: p.id }),
+            );
         }
         if !s.children.is_empty() {
             let parts = s.children.iter().filter_map(|c| ds.series(*c)).map(|c| c.id);
             let names = parts.map(|series| app.series_name(SeriesKey { file: key.file, series }));
-            name_row(ui, "Parts", &Name::joined(&names.collect::<Vec<_>>(), ", "));
+            name_row(ui, tr!("info-parts"), &Name::joined(&names.collect::<Vec<_>>(), ", "));
         }
     });
     ui.add_space(2.0);
@@ -940,7 +952,7 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
         position(ui, app, key);
     }
     if let Some(values) = &s.value_table {
-        carbon::accordion(format!("Value Table ({})", values.entries.len()))
+        carbon::accordion(tr!("info-value-table", n = values.entries.len()))
             .id_salt(("values", key))
             .show(ui, |ui| {
                 table(ui, |ui| {
@@ -955,7 +967,7 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
                         });
                     }
                     if let Some(d) = &values.default {
-                        row(ui, "otherwise", d.as_str());
+                        row(ui, tr!("info-value-otherwise"), d.as_str());
                     }
                 });
             });
@@ -977,13 +989,14 @@ fn metadata_of(ui: &mut Ui, app: &mut App, file: FileId, of: Item, known: &Metad
     if n == 0 && asked.is_none() {
         return;
     }
-    let title = if reading { "Metadata".to_owned() } else { format!("Metadata ({n})") };
+    let title =
+        if reading { tr!("info-metadata").to_owned() } else { tr!("info-metadata-of", n = n) };
     let (row, body) = carbon::accordion(title).shared("metadata").show(ui, |ui| {
         metadata(ui, known.iter().chain(more.into_iter().flatten()));
         if reading {
             ui.horizontal(|ui| {
                 ui.add(carbon::spinner(ui, 16.0));
-                carbon::helper(ui, "reading…");
+                carbon::helper(ui, tr!("info-reading"));
             });
         }
         if let Some(e) = failure {
@@ -999,7 +1012,7 @@ fn preview(ui: &mut Ui, handle: &tsmodel::DatasetHandle, key: SeriesKey, s: &Ser
     if n == 0 {
         return;
     }
-    carbon::accordion("First Samples").id_salt(("preview", key)).show(ui, |ui| {
+    carbon::accordion(tr!("info-first-samples")).id_salt(("preview", key)).show(ui, |ui| {
         // Read once, not every frame: a range of a compressed column is a page decoded.
         let id = egui::Id::unique(("preview samples", key));
         let read = ui.data(|d| d.get_temp::<Arc<tsmodel::Result<Values>>>(id));
@@ -1030,20 +1043,20 @@ fn preview(ui: &mut Ui, handle: &tsmodel::DatasetHandle, key: SeriesKey, s: &Ser
 
 fn quantity(q: Quantity) -> &'static str {
     match q {
-        Quantity::Time => "time",
-        Quantity::Angle => "angle",
-        Quantity::Distance => "distance",
-        Quantity::Index => "sample index",
-        Quantity::Other => "other",
+        Quantity::Time => tr!("info-quantity-time"),
+        Quantity::Angle => tr!("info-quantity-angle"),
+        Quantity::Distance => tr!("info-quantity-distance"),
+        Quantity::Index => tr!("info-quantity-index"),
+        Quantity::Other => tr!("info-quantity-other"),
     }
 }
 
 fn confidence(c: Confidence) -> &'static str {
     match c {
-        Confidence::Unknown => "unknown: the sample index stands in",
-        Confidence::Guessed => "guessed",
-        Confidence::Certain => "given by the file",
-        Confidence::User => "set by you",
+        Confidence::Unknown => tr!("info-sure-unknown"),
+        Confidence::Guessed => tr!("info-sure-guessed"),
+        Confidence::Certain => tr!("info-sure-file"),
+        Confidence::User => tr!("info-sure-user"),
     }
 }
 
@@ -1057,13 +1070,13 @@ fn time_base(
 ) {
     let unclear = tb.confidence.needs_attention();
     let made = app.result(key.file).is_some();
-    let (row, body) = carbon::accordion("Time").shared("time").show(ui, |ui| {
+    let (row, body) = carbon::accordion(tr!("info-time")).shared("time").show(ui, |ui| {
         if unclear {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
                 carbon::paint_warning(ui.painter(), r, carbon::of(ui));
-                issues_link(ui, "Unclear: see Issues below");
+                issues_link(ui, tr!("info-time-see"));
             });
             ui.add_space(4.0);
         }
@@ -1075,35 +1088,35 @@ fn time_base(
             _ => None,
         });
         table(ui, |ui| {
-            row(ui, "Name", tb.name.as_str());
+            row(ui, tr!("info-name"), tb.name.as_str());
             match &tb.kind {
                 TimeKind::Uniform { start, step } => {
-                    let text = format!(
-                        "evenly spaced: from {} every {}",
-                        text::number(*start),
-                        text::number(*step)
+                    let text = tr!(
+                        "info-time-uniform",
+                        start = text::number(*start),
+                        step = text::number(*step)
                     );
-                    nrow(ui, "From", &text);
+                    nrow(ui, tr!("info-time-from"), &text);
                 }
                 TimeKind::Series(id) => {
                     let name = app.series_name(SeriesKey { file: key.file, series: *id });
-                    name_row(ui, "From", &Name::plain("the values of ").and(&name));
+                    name_row(ui, tr!("info-time-from"), &Name::around("info-time-values", &name));
                 }
-                TimeKind::Source => row(ui, "From", "time stamps read with the series"),
+                TimeKind::Source => row(ui, tr!("info-time-from"), tr!("info-time-stamps")),
             }
-            row(ui, "Measures", quantity(tb.quantity));
+            row(ui, tr!("info-time-measures"), quantity(tb.quantity));
             let unit = units::shown(tb.unit.label());
             if !unit.is_empty() {
-                row(ui, "Unit", unit);
+                row(ui, tr!("info-unit"), unit);
             }
             if !made {
                 // A result's is its source's, or the script's.
-                row(ui, "Certainty", confidence(tb.confidence));
+                row(ui, tr!("info-time-sure"), confidence(tb.confidence));
             }
             if let Some(n) = &tb.note {
-                row(ui, "Note", text::quoted(n));
+                row(ui, tr!("info-time-note"), text::quoted(n));
             }
-            nrow(ui, "Samples", &tb.len.to_string());
+            nrow(ui, tr!("info-samples"), &tb.len.to_string());
             if let Some(t) = &times {
                 if let (Some(a), Some(b)) = (t.first(), t.last()) {
                     let time = tb.quantity == Quantity::Time;
@@ -1112,28 +1125,28 @@ fn time_base(
                         true => text::time(x, only_seconds),
                         false => text::number(x),
                     };
-                    nrow(ui, "Range", &format!("{} … {}", say(a), say(b)));
+                    nrow(ui, tr!("info-time-range"), &format!("{} … {}", say(a), say(b)));
                     if tb.len > 1 {
                         let step = (b - a) / (tb.len - 1) as f64;
                         // A length of time, not a time: in seconds either way.
                         let step = if time { text::time(step, true) } else { text::number(step) };
-                        nrow(ui, "Mean step", &step);
+                        nrow(ui, tr!("info-time-step"), &step);
                     }
                 }
             }
             let users = app.counted.sharing;
             if users > 1 {
-                nrow(ui, "Shared by", &format!("{users} series"));
+                nrow(ui, tr!("info-time-shared"), &tr!("info-time-shared-by", users = users));
             }
             if let Some(start) = ds.start_time_ns {
-                nrow(ui, "Recording start", &format_utc_ns(start));
+                nrow(ui, tr!("info-time-recorded"), &format_utc_ns(start));
             }
         });
         // Set by hand, it can be given back; the file's own is put back as it was.
         if tb.original.is_some()
             && ui
-                .add(Button::ghost("Back to the File's Time").size(Size::Xs))
-                .hint("Undo the time set here")
+                .add(Button::ghost(tr!("info-time-back")).size(Size::Xs))
+                .hint(tr!("info-time-back.hint"))
                 .clicked()
         {
             app.act(Action::SetTime(key.file, tb.id, TimeOverride::Reset));
@@ -1157,37 +1170,35 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
             series: candidates.first().copied(),
         }
     });
-    carbon::helper(
-        ui,
-        format!("Applies to all {} series that share this time.", app.counted.sharing),
-    );
-    carbon::radio_value(ui, &mut edit.uniform, true, "Evenly spaced");
+    carbon::helper(ui, tr!("info-time-applies", n = app.counted.sharing));
+    carbon::radio_value(ui, &mut edit.uniform, true, tr!("info-time-even"));
     ui.add_enabled_ui(edit.uniform, |ui| {
         table(ui, |ui| {
-            let start =
-                egui::DragValue::new(&mut edit.start).speed(0.01).suffix(" s").max_decimals(9);
-            cells(ui, carbon::key(ui, "Start"), FIELD, |ui| number(ui, start));
-            let step = egui::DragValue::new(&mut edit.step)
+            let start = carbon::number(&mut edit.start).speed(0.01).suffix(" s").max_decimals(9);
+            cells(ui, carbon::key(ui, tr!("info-time-start")), FIELD, |ui| number(ui, start));
+            let step = carbon::number(&mut edit.step)
                 .speed(0.0001)
                 .range(1e-12..=1e9)
                 .suffix(" s")
                 .max_decimals(12);
-            cells(ui, carbon::key(ui, "Step Δt"), FIELD, |ui| number(ui, step));
+            cells(ui, carbon::key(ui, tr!("info-time-delta")), FIELD, |ui| number(ui, step));
             let mut rate = 1.0 / edit.step;
-            let rate_value = egui::DragValue::new(&mut rate)
+            let rate_value = carbon::number(&mut rate)
                 .speed(1.0)
                 .range(1e-9..=1e12)
                 .suffix(" Hz")
                 .max_decimals(6);
-            let (_, set) = cells(ui, carbon::key(ui, "Rate"), FIELD, |ui| number(ui, rate_value));
+            let (_, set) = cells(ui, carbon::key(ui, tr!("info-time-rate")), FIELD, |ui| {
+                number(ui, rate_value)
+            });
             if set.changed() && rate > 0.0 {
                 edit.step = 1.0 / rate;
             }
         });
     });
     ui.add_enabled_ui(!candidates.is_empty(), |ui| {
-        carbon::radio_value(ui, &mut edit.uniform, false, "The values of another series")
-            .hint_disabled("No numeric series of the same length shares this time");
+        carbon::radio_value(ui, &mut edit.uniform, false, tr!("info-time-series"))
+            .hint_disabled(tr!("info-time-series.disabled"));
     });
     if !edit.uniform {
         let called = |id: SeriesId| app.series_name(SeriesKey { file: key.file, series: id });
@@ -1210,7 +1221,10 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
         } else {
             edit.series.map(TimeOverride::Series)
         };
-        if ui.add_enabled(change.is_some(), Button::primary("Apply").size(Size::Xs)).clicked() {
+        if ui
+            .add_enabled(change.is_some(), Button::primary(tr!("common-apply")).size(Size::Xs))
+            .clicked()
+        {
             if let Some(change) = change {
                 app.act(Action::SetTime(key.file, tb.id, change));
             }
@@ -1263,46 +1277,46 @@ fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
     let status = f.status.clone();
     let name = f.name();
     table(ui, |ui| {
-        row(ui, "Name", name);
+        row(ui, tr!("info-name"), name);
         alias_row(ui, app, Named::File(id));
         let Some(f) = app.file(id) else { return };
-        row(ui, "Path", f.path.display().to_string());
+        row(ui, tr!("info-path"), f.path.display().to_string());
         if let Some(ds) = &ds {
             let mut format = ds.origin.format.clone();
             if let Some(v) = &ds.origin.format_version {
                 format.push(' ');
                 format.push_str(v);
             }
-            row(ui, "Format", format);
-            nrow(ui, "Size", &text::bytes(ds.origin.size));
+            row(ui, tr!("info-format"), format);
+            nrow(ui, tr!("info-size"), &text::bytes(ds.origin.size));
             if let Some(start) = ds.start_time_ns {
-                nrow(ui, "Recorded", &format_utc_ns(start));
+                nrow(ui, tr!("info-recorded"), &format_utc_ns(start));
             }
-            nrow(ui, "Series", &ds.series.len().to_string());
+            nrow(ui, tr!("info-series"), &ds.series.len().to_string());
             if !ds.groups.is_empty() {
-                nrow(ui, "Groups", &ds.groups.len().to_string());
+                nrow(ui, tr!("info-groups"), &ds.groups.len().to_string());
             }
-            nrow(ui, "Time bases", &ds.time_bases.len().to_string());
+            nrow(ui, tr!("info-time-bases"), &ds.time_bases.len().to_string());
             let unclear = ds.time_bases.iter().filter(|t| t.confidence.needs_attention()).count();
             if unclear > 0 {
-                cells(ui, carbon::key(ui, "Unclear times"), 1.0, |ui| {
+                cells(ui, carbon::key(ui, tr!("info-unclear-times")), 1.0, |ui| {
                     carbon::warning_label(ui, carbon::num(unclear.to_string()))
                 });
             }
         }
         if let Some(h) = &f.handle {
-            nrow(ui, "In memory", &text::bytes(h.cache_bytes() as u64));
+            nrow(ui, tr!("info-in-memory"), &text::bytes(h.cache_bytes() as u64));
         }
         let state = match &status {
-            Status::Opening => "opening…".to_owned(),
-            Status::Loading => "reading every series…".to_owned(),
-            Status::Ready => "ready".to_owned(),
-            Status::Failed(e) => format!("could not be opened: {e}"),
+            Status::Opening => tr!("info-file-opening").to_owned(),
+            Status::Loading => tr!("info-file-reading").to_owned(),
+            Status::Ready => tr!("info-file-ready").to_owned(),
+            Status::Failed(e) => tr!("info-file-failed", e = e),
         };
-        row(ui, "State", state);
+        row(ui, tr!("info-state"), state);
     });
     ui.add_space(4.0);
-    if ui.add(Button::secondary("Close File").size(Size::Xs)).clicked() {
+    if ui.add(Button::secondary(tr!("info-file-close")).size(Size::Xs)).clicked() {
         app.act(Action::CloseFile(id));
     }
     ui.add_space(4.0);
@@ -1318,27 +1332,24 @@ fn file_details(ui: &mut Ui, app: &mut App, id: FileId) {
     let Some(f) = app.file(id) else { return };
     if !f.load_errors.is_empty() {
         let errors = f.load_errors.clone();
-        carbon::accordion(format!("Series that could not be read ({})", errors.len())).show(
-            ui,
-            |ui| {
-                carbon::notification(ui, Severity::Error, |ui| {
-                    for e in errors.iter().take(200) {
-                        ui.label(e);
-                    }
-                });
-            },
-        );
+        carbon::accordion(tr!("info-file-unread", n = errors.len())).show(ui, |ui| {
+            carbon::notification(ui, Severity::Error, |ui| {
+                for e in errors.iter().take(200) {
+                    ui.label(e);
+                }
+            });
+        });
     }
     if let Some(ds) = &ds {
         if !ds.warnings.is_empty() {
-            carbon::accordion(format!("Warnings ({})", ds.warnings.len())).show(ui, |ui| {
+            carbon::accordion(tr!("info-file-warnings", n = ds.warnings.len())).show(ui, |ui| {
                 for w in ds.warnings.iter().take(500) {
                     ui.label(text::quoted(w));
                 }
             });
         }
         if !ds.metadata.is_empty() {
-            let title = format!("Metadata ({})", ds.metadata.len());
+            let title = tr!("info-metadata-of", n = ds.metadata.len());
             let (row, body) = carbon::accordion(title)
                 .shared("metadata")
                 .show(ui, |ui| metadata(ui, &ds.metadata));
@@ -1352,27 +1363,32 @@ fn can_section(ui: &mut Ui, app: &mut App, id: FileId) {
     let busy = f.dbc_busy;
     let embedded: Vec<(String, std::sync::Arc<Vec<u8>>)> = f.embedded_dbcs.clone();
     let applied: Vec<String> = f.dbcs.iter().map(|d| d.name.clone()).collect();
-    carbon::accordion("CAN Bus").default_open(true).show(ui, |ui| {
-        ui.label("The file holds raw CAN frames. A DBC file turns them into signals.");
+    carbon::accordion(tr!("info-can")).default_open(true).show(ui, |ui| {
+        ui.label(tr!("info-can.hint"));
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.add_enabled(!busy, Button::primary("Load DBC…").size(Size::Xs)).clicked() {
+            if ui.add_enabled(!busy, Button::primary(tr!("info-can-load")).size(Size::Xs)).clicked()
+            {
                 app.act(Action::DbcDialog(id));
             }
             if busy {
                 ui.add(carbon::spinner(ui, 16.0));
-                carbon::helper(ui, "decoding…");
+                carbon::helper(ui, tr!("info-can-decoding"));
             }
         });
         if !embedded.is_empty() {
             ui.add_space(4.0);
-            ui.label(carbon::key(ui, "Attached DBC Files"));
+            ui.label(carbon::key(ui, tr!("info-can-attached")));
             for (name, bytes) in &embedded {
                 ui.horizontal(|ui| {
                     ui.label(name);
                     let done = applied.contains(name);
-                    let apply =
-                        Button::ghost(if done { "Applied" } else { "Apply" }).size(Size::Xs);
+                    let apply = Button::ghost(if done {
+                        tr!("info-can-applied")
+                    } else {
+                        tr!("info-can-apply")
+                    })
+                    .size(Size::Xs);
                     if ui.add_enabled(!busy && !done, apply).clicked() {
                         app.act(Action::ApplyDbc(
                             id,
@@ -1388,38 +1404,35 @@ fn can_section(ui: &mut Ui, app: &mut App, id: FileId) {
             ui.separator();
             ui.label(RichText::new(&d.name).font(carbon::semibold(VALUE)));
             table(ui, |ui| {
-                nrow(ui, "Messages", &d.report.messages.to_string());
-                nrow(ui, "Signals", &d.report.signals.to_string());
-                nrow(ui, "Frames decoded", &d.report.frames_decoded.to_string());
+                nrow(ui, tr!("info-can-messages"), &d.report.messages.to_string());
+                nrow(ui, tr!("info-can-signals"), &d.report.signals.to_string());
+                nrow(ui, tr!("info-can-frames"), &d.report.frames_decoded.to_string());
                 if d.report.never_present > 0 {
                     nrow(
                         ui,
-                        "Never present",
-                        &format!("{} signals (multiplexed out)", d.report.never_present),
+                        tr!("info-can-never"),
+                        &tr!("info-can-never-n", n = d.report.never_present),
                     );
                 }
             });
             if !d.report.unknown.is_empty() {
-                carbon::accordion(format!(
-                    "Identifiers the DBC does not know ({})",
-                    d.report.unknown.len()
-                ))
-                .id_salt(("unknown", id, &d.name))
-                .show(ui, |ui| {
-                    table(ui, |ui| {
-                        for (ident, extended, count) in d.report.unknown.iter().take(100) {
-                            let k = if *extended {
-                                format!("0x{ident:08X} (ext)")
-                            } else {
-                                format!("0x{ident:03X}")
-                            };
-                            let frames = format!("{count} frames");
-                            let job =
-                                carbon::numbers_in(&frames, VALUE, carbon::of(ui).text_primary);
-                            cells(ui, carbon::num(k), 0.0, |ui| ui.label(job));
-                        }
+                carbon::accordion(tr!("info-can-unknown", n = d.report.unknown.len()))
+                    .id_salt(("unknown", id, &d.name))
+                    .show(ui, |ui| {
+                        table(ui, |ui| {
+                            for (ident, extended, count) in d.report.unknown.iter().take(100) {
+                                let k = if *extended {
+                                    tr!("info-can-extended", ident = format!("{:08X}", ident))
+                                } else {
+                                    format!("0x{ident:03X}")
+                                };
+                                let frames = tr!("info-can-count", count = count);
+                                let job =
+                                    carbon::numbers_in(&frames, VALUE, carbon::of(ui).text_primary);
+                                cells(ui, carbon::num(k), 0.0, |ui| ui.label(job));
+                            }
+                        });
                     });
-                });
             }
         }
     });
@@ -1439,17 +1452,13 @@ fn layout_section(ui: &mut Ui, app: &mut App, id: FileId) {
     let mut edit = ui
         .data_mut(|d| d.get_temp::<LayoutEdit>(key))
         .unwrap_or_else(|| initial_layout(f, &columns));
-    carbon::accordion("Table Layout").default_open(false).show(ui, |ui| {
-        ui.label(format!("Read as: {detected}"));
-        carbon::helper(
-            ui,
-            "Wide: one column per series, one time column for all. \
-             Long: one row per sample, with a column naming the series.",
-        );
+    carbon::accordion(tr!("info-layout")).default_open(false).show(ui, |ui| {
+        ui.label(tr!("info-layout-is", detected = detected));
+        carbon::helper(ui, tr!("info-layout.hint"));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
-            carbon::radio_value(ui, &mut edit.long, false, "Wide");
-            carbon::radio_value(ui, &mut edit.long, true, "Long");
+            carbon::radio_value(ui, &mut edit.long, false, tr!("info-layout-wide"));
+            carbon::radio_value(ui, &mut edit.long, true, tr!("info-layout-long"));
         });
         let pick = |ui: &mut Ui, label: &str, value: &mut String, optional: bool| {
             let selected = if value.is_empty() { "—".to_owned() } else { value.clone() };
@@ -1462,12 +1471,12 @@ fn layout_section(ui: &mut Ui, app: &mut App, id: FileId) {
         };
         table(ui, |ui| {
             if edit.long {
-                pick(ui, "Name column", &mut edit.name, false);
-                pick(ui, "Time column", &mut edit.time, false);
-                pick(ui, "Value column", &mut edit.value, false);
-                pick(ui, "Unit column", &mut edit.unit, true);
+                pick(ui, tr!("info-layout-name"), &mut edit.name, false);
+                pick(ui, tr!("info-layout-time"), &mut edit.time, false);
+                pick(ui, tr!("info-layout-value"), &mut edit.value, false);
+                pick(ui, tr!("info-layout-unit"), &mut edit.unit, true);
             } else {
-                pick(ui, "Time column", &mut edit.time, true);
+                pick(ui, tr!("info-layout-time"), &mut edit.time, true);
             }
         });
         let layout = if edit.long {
@@ -1485,8 +1494,11 @@ fn layout_section(ui: &mut Ui, app: &mut App, id: FileId) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(layout.is_some(), Button::primary("Read Again").size(Size::Xs))
-                .hint("Open the file again with this layout; its plots are removed")
+                .add_enabled(
+                    layout.is_some(),
+                    Button::primary(tr!("info-layout-read")).size(Size::Xs),
+                )
+                .hint(tr!("info-layout-read.hint"))
                 .clicked()
             {
                 if let Some(layout) = layout.clone() {
@@ -1494,8 +1506,8 @@ fn layout_section(ui: &mut Ui, app: &mut App, id: FileId) {
                 }
             }
             if ui
-                .add(Button::secondary("Detect").size(Size::Xs))
-                .hint("Open the file again and let the layout be detected")
+                .add(Button::secondary(tr!("info-layout-detect")).size(Size::Xs))
+                .hint(tr!("info-layout-detect.hint"))
                 .clicked()
             {
                 app.act(Action::Reopen(id, tsio::Layout::Auto));
@@ -1552,29 +1564,30 @@ fn group_details(ui: &mut Ui, app: &mut App, ds: &Dataset, file: FileId, gid: Gr
     table(ui, |ui| {
         let path = group_path(ds, g.parent);
         if !path.is_empty() {
-            row(ui, "In", path);
+            row(ui, tr!("info-group-in"), path);
         }
-        row(ui, "Kind", format!("{:?}", g.kind).to_lowercase());
-        nrow(ui, "Series", &app.counted.series.to_string());
+        row(
+            ui,
+            tr!("info-group-kind"),
+            tr!("info-kind-group", kind = format!("{:?}", g.kind).to_lowercase()),
+        );
+        nrow(ui, tr!("info-series"), &app.counted.series.to_string());
         if let Some(c) = &g.comment {
-            row(ui, "Comment", c.as_str());
+            row(ui, tr!("info-comment"), c.as_str());
         }
     });
     if !members.is_empty() {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add(
-                    Button::primary(format!("Plot All {} as a Group", members.len()))
-                        .size(Size::Xs),
-                )
-                .hint("One plot of all its plottable series, each against a y axis of its own")
+                .add(Button::primary(tr!("info-group-plot-all", n = members.len())).size(Size::Xs))
+                .hint(tr!("info-group-plot-all.hint"))
                 .clicked()
             {
                 app.act(Action::PlotGroup(members.to_vec(), GroupMode::Shared));
             }
-            let each = ui.add(Button::secondary("Plot Each").size(Size::Xs));
-            if each.hint("A plot for every plottable series").clicked() {
+            let each = ui.add(Button::secondary(tr!("info-group-plot-each")).size(Size::Xs));
+            if each.hint(tr!("info-group-plot-each.hint")).clicked() {
                 for k in members.iter() {
                     app.act(Action::Plot(*k));
                 }

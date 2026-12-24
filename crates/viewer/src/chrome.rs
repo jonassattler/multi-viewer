@@ -3,6 +3,7 @@
 //! line at the bottom, and the badges that tell file formats apart.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use egui::{CornerRadius, Rect, RichText, Sense, Ui, Vec2, ViewportCommand};
 
@@ -15,6 +16,7 @@ use crate::plot_settings;
 use crate::settings::{Recent, Theme};
 use crate::tab::Tab;
 use crate::text;
+use crate::tr;
 use crate::units;
 use crate::watermark::{self, Watermark};
 
@@ -39,8 +41,8 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
     let mut left = bar.left();
     ui.horizontal(|ui| {
         carbon::header_name(ui, "multi-viewer");
-        if carbon::header_item(ui, "Open…", false)
-            .hint("Open MDF, RPC III, Parquet, HDF5 or CSV files (Ctrl+O)")
+        if carbon::header_item(ui, tr!("chrome-open"), false)
+            .hint(tr!("chrome-open.hint"))
             .clicked()
         {
             app.act(Action::OpenDialog);
@@ -51,20 +53,24 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
         left = ui.cursor().left();
         // From the right: close in the window's corner.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let close = carbon::window_button(ui, Icon::Close, "Close", true);
-            let (icon, label) =
-                if maximised { (Icon::Popup, "Restore") } else { (Icon::Square, "Maximize") };
+            let close = carbon::window_button(ui, Icon::Close, tr!("common-close"), true);
+            let (icon, label) = if maximised {
+                (Icon::Popup, tr!("chrome-window-restore"))
+            } else {
+                (Icon::Square, tr!("chrome-window-maximize"))
+            };
             let size = carbon::window_button(ui, icon, label, false);
-            let minimise = carbon::window_button(ui, Icon::Subtract, "Minimize", false);
+            let minimise =
+                carbon::window_button(ui, Icon::Subtract, tr!("chrome-window-minimize"), false);
             buttons = [minimise.rect, size.rect, close.rect];
             let ctx = ui.ctx();
-            if close.hint("Close").clicked() {
+            if close.hint(tr!("common-close")).clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             if size.hint(label).clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximised));
             }
-            if minimise.hint("Minimize").clicked() {
+            if minimise.hint(tr!("chrome-window-minimize")).clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
         });
@@ -197,13 +203,13 @@ pub fn let_go(ctx: &egui::Context, input: &mut egui::RawInput) {
 /// The files that were opened last, to open them again: each after the badge of its format. Where
 /// the menu and what is in it is.
 fn recent_menu(ui: &mut Ui, app: &mut App) -> RecentGeom {
-    let button = carbon::header_item(ui, "Recent", true);
+    let button = carbon::header_item(ui, tr!("chrome-recent"), true);
     let mut geom = RecentGeom { button: button.rect, files: Vec::new(), clear: None };
     let mut picked = None;
     carbon::menu(&button).show(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         if app.settings.recent.is_empty() {
-            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "No files were opened yet")));
+            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, tr!("chrome-recent-none"))));
             return;
         }
         let names = recent_names(&app.settings.recent);
@@ -223,9 +229,9 @@ fn recent_menu(ui: &mut Ui, app: &mut App) -> RecentGeom {
             }
         }
         carbon::menu_divider(ui);
-        let clear = carbon::menu_item(ui, "Clear List");
+        let clear = carbon::menu_item(ui, tr!("chrome-recent-clear"));
         geom.clear = Some(clear.rect);
-        if clear.hint("Forget these files here; they stay where they are").clicked() {
+        if clear.hint(tr!("chrome-recent-clear.hint")).clicked() {
             app.act(Action::ForgetRecent);
             ui.close();
         }
@@ -284,14 +290,15 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     let mut open_about = false;
     let mut open_plots = false;
     let mut open_tables = false;
+    let mut open_locale = false;
     let align = &mut app.pane.align_starts;
-    let response = carbon::header_item(ui, "Options", true);
+    let response = carbon::header_item(ui, tr!("chrome-options"), true);
     // Where this menu's own widgets were drawn: the self-test clicks by these.
     let mut last = Last { options: Some(response.rect), ..Default::default() };
     carbon::menu(&response).show(|ui| {
         ui.set_min_width(260.0);
         ui.spacing_mut().item_spacing.y = 0.0;
-        carbon::menu_heading(ui, "Theme");
+        carbon::menu_heading(ui, tr!("chrome-theme"));
         carbon::in_menu(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
@@ -301,38 +308,39 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
             });
         });
         carbon::menu_divider(ui);
-        carbon::menu_heading(ui, "Time");
         carbon::in_menu(ui, |ui| {
-            let seconds = carbon::checkbox(ui, &mut s.only_seconds, "Only Seconds");
-            last.only_seconds = Some(seconds.rect);
-            seconds.hint(
-                "Write times as seconds, 3725.5 s. Off, they are written as a clock, \
-                     1:02:05.5, and as seconds only under a minute, 5.25 s.",
-            );
-            ui.add_enabled(starts >= 2, Checkbox::new(align, "Align Files by Recording Start"))
-                .hint(
-                    "Place each file's series at its recording's start time relative to \
-                         the earliest file, rather than every file from 0",
-                )
-                .hint_disabled("Needs two or more files that know when they were recorded");
+            ui.add_enabled(starts >= 2, Checkbox::new(align, tr!("chrome-align")))
+                .hint(tr!("chrome-align.hint"))
+                .hint_disabled(tr!("chrome-align.disabled"));
         });
         carbon::menu_divider(ui);
-        let plots_item = carbon::menu_item(ui, "Plot Settings")
-            .hint("How plots are drawn, what their legends say, and the colors they have");
+        let locale_item = carbon::menu_item(ui, tr!("options-locale"));
+        // Its icon is what it is found by in a language that one cannot read.
+        let end = locale_item.rect.right_center() - Vec2::new(carbon::MENU_INSET + 8.0, 0.0);
+        let icon = Rect::from_center_size(end, Vec2::splat(16.0));
+        carbon::paint_icon(ui.painter(), icon, Icon::Translate, carbon::of(ui).icon_secondary);
+        let locale_item = locale_item.hint(tr!("options-locale.hint"));
+        last.locale_item = Some(locale_item.rect);
+        open_locale = locale_item.clicked();
+        if open_locale {
+            ui.close();
+        }
+        let plots_item = carbon::menu_item(ui, tr!("chrome-plot-settings"))
+            .hint(tr!("chrome-plot-settings.hint"));
         last.plot_settings_item = Some(plots_item.rect);
         open_plots = plots_item.clicked();
         if open_plots {
             ui.close();
         }
-        let controls_item = carbon::menu_item(ui, "Controls")
-            .hint("What the mouse does on a plot, and the keys held with it");
+        let controls_item =
+            carbon::menu_item(ui, tr!("chrome-controls")).hint(tr!("chrome-controls.hint"));
         last.controls_item = Some(controls_item.rect);
         open_controls = controls_item.clicked();
         if open_controls {
             ui.close();
         }
-        let tables_item = carbon::menu_item(ui, "Table Settings")
-            .hint("What the tables of KPIs show their values as");
+        let tables_item = carbon::menu_item(ui, tr!("chrome-table-settings"))
+            .hint(tr!("chrome-table-settings.hint"));
         last.table_settings_item = Some(tables_item.rect);
         open_tables = tables_item.clicked();
         if open_tables {
@@ -340,63 +348,55 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         }
         // A plain item, not a submenu: the table it opens holds dropdowns, and egui
         // closes a menu as soon as one of them is clicked. It opens a window instead.
-        let units_item = carbon::menu_item(ui, "Units Menu")
-            .hint("Quantities that convert of their own accord, and their units");
+        let units_item = carbon::menu_item(ui, tr!("chrome-units")).hint(tr!("chrome-units.hint"));
         last.units_item = Some(units_item.rect);
         open_units = units_item.clicked();
         if open_units {
             ui.close();
         }
-        let maps_item = carbon::menu_item(ui, "Maps")
-            .hint("The maps that can be under a path: add them, and take them away");
+        let maps_item = carbon::menu_item(ui, tr!("chrome-maps")).hint(tr!("chrome-maps.hint"));
         last.maps_item = Some(maps_item.rect);
         open_maps = maps_item.clicked();
         if open_maps {
             ui.close();
         }
-        let post_item = carbon::menu_item(ui, "Post Processing")
-            .hint("The Python that runs your post processing scripts, and where they are");
+        let post_item = carbon::menu_item(ui, tr!("chrome-post")).hint(tr!("chrome-post.hint"));
         last.post_item = Some(post_item.rect);
         open_post = post_item.clicked();
         if open_post {
             ui.close();
         }
-        let advanced_item = carbon::menu_item(ui, "Advanced")
-            .hint("What channels are called in your files that are a time or a position");
+        let advanced_item =
+            carbon::menu_item(ui, tr!("chrome-advanced")).hint(tr!("chrome-advanced.hint"));
         last.advanced_item = Some(advanced_item.rect);
         open_advanced = advanced_item.clicked();
         if open_advanced {
             ui.close();
         }
         carbon::menu_divider(ui);
-        let watermark_item = carbon::menu_item(ui, "Watermarking")
-            .hint("A text or an image over the whole application, and lines under it");
+        let watermark_item =
+            carbon::menu_item(ui, tr!("chrome-watermark")).hint(tr!("chrome-watermark.hint"));
         last.watermark_item = Some(watermark_item.rect);
         open_watermark = watermark_item.clicked();
         if open_watermark {
             ui.close();
         }
         carbon::in_menu(ui, |ui| {
-            let on = carbon::checkbox(ui, &mut s.watermark.enabled, "Show Watermark");
+            let on = carbon::checkbox(ui, &mut s.watermark.enabled, tr!("chrome-watermark-show"));
             last.watermark_on = Some(on.rect);
         });
         carbon::menu_divider(ui);
         load_dbc = ui
-            .add_enabled_ui(can > 0, |ui| carbon::menu_item(ui, "Load DBC for All Files…"))
+            .add_enabled_ui(can > 0, |ui| carbon::menu_item(ui, tr!("chrome-load-dbc")))
             .inner
-            .hint(format!(
-                "Decode the CAN frames of every open file that holds them ({can}) with a \
-                     DBC file. The DBC button beside a file in the list loads one for that \
-                     file alone."
-            ))
-            .hint_disabled("No open file holds CAN frames")
+            .hint(tr!("chrome-load-dbc.hint", can = can))
+            .hint_disabled(tr!("chrome-load-dbc.disabled"))
             .clicked();
         if load_dbc {
             ui.close();
         }
         carbon::menu_divider(ui);
-        let about_item = carbon::menu_item(ui, "About")
-            .hint("The version, and the licenses of multi-viewer and of what it is made of");
+        let about_item = carbon::menu_item(ui, tr!("chrome-about")).hint(tr!("chrome-about.hint"));
         last.about_item = Some(about_item.rect);
         open_about = about_item.clicked();
         if open_about {
@@ -413,6 +413,9 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     if open_controls {
         app.controls_draft = Some(app.settings.controls);
         app.controls_showing = crate::controls::Showing::default();
+    }
+    if open_locale {
+        app.locale_draft = Some(crate::locale_settings::Draft::new(&app.settings));
     }
     if open_tables {
         app.table_settings_draft = Some(app.settings.relative_percent);
@@ -453,8 +456,9 @@ pub struct Last {
     pub window_buttons: [Rect; 3],
     /// What files held over the window can be dropped on, while there are any.
     pub drop: Option<Rect>,
-    /// Options ▸ Time ▸ Only Seconds.
-    pub only_seconds: Option<egui::Rect>,
+    /// The "Language & Formatting" item, and the dialog it opens.
+    pub locale_item: Option<egui::Rect>,
+    pub locale: Option<crate::locale_settings::Geom>,
     /// The "Plot Settings" item, and the dialog it opens.
     pub plot_settings_item: Option<egui::Rect>,
     pub plot_settings: Option<plot_settings::Geom>,
@@ -493,7 +497,8 @@ impl Default for Last {
             tabs: [Rect::NOTHING; Tab::ALL.len()],
             window_buttons: [Rect::NOTHING; 3],
             drop: None,
-            only_seconds: None,
+            locale_item: None,
+            locale: None,
             plot_settings_item: None,
             plot_settings: None,
             table_settings_item: None,
@@ -524,15 +529,38 @@ pub fn close_button(ui: &mut Ui, rect: Rect, id: egui::Id, hint: &str) -> egui::
 }
 
 /// A notice's icon and text, in a line.
-fn notice(ui: &mut Ui, text: &str, error: bool, t: &Tokens) {
+/// A notice on one line, which is shortened where it is too long for `room`.
+fn notice(ui: &mut Ui, text: &str, error: bool, room: f32, t: &Tokens) {
     let severity = if error { Severity::Error } else { Severity::Info };
     let (colour, icon, inner) = severity.look(t);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
         carbon::paint_filled(ui.painter(), r, icon, colour, inner);
-        ui.label(RichText::new(text).size(carbon::LABEL).color(t.text_primary));
+        ui.set_max_width((room - 22.0).max(40.0));
+        let text = RichText::new(text).size(carbon::LABEL).color(t.text_primary);
+        ui.add(egui::Label::new(text).truncate().show_tooltip_when_elided(false));
     });
+}
+
+/// How much there is, plotted and in memory, as the status bar has it at its right.
+fn counts(ui: &Ui, app: &App) -> Arc<egui::Galley> {
+    let made = app.post.results.iter().filter_map(|d| d.handle.as_ref());
+    let cached: usize = app
+        .files
+        .iter()
+        .filter_map(|f| f.handle.as_ref())
+        .chain(made)
+        .map(|h| h.cache_bytes())
+        .sum();
+    let shown = match app.on_kpis() {
+        true => tr!("chrome-status-kpis", n = app.kpi.pages.plotted().len()),
+        false => tr!("chrome-status-plotted", n = app.plotted_here().len()),
+    };
+    let (files, cached) = (app.files.len(), text::bytes(cached as u64));
+    let counts = tr!("chrome-status-counts", files = files, shown = shown, cached = cached);
+    let ink = carbon::of(ui).text_secondary;
+    ui.painter().layout_job(carbon::numbers_in(&counts, carbon::LABEL, ink))
 }
 
 pub fn status_bar(ui: &mut Ui, app: &mut App) {
@@ -560,60 +588,47 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
                 _ if !opening.is_empty() => {
                     let found = match found {
                         0 => String::new(),
-                        n => format!(" {n} datasets so far"),
+                        n => tr!("chrome-status-found", n = n),
                     };
-                    format!("Reading {}…{found}", opening.join(", "))
+                    tr!("chrome-status-reading", files = opening.join(", "), found = found)
                 }
                 Some(text) => text.clone(),
                 None if maps.is_some() => maps.unwrap_or_default(),
-                None if reading == 1 => "Reading a time series…".to_owned(),
-                None if reading > 1 => format!("Reading {reading} time series…"),
+                None if reading == 1 => tr!("chrome-status-reading-one").to_owned(),
+                None if reading > 1 => tr!("chrome-status-reading-many", reading = reading),
                 None if app.export.doing.is_some() => app.export.doing.clone().unwrap_or_default(),
-                None => "Reading…".to_owned(),
+                None => tr!("chrome-status-reading-any").to_owned(),
             };
             let label = ui.label(RichText::new(text).size(carbon::LABEL).color(t.text_secondary));
             if running.is_some() {
                 crate::post::ui::queue_popover(label, app);
                 // A link: a button is as tall as this line, and would move the plots.
-                let stop = ui.link(RichText::new("Stop").size(carbon::LABEL));
+                let stop = ui.link(RichText::new(tr!("chrome-status-stop")).size(carbon::LABEL));
                 app.post.last.stop = Some(stop.rect);
-                if stop.hint("Stop the post processing script that runs").clicked() {
+                if stop.hint(tr!("chrome-status-stop.hint")).clicked() {
                     app.act(Action::StopScripts);
                 }
             }
             ui.add_space(12.0);
         }
+        let counts = counts(ui, app);
         if let Some(last) = app.notices.last().cloned() {
-            ui.scope(|ui| notice(ui, &last.text, last.error, t)).response.hint_ui(|ui| {
+            // The counts at the right and the button after it have their place, however long it is.
+            let room = ui.available_width() - counts.size().x - 48.0;
+            ui.scope(|ui| notice(ui, &last.text, last.error, room, t)).response.hint_ui(|ui| {
                 for n in app.notices.iter().rev().take(20) {
-                    notice(ui, &n.text, n.error, t);
+                    notice(ui, &n.text, n.error, f32::INFINITY, t);
                 }
             });
-            if carbon::icon_button(ui, Icon::Close, 20.0).hint("Dismiss").clicked() {
+            if carbon::icon_button(ui, Icon::Close, 20.0)
+                .hint(tr!("chrome-status-dismiss"))
+                .clicked()
+            {
                 app.notices.clear();
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let made = app.post.results.iter().filter_map(|d| d.handle.as_ref());
-            let cached: usize = app
-                .files
-                .iter()
-                .filter_map(|f| f.handle.as_ref())
-                .chain(made)
-                .map(|h| h.cache_bytes())
-                .sum();
-            let counts = format!(
-                "{} {} · {} · {} cached",
-                app.files.len(),
-                if app.files.len() == 1 { "file" } else { "files" },
-                match app.on_kpis() {
-                    true => format!("{} KPI results", app.kpi.pages.plotted().len()),
-                    false => format!("{} plotted", app.plotted_here().len()),
-                },
-                text::bytes(cached as u64)
-            );
-            ui.label(carbon::numbers_in(&counts, carbon::LABEL, t.text_secondary))
-                .hint("Samples read stay in memory until their file is closed");
+            ui.label(counts).hint(tr!("chrome-status.hint"));
         });
     });
 }
@@ -626,8 +641,8 @@ pub fn badge(kind: Option<FileKind>) -> (&'static str, &'static str) {
         Some(FileKind::Parquet) => ("P", "Parquet"),
         Some(FileKind::Hdf5) => ("H", "HDF5"),
         Some(FileKind::Csv) => ("C", "CSV"),
-        Some(FileKind::Other) => ("?", "other"),
-        None => ("…", "not open yet"),
+        Some(FileKind::Other) => ("?", tr!("chrome-badge-other")),
+        None => (tr!("chrome-badge-not-open"), tr!("chrome-badge-not-open")),
     }
 }
 

@@ -48,3 +48,23 @@ def process(series, segment, overlap, in_decibels):
         y_label="Frequency",
         y_unit=frequency(series.time_unit),
     )
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Spektrogramm",
+        "description": "Wie sich die Frequenzen in der Zeitreihe mit der Zeit ändern, als Heatmap.",
+        "notes": "Bei der Segmentlänge 0 ergeben sich etwa gleich viele Zeitpunkte wie Frequenzen.",
+        "settings": {
+            "segment": "Segmentlänge",
+            "overlap": "Überlappung",
+            "in_decibels": "In Dezibel",
+        },
+        "results": {
+            "Amplitude": "Amplitude",
+            "Level": "Pegel",
+            "Time": "Zeit",
+            "Frequency": "Frequenz",
+        },
+    },
+}

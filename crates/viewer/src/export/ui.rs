@@ -17,10 +17,12 @@ use crate::carbon::{self, Button, Dropdown, Hint as _, Severity};
 use crate::colourmap::Swatch;
 use crate::files::SeriesKey;
 use crate::geo::picture as geo;
+use crate::i18n::localised;
 use crate::layout::ItemId;
 use crate::names::{FilePart, Legend, Name, Parts, SeriesPart};
 use crate::settings::LineWidths;
 use crate::text;
+use crate::tr;
 use crate::watermark::Watermark;
 
 /// What a picture is of.
@@ -211,7 +213,7 @@ impl Window {
             }
             (None, _) if self.tables() => self.subject.tables[plots.start].name.clone(),
             (None, [one]) => one.name(self.called),
-            (None, all) => Name::plain(format!("{} plots", all.len())),
+            (None, all) => Name::plain(tr!("plots-count", n = all.len())),
         };
         let map = map.map(|_| self.choices.map);
         let title = match (each, self.choices.titles) {
@@ -257,13 +259,13 @@ impl Window {
     }
 
     pub(super) fn copied(&mut self, result: Result<[u32; 2], String>) {
-        let said = |[w, h]: [u32; 2]| format!("Copied to the clipboard, {w} × {h} pixels");
+        let said = |[w, h]: [u32; 2]| tr!("export-copied", w = w, h = h);
         self.said =
-            Some(result.map(said).map_err(|e| text::quoted(format!("It was not copied: {e}"))));
+            Some(result.map(said).map_err(|e| text::quoted(tr!("export-it-not-copied", e = e))));
     }
 
     pub(super) fn failed(&mut self, why: String) {
-        self.said = Some(Err(format!("It was not saved: {why}")));
+        self.said = Some(Err(tr!("export-it-not-saved", why = why)));
     }
 
     /// What is shown, once it is there.
@@ -436,13 +438,12 @@ fn show(ctx: &Context, window: &mut Window, busy: bool, geom: &mut Geom) -> Opti
     let many = window.subject.count();
     let noun = if window.tables() { TABLE } else { PLOT };
     let heading = match window.of {
-        Of::Plot(_) if window.tables() => "Export Table".to_owned(),
-        Of::Plot(_) => "Export Plot".to_owned(),
-        Of::Map => "Export Map".to_owned(),
-        Of::Page if many == 1 => format!("Export Tab: 1 {noun}"),
-        Of::Page => format!("Export Tab: {many} {noun}s"),
-        Of::All if many == 1 => "Export All: 1 plot".to_owned(),
-        Of::All => format!("Export All: {many} plots"),
+        Of::Plot(_) if window.tables() => tr!("export-title-table").to_owned(),
+        Of::Plot(_) => tr!("export-title-plot").to_owned(),
+        Of::Map => tr!("export-title-map").to_owned(),
+        Of::Page if window.tables() => tr!("export-title-tab-tables", n = many),
+        Of::Page => tr!("export-title-tab-plots", n = many),
+        Of::All => tr!("export-title-all", n = many),
     };
     let can = !busy && size::fits(window.page(0).look.pixels);
     let modal = carbon::modal(ctx, "export", width, |ui| {
@@ -470,14 +471,14 @@ fn show(ctx: &Context, window: &mut Window, busy: bool, geom: &mut Geom) -> Opti
             });
         });
         let save = match (busy, window.each()) {
-            (true, _) => "Working…",
-            (false, true) => "Save All",
-            (false, false) => "Save",
+            (true, _) => tr!("export-working"),
+            (false, true) => tr!("export-save-all"),
+            (false, false) => tr!("export-save"),
         };
         let one = !window.each();
         let buttons = [
-            (Button::secondary("Cancel"), true),
-            (Button::secondary("Copy to Clipboard"), can && one),
+            (Button::secondary(tr!("common-cancel")), true),
+            (Button::secondary(tr!("export-copy")), can && one),
             (Button::primary(save), can),
         ];
         let [cancel, copy, save] = carbon::button_row(ui, width, buttons);
@@ -490,7 +491,7 @@ fn show(ctx: &Context, window: &mut Window, busy: bool, geom: &mut Geom) -> Opti
             }
         }
         if !one {
-            copy.hint_disabled(format!("One picture can be copied, not a file for each {noun}"));
+            copy.hint_disabled(tr!("export-copy.disabled", noun = noun));
         }
     });
     if answer.is_none() && carbon::left(&modal) {
@@ -513,21 +514,19 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
             let each = &mut window.choices.each;
-            let one = carbon::radio_value(ui, each, false, "One picture");
-            let all = carbon::radio_value(ui, each, true, "One file each");
+            let one = carbon::radio_value(ui, each, false, tr!("export-one"));
+            let all = carbon::radio_value(ui, each, true, tr!("export-each"));
             geom.each = [one.rect, all.rect];
             one.hint(match window.of {
-                Of::Page => format!("All {noun}s where they are on the tab"),
-                _ => "All plots below one another, on one time axis".to_owned(),
+                Of::Page => tr!("export-one-page.hint", noun = noun),
+                _ => tr!("export-one-all.hint").to_owned(),
             });
-            all.hint(format!(
-                "A file for every {noun}, in a folder, numbered and with the {noun}'s name"
-            ));
+            all.hint(tr!("export-each.hint", noun = noun));
         });
         ui.add_space(4.0);
     }
 
-    ui.label(carbon::key(ui, "File Type"));
+    ui.label(carbon::key(ui, tr!("export-file-type")));
     let format = &mut window.choices.format;
     let field = Dropdown::new("export format", format.label()).width(width).height(FIELD).pad(16.0);
     let field = field.show(ui, |ui| {
@@ -540,24 +539,31 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
     geom.format = field.rect;
     ui.add_space(4.0);
 
-    ui.label(carbon::key(ui, "Size"));
+    ui.label(carbon::key(ui, tr!("export-size")));
     let screen = window.screen[usize::from(window.plots())];
     size_of(ui, &mut window.choices.size, screen, geom);
     ui.add_space(4.0);
 
     if window.each() {
-        let name = if tables { "Table Name as Title" } else { "Plot Name as Title" };
+        let name = if tables { tr!("export-title-is-table") } else { tr!("export-title-is-plot") };
         let titles = carbon::checkbox(ui, &mut window.choices.titles, name);
         geom.title = titles.rect;
     } else {
-        ui.label(carbon::key(ui, "Title"));
+        ui.label(carbon::key(ui, tr!("export-title")));
         let size = vec2(width, FIELD);
-        geom.title = carbon::text_field(ui, &mut window.title, "export title", "None", size).rect;
+        geom.title = carbon::text_field(
+            ui,
+            &mut window.title,
+            "export title",
+            tr!("export-title-none"),
+            size,
+        )
+        .rect;
     }
     ui.add_space(4.0);
 
     if window.charts() {
-        geom.legend = carbon::checkbox(ui, &mut window.choices.legend, "Legend").rect;
+        geom.legend = carbon::checkbox(ui, &mut window.choices.legend, tr!("map-legend")).rect;
         ui.add_space(4.0);
     }
     if !tables {
@@ -565,26 +571,24 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
     }
 
     let theme = match window.of {
-        Of::Map => "Theme of the Map",
-        _ if tables => "Theme of the Table",
-        _ => "Theme of the Plot",
+        Of::Map => tr!("export-theme-map"),
+        _ if tables => tr!("export-theme-table"),
+        _ => tr!("export-theme-plot"),
     };
     ui.label(carbon::key(ui, theme));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
-        geom.themes = [(false, "Light"), (true, "Dark")]
+        geom.themes = [(false, tr!("options-theme-light")), (true, tr!("options-theme-dark"))]
             .map(|(dark, name)| carbon::radio_value(ui, &mut window.choices.dark, dark, name).rect);
     });
     ui.add_space(4.0);
 
-    let mark = carbon::checkbox(ui, &mut window.watermark, "Watermark");
+    let mark = carbon::checkbox(ui, &mut window.watermark, tr!("export-watermark"));
     geom.watermark = mark.rect;
-    mark.hint(
-        "The one that is set in Options › Watermarking, whether it is switched on there or not",
-    );
+    mark.hint(tr!("export-watermark.hint"));
     ui.add_space(4.0);
 
-    let (more, _) = carbon::accordion("More Options").show(ui, |ui| match tables {
+    let (more, _) = carbon::accordion(tr!("export-more")).show(ui, |ui| match tables {
         true => options_of_tables(ui, window, geom),
         false => options(ui, window, geom),
     });
@@ -595,7 +599,7 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
 fn legend_of(ui: &mut Ui, window: &mut Window, width: f32, geom: &mut Geom) {
     ui.horizontal(|ui| {
         ui.set_min_height(FIELD);
-        let legend = carbon::checkbox(ui, &mut window.choices.legend, "Legend");
+        let legend = carbon::checkbox(ui, &mut window.choices.legend, tr!("map-legend"));
         geom.legend = legend.rect;
         // Beside it where it is, which is nowhere without it.
         let corner = &mut window.choices.corner;
@@ -624,15 +628,15 @@ fn transparent(ui: &mut Ui, choices: &mut Choices) -> egui::Response {
     let through = ui.add_enabled_ui(sees, |ui| {
         let mut none = false;
         let value = if sees { &mut choices.transparent } else { &mut none };
-        carbon::checkbox(ui, value, "Transparent Background")
+        carbon::checkbox(ui, value, tr!("export-transparent"))
     });
-    through.inner.hint_disabled("A JPG has no transparent parts")
+    through.inner.hint_disabled(tr!("export-transparent.disabled"))
 }
 
 /// What else there is to set for tables: bars have a grid behind them.
 fn options_of_tables(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
     if window.charts() {
-        geom.options[0] = carbon::checkbox(ui, &mut window.choices.grid, "Grid").rect;
+        geom.options[0] = carbon::checkbox(ui, &mut window.choices.grid, tr!("export-grid")).rect;
     }
     geom.options[3] = transparent(ui, &mut window.choices).rect;
 }
@@ -645,37 +649,40 @@ fn options(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
     // A map of the Earth has neither.
     let has_axes = plots || subject.map.as_ref().is_some_and(|map| !map.is_earth());
     let boxes = ui.add_enabled_ui(has_axes, |ui| {
-        let grid = carbon::checkbox(ui, &mut choices.grid, "Grid");
-        (grid, carbon::checkbox(ui, &mut choices.axes, "Axis Names"))
+        let grid = carbon::checkbox(ui, &mut choices.grid, tr!("export-grid"));
+        (grid, carbon::checkbox(ui, &mut choices.axes, tr!("export-axes")))
     });
     let (grid, axes) = boxes.inner;
     let pins = ui.add_enabled_ui(pinned, |ui| {
         let mut none = false;
         let value = if pinned { &mut choices.pins } else { &mut none };
-        carbon::checkbox(ui, value, "Pinned Cursors")
+        carbon::checkbox(ui, value, tr!("export-pins"))
     });
     let marked = subject.highlighted();
     let marks = ui.add_enabled_ui(marked, |ui| {
         let mut none = false;
         let value = if marked { &mut choices.highlights } else { &mut none };
-        carbon::checkbox(ui, value, "Highlights")
+        carbon::checkbox(ui, value, tr!("post-highlights"))
     });
     geom.highlights = marks.inner.rect;
-    marks.inner.hint("What highlight scripts found").hint_disabled("Nothing is highlighted in it");
+    marks
+        .inner
+        .hint(tr!("export-highlights.hint"))
+        .hint_disabled(tr!("export-highlights.disabled"));
     let through = transparent(ui, choices);
     geom.options = [grid.rect, axes.rect, pins.inner.rect, through.rect];
-    const NONE: &str = "A map of the Earth has no axes";
-    grid.hint_disabled(NONE);
-    axes.hint("The time, and the unit of the values").hint_disabled(NONE);
+    let none = tr!("export-no-axes");
+    grid.hint_disabled(none);
+    axes.hint(tr!("export-axes.hint")).hint_disabled(none);
     pins.inner.hint_disabled(match plots {
-        true => "None is pinned. A right click on a plot pins one",
-        false => "There are no plots in it",
+        true => tr!("export-pins.disabled"),
+        false => tr!("export-pins.disabled-map"),
     });
     ui.horizontal(|ui| {
-        let value = egui::DragValue::new(&mut choices.wider).range(super::WIDER).speed(0.02);
+        let value = carbon::number(&mut choices.wider).range(super::WIDER).speed(0.02);
         let value = value.max_decimals(2).suffix(" ×").update_while_editing(false);
         number(ui, 80.0, value);
-        ui.label("Line Width").hint("As many times as wide as on the screen");
+        ui.label(tr!("export-line-width")).hint(tr!("export-line-width.hint"));
     });
 }
 
@@ -684,25 +691,25 @@ fn map_of(ui: &mut Ui, window: &mut Window, width: f32, geom: &mut Geom) {
     let plots = window.subject.plots.len();
     let Some(chart) = &window.subject.map else { return };
     let choices = &mut window.choices.map;
-    ui.label(carbon::key(ui, "On the Picture"));
+    ui.label(carbon::key(ui, tr!("map-on-picture")));
     let has = Has { plots: plots > 0, tiles: chart.has_tiles(), earth: chart.is_earth() };
     geom.map = boxes_of(ui, choices, has);
     ui.add_space(4.0);
     if choices.plots && plots > 0 {
-        let (name, size) = ("Height of the Map", [width, FIELD]);
+        let (name, size) = (tr!("export-map-height"), [width, FIELD]);
         let slider = carbon::percent(ui, name, &mut choices.share, geo::SHARES, size);
         geom.map.share = slider.rect;
-        slider.hint("How much of the picture's height the map has, over the plots");
+        slider.hint(tr!("export-map-height.hint"));
         ui.add_space(4.0);
     }
-    ui.label(carbon::key(ui, "Part of the Map"));
+    ui.label(carbon::key(ui, tr!("export-map-part")));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
-        let seen = carbon::radio_value(ui, &mut choices.all, false, "As in the window");
-        let all = carbon::radio_value(ui, &mut choices.all, true, "All paths");
+        let seen = carbon::radio_value(ui, &mut choices.all, false, tr!("export-map-window"));
+        let all = carbon::radio_value(ui, &mut choices.all, true, tr!("export-map-all"));
         geom.map.part = [seen.rect, all.rect];
-        seen.hint("What the window shows of it now, and more to the sides if there is room");
-        all.hint("All of every path, as large as it can be");
+        seen.hint(tr!("export-map-window.hint"));
+        all.hint(tr!("export-map-all.hint"));
     });
 }
 
@@ -726,15 +733,12 @@ pub(crate) fn boxes_of(ui: &mut Ui, choices: &mut geo::Choices, has: Has) -> Map
         response.inner.hint(says).hint_disabled(why);
         rect
     };
-    let says = ["Every plot that is not minimized, below the map", "Nothing is plotted"];
-    let plots = tick(has.plots, &mut choices.plots, "Plots", says);
-    let says = [
-        "The map that is under the paths, with whom it is of",
-        "There is no map under the paths. The list over the map picks one",
-    ];
-    let tiles = tick(has.tiles, &mut choices.tiles, "Background Map", says);
-    let says = ["How long something on it is, and where north is", "Its axes say that"];
-    let scale = tick(has.earth, &mut choices.scale, "Scale and Wind Rose", says);
+    let says = [tr!("export-plots.hint"), tr!("export-plots.disabled")];
+    let plots = tick(has.plots, &mut choices.plots, tr!("map-plots"), says);
+    let says = [tr!("export-tiles.hint"), tr!("export-tiles.disabled")];
+    let tiles = tick(has.tiles, &mut choices.tiles, tr!("map-background"), says);
+    let says = [tr!("export-scale.hint"), tr!("export-scale.disabled")];
+    let scale = tick(has.earth, &mut choices.scale, tr!("map-scale-rose"), says);
     MapGeom { plots, tiles, scale, ..MapGeom::default() }
 }
 
@@ -760,7 +764,7 @@ pub(crate) fn legend_fields(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
         ui.vertical(|ui| {
-            ui.label(carbon::key(ui, "File in Legend"));
+            ui.label(carbon::key(ui, tr!("export-legend-file")));
             let file = field("legend file", legend.file.label()).show(ui, |ui| {
                 for one in FilePart::ALL {
                     let response = carbon::option(ui, &mut legend.file, one, one.label());
@@ -771,7 +775,7 @@ pub(crate) fn legend_fields(
             rects[0] = file.rect;
         });
         ui.vertical(|ui| {
-            ui.label(carbon::key(ui, "Series in Legend"));
+            ui.label(carbon::key(ui, tr!("export-legend-series")));
             let series = field("legend series", legend.series.label()).show(ui, |ui| {
                 for one in SeriesPart::ALL {
                     let response = carbon::option(ui, &mut legend.series, one, one.label());
@@ -795,15 +799,16 @@ fn size_of(ui: &mut Ui, size: &mut Size, screen: [u32; 2], geom: &mut Geom) {
     let width = ui.available_width();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
-        let units = [(Unit::Pixels, "Pixels"), (Unit::Millimetres, "Millimeters")];
+        let units =
+            [(Unit::Pixels, tr!("export-pixels")), (Unit::Millimetres, tr!("export-millimeters"))];
         geom.units =
             units.map(|(unit, name)| carbon::radio_value(ui, &mut size.unit, unit, name).rect);
     });
     let unit = size.unit;
 
-    const SCREEN: &str = "As on the Screen";
+    let of_screen = tr!("export-on-screen");
     let on_screen = size.is(screen);
-    let now = size.preset().unwrap_or(if on_screen { SCREEN } else { "Custom" });
+    let now = size.preset().unwrap_or(if on_screen { of_screen } else { tr!("plots-custom") });
     let mut picked = None;
     let preset = Dropdown::new("export preset", now).width(width).height(FIELD).pad(16.0);
     let preset = preset.show(ui, |ui| {
@@ -816,11 +821,11 @@ fn size_of(ui: &mut Ui, size: &mut Size, screen: [u32; 2], geom: &mut Geom) {
             }
         };
         for (name, [w, h]) in unit.presets() {
-            entry(ui, name, format!("{name}, {w} × {h}"), [*w, *h]);
+            entry(ui, name, format!("{name}, {}", localised(format!("{w} × {h}"))), [w, h]);
         }
         if unit == Unit::Pixels {
             let [w, h] = screen;
-            entry(ui, SCREEN, format!("{SCREEN}, {w} × {h}"), screen.map(f64::from));
+            entry(ui, of_screen, format!("{of_screen}, {w} × {h}"), screen.map(f64::from));
         }
     });
     geom.preset = preset.rect;
@@ -839,7 +844,7 @@ fn size_of(ui: &mut Ui, size: &mut Size, screen: [u32; 2], geom: &mut Geom) {
         };
         let decimals = usize::from(unit == Unit::Millimetres);
         let field = |ui: &mut Ui, value: &mut f64| {
-            let value = egui::DragValue::new(value).range(unit.range()).speed(1.0).suffix(suffix);
+            let value = carbon::number(value).range(unit.range()).speed(1.0).suffix(suffix);
             let value = value.max_decimals(decimals).update_while_editing(false);
             number(ui, side, value)
         };
@@ -870,27 +875,33 @@ fn size_of(ui: &mut Ui, size: &mut Size, screen: [u32; 2], geom: &mut Geom) {
             sides.set_ratio(ratio, unit);
         }
         geom.sides = [w.rect, h.rect, list.rect];
-        list.hint("Width to height. Free, each is set on its own");
+        list.hint(tr!("export-ratio.hint"));
     });
 
     match unit {
         Unit::Pixels => {
             ui.add_space(4.0);
-            carbon::percent(ui, "Text Size", &mut size.text, size::TEXT, [width, FIELD])
-                .hint("Of the texts and the lines, which grow with the picture");
+            carbon::percent(
+                ui,
+                tr!("export-text-size"),
+                &mut size.text,
+                size::TEXT,
+                [width, FIELD],
+            )
+            .hint(tr!("export-text-size.hint"));
         }
         Unit::Millimetres => {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let half = ((width - 8.0) / 2.0).floor();
                 ui.vertical(|ui| {
-                    ui.label(carbon::key(ui, "Resolution"));
-                    let value = egui::DragValue::new(&mut size.dpi).range(size::DPI);
+                    ui.label(carbon::key(ui, tr!("export-resolution")));
+                    let value = carbon::number(&mut size.dpi).range(size::DPI);
                     number(ui, half, value.suffix(" DPI").update_while_editing(false));
                 });
                 ui.vertical(|ui| {
-                    ui.label(carbon::key(ui, "Text Size"));
-                    let value = egui::DragValue::new(&mut size.points).range(size::POINTS);
+                    ui.label(carbon::key(ui, tr!("export-text-size")));
+                    let value = carbon::number(&mut size.points).range(size::POINTS);
                     let value = value.speed(0.05).max_decimals(1).suffix(" pt");
                     number(ui, half, value.update_while_editing(false));
                 });
@@ -916,7 +927,7 @@ fn names(ui: &mut Ui, window: &mut Window, width: f32, geom: &mut Geom) {
     }
     /// With more of them they are in the way of what is below them.
     const FEW: usize = 6;
-    let list = carbon::accordion("Names").default_open(all.len() <= FEW);
+    let list = carbon::accordion(tr!("export-names")).default_open(all.len() <= FEW);
     list.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         for (key, swatch, parts) in all {
@@ -1044,21 +1055,21 @@ fn said_of(window: &Window, page: &Page) -> Vec<(Severity, String)> {
     let asked = window.choices.size.in_pixels();
     let [w, h] = page.look.pixels;
     if !size::fits([w, h]) {
-        out.push((Severity::Error, format!("{w} × {h} pixels are too many for a picture")));
+        out.push((Severity::Error, tr!("export-too-many-pixels", w = w, h = h)));
     } else if let Some(why) = &window.preview.failure {
-        out.push((Severity::Error, text::quoted(format!("It cannot be drawn: {why}"))));
+        out.push((Severity::Error, text::quoted(tr!("export-cannot-draw", why = why))));
     } else if window.tables() && (w > asked[0] || h > asked[1]) {
-        let text = "Made larger than asked for, so that all of it is there";
+        let text = tr!("export-made-larger");
         out.push((Severity::Info, text.to_owned()));
     } else if h > asked[1] {
         let text = match window.of {
-            Of::Map => "Made higher than asked for, so that all of it can be read",
-            _ => "Made higher than asked for, so that its plots can be read",
+            Of::Map => tr!("export-made-higher-map"),
+            _ => tr!("export-made-higher"),
         };
         out.push((Severity::Info, text.to_owned()));
     }
     if window.subject.loading {
-        out.push((Severity::Info, "Some samples are still being read".to_owned()));
+        out.push((Severity::Info, tr!("export-loading").to_owned()));
     }
     match &window.said {
         Some(Ok(text)) => out.push((Severity::Success, text.clone())),
@@ -1071,8 +1082,11 @@ fn said_of(window: &Window, page: &Page) -> Vec<(Severity, String)> {
 /// How large a picture is, in a line.
 fn described(page: &Page, choices: &Choices) -> String {
     let [w, h] = page.look.pixels;
-    let pixels = format!("{w} × {h} pixels");
-    let shapes = if choices.format.has_pixels() { "" } else { ", drawn as shapes" };
+    let pixels = tr!("export-pixels-of", w = w, h = h);
+    let shapes = match choices.format.has_pixels() {
+        true => String::new(),
+        false => format!(", {}", tr!("export-as-shapes")),
+    };
     match page.look.extent {
         super::sheet::Extent::Pixels => format!("{pixels}{shapes}"),
         super::sheet::Extent::Dpi(dpi) => {

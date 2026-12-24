@@ -6,15 +6,21 @@ use egui::{CornerRadius, Rect, Role, Sense, Ui, Vec2, WidgetInfo};
 use crate::app::{Action, App};
 use crate::carbon::{self, Hint, Icon};
 use crate::settings::Side;
+use crate::tr;
 
 /// How wide it is, and how tall each of its buttons.
 pub const WIDTH: f32 = 40.0;
 
 /// The panels, the uppermost first.
-const PANELS: [(Side, Icon, &str); 2] = [
-    (Side::Info, Icon::Information, "Info: the details of what is selected"),
-    (Side::Chat, Icon::AiLaunch, "AI Chat: ask about the data, and have the viewer worked"),
-];
+const PANELS: [(Side, Icon); 2] = [(Side::Info, Icon::Information), (Side::Chat, Icon::AiLaunch)];
+
+/// What the button of a panel says of it.
+fn says_of(side: Side) -> &'static str {
+    match side {
+        Side::Chat => tr!("chrome-rail-chat"),
+        Side::Info | Side::None => tr!("chrome-rail-info"),
+    }
+}
 
 /// Where its buttons were last frame.
 #[derive(Clone, Debug, Default)]
@@ -29,7 +35,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let open = app.settings.side;
     let mut buttons = Vec::new();
     let mut top = bar.top();
-    for (side, icon, hint) in PANELS {
+    for (side, icon) in PANELS {
+        let hint = says_of(side);
         let rect = Rect::from_min_size(egui::pos2(bar.left(), top), Vec2::splat(WIDTH));
         top = rect.bottom();
         let selected = side == open;
@@ -56,9 +63,9 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             }
         }
         let says = match (selected, side == Side::Chat, app.ai.at_work()) {
-            (true, ..) => "Close this panel".to_owned(),
-            (_, true, Some(true)) => format!("{hint}\nIt waits for you"),
-            (_, true, Some(false)) => format!("{hint}\nIt is at work"),
+            (true, ..) => tr!("chrome-rail-close").to_owned(),
+            (_, true, Some(true)) => tr!("chrome-rail-waits", hint = hint),
+            (_, true, Some(false)) => tr!("chrome-rail-works", hint = hint),
             _ => hint.to_owned(),
         };
         if response.hint(says).clicked() {

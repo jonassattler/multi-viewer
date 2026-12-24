@@ -13,6 +13,7 @@ use multi_viewer::ai::{store, Act, AiSettings, Link};
 use multi_viewer::app::{Action, App, SeriesData};
 use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::geo::{guess::guess, Kind};
+use multi_viewer::i18n::{Decimal, Lang, Pick};
 use multi_viewer::layout::GroupMode;
 use multi_viewer::names::Named;
 use multi_viewer::post::{self, MadeOf, PostSettings};
@@ -788,6 +789,59 @@ fn results_are_changed_and_removed() {
     rig.call("remove_results", json!({"results": [id(smooth), histogram["id"]]})).unwrap();
     assert_eq!(rig.app.post.results.len(), 1);
     assert!(rig.plots().is_empty() && rig.app.analysis.pages.plotted().is_empty());
+}
+
+#[test]
+fn the_tools_say_the_same_whatever_the_user_reads() {
+    let told = |lang: Lang| {
+        let mut rig = with_examples(lang.is().code, Api::OpenAi)?;
+        let mut settings = rig.app.settings.clone();
+        settings.locale.language = Pick::Of(lang);
+        settings.locale.decimal = Decimal::ALL[usize::from(lang != Lang::ENGLISH)];
+        rig.app.set_settings(settings);
+        let file = rig.open("geo/decimal_degrees.mf4");
+        let speed = id(rig.find(file, "VehicleSpeed"));
+        let run = |script: &str, settings: Value| json!({"script": script, "on": [speed], "settings": settings});
+        let mut all = Vec::new();
+        for (tool, input) in [
+            ("list_scripts", json!({})),
+            ("run_script", run("timeseries/moving_average", json!({"window": 5, "ends": "cut"}))),
+            ("run_script", run("analysis/spectrum", json!({"show": "power density"}))),
+            ("run_script", run("analysis/spectrogram", json!({}))),
+            ("run_script", run("highlights/beyond_limit", json!({"limit": 60.5}))),
+            ("run_script", run("highlights/beyond_limit", json!({"look": "around"}))),
+            ("run_script", run("kpi/time_in_zones", json!({"limits": "10.5, 20"}))),
+            ("table_view", json!({"table": "k1", "sort_by": "From 20", "largest_first": true})),
+            ("table_view", json!({"table": "k1", "sort_by": "Nothing"})),
+            ("show_on_map", json!({"series": [speed]})),
+            ("statistics", json!({"series": [speed]})),
+            ("get_state", json!({})),
+        ] {
+            let said = rig.call(tool, input.clone());
+            let said = said.map_or_else(|e| e, |v| serde_json::to_string_pretty(&v).unwrap());
+            // What the user has it called instead is told besides, and is what is different. So is
+            // the name of a page, which is that on its tab.
+            let said = said.lines().filter(|l| !l.contains("\"user_sees_name\""));
+            let said = said.map(|l| l.trim_end_matches(',').replace("Analyse 1", "Analysis 1"));
+            all.push(format!("{tool} {input}\n{}", said.collect::<Vec<_>>().join("\n")));
+        }
+        let begins = rig.fake.asked().last()?.body["messages"][0].to_string();
+        let made: Vec<String> = rig.app.post.results.iter().map(|d| d.label()).collect();
+        Some((all, begins, made))
+    };
+    let Some((english, begins, made)) = told(Lang::ENGLISH) else { return };
+    let (german, beginnt, gemacht) = told(Lang::GERMAN).unwrap();
+    for (english, german) in english.iter().zip(&german) {
+        for (english, german) in english.lines().zip(german.lines()) {
+            assert_eq!(english, german);
+        }
+        assert_eq!(english.lines().count(), german.lines().count(), "{german}");
+    }
+    // The model knows which language the user has it in; and what was made is in that.
+    assert!(!begins.contains("German") && beginnt.contains("The viewer is in German"));
+    assert_eq!((made.len(), gemacht.len()), (5, 5));
+    let set = gemacht.join("\n");
+    assert!(set.contains("Gleitender Mittelwert (Ränder = abschneiden; Fenster = 5)"), "{set}");
 }
 
 #[test]

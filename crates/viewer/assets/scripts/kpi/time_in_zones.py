@@ -24,3 +24,16 @@ def process(series, limits, longest_gap):
     zone = np.searchsorted(limits, series.values[:-1][known], side="right")
     times = np.bincount(zone, held[known], minlength=len(names))
     return {name: (time, series.time_unit) for name, time in zip(names, times)}
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Zeit in Zonen",
+        "description": (
+            "Wie lange die Werte in jeder von mehreren Zonen lagen, zum Beispiel denen einer "
+            "Herzfrequenz."
+        ),
+        "settings": {"limits": "Grenzen", "longest_gap": "Längste Lücke"},
+        "results": {"Below {}": "Unter {}", "{} to {}": "{} bis {}", "From {}": "Ab {}"},
+    },
+}

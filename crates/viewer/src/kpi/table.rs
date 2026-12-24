@@ -10,9 +10,11 @@ use egui::Color32;
 use tsmodel::Unit;
 
 use crate::files::FileId;
+use crate::i18n::Spoken;
 use crate::names::{Name, WITHIN};
 use crate::post::Kpi;
 use crate::text;
+use crate::tr;
 use crate::units::{factor_between, in_brackets, quotient, shown};
 
 // --- how a table is shown --------------------------------------------------------------------------
@@ -31,9 +33,9 @@ impl Shown {
 
     pub fn label(self) -> &'static str {
         match self {
-            Shown::Table => "Table",
-            Shown::Bars => "Bar Chart",
-            Shown::Donuts => "Donut Chart",
+            Shown::Table => tr!("kpi-as-table"),
+            Shown::Bars => tr!("kpi-as-bars"),
+            Shown::Donuts => tr!("kpi-as-donuts"),
         }
     }
 }
@@ -53,15 +55,15 @@ impl By {
 
     pub fn label(self) -> &'static str {
         match self {
-            By::Row => "By Row",
-            By::Kpi => "By KPI",
+            By::Row => tr!("kpi-by-row"),
+            By::Kpi => tr!("kpi-by-kpi"),
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            By::Row => "The KPIs of a row together, each KPI in a color of its own",
-            By::Kpi => "A KPI of all rows together, in the colors of their time series",
+            By::Row => tr!("kpi-by-row.hint"),
+            By::Kpi => tr!("kpi-by-kpi.hint"),
         }
     }
 }
@@ -129,9 +131,9 @@ pub fn columns<'a>(all: impl IntoIterator<Item = &'a [Kpi]>) -> Vec<Kpi> {
     let mut out: Vec<Kpi> = Vec::new();
     let mut at: HashMap<&str, usize> = HashMap::new();
     for kpi in all.into_iter().flatten() {
-        match at.get(kpi.name.as_str()) {
+        match at.get(kpi.name.original()) {
             None => {
-                at.insert(&kpi.name, out.len());
+                at.insert(kpi.name.original(), out.len());
                 out.push(kpi.clone());
             }
             Some(&i) if out[i].value.is_none() && kpi.value.is_some() => out[i] = kpi.clone(),
@@ -146,8 +148,8 @@ pub fn columns<'a>(all: impl IntoIterator<Item = &'a [Kpi]>) -> Vec<Kpi> {
 /// beside its values.
 pub fn fits(a: &[Kpi], b: &[Kpi]) -> bool {
     let (few, many) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    let there: HashSet<&str> = many.iter().map(|k| k.name.as_str()).collect();
-    few.iter().all(|k| there.contains(k.name.as_str()))
+    let there: HashSet<&str> = many.iter().map(|k| k.name.original()).collect();
+    few.iter().all(|k| there.contains(k.name.original()))
 }
 
 // --- labels ----------------------------------------------------------------------------------------
@@ -287,7 +289,7 @@ pub struct Given {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
-    pub name: String,
+    pub name: Spoken,
     /// The unit all of its values are shown in. None where they are in different ones, that do not
     /// convert: each says its own then.
     pub unit: Option<Unit>,
@@ -367,7 +369,7 @@ impl Table {
     ) -> Table {
         let there = columns(given.iter().filter_map(|row| row.kpis.as_deref()));
         let at: HashMap<&str, usize> =
-            there.iter().enumerate().map(|(i, k)| (k.name.as_str(), i)).collect();
+            there.iter().enumerate().map(|(i, k)| (k.name.original(), i)).collect();
         // The units each column has: that of the first value, and any that does not convert to one
         // that is there already. How that is shown, and what is multiplied by for it.
         let in_one = |of: &Unit| {
@@ -383,7 +385,7 @@ impl Table {
             let mut own: Vec<Unit> = units.iter().map(|all| all[0].1.clone()).collect();
             for kpi in row.kpis.iter().flat_map(|all| all.iter()) {
                 let Some(v) = kpi.value else { continue };
-                let i = at[kpi.name.as_str()];
+                let i = at[kpi.name.original()];
                 let converts = |(of, ..): &(Unit, Unit, f64)| factor_between(&kpi.unit, of);
                 let (into, k) = units[i]
                     .iter()
@@ -425,7 +427,7 @@ impl Table {
     }
 
     fn column(&self, name: &str) -> Option<usize> {
-        self.columns.iter().position(|c| c.name == name)
+        self.columns.iter().position(|c| c.name.original() == name)
     }
 
     pub fn row(&self, id: FileId) -> Option<usize> {
@@ -503,14 +505,15 @@ impl Table {
         let row = row.map(|r| (r, told(&self.rows[r].label)));
         match (row, column) {
             (Some((r, row)), Some(c)) => {
-                let value = self.rows[r].cells[c].map_or_else(|| "empty".to_owned(), value);
+                let value =
+                    self.rows[r].cells[c].map_or_else(|| tr!("kpi-empty-value").to_owned(), value);
                 let unit = in_brackets(self.rows[r].units[c].label());
-                Name::plain(format!("{} of ", self.columns[c].name))
-                    .and(&row)
+                Name::plain(self.columns[c].name.as_str())
+                    .of(&row)
                     .with(&format!(": {value}{unit}"))
             }
             (Some((_, row)), None) => row,
-            (None, Some(c)) => Name::plain(self.columns[c].name.clone()),
+            (None, Some(c)) => Name::plain(self.columns[c].name.as_str()),
             (None, None) => Name::default(),
         }
     }

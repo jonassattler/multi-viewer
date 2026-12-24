@@ -11,8 +11,10 @@ use super::paint::{self, Frame, Hot, Widths};
 use super::table::{whole, Shown, State, Table, View};
 use crate::analysis::layout::Page;
 use crate::carbon::{self, Tokens};
+use crate::i18n::{Decimal, Sheet};
 use crate::layout::ItemId;
 use crate::names::Name;
+use crate::tr;
 use crate::units::shown;
 
 /// What everything is relative to, over a table.
@@ -87,7 +89,7 @@ impl Drawn {
         let ctx = p.ctx();
         if let Some(to) = &self.table.relative_to {
             let font = carbon::sans(carbon::BODY);
-            let says = Name::plain("Values relative to ").and(to);
+            let says = Name::plain(format!("{} ", tr!("kpi-relative-to"))).and(to);
             let job = says.fitted(ctx, &font, room.width()).job(&font, t.post_kpi);
             let galley = ctx.fonts_mut(|f| f.layout_job(job));
             p.galley(room.min, galley, t.post_kpi);
@@ -153,18 +155,19 @@ pub(crate) fn needs(tables: &[Drawn], page: Option<&Page>, room: Vec2) -> Vec2 {
 /// that, whatever the labels leave out. Values are as they are shown, but to the last digit. Where
 /// those of a column are in different units, these are in a column of their own after it, for the
 /// values to stay numbers.
-fn lines(table: &Table) -> Vec<Vec<String>> {
+fn lines(table: &Table, sheet: Sheet) -> Vec<Vec<String>> {
     let columns = table.columns.iter().flat_map(|c| {
-        let units = c.unit.is_none().then(|| format!("{} (Unit)", c.name));
+        let units = c.unit.is_none().then(|| tr!("kpi-unit-column", name = &c.name));
         std::iter::once(c.label()).chain(units)
     });
-    let head = std::iter::once("Path".to_owned()).chain(columns).collect();
+    let head = std::iter::once(tr!("kpi-path").to_owned()).chain(columns).collect();
     let line = |(r, row): (usize, &super::table::Row)| {
         let cells = row.cells.iter().enumerate().flat_map(|(c, cell)| {
             let value = match cell {
                 None => String::new(),
                 Some(v) if v.is_nan() => "NaN".to_owned(),
-                Some(v) => format!("{v}"),
+                Some(v) if sheet.decimal() == Decimal::Comma => v.to_string().replace('.', ","),
+                Some(v) => v.to_string(),
             };
             let unit = table.columns[c].unit.is_none().then(|| shown(table.unit_beside(r, c)));
             std::iter::once(value).chain(unit)
@@ -179,20 +182,23 @@ fn lines(table: &Table) -> Vec<Vec<String>> {
 }
 
 /// As a spreadsheet takes it from the clipboard.
-pub fn tabbed(table: &Table) -> String {
+pub fn tabbed(table: &Table, sheet: Sheet) -> String {
     let clean = |cell: String| cell.replace(['\t', '\n', '\r'], " ");
     let line = |cells: Vec<String>| cells.into_iter().map(clean).collect::<Vec<_>>().join("\t");
-    lines(table).into_iter().map(|cells| line(cells) + "\n").collect()
+    lines(table, sheet).into_iter().map(|cells| line(cells) + "\n").collect()
 }
 
 /// As a CSV file.
-pub fn csv(table: &Table) -> String {
-    let quoted = |cell: String| match cell.contains([',', '"', '\n', '\r']) {
+pub fn csv(table: &Table, sheet: Sheet) -> String {
+    let between = sheet.between();
+    let quoted = |cell: String| match cell.contains([between, '"', '\n', '\r']) {
         true => format!("\"{}\"", cell.replace('"', "\"\"")),
         false => cell,
     };
-    let line = |cells: Vec<String>| cells.into_iter().map(quoted).collect::<Vec<_>>().join(",");
-    lines(table).into_iter().map(|cells| line(cells) + "\n").collect()
+    let line = |cells: Vec<String>| {
+        cells.into_iter().map(quoted).collect::<Vec<_>>().join(between.encode_utf8(&mut [0; 4]))
+    };
+    lines(table, sheet).into_iter().map(|cells| line(cells) + "\n").collect()
 }
 
 #[cfg(test)]
@@ -225,23 +231,31 @@ mod tests {
         ];
         let table = Table::of(given, &View::default(), |unit| (unit.clone(), 1.0), false);
         assert_eq!(
-            tabbed(&table),
+            tabbed(&table, Sheet::Point),
             "Path\tSpeed [km/h]\ta, \"b\"\n\
              run 1 › Run\t0.3333333333333333\t\n\
              run, 2 › Run\t0.3333333333333333\t\n"
         );
         assert_eq!(
-            csv(&table),
+            csv(&table, Sheet::Point),
             "Path,Speed [km/h],\"a, \"\"b\"\"\"\n\
              run 1 › Run,0.3333333333333333,\n\
              \"run, 2 › Run\",0.3333333333333333,\n"
+        );
+        // As a spreadsheet in German reads it.
+        assert!(tabbed(&table, Sheet::Comma).contains("run 1 › Run\t0,3333333333333333\t\n"));
+        assert_eq!(
+            csv(&table, Sheet::Comma),
+            "Path;Speed [km/h];\"a, \"\"b\"\"\"\n\
+             run 1 › Run;0,3333333333333333;\n\
+             run, 2 › Run;0,3333333333333333;\n"
         );
         // Values in different units stay numbers.
         let bar = [kpi("Speed", Some(2.0), "bar")];
         let given = vec![row(1, "a", &first[..1], State::Ready), row(2, "b", &bar, State::Ready)];
         let table = Table::of(given, &View::default(), |unit| (unit.clone(), 1.0), false);
         assert_eq!(
-            csv(&table),
+            csv(&table, Sheet::Point),
             "Path,Speed,Speed (Unit)\na › Run,0.3333333333333333,km/h\nb › Run,2,bar\n"
         );
     }

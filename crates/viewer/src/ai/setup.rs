@@ -8,6 +8,7 @@ use super::settings::{Key, Server};
 use super::Act;
 use crate::app::App;
 use crate::carbon::{self, Button, Hint, Severity, Size};
+use crate::tr;
 
 /// Where a key is to be kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,7 +105,7 @@ impl Draft {
         if self.keep == Keep::Variable {
             let name = self.variable.trim();
             if name.is_empty() {
-                return Err("Write the name of the environment variable that has the key.".into());
+                return Err(tr!("ai-key-variable-none").into());
             }
             return Ok((server(Key::Variable(name.to_owned())), None));
         }
@@ -115,7 +116,7 @@ impl Draft {
                     Ok((server(is), None))
                 }
                 // To move it, it has to be read first.
-                _ => Err("Write the key again to have it kept somewhere else.".to_owned()),
+                _ => Err(tr!("ai-key-again").to_owned()),
             };
         }
         if new.is_empty() {
@@ -157,25 +158,21 @@ pub fn show(ui: &mut Ui, app: &mut App) -> Drawn {
         let width = ui.available_width() - 8.0;
         ui.set_max_width(width);
         ui.add_space(12.0);
-        ui.label(RichText::new("Connect a model").font(carbon::sans(carbon::HEADING)));
-        ui.label(
-            "The AI Chat answers questions about your data and works the viewer for you. For that \
-             it needs a server that has a language model: a service on the internet, or a program \
-             on this computer, such as Strata, Ollama, LM Studio or llama.cpp.",
-        );
+        ui.label(RichText::new(tr!("ai-connect-title")).font(carbon::sans(carbon::HEADING)));
+        ui.label(tr!("ai-connect-about"));
         ui.add_space(8.0);
         ui.add_enabled_ui(!draft.tries(), |ui| {
-            ui.label(carbon::key(ui, "Name (optional)"));
+            ui.label(carbon::key(ui, tr!("ai-set-name")));
             let hint = draft.keyless().place();
             let size = egui::vec2(width, FIELD);
             let field = carbon::text_field(ui, &mut draft.name, "ai name", &hint, size);
             drawn.name = Some(field.rect);
-            carbon::helper(ui, "What you call this connection");
+            carbon::helper(ui, tr!("ai-set-name-about"));
             ui.add_space(8.0);
             ui.label(carbon::key(ui, "API"));
             for api in Api::ALL {
                 let before = draft.api;
-                let response = carbon::radio_value(ui, &mut draft.api, api, api.label());
+                let response = carbon::radio_value(ui, &mut draft.api, api, called(api));
                 drawn.apis.push(response.rect);
                 if draft.api != before {
                     // The usual address of the one is of no use for the other.
@@ -187,45 +184,42 @@ pub fn show(ui: &mut Ui, app: &mut App) -> Drawn {
                 }
             }
             ui.add_space(8.0);
-            ui.label(carbon::key(ui, "Address"));
+            ui.label(carbon::key(ui, tr!("ai-set-address")));
             let hint = draft.api.usual_address();
             let field = carbon::text_field(ui, &mut draft.address, "ai address", hint, size);
             drawn.address = Some(field.rect);
             if draft.api == Api::OpenAi {
-                carbon::helper(
-                    ui,
-                    "On this computer mostly http://localhost and a port, as \
-                                    http://localhost:11434/v1 for Ollama",
-                );
+                carbon::helper(ui, tr!("ai-set-address-about"));
             }
             ui.add_space(8.0);
-            ui.label(carbon::key(ui, "API key"));
+            ui.label(carbon::key(ui, tr!("ai-set-key")));
             if draft.keep == Keep::Variable {
                 let hint = "ANTHROPIC_API_KEY";
                 let field = carbon::text_field(ui, &mut draft.variable, "ai variable", hint, size);
                 drawn.key = Some(field.rect);
-                carbon::helper(ui, "The name of an environment variable that has it");
+                carbon::helper(ui, tr!("ai-set-key-variable"));
             } else {
                 let hint = match draft.same_key(was.as_ref()) {
-                    true => "As it is",
-                    false => "None, if the server wants none",
+                    true => tr!("ai-set-key-same"),
+                    false => tr!("ai-set-key-none"),
                 };
                 drawn.key = Some(key_field(ui, &mut draft.key, hint, width).rect);
             }
             for (keep, name) in [
-                (Keep::System, "Keep it in the keyring of the system"),
-                (Keep::Settings, "Keep it in the settings of the viewer"),
-                (Keep::Variable, "Read it from an environment variable"),
+                (Keep::System, tr!("ai-keep-system")),
+                (Keep::Settings, tr!("ai-keep-settings")),
+                (Keep::Variable, tr!("ai-keep-variable")),
             ] {
                 drawn.keeps.push(carbon::radio_value(ui, &mut draft.keep, keep, name).rect);
             }
             if draft.keep == Keep::Settings {
-                carbon::helper(ui, "Whoever can read the settings file of the viewer can read it.");
+                carbon::helper(ui, tr!("ai-keep-settings-about"));
             }
             if draft.no_list {
                 ui.add_space(8.0);
-                ui.label(carbon::key(ui, "Model"));
-                let field = carbon::text_field(ui, &mut draft.model, "ai model", "Its name", size);
+                ui.label(carbon::key(ui, tr!("ai-model")));
+                let field =
+                    carbon::text_field(ui, &mut draft.model, "ai model", tr!("ai-set-model"), size);
                 drawn.model = Some(field.rect);
             }
         });
@@ -238,12 +232,11 @@ pub fn show(ui: &mut Ui, app: &mut App) -> Drawn {
         ui.horizontal(|ui| {
             let can = !draft.tries() && !draft.address.trim().is_empty();
             // For another name nobody has to be asked.
-            let (says, hint) = match ready
-                && draft.named(was.as_ref()).is_some_and(|s| Some(s) != was)
-            {
-                true => ("Save", "Keep the name of the connection"),
-                false => ("Connect", "Ask the server which models it has, and use it from then on"),
-            };
+            let (says, hint) =
+                match ready && draft.named(was.as_ref()).is_some_and(|s| Some(s) != was) {
+                    true => (tr!("export-save"), tr!("ai-save.hint")),
+                    false => (tr!("ai-connect"), tr!("ai-connect.hint")),
+                };
             let connect = ui.add_enabled(can, Button::primary(says));
             drawn.connect = Some(connect.rect);
             if connect.hint(hint).clicked() {
@@ -253,11 +246,14 @@ pub fn show(ui: &mut Ui, app: &mut App) -> Drawn {
                 ui.add(carbon::spinner(ui, 16.0));
             }
             if was.is_some() {
-                if ui.add(Button::ghost("Cancel")).clicked() {
+                if ui.add(Button::ghost(tr!("common-cancel"))).clicked() {
                     acts.push(Act::Setup(false));
                 }
-                let hint = "Take the server and its key away. Chats stay";
-                if ui.add_enabled(!draft.tries(), Button::ghost("Disconnect")).hint(hint).clicked()
+                let hint = tr!("ai-disconnect.hint");
+                if ui
+                    .add_enabled(!draft.tries(), Button::ghost(tr!("ai-disconnect")))
+                    .hint(hint)
+                    .clicked()
                 {
                     acts.push(Act::Disconnect);
                 }
@@ -280,40 +276,35 @@ fn says_who(ui: &mut Ui, draft: &Draft) {
     if host.is_empty() {
         return;
     }
-    let what = "What you write, and what the AI looks at in your files to answer it,";
     if connection.is_here() {
-        carbon::helper(
-            ui,
-            format!("{what} stays on this computer, as far as the server keeps it."),
-        );
+        carbon::helper(ui, tr!("ai-data-here"));
         return;
     }
-    carbon::notification(ui, Severity::Info, |ui| ui.label(format!("{what} is sent to {host}.")));
+    carbon::notification(ui, Severity::Info, |ui| ui.label(tr!("ai-data-goes", host = host)));
     if connection.is_open() {
-        carbon::notification(ui, Severity::Warning, |ui| {
-            ui.label(
-                "Not encrypted: whoever is between here and there can read all of it, the key \
-                      too. Use an address with https:// if there is one.",
-            )
-        });
+        carbon::notification(ui, Severity::Warning, |ui| ui.label(tr!("ai-open-connection")));
     }
 }
 
 /// What else can be set of the AI.
 fn others(ui: &mut Ui, app: &mut App) {
-    ui.label(RichText::new("Chats and files").font(carbon::semibold(carbon::BODY)));
-    carbon::toggle(ui, &mut app.settings.ai.keep_chats, "Keep chats")
-        .hint("To read them again and to go on with them. They are in the folder of the AI");
+    ui.label(RichText::new(tr!("ai-files-title")).font(carbon::semibold(carbon::BODY)));
+    carbon::toggle(ui, &mut app.settings.ai.keep_chats, tr!("ai-keep-chats"))
+        .hint(tr!("ai-keep-chats.hint"));
     let folder = app.settings.ai.folder();
-    let open = ui.add(Button::ghost("Open the Folder of the AI").size(Size::Sm));
-    let hint = format!(
-        "{}\nWhat it is to know, which tools it can use, tools of your own, and the chats",
-        folder.display()
-    );
+    let open = ui.add(Button::ghost(tr!("ai-open-folder")).size(Size::Sm));
+    let hint = tr!("ai-open-folder.hint", folder = folder.display());
     if open.hint(hint).clicked() {
         let done = super::store::prepare(&folder).and_then(|()| crate::post::open_folder(&folder));
         if let Err(why) = done {
             app.notify(why, true);
         }
+    }
+}
+/// What an API is called.
+fn called(api: Api) -> &'static str {
+    match api {
+        Api::OpenAi => tr!("ai-api-openai"),
+        Api::Anthropic => api.label(),
     }
 }

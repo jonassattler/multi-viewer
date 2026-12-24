@@ -2,6 +2,7 @@
 //! plot of one series or a group of plots, and the moves a drag can make on it.
 
 use crate::files::{FileId, SeriesKey};
+use crate::tr;
 
 pub type ItemId = u64;
 
@@ -22,17 +23,17 @@ impl GroupMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            GroupMode::Separate => "Separate Y Axis",
-            GroupMode::Same => "Same Y Axis",
-            GroupMode::Shared => "Shared Y Axis",
+            GroupMode::Separate => tr!("plots-mode-separate"),
+            GroupMode::Same => tr!("plots-mode-same"),
+            GroupMode::Shared => tr!("plots-mode-shared"),
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            GroupMode::Separate => "Every plot in a band of its own, one below the other",
-            GroupMode::Same => "All plots in one window, against one y axis",
-            GroupMode::Shared => "All plots in one window, each against a y axis of its own",
+            GroupMode::Separate => tr!("plots-mode-separate.hint"),
+            GroupMode::Same => tr!("plots-mode-same.hint"),
+            GroupMode::Shared => tr!("plots-mode-shared.hint"),
         }
     }
 }

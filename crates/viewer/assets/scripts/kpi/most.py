@@ -15,3 +15,13 @@ def process(dataset, called):
     if not found:
         raise ValueError("no series is called %s" % called)
     return found
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Höchstwerte",
+        "description": "Der höchste Wert jeder Zeitreihe einer Datei, die eine Suche findet.",
+        "settings": {"called": "Name"},
+        "results": {"Most {}": "Höchstwert {}"},
+    },
+}

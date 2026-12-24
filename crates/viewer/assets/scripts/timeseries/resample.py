@@ -30,3 +30,25 @@ def process(series, rate, between):
         after = np.minimum(before + 1, len(time) - 1)
         before = np.where(time[after] - new < new - time[before], after, before)
     return {"values": values[before], "time": new}
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Neu abtasten",
+        "description": (
+            "Die Zeitreihe zu gleichmäßig verteilten Zeitpunkten, mit einer frei wählbaren "
+            "Abtastrate."
+        ),
+        "settings": {
+            "rate": "Abtastrate",
+            "between": {
+                "name": "Interpolation",
+                "choices": {
+                    "linear": "linear",
+                    "previous": "vorheriger Wert",
+                    "nearest": "nächster Wert",
+                },
+            },
+        },
+    },
+}

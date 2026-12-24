@@ -22,6 +22,7 @@ use tsmodel::{ucum, UcumStatus, Unit};
 
 use crate::carbon::{self, Dropdown, Hint};
 use crate::search::Pattern;
+use crate::tr;
 
 // --- quantities ---------------------------------------------------------------------------
 
@@ -80,24 +81,24 @@ impl Measure {
 
     pub fn label(self) -> &'static str {
         match self {
-            Measure::Displacement => "Displacement",
-            Measure::Speed => "Speed",
-            Measure::Acceleration => "Acceleration",
-            Measure::Force => "Force",
-            Measure::Torque => "Torque",
-            Measure::Frequency => "Frequency",
-            Measure::Angle => "Angle",
-            Measure::AngularVelocity => "Angular Velocity",
-            Measure::Current => "Current",
-            Measure::Energy => "Energy",
-            Measure::Mass => "Mass",
-            Measure::Power => "Power",
-            Measure::Pressure => "Pressure",
-            Measure::Resistance => "Resistance",
-            Measure::Temperature => "Temperature",
-            Measure::Time => "Time",
-            Measure::Voltage => "Voltage",
-            Measure::Other => "Other",
+            Measure::Displacement => tr!("units-displacement"),
+            Measure::Speed => tr!("units-speed"),
+            Measure::Acceleration => tr!("units-acceleration"),
+            Measure::Force => tr!("units-force"),
+            Measure::Torque => tr!("units-torque"),
+            Measure::Frequency => tr!("units-frequency"),
+            Measure::Angle => tr!("units-angle"),
+            Measure::AngularVelocity => tr!("units-angular-velocity"),
+            Measure::Current => tr!("units-current"),
+            Measure::Energy => tr!("units-energy"),
+            Measure::Mass => tr!("units-mass"),
+            Measure::Power => tr!("units-power"),
+            Measure::Pressure => tr!("units-pressure"),
+            Measure::Resistance => tr!("units-resistance"),
+            Measure::Temperature => tr!("units-temperature"),
+            Measure::Time => tr!("units-time"),
+            Measure::Voltage => tr!("units-voltage"),
+            Measure::Other => tr!("units-other"),
         }
     }
 
@@ -119,7 +120,7 @@ impl QuantityFilter {
     pub fn label(self) -> &'static str {
         match self {
             QuantityFilter::Measure(m) => m.label(),
-            QuantityFilter::Unknown => "Unknown",
+            QuantityFilter::Unknown => tr!("units-unknown"),
         }
     }
 }
@@ -908,7 +909,7 @@ pub fn picker(
                     if let UnitPick::Acceleration(mode, l, t) = pick {
                         // "() [m] / [s]²  () g": the first names itself.
                         carbon::radio_value(ui, mode, AccelMode::Base, "")
-                            .hint("In units of length and time");
+                            .hint(tr!("units-base.hint"));
                         if *mode == AccelMode::Base {
                             length_menu(ui, "len", l, geom.as_deref_mut().map(next));
                             ui.label("/");
@@ -918,7 +919,7 @@ pub fn picker(
                             ui.add_space(8.0);
                         }
                         carbon::radio_value(ui, mode, AccelMode::G, "g")
-                            .hint("In multiples of standard gravity, 9.80665 m/s^2");
+                            .hint(tr!("units-gravity.hint"));
                     }
                 }
                 Measure::Force => {
@@ -984,16 +985,13 @@ pub fn window(
 ) -> Option<bool> {
     let mut answer = None;
     let modal = carbon::modal(ctx, "units", MODAL_W, |ui| {
-        carbon::modal_body(ui, "Units", |ui| {
-            carbon::helper(
-                ui,
-                "Series of these quantities are shown in the unit picked here. What a series' own \
-                 Convert to says goes first.",
-            );
+        carbon::modal_body(ui, tr!("units-title"), |ui| {
+            carbon::helper(ui, tr!("units-about"));
             ui.add_space(8.0);
             table(ui, s, geom.as_deref_mut());
         });
-        let [discard, apply] = carbon::modal_buttons(ui, MODAL_W, "Discard", "Apply");
+        let [discard, apply] =
+            carbon::modal_buttons(ui, MODAL_W, tr!("common-discard"), tr!("common-apply"));
         if discard.clicked() {
             answer = Some(false);
         }
@@ -1049,7 +1047,9 @@ fn table(ui: &mut Ui, s: &mut UnitsSettings, mut geom: Option<&mut MenuGeom>) {
     // Its header, on the accent: painted under what is in it.
     let ground = ui.painter().add(egui::Shape::Noop);
     let header = line(ui, 32.0, &mut |cells| {
-        for (ui, title) in cells.iter_mut().zip(["Quantity", "Auto Convert", "Units"]) {
+        for (ui, title) in
+            cells.iter_mut().zip([tr!("tree-quantity"), tr!("units-auto"), tr!("units-title")])
+        {
             let text = egui::RichText::new(title).font(carbon::semibold(carbon::BODY));
             ui.add(egui::Label::new(text).extend());
         }
@@ -1063,7 +1063,7 @@ fn table(ui: &mut Ui, s: &mut UnitsSettings, mut geom: Option<&mut MenuGeom>) {
             name.add(egui::Label::new(m.label()).extend());
             let check = carbon::checkbox(auto, &mut p.auto, "");
             row.check = check.rect;
-            check.hint(format!("Show every {} in the unit picked here", m.label().to_lowercase()));
+            check.hint(tr!("units-auto.hint", quantity = m.label()));
             let mut combos = Vec::new();
             picker(units, m, p.auto, &mut p.pick, Some(&mut combos));
             row.combos = combos;
@@ -1242,11 +1242,12 @@ fn catalog_menu(ui: &mut Ui, m: Measure, src: &Unit, conv: &mut UnitConvert) {
 pub fn assign_ui(ui: &mut Ui, draft: &mut AssignDraft) -> egui::Response {
     ui.spacing_mut().item_spacing.y = 6.0;
     // The quantity, as a search-like menu: a field on top of the list it filters.
-    let selected = draft.measure.map_or_else(|| "Quantity".to_owned(), |m| m.label().to_owned());
+    let selected =
+        draft.measure.map_or_else(|| tr!("tree-quantity").to_owned(), |m| m.label().to_owned());
     let mut picked: Option<QuantityFilter> = None;
     let quantity = Dropdown::new("assign quantity", selected).width(176.0).show(ui, |ui| {
         ui.set_min_width(240.0);
-        carbon::search(ui, &mut draft.query, "assign query", "Search quantities", 32.0);
+        carbon::search(ui, &mut draft.query, "assign query", tr!("units-search"), 32.0);
         let pat = Pattern::new(&draft.query, false);
         quantity_options(ui, &pat, &mut picked, false);
     });
@@ -1264,7 +1265,8 @@ pub fn assign_ui(ui: &mut Ui, draft: &mut AssignDraft) -> egui::Response {
             // assignment only says what the values are in.
             let mut picked = draft.pick.label();
             let before = picked.clone();
-            let shown = if picked.is_empty() { "Unit".to_owned() } else { picked.clone() };
+            let shown =
+                if picked.is_empty() { tr!("info-unit").to_owned() } else { picked.clone() };
             Dropdown::new("assign unit", shown).width(96.0).show(ui, |ui| {
                 for (label, _) in catalog(m) {
                     carbon::option(ui, &mut picked, (*label).to_owned(), *label);
@@ -1280,7 +1282,13 @@ pub fn assign_ui(ui: &mut Ui, draft: &mut AssignDraft) -> egui::Response {
             }
             if let UnitPick::Custom { label, .. } = &mut draft.pick {
                 let width = ui.available_width().clamp(96.0, 150.0);
-                carbon::text_field(ui, label, "assign unit", "Unit", egui::vec2(width, 24.0));
+                carbon::text_field(
+                    ui,
+                    label,
+                    "assign unit",
+                    tr!("info-unit"),
+                    egui::vec2(width, 24.0),
+                );
             }
         }
     }

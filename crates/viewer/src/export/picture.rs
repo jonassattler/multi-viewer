@@ -33,6 +33,7 @@ use crate::figure::{self, Built, Dress, Named, OwnX, Paint, Pin, Recipe, RowId, 
 use crate::files::SeriesKey;
 use crate::geo::picture::{self as geo, Chart};
 use crate::highlights::{self, Group};
+use crate::i18n;
 use crate::kpi::picture::{self as kpi, Drawn, With};
 use crate::layout::ItemId;
 use crate::names::{self, Name};
@@ -40,6 +41,7 @@ use crate::pane;
 use crate::settings::{LineMode, LineWidths};
 use crate::style::{self, LineStyle};
 use crate::text;
+use crate::tr;
 use crate::watermark::{self, Watermark};
 
 // --- what is drawn ------------------------------------------------------------------------------
@@ -195,11 +197,11 @@ impl Corner {
 
     pub fn label(self) -> &'static str {
         match self {
-            Corner::Auto => "Where it hides the least",
-            Corner::TopRight => "Top right",
-            Corner::TopLeft => "Top left",
-            Corner::BottomRight => "Bottom right",
-            Corner::BottomLeft => "Bottom left",
+            Corner::Auto => tr!("export-corner-auto"),
+            Corner::TopRight => tr!("export-corner-top-right"),
+            Corner::TopLeft => tr!("export-corner-top-left"),
+            Corner::BottomRight => tr!("export-corner-bottom-right"),
+            Corner::BottomLeft => tr!("export-corner-bottom-left"),
         }
     }
 
@@ -443,8 +445,8 @@ impl Studio {
         let map = map.zip(subject.map.as_ref());
         if rows.iter().all(|r| r.recipe.lines.is_empty()) && map.is_none() {
             return Err(match subject.loading {
-                true => "its samples are still being read".to_owned(),
-                false => "there is nothing in it to draw".to_owned(),
+                true => tr!("export-still-reading").to_owned(),
+                false => tr!("export-nothing-to-draw").to_owned(),
             });
         }
         // The watermark first: without it, there is to be no picture.
@@ -507,6 +509,7 @@ impl Studio {
                 lines.extend(lines_of(&one.scene, one.rect.min));
                 lines.extend(one.marks(kept, look));
                 plotcore_egui::paint_frame(&p, one.rect.min.to_vec2(), &one.scene, &fonts, &lines);
+                figure::say_why(&p, &one.scene, one.rect.min.to_vec2(), t.text_primary);
             }
             let mut boxes = paint_pins(&p, &placed, figures, subject, look);
             for (one, boxes) in placed.iter().zip(&mut boxes) {
@@ -556,6 +559,7 @@ impl Studio {
         let room = whole.with_min_y(whole.top() + head);
         let with = With { legend: look.legend.is_some(), grid: look.grid };
         let ruler = self.ruler.get_or_insert_with(figure::base_figure);
+        figure::numbered(ruler, i18n::current().decimal);
         let mut once = true;
         let output = self.ctx.run_ui(input(sheet.rect().size()), |ui| {
             // egui may ask for a frame twice.
@@ -594,7 +598,16 @@ impl Studio {
         if let Some(of) = &row.across {
             (whole, shown, clock, timed) = (of.whole, of.shown, of.axes.clock, of.axes.timed());
         }
-        Paint { dark: look.dark, drawing, clock, ground, pane: ground, crosshair: false }.apply(f);
+        Paint {
+            dark: look.dark,
+            drawing,
+            clock,
+            ground,
+            pane: ground,
+            crosshair: false,
+            decimal: i18n::current().decimal,
+        }
+        .apply(f);
         let _ = f.set_text("grid", if look.grid { "loose" } else { "none" });
         let _ = f.set_style("lineWidth", f64::from(look.lines.one));
         // The names of the axes, each in its own way: see `make`.
@@ -607,7 +620,7 @@ impl Studio {
                 Named { x: String::new(), own, ..axes.clone() }.apply(f, lines);
             }
             None => {
-                let name = if look.axes == AxisNames::All { "Time" } else { "" };
+                let name = if look.axes == AxisNames::All { tr!("info-time") } else { "" };
                 let _ = f.set_text("xLabel", name);
             }
         }
@@ -745,7 +758,7 @@ impl Studio {
 
     /// A row's figure at a size, with these forms of its lines.
     fn scene(&mut self, row: &Row, size: Vec2, scale: f32, forms: i32) -> Result<Scene, String> {
-        let f = &mut self.figures.get_mut(&row.id).ok_or("its figure could not be made")?.figure;
+        let f = &mut self.figures.get_mut(&row.id).ok_or(tr!("export-no-figure"))?.figure;
         let [w, h] = [size.x, size.y].map(|side| f64::from(side.max(1.0)));
         f.set_size(w, h, f64::from(scale)).map_err(|e| e.to_string())?;
         // The ground is the sheet's: one for all of them.
@@ -985,7 +998,7 @@ impl<'a> Legend<'a> {
             let shown = lines * columns - 1;
             let more = names.len() - shown;
             names.truncate(shown);
-            names.push((None, set(Name::plain(format!("+{more} more")))));
+            names.push((None, set(Name::plain(tr!("map-more", n = more)))));
         }
         let columns = names.len().div_ceil(lines);
         let rows = names.len().div_ceil(columns.max(1));

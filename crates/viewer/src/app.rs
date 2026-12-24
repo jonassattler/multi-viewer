@@ -32,8 +32,10 @@ use crate::files::{
     FileKind, Jobs, Msg, OpenFile, Pick, Prepared, SeriesKey, Status,
 };
 use crate::geo::{map::MapState, maps::Maps, Channels, Geo, PathKey};
+use crate::i18n;
 use crate::kpi::{self, KpiState};
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
+use crate::locale_settings;
 use crate::names::{Aliases, Named};
 use crate::pane::PaneState;
 use crate::plot_settings;
@@ -41,6 +43,7 @@ use crate::post::{self, MadeOf, Order, Post, ScriptKind};
 use crate::settings::{Settings, Side};
 use crate::style::{LineStyle, Styled};
 use crate::tab::Tab;
+use crate::tr;
 use crate::tree::TreeState;
 use crate::units::{self, UnitConvert};
 use crate::watermark::{self, Watermark};
@@ -332,6 +335,7 @@ pub struct App {
     pub plot_settings_draft: Option<plot_settings::Draft>,
     /// And of Options ▸ Table Settings: whether relative values are percentages.
     pub table_settings_draft: Option<bool>,
+    pub locale_draft: Option<crate::locale_settings::Draft>,
     /// The window manager was asked to move or to resize the window, and takes the pointer for it.
     pub pointer_taken: bool,
     /// What is dropped onto the window, where winit does not say it.
@@ -402,6 +406,7 @@ impl Default for App {
 
 impl App {
     pub fn new() -> App {
+        i18n::set(Settings::default().locale.into());
         App {
             files: Vec::new(),
             next_file: 1,
@@ -424,6 +429,7 @@ impl App {
             controls_showing: controls::Showing::default(),
             plot_settings_draft: None,
             table_settings_draft: None,
+            locale_draft: None,
             pointer_taken: false,
             #[cfg(target_os = "linux")]
             drops: None,
@@ -489,13 +495,28 @@ impl App {
             // What was guessed by the others, and not set yet.
             self.geo.edits.clear();
         }
+        let before = self.settings.locale;
         self.settings = settings;
+        self.speak();
+        // What is listed and drawn has texts and numbers in it.
+        if self.settings.locale != before {
+            self.generation += 1;
+            let before = before.language.lang();
+            self.rename_results(before);
+            self.analysis.pages.renamed(before);
+            self.kpi.pages.renamed(before);
+        }
         if other_scripts {
             self.post_settings_changed();
         }
         if other_ai {
             self.ai.disconnect();
         }
+    }
+
+    /// Have this thread speak the language that is set, and write numbers as is set.
+    fn speak(&self) {
+        i18n::set(self.settings.locale.into());
     }
 
     pub fn act(&mut self, action: Action) {
@@ -650,7 +671,7 @@ impl App {
         places
             .map(|(i, c)| {
                 let name = match carbons {
-                    true => crate::carbon::CATEGORICAL_NAMES[dark][i].to_owned(),
+                    true => crate::carbon::colour_name(crate::carbon::CATEGORICAL_NAMES[dark][i]),
                     false => format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()),
                 };
                 (name, LineColour::Place(i), c)
@@ -733,7 +754,9 @@ impl App {
     pub fn open(&mut self, path: PathBuf) -> FileId {
         if let Some(f) = self.files.iter().find(|f| f.path == path) {
             let id = f.id;
-            self.notify(format!("{} is open already", f.name()), false);
+            let name = f.name();
+            let locale = self.settings.locale.into();
+            self.notify(i18n::with(locale, || tr!("chrome-notice-open", file = name)), false);
             return id;
         }
         let id = self.new_id();
@@ -838,7 +861,10 @@ impl App {
                             self.aliases.of_file(file, &ds.series);
                         }
                         if warnings > 0 {
-                            self.notify(format!("{name}: opened with {warnings} warnings"), false);
+                            self.notify(
+                                tr!("chrome-notice-warnings", name = name, warnings = warnings),
+                                false,
+                            );
                         }
                     }
                     Err(e) => {
@@ -856,7 +882,7 @@ impl App {
                 let n = errors.len();
                 f.load_errors = errors;
                 if n > 0 {
-                    self.notify(format!("{name}: {n} series could not be read"), true);
+                    self.notify(tr!("chrome-notice-unread", name = name, n = n), true);
                 }
                 self.generation += 1;
             }
@@ -889,9 +915,12 @@ impl App {
                 match result {
                     Ok(report) => {
                         f.refresh();
-                        let text = format!(
-                            "{name}: {} signals of {} messages decoded from {} frames",
-                            report.signals, report.messages, report.frames_decoded
+                        let text = tr!(
+                            "chrome-notice-decoded",
+                            name = name,
+                            signals = report.signals,
+                            messages = report.messages,
+                            frames = report.frames_decoded
                         );
                         f.dbcs.push(DbcApplied { name, report });
                         self.notify(text, false);
@@ -911,7 +940,7 @@ impl App {
                 let failure = self.picture.read(&path, result);
                 // The dialog says it itself.
                 if let Some(why) = failure.filter(|_| self.watermark_draft.is_none()) {
-                    self.notify(format!("The watermark cannot be read from {path}: {why}"), true);
+                    self.notify(tr!("chrome-notice-watermark", path = path, why = why), true);
                 }
             }
             Msg::Export(done) => self.exported(done),
@@ -996,7 +1025,8 @@ impl App {
                 None => {
                     for (id, _) in wanted {
                         let key = SeriesKey { file, series: id };
-                        self.data.insert(key, SeriesData::Failed("the file is not open".into()));
+                        self.data
+                            .insert(key, SeriesData::Failed(tr!("chrome-notice-not-open").into()));
                     }
                 }
             }
@@ -1099,7 +1129,13 @@ impl App {
             && self.info(key).is_some_and(|s| s.dtype.is_plottable())
     }
 
+    /// Do what was asked for. What that makes and says is the user's, and in their language, also
+    /// where it is a tool of the AI that asks, which is told of it in English.
     pub(crate) fn apply(&mut self, action: Action) {
+        i18n::with(self.settings.locale.into(), || self.applied(action));
+    }
+
+    fn applied(&mut self, action: Action) {
         match action {
             Action::Open(paths) => {
                 for p in paths {
@@ -1202,10 +1238,7 @@ impl App {
                     .map(|f| f.id)
                     .collect();
                 if files.is_empty() {
-                    self.notify(
-                        format!("{name}: every file with CAN frames has it already"),
-                        false,
-                    );
+                    self.notify(tr!("chrome-notice-dbc-everywhere", name = name), false);
                 }
                 for file in files {
                     self.apply(Action::ApplyDbc(file, name.clone(), source.clone()));
@@ -1503,6 +1536,7 @@ impl App {
 
     /// One frame: take what the jobs found, draw, then apply what the user did.
     pub fn draw(&mut self, ui: &mut Ui) {
+        self.speak();
         crate::carbon::install(ui.ctx());
         let theme = self.settings.theme.preference();
         if ui.ctx().options(|o| o.theme_preference) != theme {
@@ -1651,6 +1685,17 @@ impl App {
                     .set_settings(Settings { relative_percent: percent, ..self.settings.clone() }),
             }
             self.chrome.table_settings = Some(geom);
+        }
+        // Options ▸ Language & Formatting.
+        self.chrome.locale = None;
+        if let Some(mut draft) = self.locale_draft.take() {
+            let mut geom = locale_settings::Geom::default();
+            match locale_settings::window(ui.ctx(), &mut draft, &mut geom) {
+                None => self.locale_draft = Some(draft),
+                Some(false) => {}
+                Some(true) => self.set_settings(draft.over(&self.settings)),
+            }
+            self.chrome.locale = Some(geom);
         }
         // Options ▸ Advanced: what a time and a position are called.
         self.chrome.advanced = None;

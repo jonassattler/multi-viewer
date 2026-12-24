@@ -38,3 +38,24 @@ def process(spectrum, part):
         "x_scale": "log",
         "y_scale": spectrum.y_scale,
     }
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Oktavglättung",
+        "description": (
+            "Glättet ein Spektrum über einen Teil einer Oktave: auf einer logarithmischen Achse "
+            "überall gleich breit."
+        ),
+        "notes": (
+            "Das Skript verarbeitet das Ergebnis einer anderen Analyse, zum Beispiel ein Spektrum. "
+            "3 steht für eine Drittel-Oktave (Terz)."
+        ),
+        "settings": {"part": "Oktavteil"},
+        "results": {
+            "Frequency": "Frequenz",
+            "Amplitude": "Amplitude",
+            "Power density": "Leistungsdichte",
+        },
+    },
+}

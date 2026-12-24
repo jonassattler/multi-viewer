@@ -23,6 +23,7 @@ pub mod place;
 pub mod python;
 pub mod source;
 pub mod ui;
+mod words;
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
@@ -38,10 +39,13 @@ use tsmodel::SeriesId;
 use crate::carbon::{self, Icon, Tokens};
 use crate::colourmap::contrast;
 use crate::files::FileId;
+use crate::i18n::{self, Lang, Locale, Spoken};
 use crate::text::quoted;
+use crate::tr;
 pub use derived::{Derived, MadeOf, Order, Range};
 pub use made::{Analysis, Highlight, Kpi, Output, Shape, Span};
 pub use python::{default_python, Config, Failure, Hello};
+pub use words::Translations;
 
 // --- what a script is ----------------------------------------------------------------------
 
@@ -76,10 +80,10 @@ impl ScriptKind {
     /// What is above its scripts in a list.
     pub fn title(self) -> &'static str {
         match self {
-            ScriptKind::TimeSeries => "Time Series",
-            ScriptKind::Analysis => "Analysis",
-            ScriptKind::Highlight => "Highlights",
-            ScriptKind::Kpi => "KPIs",
+            ScriptKind::TimeSeries => tr!("chrome-tab-time-series"),
+            ScriptKind::Analysis => tr!("chrome-tab-analysis"),
+            ScriptKind::Highlight => tr!("post-highlights"),
+            ScriptKind::Kpi => tr!("chrome-tab-kpis"),
         }
     }
 
@@ -141,8 +145,8 @@ pub enum Kind {
     Int,
     Float,
     Text,
-    /// One of these.
-    Choice(Vec<String>),
+    /// One of these. It is set to what the script calls it, whatever it is shown as.
+    Choice(Vec<Spoken>),
     /// Another series of the file, at first the one this search finds.
     Channel(String),
 }
@@ -160,13 +164,19 @@ pub fn channel_of(value: &Value) -> Option<SeriesId> {
 /// A setting a script declares.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Setting {
+    /// The argument it is given as.
     pub name: String,
+    /// Its name as the menu writes it: `remove_mean` is Remove mean.
+    pub title: Spoken,
+    /// What it is for, if the script says that of it alone.
+    pub description: Spoken,
     pub kind: Kind,
     pub default: Value,
 }
 
 impl Setting {
-    fn from_json(value: &Value) -> Option<Setting> {
+    fn from_json(value: &Value, words: &Translations) -> Option<Setting> {
+        let name = value.get("name")?.as_str()?.to_owned();
         let kind = match value.get("kind")?.as_str()? {
             "bool" => Kind::Bool,
             "int" => Kind::Int,
@@ -174,13 +184,20 @@ impl Setting {
             "text" => Kind::Text,
             "choice" => {
                 let choices = value.get("choices")?.as_array()?;
-                Kind::Choice(choices.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                let choices = choices.iter().filter_map(Value::as_str);
+                let of = |c: &str| words.of(c.to_owned(), &["settings", &name, "choices", c]);
+                Kind::Choice(choices.map(of).collect())
             }
             "channel" => Kind::Channel(value.get("find")?.as_str()?.to_owned()),
             _ => return None,
         };
-        let name = value.get("name")?.as_str()?.to_owned();
-        Some(Setting { name, kind, default: value.get("default")?.clone() })
+        Some(Setting {
+            title: words.of(capital(&spoken(&name)), &["settings", &name, "name"]),
+            description: words.of(String::new(), &["settings", &name, "description"]),
+            kind,
+            default: value.get("default")?.clone(),
+            name,
+        })
     }
 
     /// Whether it can be set to this: what it was set to may not fit it any more once the
@@ -191,14 +208,28 @@ impl Setting {
             Kind::Int => value.is_i64(),
             Kind::Float => value.is_number(),
             Kind::Text => value.is_string(),
-            Kind::Choice(choices) => value.as_str().is_some_and(|v| choices.iter().any(|c| c == v)),
+            Kind::Choice(choices) => {
+                value.as_str().is_some_and(|v| choices.iter().any(|c| c.original() == v))
+            }
             Kind::Channel(_) => channel_of(value).is_some(),
         }
     }
 
-    /// Its name as the menu writes it: `remove_mean` is Remove mean.
-    pub fn title(&self) -> String {
-        capital(&spoken(&self.name))
+    /// A value it is set to, as it is read.
+    pub fn shown(&self, value: &Value) -> String {
+        match (&self.kind, value) {
+            (Kind::Choice(choices), Value::String(is)) => {
+                let choice = choices.iter().find(|c| c.original() == is);
+                choice.map_or_else(|| is.clone(), Spoken::to_string)
+            }
+            _ => shown(value),
+        }
+    }
+
+    /// What it is set to as part of a name: `remove mean = true`.
+    pub fn told(&self, value: &Value) -> String {
+        let name = self.title.translated().map_or_else(|| spoken(&self.name), str::to_owned);
+        format!("{name} = {}", self.shown(value))
     }
 }
 
@@ -227,6 +258,17 @@ pub fn said(value: &Value) -> String {
     }
 }
 
+/// [`said`], for the user to read.
+pub fn shown(value: &Value) -> String {
+    match value {
+        Value::Null => tr!("post-value-none").to_owned(),
+        Value::Bool(true) => tr!("post-value-true").to_owned(),
+        Value::Bool(false) => tr!("post-value-false").to_owned(),
+        Value::Number(n) => i18n::localised(n.to_string()),
+        value => said(value),
+    }
+}
+
 /// A script, as its file declares it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Script {
@@ -237,15 +279,17 @@ pub struct Script {
     pub kind: ScriptKind,
     /// What it is called wherever it is not listed in its folder: its title, after the folders it
     /// is in where another one has the same.
-    pub name: String,
+    pub name: Spoken,
     /// What it calls itself.
-    pub title: String,
+    pub title: Spoken,
     /// The first paragraph of what it says of itself.
-    pub description: String,
+    pub description: Spoken,
     /// The rest of that, which says what its settings mean, if anything does.
-    pub notes: String,
+    pub notes: Spoken,
     /// In the order the script has them.
-    pub settings: Vec<Setting>,
+    pub settings: Arc<[Setting]>,
+    /// All it has in other languages, of what it returns as well.
+    pub words: Translations,
     pub input: Input,
     /// Whether what it highlights is to be seen in whatever is plotted over the same time.
     pub attach: bool,
@@ -267,6 +311,8 @@ impl Script {
         let key = text("key")?;
         let settings = value.get("settings").and_then(Value::as_array);
         let is = |k: &str| value.get(k).and_then(Value::as_bool).unwrap_or_default();
+        let words = Translations::from_json(value.get("translations"));
+        let title = words.of(text("name").unwrap_or_else(|| key.clone()), &["name"]);
         Some(Script {
             kind: ScriptKind::of_folder(bare(&key).split('/').next()?)?,
             input: match value.get("input").and_then(Value::as_str) {
@@ -280,13 +326,15 @@ impl Script {
             dataset: is("dataset"),
             version: text("version").unwrap_or_default(),
             ai: text("ai").map(quoted),
-            name: text("name").unwrap_or_else(|| key.clone()),
-            title: text("name").unwrap_or_else(|| key.clone()),
-            description: text("description").map(quoted).unwrap_or_default(),
-            notes: text("notes").unwrap_or_default(),
+            name: title.clone(),
+            title,
+            description: words
+                .of(text("description").map(quoted).unwrap_or_default(), &["description"]),
+            notes: words.of(text("notes").unwrap_or_default(), &["notes"]),
             settings: settings
-                .map(|s| s.iter().filter_map(Setting::from_json).collect())
+                .map(|s| s.iter().filter_map(|s| Setting::from_json(s, &words)).collect())
                 .unwrap_or_default(),
+            words,
             error: text("error").map(|error| Failure {
                 text: quoted(error),
                 detail: text("traceback").map(quoted).unwrap_or_default(),
@@ -317,7 +365,7 @@ impl Script {
     /// theirs are named after chats is of no use to anybody.
     pub fn folders(&self) -> Vec<&str> {
         if self.is_draft() {
-            return vec![DRAFTS];
+            return vec![tr!("post-drafts")];
         }
         let mut parts: Vec<&str> = self.key.split('/').skip(1).collect();
         parts.pop();
@@ -328,8 +376,6 @@ impl Script {
 /// Before the keys of the scripts that the AI wrote and nobody saved yet, which are in a folder of
 /// their own. `host.py` has the same.
 pub const DRAFT: &str = "draft:";
-/// What these are listed under.
-pub const DRAFTS: &str = "AI Drafts";
 
 /// A key without what says that it is a draft's.
 pub fn bare(key: &str) -> &str {
@@ -343,17 +389,29 @@ pub fn file_of(key: &str) -> String {
 
 /// Call scripts of a kind that have the same name by the folders they are in as well.
 fn tell_apart(scripts: &mut [Script]) {
-    let mut called: HashMap<(ScriptKind, &str), usize> = HashMap::new();
-    for s in scripts.iter() {
-        *called.entry((s.kind, &s.title)).or_default() += 1;
-    }
-    let of = |s: &Script| match (called[&(s.kind, s.title.as_str())], s.folders()) {
-        (2.., folders) if !folders.is_empty() => format!("{}/{}", folders.join("/"), s.title),
-        _ => s.title.clone(),
+    // Two may have the same name in one language only.
+    let told = |lang: Option<Lang>| -> Vec<String> {
+        let title = |s: &Script| match lang {
+            Some(lang) => s.title.in_language(lang).to_owned(),
+            None => s.title.original().to_owned(),
+        };
+        let mut called: HashMap<(ScriptKind, String), usize> = HashMap::new();
+        for s in scripts.iter() {
+            *called.entry((s.kind, title(s))).or_default() += 1;
+        }
+        let of = |s: &Script| match (called[&(s.kind, title(s))], s.folders()) {
+            (2.., folders) if !folders.is_empty() => format!("{}/{}", folders.join("/"), title(s)),
+            _ => title(s),
+        };
+        let locale = Locale { lang: lang.unwrap_or_default(), ..Locale::ENGLISH };
+        i18n::with(locale, || scripts.iter().map(of).collect())
     };
-    let names: Vec<String> = scripts.iter().map(of).collect();
-    for (s, name) in scripts.iter_mut().zip(names) {
-        s.name = name;
+    let originals = told(None);
+    let others: Vec<(Lang, Vec<String>)> = Lang::all().map(|l| (l, told(Some(l)))).collect();
+    for (i, (s, original)) in scripts.iter_mut().zip(originals).enumerate() {
+        let others = others.iter().filter(|(_, names)| names[i] != original);
+        let others = others.map(|(lang, names)| (*lang, names[i].clone())).collect();
+        s.name = Spoken::new(original, others);
     }
 }
 
@@ -626,7 +684,7 @@ pub fn open_folder(folder: &Path) -> Result<(), String> {
         .arg(folder)
         .stdin(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("{opener} could not be started: {e}"))?;
+        .map_err(|e| tr!("post-not-opened", opener = opener, e = e))?;
     // Waited for, so that nothing is left of it once it is done.
     let _ = std::thread::Builder::new().name("open folder".into()).spawn(move || child.wait());
     Ok(())
@@ -657,7 +715,7 @@ mod tests {
             window.takes(&json!(5)) && !window.takes(&json!(5.5)) && !window.takes(&json!("5"))
         );
         assert!(ends.takes(&json!("shrink")) && !ends.takes(&json!("wrap")));
-        assert_eq!((mean.title(), mean.default.clone()), ("Remove mean".into(), json!(false)));
+        assert_eq!((mean.title.as_str(), &mean.default), ("Remove mean", &json!(false)));
         let speed = channel(SeriesId(7), "speed_1");
         assert_eq!((by.takes(&speed), by.takes(&json!("speed_1"))), (true, false));
         assert_eq!((channel_of(&speed), said(&speed).as_str()), (Some(SeriesId(7)), "speed_1"));

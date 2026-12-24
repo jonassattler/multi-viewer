@@ -23,6 +23,7 @@ use crate::controls::Axes;
 use crate::cursor::{self, Hairs, Line, Note, Readout};
 use crate::files::{FileId, Prepared, SeriesKey};
 use crate::highlights::{self, Group, Refs};
+use crate::i18n::Decimal;
 use crate::layout::{GroupMode, ItemId};
 use crate::pixels::{self, Pixels};
 use crate::post::{Analysis, Shape};
@@ -30,6 +31,7 @@ use crate::same::Same;
 use crate::settings::LineMode;
 use crate::style::{self, Interp, Marks};
 use crate::text;
+use crate::tr;
 use crate::units;
 
 /// plotcore's gutter right of a pane (its `s9`, 24 by default): the handle sits close.
@@ -317,6 +319,8 @@ pub(crate) fn base_figure() -> Figure {
     let _ = figure.set_style("s9", f64::from(RIGHT_GUTTER));
     // What is read off it is said by `cursors`.
     let _ = figure.set_bool("readout", false);
+    // What is wrong with it is said by `say_why`.
+    let _ = figure.set_bool("paneMessage", false);
     // Its numbers as large as the overview's, and its names; an exponent a little smaller.
     for role in TextRole::ALL {
         let size = if role == TextRole::TickMinor { EXPONENT } else { carbon::LABEL };
@@ -887,6 +891,8 @@ pub(crate) struct Paint {
     pub pane: Color32,
     /// Whether plotcore has its crosshair on the sample nearest to the pointer.
     pub crosshair: bool,
+    /// Its numbers as the user has them.
+    pub decimal: Decimal,
 }
 
 impl Paint {
@@ -895,6 +901,7 @@ impl Paint {
         let _ = f.set_bool("cursor", self.crosshair);
         let _ = f.set_text("drawing", self.drawing.name());
         let _ = f.set_bool("xClock", self.clock);
+        numbered(f, self.decimal);
         let _ = f.set_colour("groundColour", rgba(self.ground, 1.0));
         let _ = f.set_colour("paneColour", rgba(self.pane, 1.0));
         // The band of a zoom, along one axis or both, as whatever a drag selects here is
@@ -906,6 +913,11 @@ impl Paint {
         let _ = f.set_colour("readoutGroundColour", rgba(ground, 1.0));
         let _ = f.set_colour("readoutInkColour", rgba(ink, 1.0));
     }
+}
+
+/// Have a figure write its numbers so.
+pub(crate) fn numbered(f: &mut Figure, decimal: Decimal) {
+    let _ = f.set_bool("decimalComma", decimal == Decimal::Comma);
 }
 
 /// An opaque colour as plotcore has them, at `alpha`.
@@ -1304,6 +1316,25 @@ pub(crate) fn mark_points(
 /// Whether an axis of a figure is logarithmic, on which nothing is where two points of it say.
 pub(crate) fn logarithmic(figure: &Figure) -> bool {
     ["xLog", "yLog"].iter().any(|axis| figure.get_bool(axis).unwrap_or(false))
+}
+
+/// Say in the pane of a figure at `offset` why it shows nothing, where plotcore knows: on a
+/// logarithmic axis there is no place for what is not above zero.
+pub(crate) fn say_why(p: &egui::Painter, scene: &plotcore::Scene, offset: Vec2, ink: Color32) {
+    let says = match scene.message.as_str() {
+        "" => return,
+        x if x.starts_with("No x") => tr!("plots-log-nothing-x"),
+        _ => tr!("plots-log-nothing-y"),
+    };
+    let [x, y, w, h] =
+        [scene.area.x, scene.area.y, scene.area.width, scene.area.height].map(|v| v as f32);
+    let pane = Rect::from_min_size(Pos2::ZERO + offset + Vec2::new(x, y), Vec2::new(w, h));
+    let font = carbon::sans(carbon::LABEL);
+    let mut job = egui::text::LayoutJob::simple(says.to_owned(), font, ink, (w - 32.0).max(40.0));
+    job.halign = egui::Align::Center;
+    let galley = p.layout_job(job);
+    let at = pane.center() - Vec2::new(0.0, galley.size().y / 2.0);
+    p.galley(at, galley, ink);
 }
 
 /// Spinners and errors over a figure whose samples are not all there, or which nobody said the

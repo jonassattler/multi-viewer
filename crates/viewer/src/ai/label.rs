@@ -12,6 +12,7 @@ use crate::carbon::{self, Hint};
 use crate::files::{FileId, SeriesKey};
 use crate::post::{MadeOf, Order, DRAFT};
 use crate::text::quoted;
+use crate::tr;
 
 /// What the line begins with. `host.py` looks for the same.
 const LINE: &str = "AI_GENERATED";
@@ -148,7 +149,7 @@ impl App {
             if let Some(by) = &d.ai {
                 return Some(AiMark {
                     by: by.clone(),
-                    name: d.name.clone(),
+                    name: d.name.to_string(),
                     script: d.script.clone(),
                     through: (at != id).then_some(at),
                 });
@@ -173,12 +174,8 @@ pub fn about(ui: &mut Ui, app: &App, id: FileId, acts: &mut Vec<Action>) {
         Some((key, app.series_name(key).without_ai().to_string()))
     });
     let what = match &from {
-        None => format!("The script \"{}\", which made this, was written by an AI.", mark.name),
-        Some((_, name)) => format!(
-            "This was made from \"{name}\", and the script \"{}\" that made that was written by \
-             an AI.",
-            mark.name
-        ),
+        None => tr!("ai-mark-script", script = mark.name),
+        Some((_, name)) => tr!("ai-mark-from", name = name, script = mark.name),
     };
     explain(ui, &what, &mark.by);
     ui.add_space(16.0);
@@ -187,8 +184,8 @@ pub fn about(ui: &mut Ui, app: &App, id: FileId, acts: &mut Vec<Action>) {
         // One that nobody saved is no file of the user's yet: it stays the AI's.
         let saved = !mark.script.starts_with(DRAFT);
         let (name, hint) = match saved {
-            true => ("Review Script…", "Read it, and take the label away once you have checked it"),
-            false => ("Show Script", "In the panel at the right, with what it made"),
+            true => (tr!("ai-review"), tr!("ai-review.hint")),
+            false => (tr!("ai-show-script"), tr!("ai-show-script.hint")),
         };
         if ui.add(carbon::Button::ghost(name).size(carbon::Size::Sm)).hint(hint).clicked() {
             match saved {
@@ -204,14 +201,14 @@ pub fn about(ui: &mut Ui, app: &App, id: FileId, acts: &mut Vec<Action>) {
 pub fn explain(ui: &mut Ui, what: &str, by: &str) {
     let t = carbon::of(ui);
     ui.spacing_mut().item_spacing.y = 4.0;
-    ui.label(RichText::new("AI Explained").size(carbon::LABEL).color(t.text_secondary));
-    ui.label(RichText::new("AI-Generated").font(carbon::sans(carbon::HEADING)));
+    ui.label(RichText::new(tr!("ai-explained")).size(carbon::LABEL).color(t.text_secondary));
+    ui.label(RichText::new(tr!("ai-generated")).font(carbon::sans(carbon::HEADING)));
     ui.add_space(8.0);
     ui.label(what);
-    ui.label("Check what it does before you rely on what it says.");
+    ui.label(tr!("ai-check"));
     if !by.is_empty() {
         ui.add_space(12.0);
-        ui.label(RichText::new("Written by").size(carbon::LABEL).color(t.text_secondary));
+        ui.label(RichText::new(tr!("ai-written-by")).size(carbon::LABEL).color(t.text_secondary));
         ui.label(RichText::new(by).font(carbon::semibold(carbon::BODY)));
     }
 }
@@ -226,7 +223,7 @@ pub fn label_of(
 ) -> Response {
     let id = ui.scope_id().with(("ai label", key.file));
     let response = carbon::ai_label_at(ui, rect, id, |ui| about(ui, app, key.file, acts));
-    response.hint("An AI had a part in this: click to see which")
+    response.hint(tr!("ai-label.hint"))
 }
 
 /// Whether something is a result that an AI had a part in.

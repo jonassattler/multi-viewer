@@ -29,6 +29,7 @@ use crate::pixels::Pixels;
 use crate::search::Pattern;
 use crate::settings::Settings;
 use crate::slider::{Hold, Moved, Slider};
+use crate::tr;
 
 /// Where things were drawn last frame: the self-test drives them through egui headless, and can
 /// only click where something is.
@@ -104,11 +105,6 @@ pub(super) fn sentence(ui: &mut Ui, text: &str) {
     ui.vertical(|ui| ui.label(text));
 }
 
-/// What opens the dialog of [`super::derive`], which has it as its heading, and what that is.
-pub const START: &str = "Start Postprocessing";
-pub const START_HINT: &str =
-    "What the scripts can make of it, with their settings and an alias set first";
-
 /// How wide the menu of scripts is at most where it says something at length.
 const MENU_W: f32 = 320.0;
 /// How tall its list of scripts is before it scrolls.
@@ -139,9 +135,9 @@ fn no_scripts(app: &App) -> String {
     if app.post.scripts().is_empty() {
         let folders = ScriptKind::ALL.map(ScriptKind::folder);
         let [first @ .., last] = &folders;
-        format!("There are no scripts in {} or {last} of the folder yet.", first.join(", "))
+        tr!("post-none", folders = first.join(", "), last = last)
     } else {
-        "No script takes this: INPUT in a script says what it takes.".to_owned()
+        tr!("post-none-fits").to_owned()
     }
 }
 
@@ -149,28 +145,25 @@ fn no_scripts(app: &App) -> String {
 pub(super) fn none_of(app: &App, only: Option<ScriptKind>) -> String {
     match only {
         Some(kind) if app.post.scripts().iter().all(|s| s.kind != kind) => {
-            format!("There are no scripts in {} of the folder yet.", kind.folder())
+            tr!("post-none-in", folder = kind.folder())
         }
         _ => no_scripts(app),
     }
 }
 
-/// The box in a menu of scripts that has KPIs made of all that is like something, in the tests.
-pub const TO_ALL: &str = "Add to All";
-
 /// What that box says of `source`, and what it does; None if there is nothing like it.
-pub(super) fn to_all(app: &App, source: MadeOf) -> Option<(String, String)> {
+pub(super) fn to_all(app: &App, source: MadeOf) -> Option<(String, &'static str)> {
     let n = app.others_like(source).len();
-    let of = match source {
+    Some(match source {
         _ if n == 0 => return None,
         MadeOf::Series(_) => {
             let name = crate::text::quoted(app.plain_name(source));
-            (format!("Add to All {} Called {name}", n + 1), "the series of that name in all files")
+            let says = tr!("post-to-all-series", n = n + 1, name = name);
+            (says, tr!("post-to-all-series.hint"))
         }
-        MadeOf::Group(..) => (format!("Add to All {} Groups Here", n + 1), "the groups beside it"),
-        MadeOf::File(_) => (format!("Add to All {} Files", n + 1), "the other open files"),
-    };
-    Some((of.0, format!("Make the KPIs of {} too, with the same settings", of.1)))
+        MadeOf::Group(..) => (tr!("post-to-all-groups", n = n + 1), tr!("post-to-all-groups.hint")),
+        MadeOf::File(_) => (tr!("post-to-all-files", n = n + 1), tr!("post-to-all-files.hint")),
+    })
 }
 
 /// The scripts, each of which makes something of `source`, or those of one category; and what is done
@@ -204,14 +197,14 @@ pub fn script_menu(
         carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, text)));
     };
     if only.is_none() {
-        heading(ui, "Post Processing");
+        heading(ui, tr!("chrome-post"));
     }
     match registry {
         Registry::Unknown | Registry::Loading => carbon::in_menu(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.add(carbon::spinner(ui, 16.0));
-                say(ui, "Reading the scripts…");
+                say(ui, tr!("post-reading"));
             });
         }),
         Registry::Failed(failure) => carbon::in_menu(ui, |ui| {
@@ -223,8 +216,8 @@ pub fn script_menu(
                 ui.set_max_width(MENU_W);
                 say(ui, &none_of(app, only));
             });
-            if item(ui, "Add Example Scripts")
-                .hint(format!("Into {}", app.settings.post.folder().display()))
+            if item(ui, tr!("post-add-examples"))
+                .hint(tr!("post-into", folder = app.settings.post.folder().display()))
                 .clicked()
             {
                 acts.push(Action::AddExamples);
@@ -244,7 +237,7 @@ pub fn script_menu(
         carbon::menu_divider(ui);
         let mut to_all = all;
         let tick = carbon::in_menu(ui, |ui| carbon::checkbox(ui, &mut to_all, &text));
-        items.push((TO_ALL.to_owned(), tick.rect));
+        items.push((tr!("post-to-all").to_owned(), tick.rect));
         if tick.hint(hint).changed() {
             acts.push(Action::ToAll(to_all));
         }
@@ -255,39 +248,31 @@ pub fn script_menu(
         items.push((text.to_owned(), response.rect));
         response
     };
-    if item(ui, START).hint(START_HINT).clicked() {
+    if item(ui, tr!("post-start")).hint(tr!("post-start.hint")).clicked() {
         acts.push(Action::DeriveDialog(source, only));
         ui.close();
     }
     let reading = matches!(registry, Registry::Loading);
     if ui
-        .add_enabled_ui(!reading, |ui| item(ui, "Reload Scripts"))
+        .add_enabled_ui(!reading, |ui| item(ui, tr!("info-reload")))
         .inner
-        .hint("Read the scripts again, and make anew what the changed ones made")
+        .hint(tr!("post-reload.hint"))
         .clicked()
     {
         acts.push(Action::ReloadScripts);
     }
-    if item(ui, "Restart Python")
-        .hint(
-            "For what was installed or changed outside the scripts folder. Everything is made anew",
-        )
-        .clicked()
-    {
+    if item(ui, tr!("post-restart")).hint(tr!("post-restart.hint")).clicked() {
         acts.push(Action::RestartPython);
         ui.close();
     }
-    if item(ui, "Open Scripts Folder")
+    if item(ui, tr!("post-open-folder"))
         .hint(app.settings.post.folder().display().to_string())
         .clicked()
     {
         acts.push(Action::OpenScripts);
         ui.close();
     }
-    if item(ui, "Python and Folder…")
-        .hint("Options › Post Processing: which Python runs the scripts, and where they are")
-        .clicked()
-    {
+    if item(ui, tr!("post-dialog")).hint(tr!("post-dialog.hint")).clicked() {
         acts.push(Action::PostDialog);
         ui.close();
     }
@@ -336,16 +321,16 @@ impl Scripts<'_> {
         // Two can have one name, as a copy that is being changed.
         ui.push_id(&s.key, |ui| {
             let response = ui.add_enabled_ui(s.error.is_none(), item).inner;
-            self.items.push((s.title.clone(), response.rect));
+            self.items.push((s.title.to_string(), response.rect));
             if let Some(e) = &s.error {
                 let file = super::file_of(&s.key);
-                response.hint_disabled(format!("{file} cannot be used: {}", e.text));
+                response.hint_disabled(tr!("post-unusable", file = file, why = e.text));
                 return;
             }
             let response = match (s.description.as_str(), &s.ai) {
                 ("", None) => response,
                 (text, None) => response.hint(text),
-                (text, Some(_)) => response.hint(format!("{text}\nAn AI wrote this script").trim()),
+                (text, Some(_)) => response.hint(tr!("post-menu-by-ai", text = text).trim()),
             };
             if response.clicked() {
                 self.acts.push(match (s.kind, self.all) {
@@ -368,7 +353,7 @@ pub fn settings_button(ui: &mut Ui, app: &mut App, rect: Rect, id: FileId) {
     let kind = app.result(id).map_or(ScriptKind::TimeSeries, |d| d.kind);
     row_button(ui, rect, &response, (Icon::Settings, kind), open);
     app.post.last.gears.push((id, rect));
-    let response = response.hint("The settings of the script that made it");
+    let response = response.hint(tr!("post-settings.hint"));
     carbon::field_menu(&response, &mut open, |ui| settings_menu(ui, app, id));
     if open {
         app.post.open = Some(id);
@@ -381,7 +366,7 @@ pub fn settings_button(ui: &mut Ui, app: &mut App, rect: Rect, id: FileId) {
 pub fn remove_button(ui: &mut Ui, app: &mut App, rect: Rect, id: FileId) {
     app.post.last.closes.push((id, rect));
     let button = ui.scope_id().with(("remove result", id));
-    let hint = "Remove it, and what was made from it";
+    let hint = tr!("post-remove.hint");
     if chrome::close_button(ui, rect, button, hint).clicked() {
         app.act(Action::RemoveResult(id));
     }
@@ -408,7 +393,7 @@ pub fn range_field(
     let shown = whole.map(|whole| seen_of(whole, app.window_of(source)));
     let mut picked = now;
     ui.horizontal(|ui| {
-        field_name(ui, "Range");
+        field_name(ui, tr!("post-range"));
         let field = carbon::Dropdown::new(("post range", salt), now.label()).width(FIELD_W);
         let response = field.show(ui, |ui| {
             // It begins with what the plots show, from where it is set.
@@ -420,9 +405,7 @@ pub fn range_field(
                 carbon::option(ui, &mut picked, range, range.label());
             }
         });
-        let hint =
-            "All of the series; only the times the plots of the Time Series tab show, and it \
-                    is made again whenever those are others; or the times that you set here";
+        let hint = tr!("post-range.hint");
         fields.push(("range".to_owned(), response.hint(hint).rect));
     });
     if picked != now {
@@ -437,8 +420,8 @@ pub fn range_field(
     carbon::helper(
         ui,
         match now {
-            Range::Window => "Follows the plots. Move an end to keep a range.",
-            _ => "Stays as it is, whatever the plots show.",
+            Range::Window => tr!("post-range-window.hint"),
+            _ => tr!("post-range-times.hint"),
         },
     );
     set.map(Range::Times)
@@ -490,10 +473,7 @@ fn times_field(
     slider.paint(ui, is, [], t.highlight, t.interactive);
     fields.push(("range slider".to_owned(), slider.track));
     let mut held = slid.dragged();
-    slid.hint(
-        "Drag the edges, or what is between them; the wheel makes it longer or shorter; double \
-         click: all of it",
-    );
+    slid.hint(tr!("post-range-slider.hint"));
 
     let only_seconds = app.settings.only_seconds;
     ui.horizontal(|ui| {
@@ -503,7 +483,7 @@ fn times_field(
             if n == 1 {
                 let (rect, _) = ui.allocate_exact_size(vec2(TO, size.y), Sense::hover());
                 let (at, font) = (egui::Align2::CENTER_CENTER, carbon::sans(carbon::BODY));
-                ui.painter().text(rect.center(), at, "to", font, t.text_secondary);
+                ui.painter().text(rect.center(), at, tr!("plots-range-to"), font, t.text_secondary);
             }
             let mut value = is[n];
             let field = egui::DragValue::new(&mut value)
@@ -596,8 +576,8 @@ pub fn settings_fields(
     carbon::in_menu(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
         ui.set_width(NAME_W + 8.0 + FIELD_W);
-        ui.label(RichText::new(name).font(carbon::semibold(carbon::BODY)));
-        for s in &settings {
+        ui.label(RichText::new(name.as_str()).font(carbon::semibold(carbon::BODY)));
+        for s in settings.iter() {
             let now = set.get(&s.name).unwrap_or(&s.default);
             let (rect, new) = field(ui, app, id, Some(source), s, now, &mut options);
             fields.push((s.name.clone(), rect));
@@ -615,7 +595,7 @@ pub fn settings_fields(
             carbon::notification(ui, Severity::Error, |ui| sentence(ui, &failure.text));
         }
         ui.add_space(4.0);
-        let reset = Button::ghost("Reset to Defaults").size(Size::Xs);
+        let reset = Button::ghost(tr!("post-defaults")).size(Size::Xs);
         let reset = ui.add_enabled(!set.is_empty(), reset);
         done = Some(reset.rect);
         if reset.clicked() {
@@ -632,23 +612,23 @@ pub fn queue_popover(over: egui::Response, app: &App) {
         return;
     }
     over.hint_ui(|ui| {
-        ui.label(carbon::key(ui, "Post Processing"));
+        ui.label(carbon::key(ui, tr!("chrome-post")));
         for d in queue.iter().take(QUEUE_MOST) {
             let ink = d.kind.colour(carbon::of(ui));
             let source = app.plain_name(d.source);
             let doing = app.post.doing().filter(|_| d.runs()).map(|d| d.says());
-            let doing = doing.unwrap_or_else(|| "waits".to_owned());
+            let doing = doing.unwrap_or_else(|| tr!("post-queue-waits").to_owned());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                 carbon::paint_icon(ui.painter(), rect, d.kind.icon(), ink);
                 ui.label(RichText::new(d.label()).color(ink));
-                ui.label(format!("on {source}"));
+                ui.label(tr!("post-queue-on", source = source));
                 ui.label(RichText::new(doing).color(carbon::of(ui).text_secondary));
             });
         }
         if queue.len() > QUEUE_MOST {
-            ui.label(format!("and {} more", queue.len() - QUEUE_MOST));
+            ui.label(tr!("post-queue-more", n = queue.len() - QUEUE_MOST));
         }
     });
 }
@@ -665,8 +645,8 @@ fn drag_speed(now: &Value, default: &Value) -> f64 {
 }
 
 /// What a field is of, before it.
-pub(super) fn field_name(ui: &mut Ui, name: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(NAME_W, 24.0), Sense::hover());
+pub(super) fn field_name(ui: &mut Ui, name: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(NAME_W, 24.0), Sense::hover());
     let ink = carbon::of(ui).text_secondary;
     let font = carbon::sans(carbon::BODY);
     let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), font, ink);
@@ -674,6 +654,7 @@ pub(super) fn field_name(ui: &mut Ui, name: &str) {
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     let at = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(at, galley, ink);
+    response
 }
 
 /// The series of a file a list offers, and what it was made for.
@@ -700,7 +681,8 @@ fn channel_field(
     let was = channel_of(now);
     let font = carbon::sans(carbon::BODY);
     let set = |name: Name| name.job(&font, egui::Color32::PLACEHOLDER);
-    let shown = was.map_or_else(|| Name::plain("Pick a series"), |s| app.series_name(of(s)));
+    let shown =
+        was.map_or_else(|| Name::plain(tr!("post-pick-series")), |s| app.series_name(of(s)));
     let mut picked = was;
     let mut open = false;
     let field = carbon::Dropdown::new(id, set(shown.clone())).width(FIELD_W);
@@ -709,7 +691,8 @@ fn channel_field(
         ui.set_min_width(CHANNELS_W);
         let kept = ui.data(|d| d.get_temp::<String>(id));
         let mut query = kept.clone().unwrap_or_default();
-        let search = carbon::search(ui, &mut query, "post channel query", "Search series", 32.0);
+        let search =
+            carbon::search(ui, &mut query, "post channel query", tr!("post-search-series"), 32.0);
         if kept.is_none() {
             // It has just been opened, to be typed in at once.
             search.request_focus();
@@ -730,7 +713,7 @@ fn channel_field(
             series
         });
         if list.is_empty() {
-            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "No series is called that")));
+            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, tr!("post-search-none"))));
         }
         carbon::long_list(ui, list.len(), |ui, k| {
             let name = app.series_name(of(list[k]));
@@ -768,7 +751,10 @@ pub fn field(
 ) -> (Rect, Option<Value>) {
     let size = vec2(FIELD_W, 24.0);
     ui.horizontal(|ui| {
-        field_name(ui, &s.title());
+        let called = field_name(ui, &s.title);
+        if !s.description.is_empty() {
+            called.hint(&*s.description);
+        }
         // While a number is written, or dragged, the pointer is off its field.
         let number = |ui: &mut Ui, value: egui::DragValue<'_>| {
             carbon::number_field(ui, size, value.update_while_editing(false)).rect
@@ -778,7 +764,7 @@ pub fn field(
                 Some(source) => channel_field(ui, app, (id, &s.name), source, now, options),
                 // What it is depends on the file. It is looked for by this.
                 None => {
-                    let like = format!("Like {}", crate::text::quoted(like.clone()));
+                    let like = tr!("post-like", name = crate::text::quoted(like.clone()));
                     let field = carbon::Dropdown::new(("post channel of none", id, &s.name), like);
                     (field.width(FIELD_W).show(ui, |_| {}).rect, None)
                 }
@@ -792,14 +778,14 @@ pub fn field(
                 let before = now.as_i64().unwrap_or_default();
                 let mut n = before;
                 let speed = drag_speed(now, &s.default).max(0.1);
-                let rect = number(ui, egui::DragValue::new(&mut n).speed(speed));
+                let rect = number(ui, carbon::number(&mut n).speed(speed));
                 (rect, (n != before).then(|| json!(n)))
             }
             Kind::Float => {
                 let before = now.as_f64().unwrap_or_default();
                 let mut x = before;
                 let speed = drag_speed(now, &s.default);
-                let rect = number(ui, egui::DragValue::new(&mut x).speed(speed).max_decimals(9));
+                let rect = number(ui, carbon::number(&mut x).speed(speed).max_decimals(9));
                 (rect, (x != before && x.is_finite()).then(|| json!(x)))
             }
             Kind::Text => {
@@ -818,10 +804,10 @@ pub fn field(
             Kind::Choice(choices) => {
                 let before = said(now);
                 let mut picked = before.clone();
-                let field = carbon::Dropdown::new(("post choice", id, &s.name), before.clone());
+                let field = carbon::Dropdown::new(("post choice", id, &s.name), s.shown(now));
                 let response = field.width(FIELD_W).show(ui, |ui| {
                     for c in choices {
-                        carbon::option(ui, &mut picked, c.clone(), c.as_str());
+                        carbon::option(ui, &mut picked, c.original().to_owned(), c.as_str());
                     }
                 });
                 (response.rect, (picked != before).then(|| json!(picked)))
@@ -934,7 +920,7 @@ impl Draft {
                 }
                 crate::files::replace(&path, relabelled(&text, *ai).as_bytes())
             });
-            done.map_err(|e| format!("{} cannot be labelled: {e}", path.display()))?;
+            done.map_err(|e| tr!("post-not-labelled", path = path.display(), e = e))?;
         }
         Ok(())
     }
@@ -946,12 +932,12 @@ impl Draft {
             return;
         }
         self.scripts = match scripts_in(&folder) {
-            Ok(files) if files.is_empty() => Err("There are no scripts in this folder.".to_owned()),
+            Ok(files) if files.is_empty() => Err(tr!("post-folder-empty").to_owned()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err("There is no such folder yet.".to_owned())
+                Err(tr!("post-folder-missing").to_owned())
             }
             Ok(files) => Ok(files.iter().filter_map(|file| Script::of_file(file)).collect()),
-            Err(e) => Err(format!("The folder cannot be read: {e}")),
+            Err(e) => Err(tr!("post-folder-unread", e = e)),
         };
         self.listed = Some(folder);
     }
@@ -1032,7 +1018,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     };
     let width = MODAL_W.min(ctx.content_rect().width() - 32.0);
     let modal = carbon::modal(ctx, "post processing", width, |ui| {
-        carbon::modal_body(ui, "Post Processing", |ui| {
+        carbon::modal_body(ui, tr!("chrome-post"), |ui| {
             let field_w = ui.available_width() - 2.0 * (BUTTON_W + 1.0);
             let line = |ui: &mut Ui, text: &mut String, id: &str, hint: &str, names: [&str; 2]| {
                 ui.horizontal(|ui| {
@@ -1045,15 +1031,12 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
                 .inner
             };
             ui.label(carbon::key(ui, "Python"));
-            let names = ["Interpreter…", "Environment…"];
+            let names = [tr!("post-interpreter"), tr!("post-environment")];
             let (field, [interpreter, environment]) =
                 line(ui, &mut draft.python, "post python", default_python(), names);
             writing = field.has_focus();
             geom.python = field.rect;
-            field.hint(
-                "An interpreter, the folder of an environment (venv, uv, conda), or the name of \
-                 one on the PATH",
-            );
+            field.hint(tr!("post-python.hint"));
             if interpreter {
                 app.act(Action::PickPost(Pick::Interpreter));
             }
@@ -1063,10 +1046,15 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             says_python(ui, draft.answer.as_ref());
 
             ui.add_space(8.0);
-            ui.label(carbon::key(ui, "Scripts Folder"));
+            ui.label(carbon::key(ui, tr!("post-folder")));
             let usual = default_folder().display().to_string();
-            let (field, [choose, show]) =
-                line(ui, &mut draft.folder, "post folder", &usual, ["Choose…", "Open"]);
+            let (field, [choose, show]) = line(
+                ui,
+                &mut draft.folder,
+                "post folder",
+                &usual,
+                [tr!("post-choose"), tr!("post-open")],
+            );
             geom.folder = field.rect;
             let naming = field.has_focus();
             if choose {
@@ -1077,10 +1065,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
                     app.notify(e, true);
                 }
             }
-            let what =
-                "Every Python file in its folders timeseries, analysis, highlights and kpi, \
-                        and in the folders in those, is a script, except those whose name begins \
-                        with _.";
+            let what = tr!("post-folder.hint");
             // In a low window the scripts need the room.
             let window = ui.ctx().content_rect().height();
             let roomy = window >= ROOMY;
@@ -1094,12 +1079,13 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
                 draft.look();
             }
             ui.add_space(8.0);
-            ui.label(carbon::key(ui, "Scripts in This Folder"));
+            ui.label(carbon::key(ui, tr!("post-in-folder")));
             let height = window - if roomy { REST_H } else { REST_H - WHAT_H };
             let height = height.clamp(*BODY_H.start(), *BODY_H.end());
             scripts(ui, app, &mut draft, height, &mut geom);
         });
-        let [discard, apply] = carbon::modal_buttons(ui, width, "Discard", "Apply");
+        let [discard, apply] =
+            carbon::modal_buttons(ui, width, tr!("common-discard"), tr!("common-apply"));
         if discard.clicked() {
             answer = Some(false);
         }
@@ -1165,7 +1151,7 @@ fn scripts(ui: &mut Ui, app: &App, draft: &mut Draft, height: f32, geom: &mut Ge
         return;
     };
     ui.spacing_mut().item_spacing.y = 8.0;
-    let pages = [(Page::Options, "Options"), (Page::Script, "Script")];
+    let pages = [(Page::Options, tr!("chrome-options")), (Page::Script, tr!("post-script"))];
     geom.pages = carbon::tabs(ui, &mut draft.page, &pages);
     match draft.page {
         Page::Options => options(ui, app, script, in_force, geom),
@@ -1189,32 +1175,32 @@ fn options(ui: &mut Ui, app: &App, s: &Script, in_force: bool, geom: &mut Geom) 
         ui.add_space(4.0);
         match &app.post.registry {
             _ if !in_force => {
-                let text = "What it does and its options are shown once this folder is applied.";
+                let text = tr!("post-not-applied");
                 carbon::helper(ui, text);
                 return;
             }
             Registry::Loaded(_) if app.post.script(&s.key).is_some() => {}
             Registry::Loaded(_) => {
-                carbon::helper(ui, "It is new: its options are shown once it is read.");
+                carbon::helper(ui, tr!("post-new"));
                 return;
             }
             Registry::Unknown | Registry::Loading => {
                 ui.horizontal(|ui| {
                     ui.add(carbon::spinner(ui, 16.0));
-                    ui.label("Reading the scripts…");
+                    ui.label(tr!("post-reading"));
                 });
                 return;
             }
             Registry::Failed(_) => {
-                let text = "What it does and its options are not known: Python cannot read it.";
+                let text = tr!("post-not-read");
                 carbon::helper(ui, text);
                 return;
             }
         }
-        carbon::helper(ui, format!("Set for each series, with {START} in its menu."));
+        carbon::helper(ui, tr!("post-set-where", start = tr!("post-start")));
         ui.add_space(4.0);
         ui.add_enabled_ui(false, |ui| {
-            for setting in &s.settings {
+            for setting in s.settings.iter() {
                 let id = ("post options", &s.key);
                 let (rect, _) =
                     field(ui, app, id, None, setting, &setting.default, &mut Vec::new());
@@ -1224,7 +1210,7 @@ fn options(ui: &mut Ui, app: &App, s: &Script, in_force: bool, geom: &mut Geom) 
                 && s.input != super::Input::Analysis
             {
                 ui.horizontal(|ui| {
-                    field_name(ui, "Range");
+                    field_name(ui, tr!("post-range"));
                     let whole = Range::Whole.label();
                     let field = carbon::Dropdown::new("post range of none", whole).width(FIELD_W);
                     geom.options.push(("range".to_owned(), field.show(ui, |_| {}).rect));
@@ -1256,17 +1242,24 @@ fn text(ui: &mut Ui, draft: &mut Draft, geom: &mut Geom) {
         let corner = shown.rect.right_top() + Vec2::new(-16.0 - LABEL, 8.0);
         let at = Rect::from_min_size(corner, Vec2::splat(LABEL));
         carbon::ai_label_at(ui, at, ui.scope_id().with("post source label"), |ui| {
-            let what = format!("\"{script}\" was written by an AI.");
+            let what = tr!("post-by-ai", script = script);
             label::explain(ui, &what, &by.unwrap_or_default());
         });
     }
     let readable = draft.source.text().is_ok();
-    let toggle = |ui: &mut Ui| carbon::toggle_field(ui, &mut ai, "AI-Generated", ["No", "Yes"]);
+    let toggle = |ui: &mut Ui| {
+        carbon::toggle_field(
+            ui,
+            &mut ai,
+            tr!("post-ai-generated"),
+            [tr!("post-no"), tr!("post-yes")],
+        )
+    };
     let toggled = ui.add_enabled_ui(readable, toggle).inner;
     geom.ai = toggled.rect;
     let says = match before {
-        true => "Switch this off once you have checked the script: what it makes loses its AI label then.",
-        false => "Switch this on if an AI wrote the script: what it makes gets an AI label then.",
+        true => tr!("post-ai-off"),
+        false => tr!("post-ai-on"),
     };
     if roomy {
         carbon::helper(ui, says);
@@ -1286,7 +1279,7 @@ fn says_python(ui: &mut Ui, answer: Option<&Result<Hello, Failure>>) {
         ui.spacing_mut().item_spacing.x = 8.0;
         let Some(answer) = answer else {
             ui.add(carbon::spinner(ui, 16.0));
-            ui.label(small("Starting Python…".into()).color(t.text_secondary));
+            ui.label(small(tr!("post-python-starting").into()).color(t.text_secondary));
             return;
         };
         let severity = if answer.is_ok() { Severity::Success } else { Severity::Error };
@@ -1295,9 +1288,11 @@ fn says_python(ui: &mut Ui, answer: Option<&Result<Hello, Failure>>) {
         carbon::paint_filled(ui.painter(), rect, icon, colour, inner);
         match answer {
             Ok(hello) => {
-                let text = format!(
-                    "Python {} with numpy {}, {}",
-                    hello.python, hello.numpy, hello.executable
+                let text = tr!(
+                    "post-python-is",
+                    python = hello.python,
+                    numpy = hello.numpy,
+                    path = hello.executable
                 );
                 ui.add(egui::Label::new(small(text).color(t.text_secondary)).wrap());
             }

@@ -33,3 +33,21 @@ def process(series, bins, show):
         "x_label": series.name,
         "x_unit": series.unit,
     }
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Histogramm",
+        "description": (
+            "Wie häufig welche Werte vorkommen: in wie vielen Abtastwerten oder wie lange."
+        ),
+        "settings": {
+            "bins": "Klassen",
+            "show": {
+                "name": "Anzeigen",
+                "choices": {"samples": "Abtastwerte", "share": "Anteil", "time": "Zeit"},
+            },
+        },
+        "results": {"Samples": "Abtastwerte", "Share": "Anteil", "Time": "Zeit"},
+    },
+}

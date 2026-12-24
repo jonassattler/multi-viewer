@@ -17,6 +17,9 @@
 //! - [`units`]: quantities, the units to convert between, and their menus;
 //! - `pixels`: what is drawn on the pixels of the screen, however that is scaled;
 //! - [`carbon`]: IBM's Carbon Design System -- its colours, IBM Plex, its icons and controls;
+//! - [`code`]: Python in colours;
+//! - [`i18n`]: what the app says, in its languages, and how numbers are written,
+//!   [`locale_settings`]: the dialog for both;
 //! - [`about`]: the version, and the licences of what is in the executable;
 //! - [`console`]: where what is printed goes on Windows;
 //! - [`self_test`]: the headless walk behind `multi-viewer --self-test`.
@@ -28,6 +31,7 @@ pub mod analysis;
 pub mod app;
 pub mod carbon;
 pub mod chrome;
+pub mod code;
 pub mod colourmap;
 pub mod console;
 pub mod controls;
@@ -37,10 +41,12 @@ pub mod figure;
 pub mod files;
 pub mod geo;
 pub mod highlights;
+pub mod i18n;
 pub mod inspector;
 pub mod kpi;
 pub mod layout;
 pub mod lettering;
+pub mod locale_settings;
 pub mod names;
 pub mod pane;
 mod pixels;

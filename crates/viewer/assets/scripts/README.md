@@ -57,6 +57,7 @@ is made. It finds them by what is said in them, too, so a good description is wo
 | `SETTINGS` | A dict of the settings and their defaults. |
 | `INPUT` | What it takes: `"series"`, a time series, unless it says otherwise; `"analysis"`, what an analysis made; or `"any"`. For analyses and highlights. [KPI scripts](kpi/README.md) take a `"series"`, a `"group"` or a `"file"`. |
 | `ATTACH` | `"time"`: its highlights are shown on every plot over time. For [highlights](highlights/README.md). |
+| `TRANSLATIONS` | What all of this is called [in other languages](#in-other-languages). |
 | `AI_GENERATED` | That an AI wrote it, and which: `"<model>, <date>"`. The viewer writes this line itself. |
 | The docstring | Its first paragraph says in the menus what the script does. |
 
@@ -64,7 +65,7 @@ What a script with `AI_GENERATED` makes has an AI label wherever it is shown, an
 of that. Once you have checked the script, switch *AI-Generated* off under *Options ▸ Post
 Processing*, or delete the line. Its results stay as they are.
 
-Write `NAME`, `INPUT`, `ATTACH` and `SETTINGS` as plain values. Where they are calculated the script has
+Write `NAME`, `INPUT`, `ATTACH`, `SETTINGS` and `TRANSLATIONS` as plain values. Where they are calculated the script has
 to be imported before it can be listed, and with it everything that it imports.
 
 ### Settings
@@ -99,6 +100,60 @@ def process(series, times):
         "unit": ".".join("(%s)" % unit for unit in both) or None,
     }
 ```
+
+### In other languages
+
+A script is shown as it is written, in whatever language that is. With `TRANSLATIONS` it says what its
+texts are in others, and the viewer shows those of the language it is set to:
+
+```python
+# highlights/hot.py
+"""Where it is hotter than it should be."""
+
+import numpy as np
+
+NAME = "Too hot"
+SETTINGS = {"limit": 90.0, "mark": ["highest", "all"]}
+
+
+def process(series, limit, mark):
+    hot = np.flatnonzero(series.values > limit)
+    if mark == "highest" and len(hot):
+        hot = [hot[np.argmax(series.values[hot])]]
+    marks = [{"x": series.time[i], "y": series.values[i], "label": "Hot"} for i in hot[:100]]
+    return [{"y": limit, "label": "Limit %g" % limit}] + marks
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Zu heiß",
+        "description": "Wo die Temperatur höher ist, als sie sein sollte.",
+        "settings": {
+            "limit": "Grenzwert",
+            "mark": {
+                "name": "Markieren",
+                "description": "Ob nur der höchste Wert oder jeder darüber markiert wird.",
+                "choices": {"highest": "höchster Wert", "all": "alle"},
+            },
+        },
+        "results": {"Hot": "Heiß", "Limit {}": "Grenzwert {}"},
+    },
+}
+```
+
+| | |
+|---|---|
+| `"name"` | Of `NAME` |
+| `"description"`, `"notes"` | Of the docstring: of its first paragraph, and of the rest |
+| `"settings"` | Of each setting its name, or a dict with a `"name"`, a `"description"`, which is shown under the pointer, and its `"choices"` |
+| `"results"` | Of the texts that `process` returns: labels, notes, an alias and the names of KPIs. `{}` stands for any text, such as a number, and is as often in the translation. |
+
+The languages are called as `"de"` or `"fr"` are. `"de"` is for `de-AT` and `de-CH`, too. All of it can be
+left out: what is not translated is shown as it was written. `"en"` gives better words than the names of
+the arguments are, as in `{"en": {"settings": {"longest_gap": "Longest gap in s"}}}`.
+
+Only what is shown is translated. `process` is given the settings as they are in `SETTINGS`, a choice in
+the words it has there, and KPIs are compared by the names that `process` gives them.
 
 ## What a script gets
 

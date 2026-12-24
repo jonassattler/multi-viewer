@@ -35,3 +35,20 @@ def process(series, limit, look, pause):
             }
         )
     return found
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Grenzwertverletzung",
+        "description": (
+            "Wo die Zeitreihe einen Grenzwert über- oder unterschreitet, und der Grenzwert selbst."
+        ),
+        "notes": "Zwei Abschnitte, zwischen denen weniger als die Pause liegt, gelten als einer.",
+        "settings": {
+            "limit": "Grenzwert",
+            "look": {"name": "Suchen", "choices": {"above": "darüber", "below": "darunter"}},
+            "pause": "Pause",
+        },
+        "results": {"Limit {}": "Grenzwert {}", "{} long, up to {}": "{} lang, bis {}"},
+    },
+}

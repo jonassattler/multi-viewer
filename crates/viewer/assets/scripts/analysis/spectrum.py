@@ -45,3 +45,36 @@ def process(series, show, segment, remove_mean, **more):
     unit = "%s/%s" % (squared(series.unit), per) if series.unit and per else None
     density = share * power / (rate * np.sum(shape**2))
     return dict(result, y=density, unit=unit, label="Power density", y_scale="log")
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Spektrum",
+        "description": (
+            "Welche Frequenzen in der Zeitreihe enthalten sind und wie stark: Ein Sinus behält "
+            "seine Amplitude."
+        ),
+        "notes": (
+            "Bei einer Segmentlänge über 0 wird die Zeitreihe in Abschnitte dieser Dauer in "
+            "Sekunden zerlegt, deren Spektren gemittelt werden: weniger Frequenzen und weniger "
+            "Rauschen."
+        ),
+        "settings": {
+            "show": {
+                "name": "Anzeigen",
+                "choices": {"amplitude": "Amplitude", "power density": "Leistungsdichte"},
+            },
+            "segment": "Segmentlänge",
+            "window": {
+                "name": "Fenster",
+                "choices": {"Hann": "Hann", "flat top": "Flat-Top", "none": "keines"},
+            },
+            "remove_mean": "Mittelwert abziehen",
+        },
+        "results": {
+            "Frequency": "Frequenz",
+            "Amplitude": "Amplitude",
+            "Power density": "Leistungsdichte",
+        },
+    },
+}

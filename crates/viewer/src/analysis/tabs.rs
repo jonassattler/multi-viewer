@@ -10,6 +10,7 @@ use crate::app::{Action, App};
 use crate::carbon::{self, Hint, Icon};
 use crate::chrome;
 use crate::pane::{BAR_H, MARGIN};
+use crate::tr;
 
 /// Around the name of a tab, and how narrow and how wide one is.
 const PAD: f32 = 16.0;
@@ -145,9 +146,9 @@ impl Bar {
                     self.along += if right { 1.0 } else { -1.0 } * strip.width() * 0.75;
                 }
                 response.hint(if right {
-                    "More tabs to the right"
+                    tr!("analysis-tabs-right")
                 } else {
-                    "More tabs to the left"
+                    tr!("analysis-tabs-left")
                 });
             }
         }
@@ -193,7 +194,7 @@ impl Bar {
         let at = if hidden { room.right() - BAR_H } else { left };
         out.add = Rect::from_min_size(Pos2::new(at, room.top()), Vec2::splat(BAR_H));
         let add = carbon::tool_button(ui, out.add, Id::unique("add tab"), Icon::Add, None, true);
-        if add.hint("New tab").clicked() {
+        if add.hint(tr!("analysis-tab-new")).clicked() {
             acts.push(Action::Page(Act::Add));
         }
     }
@@ -245,7 +246,7 @@ impl Bar {
         // to close.
         let only = pages.all.len() == 1 && page.root.is_none();
         if (is || (response.contains_pointer() && !held)) && !only {
-            let hint = format!("Close the tab and remove its {}", pages.holds.many());
+            let hint = tr!("analysis-tab-close.hint", holds = pages.holds.key());
             let id = Id::unique(("close tab", page.id));
             if chrome::close_button(ui, close, id, &hint).clicked() {
                 acts.push(Action::Page(Act::Close(page.id)));
@@ -257,15 +258,15 @@ impl Bar {
             acts.push(Action::Page(Act::Open(page.id)));
         }
         carbon::context_menu(&response).show(|ui| {
-            let rename = carbon::menu_item(ui, "Rename");
-            menu.push(("Rename".to_owned(), rename.rect));
+            let rename = carbon::menu_item(ui, tr!("analysis-tab-rename"));
+            menu.push((tr!("analysis-tab-rename").to_owned(), rename.rect));
             if rename.clicked() {
                 self.name = Some((page.id, page.name.clone(), true));
                 ui.close();
             }
-            let close = |ui: &mut Ui| carbon::menu_danger_item(ui, "Close Tab");
+            let close = |ui: &mut Ui| carbon::menu_danger_item(ui, tr!("analysis-tab-close"));
             let close = ui.add_enabled_ui(!only, close).inner;
-            menu.push(("Close Tab".to_owned(), close.rect));
+            menu.push((tr!("analysis-tab-close").to_owned(), close.rect));
             if close.clicked() {
                 acts.push(Action::Page(Act::Close(page.id)));
                 ui.close();
@@ -273,16 +274,14 @@ impl Bar {
         });
         if !response.dragged() && !held {
             let n = page.items().len();
-            let has = match n {
-                0 => "Nothing on it yet".to_owned(),
-                1 => format!("1 {}", pages.holds.one()),
-                n => format!("{n} {}", pages.holds.many()),
+            let has = match (n, pages.holds) {
+                (0, _) => tr!("analysis-tab-empty").to_owned(),
+                (n, Holds::Plots) => tr!("analysis-tab-plots", n = n),
+                (n, Holds::Tables) => tr!("analysis-tab-tables", n = n),
             };
             let name = if cut { format!("{}\n", page.name) } else { String::new() };
-            response.hint(format!(
-                "{name}{has}. Double click to rename it, drag to move it, and drop {} on it",
-                pages.holds.many()
-            ));
+            let says = tr!("analysis-tab.hint", has = has, holds = pages.holds.key());
+            response.hint(format!("{name}{says}"));
         }
     }
 
@@ -291,7 +290,8 @@ impl Bar {
         let Some((id, name, fresh)) = &mut self.name else { return };
         let mut at = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("tab name"));
         let size = rect.size() - Vec2::new(1.0, 1.0);
-        let field = carbon::text_field(&mut at, name, ("name of tab", *id), "Name", size);
+        let field =
+            carbon::text_field(&mut at, name, ("name of tab", *id), tr!("analysis-tab-name"), size);
         if std::mem::take(fresh) {
             field.request_focus();
             select_all(ui, field.id, name.chars().count());
@@ -328,8 +328,6 @@ pub(crate) fn tools(
     acts: &mut Vec<Action>,
     menu: &mut Vec<(String, Rect)>,
 ) -> f32 {
-    const LINKED: &str = "Linked Zoom";
-    const MULTI: &str = "Multi Cursor";
     /// Under this the ticks are without their names, and the menu too.
     const NAMED: f32 = 700.0;
     let empty = page.root.is_none();
@@ -338,17 +336,17 @@ pub(crate) fn tools(
         Rect::from_min_max(Pos2::new(right - BAR_H, bar.top()), Pos2::new(right, bar.bottom()))
     };
     let mut right = bar.right();
-    let wide = if named { carbon::tool_width(ui, "Export") } else { BAR_H };
+    let wide = if named { carbon::tool_width(ui, tr!("kpi-export")) } else { BAR_H };
     out.export = square(right).with_min_x(right - wide);
     let id = Id::unique("export page");
-    let name = named.then_some("Export");
+    let name = named.then_some(tr!("kpi-export"));
     let export = carbon::tool_button(ui, out.export, id, Icon::Export, name, !empty);
     if !empty {
         carbon::menu(&export).show(|ui| {
             let items = [
-                ("Copy Tab", "Copy all plots of this tab as one picture", Action::CopyAll),
-                ("Save Tab", "Save them as one picture: PNG, JPG, SVG or PDF", Action::SaveAll),
-                ("Export Tab…", "Set its size, title, legend and theme first", Action::ExportAll),
+                (tr!("kpi-copy-tab"), tr!("analysis-copy-tab.hint"), Action::CopyAll),
+                (tr!("kpi-save-tab"), tr!("kpi-save-tab.hint"), Action::SaveAll),
+                (tr!("kpi-export-tab"), tr!("analysis-export-tab.hint"), Action::ExportAll),
             ];
             for (name, hint, action) in items {
                 let item = carbon::menu_item(ui, name);
@@ -360,7 +358,7 @@ pub(crate) fn tools(
             }
         });
     }
-    export.hint("Copy or save the plots of this tab as one picture");
+    export.hint(tr!("analysis-export.hint"));
     right -= wide + 8.0;
     let mut tick = |ui: &mut Ui, on: &mut bool, name: &str, hint: &str| {
         let width = if named { carbon::checkbox_width(ui, name) } else { 16.0 };
@@ -375,15 +373,15 @@ pub(crate) fn tools(
         (rect, changed)
     };
     let mut multi = app.settings.multi_cursor;
-    let hint = "A cursor in every plot over the same x as the one under the pointer";
-    let (rect, changed) = tick(ui, &mut multi, MULTI, hint);
+    let hint = tr!("analysis-multi.hint");
+    let (rect, changed) = tick(ui, &mut multi, tr!("plots-multi-cursor"), hint);
     out.multi = rect;
     if changed {
         acts.push(Action::MultiCursor(multi));
     }
     let mut linked = page.linked;
-    let hint = "Plots over the same x are zoomed and moved together";
-    let (rect, changed) = tick(ui, &mut linked, LINKED, hint);
+    let hint = tr!("analysis-linked.hint");
+    let (rect, changed) = tick(ui, &mut linked, tr!("analysis-linked"), hint);
     out.linked = rect;
     if changed {
         acts.push(Action::Page(Act::Link(page.id, linked)));
@@ -395,7 +393,7 @@ pub(crate) fn tools(
     if !empty && same.clicked() {
         acts.push(Action::Equalize);
     }
-    same.hint("Equalize: give the plots beside one another the same room");
+    same.hint(tr!("analysis-equalize.hint"));
     right -= BAR_H;
     out.fit = square(right);
     let id = Id::unique("fit page");
@@ -403,6 +401,6 @@ pub(crate) fn tools(
     if !empty && fit.clicked() {
         acts.push(Action::FitAll);
     }
-    fit.hint("Fit: show everything in every plot, as a double click does");
+    fit.hint(tr!("analysis-fit.hint"));
     out.fit.left() - MARGIN
 }

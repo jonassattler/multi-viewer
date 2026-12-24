@@ -13,6 +13,7 @@ use super::ui::script_menu;
 use super::{MadeOf, ScriptKind};
 use crate::app::{Action, App};
 use crate::carbon::{self, Hint, Icon};
+use crate::tr;
 use crate::tree::{Row, MARK_W, ROW_H};
 
 /// How long after a click a second one may still be meant for the same row, a little more than egui
@@ -83,10 +84,10 @@ fn offered(app: &App, of: MadeOf) -> &'static [ScriptKind] {
 
 fn hint(kind: ScriptKind) -> &'static str {
     match kind {
-        ScriptKind::TimeSeries => "Add a time series that a script derives from it",
-        ScriptKind::Analysis => "Add an analysis of it, like a spectrum or a histogram",
-        ScriptKind::Highlight => "Highlight parts of it that a script finds",
-        ScriptKind::Kpi => "Add its KPIs to the tables",
+        ScriptKind::TimeSeries => tr!("post-add-series.hint"),
+        ScriptKind::Analysis => tr!("post-add-analysis.hint"),
+        ScriptKind::Highlight => tr!("post-add-highlights.hint"),
+        ScriptKind::Kpi => tr!("post-add-kpis.hint"),
     }
 }
 

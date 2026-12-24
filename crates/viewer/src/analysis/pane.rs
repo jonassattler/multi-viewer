@@ -25,13 +25,14 @@ use crate::cursor::{Line, Note};
 use crate::export::picture::{Across, LineLook, Plot as Pictured, Row as PicturedRow, Subject};
 use crate::figure::{
     boxes_in, build_cost, crossed, fit_shown, free_axes, hairs, in_time, line_of, make, new_fig,
-    overlay, paint_band_marks, paint_marks, recipe, reset_along, same_window, say, series_at,
-    show_x, signature, time_in, told_at, view_of, x_between, Dress, Fig, LineRecipe, Look, Made,
-    Makers, Named, OwnX, Paint, RowId, RowRects, Said, Samples, Told, BUILD_BUDGET_NS, FEET,
-    GUTTERS, INLINE_NS,
+    overlay, paint_band_marks, paint_marks, recipe, reset_along, same_window, say, say_why,
+    series_at, show_x, signature, time_in, told_at, view_of, x_between, Dress, Fig, LineRecipe,
+    Look, Made, Makers, Named, OwnX, Paint, RowId, RowRects, Said, Samples, Told, BUILD_BUDGET_NS,
+    FEET, GUTTERS, INLINE_NS,
 };
 use crate::files::{FileId, SeriesKey};
 use crate::highlights;
+use crate::i18n;
 use crate::layout::{GroupMode, Item, ItemId};
 use crate::names::Name;
 use crate::pane::{
@@ -41,6 +42,7 @@ use crate::pane::{
 use crate::plot_header::{self, plot_menu, Held, ItemRects};
 use crate::post::Shape;
 use crate::text;
+use crate::tr;
 
 /// Which plots have one window along x.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -233,7 +235,7 @@ fn plots_of(app: &App, page: &Page, item: &Item) -> Vec<Plot> {
         };
         // Written as a clock, a time says itself what it is in.
         let as_clock = |time: bool| time && !app.settings.only_seconds;
-        let called = |clock: bool, x: String| if clock { "Time".to_owned() } else { x };
+        let called = |clock: bool, x: String| if clock { tr!("info-time").to_owned() } else { x };
         let own = |(&key, x): (&SeriesKey, &Along)| {
             let clock = as_clock(x.time);
             OwnX { key, x: called(clock, x.name()), clock, time: x.time }
@@ -249,7 +251,7 @@ fn plots_of(app: &App, page: &Page, item: &Item) -> Vec<Plot> {
         let clock = !each && as_clock(time);
         let x = match each {
             true => String::new(),
-            false => common(along.iter().map(|x| (x.label.clone(), x.unit.clone()))),
+            false => common(along.iter().map(|x| (x.label.to_string(), x.unit.clone()))),
         };
         Plot {
             row,
@@ -448,12 +450,8 @@ impl AnalysisState {
         plot_header::copied(ui, &items, acts);
         carry::dividers(ui, &mut self.pages, &dividers, area);
         if items.is_empty() {
-            let hint = if app.files.is_empty() {
-                "Open files with Open… or drop them onto the window"
-            } else {
-                "Hover over a time series on the left and add a Derived Analysis, tick one that is \
-                 there, or drag it here"
-            };
+            let hint =
+                if app.files.is_empty() { tr!("plots-empty-files") } else { tr!("analysis-empty") };
             carbon::say_in(ui, area, hint);
         }
         self.last = Geometry { items, dividers, cursors, ..std::mem::take(&mut self.last) };
@@ -493,6 +491,7 @@ impl AnalysisState {
                 ground: if item.is_group() { ink.group } else { ink.ground },
                 pane: ink.pane,
                 crosshair: !by_time(app, members),
+                decimal: i18n::current().decimal,
             };
             let label = members.iter().map(|&k| app.label(k)).collect::<Vec<_>>();
             let label = Name::joined(&label, ", ").to_string();
@@ -846,6 +845,14 @@ impl AnalysisState {
                     None => fig.marked.clear(),
                 }
                 overlay(ui, app, &plot.members, row);
+                if let Some(scene) = fig.view.last_scene() {
+                    say_why(
+                        ui.painter(),
+                        scene,
+                        row.figure.min.to_vec2(),
+                        carbon::of(ui).text_primary,
+                    );
+                }
                 let region = fig.view.last_scene().and_then(|scene| scene.band);
                 if let Some((region, band)) = region.zip(self.pressed.band) {
                     let corner = Vec2::new(region.x as f32, region.y as f32);

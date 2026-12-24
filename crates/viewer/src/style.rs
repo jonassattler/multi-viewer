@@ -5,6 +5,7 @@
 //! The marks are painted here, over the figure, rather than by plotcore: plotcore marks with
 //! one shape a figure, and by a rule of its own for when they are too close together.
 
+use crate::tr;
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 use tsmodel::DType;
 
@@ -23,20 +24,19 @@ impl Marks {
 
     pub fn label(self) -> &'static str {
         match self {
-            Marks::Auto => "Auto",
-            Marks::On => "On",
-            Marks::Off => "Off",
+            Marks::Auto => tr!("plots-marks-auto"),
+            Marks::On => tr!("plots-marks-on"),
+            Marks::Off => tr!("plots-marks-off"),
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
             Marks::Auto => {
-                "Mark the samples once you zoom in far enough that they stand apart, \
-                 about 8 px or more from one another"
+                tr!("plots-marks-auto.hint")
             }
-            Marks::On => "Mark every sample shown, unless they are too many to tell apart",
-            Marks::Off => "Never mark the samples",
+            Marks::On => tr!("plots-marks-on.hint"),
+            Marks::Off => tr!("plots-marks-off.hint"),
         }
     }
 }
@@ -63,11 +63,11 @@ impl MarkShape {
 
     pub fn label(self) -> &'static str {
         match self {
-            MarkShape::Circle => "Circle",
-            MarkShape::Square => "Square",
-            MarkShape::Diamond => "Diamond",
-            MarkShape::Cross => "Cross",
-            MarkShape::Plus => "Plus",
+            MarkShape::Circle => tr!("plots-shape-circle"),
+            MarkShape::Square => tr!("plots-shape-square"),
+            MarkShape::Diamond => tr!("plots-shape-diamond"),
+            MarkShape::Cross => tr!("plots-shape-cross"),
+            MarkShape::Plus => tr!("plots-shape-plus"),
         }
     }
 }
@@ -96,16 +96,16 @@ impl Interp {
 
     pub fn label(self) -> &'static str {
         match self {
-            Interp::Straight => "Straight",
-            Interp::Staircase => "Staircase",
+            Interp::Straight => tr!("plots-line-straight"),
+            Interp::Staircase => tr!("plots-line-staircase"),
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            Interp::Straight => "A straight line from each sample to the next",
+            Interp::Straight => tr!("plots-line-straight.hint"),
             Interp::Staircase => {
-                "Each value held from its sample until the next sample, then a step"
+                tr!("plots-line-staircase.hint")
             }
         }
     }
@@ -244,7 +244,7 @@ pub fn options_menu(ui: &mut Ui, style: LineStyle, usual: LineStyle) -> Option<L
     let heading = |ui: &mut Ui, text: &str| {
         carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, text)));
     };
-    heading(ui, "Marks");
+    heading(ui, tr!("plots-marks"));
     carbon::in_menu(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
@@ -253,7 +253,7 @@ pub fn options_menu(ui: &mut Ui, style: LineStyle, usual: LineStyle) -> Option<L
             }
         })
     });
-    carbon::submenu(ui, format!("Mark type: {}", s.shape.label()), None, |ui| {
+    carbon::submenu(ui, tr!("plots-marks-type", shape = s.shape.label()), None, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for shape in MarkShape::ALL {
             carbon::in_menu(ui, |ui| {
@@ -271,10 +271,13 @@ pub fn options_menu(ui: &mut Ui, style: LineStyle, usual: LineStyle) -> Option<L
         }
     });
     carbon::menu_divider(ui);
-    heading(ui, "Line");
+    heading(ui, tr!("plots-line"));
     for l in Interp::ALL {
-        let text =
-            if usual.line == l { format!("{} (default)", l.label()) } else { l.label().to_owned() };
+        let text = if usual.line == l {
+            tr!("plots-line-default", line = l.label())
+        } else {
+            l.label().to_owned()
+        };
         carbon::in_menu(ui, |ui| carbon::radio_value(ui, &mut s.line, l, text).hint(l.hint()));
     }
     (s != style).then_some(s)

@@ -7,6 +7,7 @@ use egui::{Align2, Color32, Id, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, V
 use basemap::Turn;
 
 use crate::carbon::{self, Hint};
+use crate::tr;
 
 /// How wide it is, and how far from the corner of the map.
 pub(super) const SIDE: f32 = 84.0;
@@ -19,9 +20,48 @@ const LONG: f32 = 17.0;
 const SHORT: f32 = 11.0;
 const WAIST: f32 = 4.5;
 
-/// The directions, by how far clockwise from north they are.
-const DIRECTIONS: [(&str, f32, &str); 4] =
-    [("N", 0.0, "north"), ("E", 90.0, "east"), ("S", 180.0, "south"), ("W", 270.0, "west")];
+/// The directions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    North,
+    East,
+    South,
+    West,
+}
+
+impl Direction {
+    const ALL: [Direction; 4] =
+        [Direction::North, Direction::East, Direction::South, Direction::West];
+
+    /// How far clockwise from north it is.
+    fn degrees(self) -> f32 {
+        match self {
+            Direction::North => 0.0,
+            Direction::East => 90.0,
+            Direction::South => 180.0,
+            Direction::West => 270.0,
+        }
+    }
+
+    fn letter(self) -> &'static str {
+        match self {
+            Direction::North => tr!("map-rose-north"),
+            Direction::East => tr!("map-rose-east"),
+            Direction::South => tr!("map-rose-south"),
+            Direction::West => tr!("map-rose-west"),
+        }
+    }
+
+    /// What the texts know it by.
+    fn key(self) -> &'static str {
+        match self {
+            Direction::North => "north",
+            Direction::East => "east",
+            Direction::South => "south",
+            Direction::West => "west",
+        }
+    }
+}
 
 /// Where it was drawn, and its letters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,11 +86,12 @@ pub(super) fn show(
     let t = carbon::of(ui);
     let rect = dial(p, t, pane, turn)?;
     let mut clicked = None;
-    let letters = DIRECTIONS.map(|(letter, degrees, name)| {
+    let letters = Direction::ALL.map(|way_to| {
+        let (letter, degrees) = (way_to.letter(), way_to.degrees());
         let at = rect.center() + way(turn, degrees) * LETTERS;
         let rect = Rect::from_center_size(at, Vec2::splat(LETTER));
-        let says = format!("Turn the map so that {name} is up; the wheel turns it bit by bit");
-        let response = ui.interact(rect, Id::unique(("wind rose", letter)), Sense::click());
+        let says = tr!("map-turn", name = way_to.key());
+        let response = ui.interact(rect, Id::unique(("wind rose", way_to.key())), Sense::click());
         if response.clicked() {
             clicked = Some(Turn::degrees(-f64::from(degrees)));
         }
@@ -60,8 +101,8 @@ pub(super) fn show(
         if response.has_focus() {
             p.circle_stroke(at, LETTER / 2.0, Stroke::new(2.0, t.focus));
         }
-        let ink =
-            if response.hovered() || letter == "N" { t.text_primary } else { t.text_secondary };
+        let lit = response.hovered() || way_to == Direction::North;
+        let ink = if lit { t.text_primary } else { t.text_secondary };
         p.text(at, Align2::CENTER_CENTER, letter, carbon::semibold(carbon::LABEL), ink);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &says));
         response.on_hover_cursor(egui::CursorIcon::PointingHand).hint(says);
@@ -73,10 +114,10 @@ pub(super) fn show(
 /// Draw it for a picture, which nobody can click on. Where it is, if there is room for it.
 pub(super) fn draw(p: &Painter, t: &carbon::Tokens, pane: Rect, turn: Turn) -> Option<Rect> {
     let rect = dial(p, t, pane, turn)?;
-    for (letter, degrees, _) in DIRECTIONS {
-        let at = rect.center() + way(turn, degrees) * LETTERS;
-        let ink = if letter == "N" { t.text_primary } else { t.text_secondary };
-        p.text(at, Align2::CENTER_CENTER, letter, carbon::semibold(carbon::LABEL), ink);
+    for to in Direction::ALL {
+        let at = rect.center() + way(turn, to.degrees()) * LETTERS;
+        let ink = if to == Direction::North { t.text_primary } else { t.text_secondary };
+        p.text(at, Align2::CENTER_CENTER, to.letter(), carbon::semibold(carbon::LABEL), ink);
     }
     Some(rect)
 }
@@ -112,11 +153,12 @@ fn dial(p: &Painter, t: &carbon::Tokens, pane: Rect, turn: Turn) -> Option<Rect>
 /// The star in its middle, each of its points half in its colour and half empty: north in the
 /// first of `inks`, the others in the second.
 fn star(p: &Painter, middle: Pos2, to: impl Fn(f32) -> Vec2, inks: [Color32; 2], empty: Color32) {
-    for (letter, degrees, _) in DIRECTIONS {
-        let (far, ink) = match letter {
-            "N" => (LONG, inks[0]),
-            "S" => (LONG, inks[1]),
-            _ => (SHORT, inks[1]),
+    for of in Direction::ALL {
+        let degrees = of.degrees();
+        let (far, ink) = match of {
+            Direction::North => (LONG, inks[0]),
+            Direction::South => (LONG, inks[1]),
+            Direction::East | Direction::West => (SHORT, inks[1]),
         };
         let tip = middle + to(degrees) * far;
         for (side, fill) in [(45.0, ink), (-45.0, empty)] {

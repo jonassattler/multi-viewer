@@ -24,3 +24,13 @@ def process(series, mean):
         middle = np.mean(values)
         found.append({"y": middle, "label": "Mean %.4g%s" % (middle, unit)})
     return found
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Extremwerte",
+        "description": "Der höchste und der niedrigste Wert sowie der Mittelwert als Linie.",
+        "settings": {"mean": "Mittelwert"},
+        "results": {"Max {}": "Max. {}", "Min {}": "Min. {}", "Mean {}": "Mittelwert {}"},
+    },
+}

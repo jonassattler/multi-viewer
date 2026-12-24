@@ -55,6 +55,9 @@ of them was sampled at.
   and a y that the file has. What the plots show is highlighted on it, and time series can be
   drawn beside the path in the colours of their values.
 - **Cursors** in one plot or all of them, which can be pinned.
+- **In English and German,** as the system has it or as you pick, with a decimal point or a decimal
+  comma. Scripts can have their names, settings and results in several languages. See
+  [Language and formatting](#language-and-formatting).
 - **Plots, maps and tables as pictures:** copied to the clipboard, or saved as PNG, JPG, SVG or
   PDF. Tables of KPIs are copied as text or saved as CSV, too.
 
@@ -314,6 +317,27 @@ What you should know before you use it:
 - Code that it runs has your rights. It is not in a sandbox. Read it before you allow it.
 - It can be wrong. The numbers its tools return are those of the viewer, but what it says of them
   is its own.
+
+### Language and formatting
+
+*Options ▸ Language & Formatting*, which has the icon with two scripts in every language, sets:
+
+- **Language:** that of the system, English or German. A system in German, be it that of Germany,
+  Austria or Switzerland, has the viewer in German, and any other has it in English.
+- **Decimal Separator:** a point, whatever the language is, or a comma. It is for numbers that are
+  shown, on axes and in pictures too. Both can always be typed.
+- **Times:** as a clock has them, or in seconds only.
+- **Tables as CSV and on the Clipboard:** `1234.5` with commas between the columns, or `1234,5` with
+  semicolons, which is what a German Excel expects. Copied tables have tabs between them.
+
+It is there at once, without a new start. What you named stays as it is, and so do the texts of
+chats, which are in the language they were held in. Scripts are in the language they are written in,
+unless they [say themselves in others](crates/viewer/assets/scripts/README.md#in-other-languages): the
+examples do so in German. Copies of them that are in your folder from an older version do not, and
+*Add Example Scripts* does not write over them. What a file's reader says is wrong with a file is
+in English.
+
+How a language is added is said in [crates/viewer/i18n/README.md](crates/viewer/i18n/README.md).
 
 ### Getting a map
 

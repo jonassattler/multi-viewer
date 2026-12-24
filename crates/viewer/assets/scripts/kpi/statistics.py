@@ -17,3 +17,20 @@ def process(series):
         "Standard deviation": (values.std(), series.unit),
         "RMS": (np.sqrt(np.mean(values**2)), series.unit),
     }
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Statistik",
+        "description": (
+            "Der niedrigste, der höchste und der mittlere Wert sowie die Streuung der Werte darum."
+        ),
+        "results": {
+            "Minimum": "Minimum",
+            "Maximum": "Maximum",
+            "Mean": "Mittelwert",
+            "Standard deviation": "Standardabweichung",
+            "RMS": "Effektivwert",
+        },
+    },
+}

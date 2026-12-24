@@ -15,9 +15,11 @@ use crate::app::App;
 use crate::carbon;
 use crate::colourmap::on_top_of;
 use crate::files::{FileId, OpenFile, SeriesKey};
+use crate::i18n::Piece;
 use crate::post::{MadeOf, ScriptKind};
 use crate::search::Pattern;
 use crate::text;
+use crate::tr;
 use crate::units;
 
 /// Between an alias and the name it stands for.
@@ -40,7 +42,9 @@ pub struct Name {
 
 /// What is after the name of something an AI had a part in: Carbon's AI label, as far as a text can
 /// have one.
-const BY_AI: &str = "AI";
+fn by_ai() -> &'static str {
+    tr!("common-ai")
+}
 
 impl Name {
     pub fn plain(text: impl Into<String>) -> Name {
@@ -65,12 +69,34 @@ impl Name {
         self.made.iter().map(|(range, kind)| (&self.text[range.clone()], *kind))
     }
 
+    /// A text of the app's with names in it, each where the language has its place: `{$it}` for the
+    /// one that is called `it` here.
+    pub fn filled(id: &str, names: &[(&str, &Name)]) -> Name {
+        crate::i18n::around(id, names.iter().map(|(place, _)| *place)).into_iter().fold(
+            Name::default(),
+            |name, piece| match piece {
+                Piece::Text(text) => name.with(&text),
+                Piece::Place(i) => name.and(names[i].1),
+            },
+        )
+    }
+
+    /// The same with one place in it, `{$it}`.
+    pub fn around(id: &str, name: &Name) -> Name {
+        Name::filled(id, &[("it", name)])
+    }
+
+    /// This, of `name`: a KPI of a series.
+    pub fn of(&self, name: &Name) -> Name {
+        Name::filled("kpi-value-of", &[("kpi", self), ("it", name)])
+    }
+
     /// The same, and that an AI had a part in it.
     #[must_use]
     pub fn by_ai(mut self) -> Name {
         self.text.push(' ');
         let at = self.text.len();
-        self.text.push_str(BY_AI);
+        self.text.push_str(by_ai());
         self.ai.push(at..self.text.len());
         self
     }
@@ -430,17 +456,17 @@ impl FilePart {
 
     pub fn label(self) -> &'static str {
         match self {
-            FilePart::None => "None",
-            FilePart::Name => "File Name",
-            FilePart::Alias => "File Alias",
+            FilePart::None => tr!("options-legend-file-none"),
+            FilePart::Name => tr!("options-legend-file-name"),
+            FilePart::Alias => tr!("options-legend-file-alias"),
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            FilePart::None => "Legends do not say which file a series is of",
-            FilePart::Name => "The name of the file, before that of the series",
-            FilePart::Alias => "The alias of the file, or its name if it has none",
+            FilePart::None => tr!("options-legend-file-none.hint"),
+            FilePart::Name => tr!("options-legend-file-name.hint"),
+            FilePart::Alias => tr!("options-legend-file-alias.hint"),
         }
     }
 }
@@ -459,15 +485,15 @@ impl SeriesPart {
 
     pub fn label(self) -> &'static str {
         match self {
-            SeriesPart::Name => "Series Name",
-            SeriesPart::Alias => "Series Alias",
+            SeriesPart::Name => tr!("options-legend-series-name"),
+            SeriesPart::Alias => tr!("options-legend-series-alias"),
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            SeriesPart::Name => "The name the series has in its file",
-            SeriesPart::Alias => "The alias of the series, or its name if it has none",
+            SeriesPart::Name => tr!("options-legend-series-name.hint"),
+            SeriesPart::Alias => tr!("options-legend-series-alias.hint"),
         }
     }
 }

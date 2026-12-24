@@ -6,9 +6,18 @@ use llm::{Api, History, ToolSpec};
 use super::store;
 use super::tools::{self, Rule};
 use crate::app::App;
+use crate::i18n::{self, Lang};
 use crate::post::Registry;
+use crate::tr;
 
 const PROMPT: &str = include_str!("prompt.md");
+/// What is said of a language that is not English.
+const LANGUAGE: &str = "\n- The viewer is in {language}: its tabs, buttons and settings have \
+                        {language} names for the user, and the names of buttons here are those. What \
+                        the tools say of it is English; with \"user_sees_name\", that is what the user \
+                        knows it by and calls it. Address the user formally, also where they do not: \
+                        in German with Sie and Ihnen, never with du or dir. A script that you write has its names and \
+                        descriptions in English, and in TRANSLATIONS in {language} as well.";
 
 /// The history that a chat begins with.
 pub fn begin(app: &App, api: Api) -> Result<History, String> {
@@ -24,11 +33,22 @@ pub fn begin(app: &App, api: Api) -> Result<History, String> {
     Ok(History::new(api, text(app), &tools))
 }
 
-/// What the model is told.
+/// What the model is told. The buttons in it have the names that the user sees.
 fn text(app: &App) -> String {
+    let language = i18n::current().lang;
+    let speaks = match language == Lang::ENGLISH {
+        true => String::new(),
+        false => LANGUAGE.replace("{language}", language.is().english),
+    };
     let known = store::knowledge_told(&app.settings.ai.folder());
     PROMPT
         .replace("{date}", &super::today())
+        .replace("{language}", &speaks)
+        .replace("{export}", tr!("kpi-export"))
+        .replace("{export_all}", tr!("plots-export-all"))
+        .replace("{save_script}", tr!("ai-save-script"))
+        .replace("{undo}", tr!("ai-undo"))
+        .replace("{options}", tr!("chrome-options"))
         .replace("{python}", &python(app))
         .replace("{knowledge}", &known)
         .trim()

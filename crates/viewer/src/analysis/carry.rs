@@ -15,6 +15,7 @@ use crate::app::Action;
 use crate::carbon::{self, Hint};
 use crate::layout::{Dragged, ItemId};
 use crate::plot_header::{paint_dragged, paint_target, Drag};
+use crate::tr;
 
 /// How near to the edge of a page something is dropped to be beside all of it.
 const EDGE: f32 = 16.0;
@@ -57,9 +58,10 @@ pub struct Room<'a> {
 /// from those on the other.
 pub fn dividers(ui: &Ui, pages: &mut Pages, dividers: &[Divider], area: Rect) {
     let t = carbon::of(ui);
-    let many = pages.holds.many();
+    let holds = pages.holds.key();
     for divider in dividers {
-        let id = Id::unique(("page divider", many, pages.active().id, &divider.way, divider.after));
+        let id =
+            Id::unique(("page divider", holds, pages.active().id, &divider.way, divider.after));
         let response = ui.interact(divider.rect, id, Sense::DRAG);
         let hot = response.hovered() || response.dragged();
         let line = match hot {
@@ -88,7 +90,7 @@ pub fn dividers(ui: &Ui, pages: &mut Pages, dividers: &[Divider], area: Rect) {
             true => CursorIcon::ResizeVertical,
             false => CursorIcon::ResizeHorizontal,
         };
-        let hint = format!("Drag to give the {many} on one side more room");
+        let hint = tr!("analysis-divider.hint", holds = holds);
         response.on_hover_cursor(cursor).hint(hint);
     }
 }
@@ -210,11 +212,19 @@ impl Hand {
             let tab = || room.tabs.iter().find(|(id, ..)| *id == aim.page).map(|t| t.1);
             let holds = room.pages.holds;
             let [all, join, here] = match holds {
-                Holds::Plots => ["Beside all plots", "Group with this plot", "Plot it here"],
-                Holds::Tables => ["Beside all tables", "Into this table", "Put it here"],
+                Holds::Plots => {
+                    [tr!("analysis-all-plots"), tr!("plots-drop-group"), tr!("analysis-plot-here")]
+                }
+                Holds::Tables => [
+                    tr!("analysis-all-tables"),
+                    tr!("analysis-into-table"),
+                    tr!("analysis-put-here"),
+                ],
             };
             let (rect, says) = match aim.place {
-                Place::Beside(id, side) => (of(id).map(|rect| side.of(rect, 0.5)), "Split"),
+                Place::Beside(id, side) => {
+                    (of(id).map(|rect| side.of(rect, 0.5)), tr!("analysis-split"))
+                }
                 Place::Edge(side) => (Some(side.of(area, 0.25)), all),
                 Place::Join(id) => (of(id), join),
                 Place::Anywhere if room.items.is_empty() && aim.page == room.pages.active().id => {

@@ -29,6 +29,7 @@ use multi_viewer::ai::tools::Kind;
 use multi_viewer::ai::{Act, AiSettings, Link};
 use multi_viewer::app::{Action, App, SeriesData};
 use multi_viewer::files::{FileId, SeriesKey, Status};
+use multi_viewer::i18n::{Decimal, Lang, Pick};
 use multi_viewer::post::{self, Highlight, PostSettings, Range, ScriptKind, Span};
 use multi_viewer::settings::{Settings, Side};
 use multi_viewer::tab::Tab;
@@ -284,6 +285,49 @@ fn it_writes_a_script_where_none_fits() {
         assert!(!made.is_empty() && made.iter().all(|(_, ai)| *ai), "{made:?} {}", live.told());
         // It turns at 25 s and at 32 s.
         assert!(says(&answer, 25.0, 1.0) && says(&answer, 32.0, 1.0), "{answer}");
+    });
+}
+
+/// Ask for a moving average of 5 samples with its ends cut, and what is answered. The script for it is
+/// there: it is that which is to be used, and set as is asked.
+fn smoothed(live: &mut Live, question: &str) -> String {
+    let file = live.open("geo/decimal_degrees.mf4");
+    live.find(file, "VehicleSpeed");
+    let answer = live.say(question);
+    let made = live.app.post.results.iter().find(|d| d.script == "timeseries/moving_average");
+    let made = made.unwrap_or_else(|| panic!("it is not used: {}", live.told()));
+    assert_eq!(made.settings["ends"], "cut", "{}", live.told());
+    assert_eq!(made.settings["window"].as_f64(), Some(5.0), "{}", live.told());
+    assert!(says(&answer.replace(',', "."), 50.4, 0.1), "{answer}");
+    answer
+}
+
+#[test]
+#[ignore = "needs a server with a model"]
+fn it_uses_a_script_that_is_there() {
+    over_each("a script that is there", |live| {
+        let question =
+            "Apply the moving average with a window of 5 to VehicleSpeed, with its ends \
+                        cut. What is the largest value after that, and what is the result called?";
+        let answer = smoothed(live, question);
+        assert!(answer.contains("Moving average"), "{answer}");
+    });
+}
+
+#[test]
+#[ignore = "needs a server with a model"]
+fn it_answers_a_german_in_a_german_viewer() {
+    over_each("in German", |live| {
+        let mut settings = live.app.settings.clone();
+        settings.locale.language = Pick::Of(Lang::GERMAN);
+        settings.locale.decimal = Decimal::Comma;
+        live.app.set_settings(settings);
+        // The script, its setting and what that can be are named as the user has them.
+        let question = "Wende den gleitenden Mittelwert mit einem Fenster von 5 auf VehicleSpeed an, \
+                        die Ränder abgeschnitten. Wie groß ist der größte Wert danach, und wie heißt \
+                        das Ergebnis bei mir?";
+        let answer = smoothed(live, question);
+        assert!(answer.contains("Gleitender Mittelwert"), "{answer}");
     });
 }
 

@@ -27,3 +27,21 @@ def process(series, window, ends):
     if ends == "cut":
         mean[last - first < window] = np.nan
     return mean
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Gleitender Mittelwert",
+        "description": (
+            "Ersetzt jeden Wert durch den Mittelwert der Abtastwerte im Fenster um ihn herum."
+        ),
+        "notes": "Abtastwerte ohne Wert (NaN) bleiben dabei unberücksichtigt.",
+        "settings": {
+            "window": "Fenster",
+            "ends": {
+                "name": "Ränder",
+                "choices": {"shrink": "Fenster verkürzen", "cut": "abschneiden"},
+            },
+        },
+    },
+}

@@ -14,6 +14,7 @@ use crate::carbon::{self, Button, Dropdown, Hint, Icon, Severity, Size};
 use crate::files::{FileId, SeriesKey};
 use crate::names::Name;
 use crate::search::Pattern;
+use crate::tr;
 use crate::units;
 
 /// The size of what it says, that of the right panel.
@@ -197,18 +198,13 @@ pub fn editor(
         let others = app.alike(file, time);
         if others > 0 {
             ui.add_space(4.0);
-            let what = if others == 1 { "time" } else { "times" };
-            let tick = format!("Also for {others} other {what} of the file");
+            let tick = tr!("map-others", n = others);
             let tick = carbon::checkbox(ui, &mut edit.others, tick);
             geom.others = Some(tick.rect);
-            let has = match app.position(file, time) {
-                Some(_) => "with the same position",
-                None => "that have no position yet",
-            };
-            tick.hint(format!(
-                "All times of the file {has}. The position is found between the times it is \
-                 given at; times with channels of these names themselves get those."
-            ));
+            tick.hint(match app.position(file, time) {
+                Some(_) => tr!("map-others-same"),
+                None => tr!("map-others-without"),
+            });
         }
         ui.add_space(8.0);
         let channels = edit.channels();
@@ -216,15 +212,16 @@ pub fn editor(
         let ready = channels.is_some() && changed;
         let others = edit.others && others > 0;
         ui.horizontal(|ui| {
-            let set = ui.add_enabled(ready, Button::primary("Set Position").size(Size::Xs));
+            let set =
+                ui.add_enabled(ready, Button::primary(tr!("map-set-position")).size(Size::Xs));
             geom.set = Some((set.rect, ready));
             if set.clicked() {
                 app.act(Action::SetPosition(file, time, channels, others));
             }
             if app.position(file, time).is_some() {
-                let remove = ui.add(Button::ghost("Remove").size(Size::Xs));
+                let remove = ui.add(Button::ghost(tr!("kpi-remove")).size(Size::Xs));
                 geom.remove = Some(remove.rect);
-                if remove.hint("Say that it is not known where this was").clicked() {
+                if remove.hint(tr!("map-remove-position.hint")).clicked() {
                     app.act(Action::SetPosition(file, time, None, others));
                 }
             }
@@ -238,8 +235,8 @@ pub fn editor(
 /// The kind, and the channels of both of its axes.
 fn fields(ui: &mut Ui, app: &App, ds: &Dataset, file: FileId, edit: &mut Edit, geom: &mut Geom) {
     for (kind, text, hint) in [
-        (Kind::LatLon, "Latitude and longitude", "Degrees on the Earth"),
-        (Kind::Plane, "X and Y", "A displacement: how far it was from somewhere, both ways"),
+        (Kind::LatLon, tr!("map-kind-geo"), tr!("map-kind-geo.hint")),
+        (Kind::Plane, tr!("map-kind-plane"), tr!("map-kind-plane.hint")),
     ] {
         let radio = carbon::radio_value(ui, &mut edit.kind, kind, text);
         geom.kinds.push(radio.rect);
@@ -261,11 +258,10 @@ fn fields(ui: &mut Ui, app: &App, ds: &Dataset, file: FileId, edit: &mut Edit, g
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let add = carbon::icon_button(ui, Icon::Add, 20.0);
                     geom.add[axis] = Some(add.rect);
-                    let what = match kind {
-                        Kind::LatLon => "such as whole degrees in one and the rest in another",
-                        Kind::Plane => "in meters, whatever the unit of each",
+                    let hint = match kind {
+                        Kind::LatLon => tr!("map-add-channel-geo"),
+                        Kind::Plane => tr!("map-add-channel-plane"),
                     };
-                    let hint = format!("Add another channel. Their values are added up, {what}");
                     if add.hint(hint).clicked() {
                         edit.picks[index(kind)][axis].push(None);
                     }
@@ -284,7 +280,7 @@ fn fields(ui: &mut Ui, app: &App, ds: &Dataset, file: FileId, edit: &mut Edit, g
                     channel(ui, app, ds, file, edit, (axis, i), width, geom);
                     if several
                         && carbon::icon_button(ui, Icon::Close, FIELD_H)
-                            .hint("Leave this channel out")
+                            .hint(tr!("map-leave-out"))
                             .clicked()
                     {
                         gone = Some(i);
@@ -322,16 +318,16 @@ fn channel(
     let set = |name: Name| name.job(&font, egui::Color32::PLACEHOLDER);
     let shown = match was {
         Some(id) => set(said(app, ds, file, id)),
-        None => set(Name::plain("Pick a channel")),
+        None => set(Name::plain(tr!("map-pick-channel"))),
     };
-    let axis_name = kind.axes()[axis].to_lowercase();
     let field = Dropdown::new(("channel", axis, i), shown).width(width).height(FIELD_H);
     let mut options = Vec::new();
     let me = ui.scope_id().with((axis, i));
     let mut open = false;
     let field = field.font(TEXT).show(ui, |ui| {
         open = true;
-        let search = carbon::search(ui, &mut edit.query, "channel query", "Search channels", 32.0);
+        let search =
+            carbon::search(ui, &mut edit.query, "channel query", tr!("map-search-channels"), 32.0);
         if edit.open != Some(me) {
             // It has just been opened, to be typed in at once.
             edit.open = Some(me);
@@ -341,7 +337,7 @@ fn channel(
         let of = ListOf { generation, aliases, query: edit.query.clone(), kind, axis, with };
         let list = edit.list(app, ds, file, of);
         if list.is_empty() {
-            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "No channel is called that")));
+            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, tr!("map-no-channel"))));
         }
         carbon::long_list(ui, list.len(), |ui, k| {
             let id = list[k];
@@ -357,7 +353,15 @@ fn channel(
     geom.options.extend(options);
     match was {
         Some(id) => field.hint(said(app, ds, file, id)),
-        None => field.hint(format!("The channel with the {axis_name}")),
+        None => {
+            let of = match (kind, axis) {
+                (Kind::LatLon, 0) => "lon",
+                (Kind::LatLon, _) => "lat",
+                (Kind::Plane, 0) => "x",
+                (Kind::Plane, _) => "y",
+            };
+            field.hint(tr!("map-channel-with", axis = of))
+        }
     };
     if picked == was {
         return;
@@ -410,8 +414,8 @@ pub fn failure(app: &App, key: SeriesKey) -> Option<String> {
 /// What is said over the fields: that there is no position, or why the one there is will not do.
 pub fn notice(ui: &mut Ui, failure: Option<&str>, says: &Name) {
     let title = match failure {
-        Some(_) => "The position cannot be used",
-        None => "No position",
+        Some(_) => tr!("map-position-bad"),
+        None => tr!("map-position-none"),
     };
     carbon::notification(ui, Severity::Error, |ui| {
         ui.label(RichText::new(title).font(carbon::semibold(TEXT)));
@@ -431,16 +435,16 @@ pub fn on_map(ui: &mut Ui, app: &mut App, missing: &[Missing]) {
     ui.spacing_mut().item_spacing.y = 2.0;
     let names: Vec<Name> = first.series.iter().map(|&key| app.series_name(key)).collect();
     let of = app.file_name(first.file);
-    let says = Name::list(&names, 3).with(" of ").and(&of);
-    let says = says.with(if names.len() == 1 { " is not drawn." } else { " are not drawn." });
+    let id = if names.len() == 1 { "map-not-drawn-one" } else { "map-not-drawn-many" };
+    let says = Name::filled(id, &[("it", &Name::list(&names, 3)), ("file", &of)]);
     notice(ui, first.failure.as_deref(), &says);
     ui.add_space(8.0);
-    ui.add(egui::Label::new("Which channels say where it was?").wrap());
+    ui.add(egui::Label::new(tr!("map-which")).wrap());
     ui.add_space(4.0);
     app.geo.last.map = editor(ui, app, "map", first.file, first.time);
     if missing.len() > 1 {
         ui.add_space(4.0);
-        let more = format!("{} more to come", missing.len() - 1);
+        let more = tr!("map-more-to-come", n = missing.len() - 1);
         ui.label(RichText::new(more).size(carbon::LABEL).color(carbon::of(ui).text_helper));
     }
 }

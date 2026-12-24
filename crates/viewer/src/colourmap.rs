@@ -18,6 +18,7 @@ use crate::carbon::{self, Hint};
 use crate::files::SeriesKey;
 use crate::pixels::Pixels;
 use crate::slider::{Hold, Moved, Slider};
+use crate::tr;
 
 /// How many colours a map is given by, evenly along it; between two of them it goes over.
 pub const COLOURS: usize = 17;
@@ -224,11 +225,16 @@ impl Scheme {
     ];
 
     /// How they are listed: those of many colours, those of one, and those around a middle.
-    pub const GROUPS: [(&str, &[Scheme]); 3] = [
-        ("Many Colors", &[Scheme::Viridis, Scheme::Plasma, Scheme::Inferno, Scheme::Turbo]),
-        ("One Color, Light to Dark", &[Scheme::Blue, Scheme::Purple, Scheme::Cyan, Scheme::Teal]),
-        ("Around a Middle", &[Scheme::BlueRed, Scheme::RedCyan, Scheme::PurpleTeal]),
-    ];
+    pub fn groups() -> [(&'static str, &'static [Scheme]); 3] {
+        [
+            (
+                tr!("plots-maps-many"),
+                &[Scheme::Viridis, Scheme::Plasma, Scheme::Inferno, Scheme::Turbo],
+            ),
+            (tr!("plots-maps-one"), &[Scheme::Blue, Scheme::Purple, Scheme::Cyan, Scheme::Teal]),
+            (tr!("plots-maps-middle"), &[Scheme::BlueRed, Scheme::RedCyan, Scheme::PurpleTeal]),
+        ]
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -236,28 +242,28 @@ impl Scheme {
             Scheme::Plasma => "Plasma",
             Scheme::Inferno => "Inferno",
             Scheme::Turbo => "Turbo",
-            Scheme::Blue => "Carbon Blue",
-            Scheme::Purple => "Carbon Purple",
-            Scheme::Cyan => "Carbon Cyan",
-            Scheme::Teal => "Carbon Teal",
-            Scheme::BlueRed => "Blue to Red",
-            Scheme::RedCyan => "Red to Cyan",
-            Scheme::PurpleTeal => "Purple to Teal",
+            Scheme::Blue => tr!("plots-map-blue"),
+            Scheme::Purple => tr!("plots-map-purple"),
+            Scheme::Cyan => tr!("plots-map-cyan"),
+            Scheme::Teal => tr!("plots-map-teal"),
+            Scheme::BlueRed => tr!("plots-map-blue-red"),
+            Scheme::RedCyan => tr!("plots-map-red-cyan"),
+            Scheme::PurpleTeal => tr!("plots-map-purple-teal"),
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            Scheme::Viridis => "From blue over green to yellow, ever brighter",
-            Scheme::Plasma => "From blue over purple to yellow, ever brighter",
-            Scheme::Inferno => "From purple over red to yellow, ever brighter",
-            Scheme::Turbo => "A rainbow: it tells the most values apart",
+            Scheme::Viridis => tr!("plots-map-viridis.hint"),
+            Scheme::Plasma => tr!("plots-map-plasma.hint"),
+            Scheme::Inferno => tr!("plots-map-inferno.hint"),
+            Scheme::Turbo => tr!("plots-map-turbo.hint"),
             Scheme::Blue | Scheme::Purple | Scheme::Cyan | Scheme::Teal => {
-                "One hue of Carbon's, the darker the more"
+                tr!("plots-map-one.hint")
             }
-            Scheme::BlueRed => "From blue over white to red: for values around a middle",
-            Scheme::RedCyan => "From red over white to cyan: for values around a middle",
-            Scheme::PurpleTeal => "From purple over white to teal: for values around a middle",
+            Scheme::BlueRed => tr!("plots-map-blue-red.hint"),
+            Scheme::RedCyan => tr!("plots-map-red-cyan.hint"),
+            Scheme::PurpleTeal => tr!("plots-map-purple-teal.hint"),
         }
     }
 
@@ -629,11 +635,11 @@ pub fn menu(
     let mut scheme = used.then_some(is.scheme);
     if in_plot {
         carbon::in_menu(ui, |ui| {
-            let one = carbon::radio_value(ui, &mut scheme, None, "One Color");
-            seen.push(("One Color".to_owned(), one.rect));
+            let one = carbon::radio_value(ui, &mut scheme, None, tr!("plots-one-color"));
+            seen.push((tr!("plots-one-color").to_owned(), one.rect));
         });
     }
-    for (heading, schemes) in Scheme::GROUPS {
+    for (heading, schemes) in Scheme::groups() {
         carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, heading)));
         for &s in schemes {
             carbon::in_menu(ui, |ui| {
@@ -674,7 +680,7 @@ fn colours(
     map: &mut ColourMap,
     seen: &mut Vec<(String, Rect)>,
 ) {
-    ui.label(carbon::key(ui, "Colors"));
+    ui.label(carbon::key(ui, tr!("plots-colors")));
     let size = vec2(SLICE_W, crate::pane::TRACK_H);
     let (track, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let slider = Slider::new(Pixels::of(ui), track, false, ALL.map(f64::from));
@@ -689,10 +695,7 @@ fn colours(
     if let Some((moved, part)) = moved {
         map.part = map.seen(no_less(moved, part.map(|v| v as f32)));
     }
-    response.hint(
-        "The colors that are used, of all the map has. Drag the edges, or what is between them; \
-         double click: all of them",
-    );
+    response.hint(tr!("plots-colors.hint"));
     slider.paint_ground(ui);
     let (t, p) = (carbon::of(ui), ui.painter());
     let all = map.turned(map.scheme.ramp());
@@ -701,11 +704,11 @@ fn colours(
     let shows = p.with_clip_rect(slider.window(part).intersect(p.clip_rect()));
     paint_ramp(&shows, track, &all, false);
     slider.paint_on_colours(ui, part);
-    seen.push(("Colors".to_owned(), track));
+    seen.push((tr!("plots-colors").to_owned(), track));
     ui.add_space(6.0);
-    let flip = carbon::checkbox(ui, &mut map.flipped, "Flip");
-    seen.push(("Flip".to_owned(), flip.rect));
-    flip.hint("The other way round: the least value has the last color, and the most the first");
+    let flip = carbon::checkbox(ui, &mut map.flipped, tr!("plots-flip"));
+    seen.push((tr!("plots-flip").to_owned(), flip.rect));
+    flip.hint(tr!("plots-flip.hint"));
 }
 
 /// A part of a map that is moved, with some of it left.
@@ -731,7 +734,11 @@ fn range(
     seen: &mut Vec<(String, Rect)>,
 ) {
     let unit = crate::figure::unit_shown(app, key);
-    let heading = if unit.is_empty() { "Range".to_owned() } else { format!("Range [{unit}]") };
+    let heading = if unit.is_empty() {
+        tr!("plots-range").to_owned()
+    } else {
+        tr!("plots-range-in", unit = unit)
+    };
     carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, heading)));
     let shows = app.shows(key);
     let whole = app.least_and_most(key);
@@ -745,24 +752,25 @@ fn range(
                 let speed = ((to - from).abs() / 200.0).max(1e-9);
                 let mut set = [from, to];
                 let mut field = |ui: &mut Ui, n: usize, name: &str| {
-                    let value = egui::DragValue::new(&mut set[n]).speed(speed).max_decimals(6);
+                    let value = carbon::number(&mut set[n]).speed(speed).max_decimals(6);
                     let field = carbon::number_field(ui, egui::vec2(VALUE_W, 24.0), value);
                     seen.push((name.to_owned(), field.rect));
                     field.changed()
                 };
-                let mut changed = field(ui, 0, "Range from");
-                ui.label("to");
-                changed |= field(ui, 1, "Range to");
+                let mut changed = field(ui, 0, tr!("plots-range-from"));
+                ui.label(tr!("plots-range-to"));
+                changed |= field(ui, 1, tr!("plots-range-until"));
                 if let (true, [Some(a), Some(b)]) = (changed, set.map(|v| shows.back(v))) {
                     map.range = Some([a, b]);
                 }
             })
         });
     });
-    let reset =
-        ui.add_enabled_ui(used && map.range.is_some(), |ui| carbon::menu_item(ui, "Whole Series"));
-    seen.push(("Whole Series".to_owned(), reset.inner.rect));
-    let hint = "From the least to the most of all its values";
+    let reset = ui.add_enabled_ui(used && map.range.is_some(), |ui| {
+        carbon::menu_item(ui, tr!("plots-whole-series"))
+    });
+    seen.push((tr!("plots-whole-series").to_owned(), reset.inner.rect));
+    let hint = tr!("plots-whole-series.hint");
     if reset.inner.hint(hint).hint_disabled(hint).clicked() {
         map.range = None;
     }
@@ -841,7 +849,7 @@ mod tests {
     #[test]
     fn each_is_in_the_menu_once() {
         let listed: Vec<Scheme> =
-            Scheme::GROUPS.iter().flat_map(|(_, schemes)| schemes.iter().copied()).collect();
+            Scheme::groups().iter().flat_map(|(_, schemes)| schemes.iter().copied()).collect();
         assert_eq!(listed, Scheme::ALL);
         // What is drawn of one is found by its number.
         assert!(Scheme::ALL.iter().enumerate().all(|(i, s)| *s as usize == i));

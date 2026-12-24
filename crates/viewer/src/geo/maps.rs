@@ -18,6 +18,7 @@ use crate::chrome;
 use crate::files::{data_folder, name_of, Jobs, Msg};
 use crate::names::Name;
 use crate::text;
+use crate::tr;
 
 /// Where the maps are: with what a program has on this computer, as they are too large for what
 /// Windows carries from one to another.
@@ -40,9 +41,9 @@ impl Colours {
 
     pub fn label(self) -> &'static str {
         match self {
-            Colours::Viewer => "Like the viewer",
-            Colours::Light => "Light",
-            Colours::Dark => "Dark",
+            Colours::Viewer => tr!("map-colors-viewer"),
+            Colours::Light => tr!("options-theme-light"),
+            Colours::Dark => tr!("options-theme-dark"),
         }
     }
 
@@ -113,10 +114,10 @@ impl Maps {
             Doing::Adding(name, Some(progress)) => {
                 let [done, of] = progress.bytes();
                 let part = if of > 0 { done as f64 / of as f64 * 100.0 } else { 0.0 };
-                format!("Copying the map {name}… {part:.0} %")
+                tr!("map-copying-part", name = name, part = format!("{:.0}", part))
             }
-            Doing::Adding(name, None) => format!("Reading the map {name}…"),
-            Doing::Removing => "Deleting maps…".to_owned(),
+            Doing::Adding(name, None) => tr!("map-reading", name = name),
+            Doing::Removing => tr!("map-deleting").to_owned(),
         })
     }
 
@@ -143,7 +144,7 @@ impl Maps {
                 (Done { was, added, failure, list }, Some(turn))
             });
             let (done, _turn) = std::panic::catch_unwind(all).unwrap_or_else(|_| {
-                let why = "it failed in a way it should not (a bug)".to_owned();
+                let why = tr!("map-failed-bug").to_owned();
                 (Done { was, added: None, failure: None, list: Err(why) }, None)
             });
             send(Msg::Maps(done));
@@ -248,7 +249,7 @@ impl App {
             Ok(_) if matches!(self.maps.doing, Some(Doing::Removing)) => {}
             Ok((list, size)) => (self.maps.list, self.maps.size) = (list, size),
             Err(e) => {
-                failure.get_or_insert(format!("The maps cannot be read: {e}"));
+                failure.get_or_insert(tr!("map-unread", e = e));
             }
         }
         if done.added.is_some() {
@@ -321,21 +322,21 @@ pub struct Lists {
 /// The list at the right end of `bar`: which map is under the paths.
 pub(super) fn switcher(ui: &mut Ui, app: &mut App, bar: Rect) -> Lists {
     let mut lists = Lists::default();
-    let name = app.shown_map().map_or("No map", |m| m.name.as_str());
+    let name = app.shown_map().map_or(tr!("map-none"), |m| m.name.as_str());
     let is = Pick::Map(app.shown_map().map(|m| m.id));
     let mut picked = is;
     let right = bar.right() - crate::pane::MARGIN;
-    let hint = "The map under the paths. Options › Maps adds others";
+    let hint = tr!("map-pick.hint");
     let at = (right, bar.center().y);
     let rect = list(ui, ("map under the paths", name), at, hint, |ui| {
-        let none = carbon::option(ui, &mut picked, Pick::Map(None), "No map");
+        let none = carbon::option(ui, &mut picked, Pick::Map(None), tr!("map-none"));
         lists.maps.push((None, none.rect));
         for map in &app.maps.list {
             let pick = Pick::Map(Some(map.id));
             let entry = carbon::option(ui, &mut picked, pick, map.name.as_str());
             lists.maps.push((Some(map.id), entry.rect));
         }
-        carbon::option(ui, &mut picked, Pick::Dialog, "Maps…");
+        carbon::option(ui, &mut picked, Pick::Dialog, tr!("map-dialog"));
     });
     lists.map = Some(rect);
     match picked {
@@ -388,8 +389,7 @@ pub struct RowGeom {
 }
 
 const MODAL_W: f32 = 640.0;
-/// What is at the right of a map: the button that renames it, and its ×.
-const RENAME_W: f32 = 72.0;
+/// The × at the right of a map.
 const REMOVE_W: f32 = 24.0;
 /// How much of the window's height the dialog needs beside its list, and what that has of it.
 const REST_H: f32 = 496.0;
@@ -404,8 +404,9 @@ pub fn dialog(ctx: &Context, app: &mut App) {
     // Escape leaves the field first.
     let naming = dialog.naming.is_some();
     let modal = carbon::modal(ctx, "maps", MODAL_W, |ui| {
-        carbon::modal_body(ui, "Maps", |ui| contents(ui, app, &mut dialog, &mut geom));
-        let [close] = carbon::button_row(ui, MODAL_W, [(Button::primary("Close"), true)]);
+        carbon::modal_body(ui, tr!("chrome-maps"), |ui| contents(ui, app, &mut dialog, &mut geom));
+        let [close] =
+            carbon::button_row(ui, MODAL_W, [(Button::primary(tr!("common-close")), true)]);
         geom.close = Some(close.rect);
         open = !close.clicked();
     });
@@ -427,16 +428,14 @@ fn small(text: impl Into<String>) -> RichText {
 
 fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
     let t = carbon::of(ui);
-    let about =
-        "What paths in degrees are drawn over: MBTiles files that you bring, of pictures or \
-                 of vector tiles in the Shortbread schema. Nothing is loaded from the network.";
+    let about = tr!("map-about");
     carbon::helper(ui, about);
     ui.add_space(4.0);
 
     let idle = app.maps.doing.is_none();
     let shown = app.shown_map().map(|m| m.id);
     let mut picked = shown;
-    geom.none = Some(carbon::radio_value(ui, &mut picked, None, "No map").rect);
+    geom.none = Some(carbon::radio_value(ui, &mut picked, None, tr!("map-none")).rect);
     let most = ui.ctx().content_rect().height() - REST_H;
     egui::ScrollArea::vertical()
         .id_salt("maps")
@@ -460,11 +459,11 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
     let mut colours = is;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
-        ui.label(carbon::key(ui, "Colors of Vector Maps"));
+        ui.label(carbon::key(ui, tr!("map-vector-colors")));
         for of in Colours::ALL {
             let pick = carbon::radio_value(ui, &mut colours, of, of.label());
             geom.colours.push((of, pick.rect));
-            pick.hint("What a map of vector tiles is drawn in. One of pictures has its own");
+            pick.hint(tr!("map-vector-colors.hint"));
         }
     });
     if colours != is {
@@ -474,8 +473,8 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
     ui.add_enabled_ui(idle, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            let add = ui.add(Button::primary("Add a Copy…").width(160.0));
-            let link = ui.add(Button::secondary("Use in Place…").width(160.0));
+            let add = ui.add(Button::primary(tr!("map-add-copy")).width(160.0));
+            let link = ui.add(Button::secondary(tr!("map-add-link")).width(160.0));
             (geom.add, geom.link) = (Some(add.rect), Some(link.rect));
             if add.clicked() {
                 app.act(Action::PickMap(true));
@@ -483,22 +482,25 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
             if link.clicked() {
                 app.act(Action::PickMap(false));
             }
-            add.hint("Copy a map into the viewer's own folder: the file can go then");
-            link.hint("Use a map where it is, for one that is too large to have twice");
+            add.hint(tr!("map-add-copy.hint"));
+            link.hint(tr!("map-add-link.hint"));
         });
     });
     match &app.maps.doing {
         Some(Doing::Adding(name, Some(progress))) => {
             let [done, of] = progress.bytes();
             let says = match of {
-                0 => format!("Looking into {name}…"),
-                _ => format!("Copying {name}: {} of {}", text::bytes(done), text::bytes(of)),
+                0 => tr!("map-looking", name = name),
+                _ => {
+                    tr!("map-copying", name = name, done = text::bytes(done), of = text::bytes(of))
+                }
             };
             let part = if of > 0 { (done as f64 / of as f64) as f32 } else { 0.0 };
             ui.label(carbon::numbers_in(&says, carbon::LABEL, t.text_secondary));
             ui.horizontal(|ui| {
-                const CANCEL_W: f32 = 72.0;
-                let size = vec2(ui.available_width() - CANCEL_W - 8.0, 24.0);
+                let cancel = Button::ghost(tr!("common-cancel")).size(Size::Xs);
+                let wide = cancel.least_width(ui).max(72.0);
+                let size = vec2(ui.available_width() - wide - 8.0, 24.0);
                 let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
                 let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
                 ui.painter().rect_filled(track, CornerRadius::ZERO, t.border_subtle_01);
@@ -510,7 +512,7 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
                     info.value = Some(percent);
                     info
                 });
-                let cancel = ui.add(Button::ghost("Cancel").size(Size::Xs).width(CANCEL_W));
+                let cancel = ui.add(cancel.width(wide));
                 geom.cancel = Some(cancel.rect);
                 if cancel.clicked() {
                     app.cancel_map();
@@ -537,32 +539,33 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
 
     ui.add_space(4.0);
     let folder = app.maps.library.as_ref().map(|l| l.folder().to_owned()).unwrap_or_default();
-    let says = format!("{} in {}", text::bytes(app.maps.size), folder.display());
+    let says = tr!("map-size-in", size = text::bytes(app.maps.size), folder = folder.display());
     let font = carbon::sans(carbon::LABEL);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
-        const BUTTONS: f32 = 96.0;
-        let room = ui.available_width() - 2.0 * (BUTTONS + 1.0);
+        let [show, clear] = [tr!("map-open-folder"), tr!("map-clear")]
+            .map(|text| Button::ghost(text).size(Size::Xs))
+            .map(|button| (button.least_width(ui).max(96.0), button))
+            .map(|(wide, button)| (wide, button.width(wide)));
+        let room = ui.available_width() - show.0 - clear.0 - 2.0;
         let (rect, response) = ui.allocate_exact_size(vec2(room, 24.0), Sense::hover());
         let fitted = Name::plain(says.as_str()).fitted(ui.ctx(), &font, room - 8.0);
         let galley = ui.fonts_mut(|f| f.layout_job(fitted.job(&font, t.text_helper)));
         let at = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
         ui.painter().galley(at, galley, t.text_helper);
         response.hint(says);
-        let show = ui.add(Button::ghost("Open Folder").size(Size::Xs).width(BUTTONS));
-        if show.clicked() {
+        if ui.add(show.1).clicked() {
             if let Err(e) = crate::post::open_folder(&folder) {
                 dialog.failure = Some(e);
             }
         }
         let any = idle && (!app.maps.list.is_empty() || app.maps.size > 0);
-        let clear = Button::ghost("Clear All…").size(Size::Xs).width(BUTTONS);
-        let clear = ui.add_enabled(any, clear);
+        let clear = ui.add_enabled(any, clear.1);
         geom.clear = Some(clear.rect);
         if clear.clicked() {
             dialog.sure = Some(None);
         }
-        clear.hint("Delete the copies of all maps, and forget those that are used in place");
+        clear.hint(tr!("map-clear.hint"));
     });
 }
 
@@ -579,7 +582,9 @@ fn row(
     let font = carbon::sans(carbon::BODY);
     let mut geom =
         RowGeom { id: map.id, name: Rect::NOTHING, rename: Rect::NOTHING, remove: Rect::NOTHING };
-    let width = ui.available_width() - RENAME_W - REMOVE_W - 16.0;
+    let rename = Button::ghost(tr!("analysis-tab-rename")).size(Size::Xs);
+    let rename_w = rename.least_width(ui).max(72.0);
+    let width = ui.available_width() - rename_w - REMOVE_W - 16.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let size = vec2(width, 24.0);
@@ -609,11 +614,11 @@ fn row(
                     let name = name.fitted(ui.ctx(), &font, width - 32.0);
                     let pick = carbon::radio_value(ui, picked, Some(map.id), name.text());
                     geom.name = pick.rect;
-                    pick.hint("Draw the paths over this map");
+                    pick.hint(tr!("map-use.hint"));
                 });
             }
         }
-        let rename = ui.add(Button::ghost("Rename").size(Size::Xs).width(RENAME_W));
+        let rename = ui.add(rename.width(rename_w));
         geom.rename = rename.rect;
         if rename.clicked() {
             dialog.naming = Some((map.id, map.name.clone(), true));
@@ -621,8 +626,8 @@ fn row(
         let (rect, _) = ui.allocate_exact_size(vec2(REMOVE_W, 24.0), Sense::hover());
         geom.remove = rect;
         let hint = match map.copied {
-            true => "Delete this copy…",
-            false => "Take it off the list; its file stays",
+            true => tr!("map-delete-copy"),
+            false => tr!("map-forget"),
         };
         let id = Id::unique(("remove map", map.id));
         if chrome::close_button(ui, rect, id, hint).clicked() && idle {
@@ -648,9 +653,9 @@ fn row(
         line(ui, credit.join(" · "), t.text_helper);
     }
     if !map.there {
-        line(ui, format!("The file is not there: {}", map.path.display()), t.text_error);
+        line(ui, tr!("map-not-there", path = map.path.display()), t.text_error);
     } else if !map.copied {
-        line(ui, format!("In place: {}", map.path.display()), t.text_helper);
+        line(ui, tr!("map-in-place", path = map.path.display()), t.text_helper);
     }
     ui.add_space(8.0);
     geom
@@ -662,17 +667,21 @@ fn says(map: &Map) -> String {
     let [least, most] = about.zooms;
     let mut parts = vec![
         match about.format {
-            Format::Vector => "Vector tiles".to_owned(),
-            pictures => format!("{} pictures", pictures.label()),
+            Format::Vector => tr!("map-vector").to_owned(),
+            pictures => tr!("map-pictures", format = pictures.label()),
         },
-        if least == most { format!("zoom {most}") } else { format!("zoom {least} to {most}") },
+        if least == most {
+            tr!("map-zoom", most = most)
+        } else {
+            tr!("map-zooms", least = least, most = most)
+        },
         text::bytes(map.size),
     ];
     if let Some([west, east, south, north]) = about.bounds {
         // As exact as it takes to tell one end from the other.
         let metres = basemap::distance([west, south], [east, north]) / 10.0;
-        let at = |place| basemap::coordinates(place, metres);
-        parts.push(format!("{} to {}", at([west, south]), at([east, north])));
+        let at = |place| super::place_said(place, metres);
+        parts.push(tr!("map-from-to", from = at([west, south]), to = at([east, north])));
     }
     parts.join(" · ")
 }
@@ -681,11 +690,7 @@ fn says(map: &Map) -> String {
 fn sure(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom, of: Option<i64>) {
     let says = match of {
         Some(id) => match app.maps.map(Some(id)) {
-            Some(map) => format!(
-                "Delete the copy of {}, {}? The file it was copied from is not touched.",
-                map.name,
-                text::bytes(map.size)
-            ),
+            Some(map) => tr!("map-delete-one", name = map.name, size = text::bytes(map.size)),
             None => {
                 dialog.sure = None;
                 return;
@@ -693,24 +698,19 @@ fn sure(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom, of: Op
         },
         None => {
             let copies = app.maps.list.iter().filter(|m| m.copied).count();
-            let what = match copies {
-                0 => "what is left of maps".to_owned(),
-                1 => "the copy of 1 map".to_owned(),
-                n => format!("the copies of {n} maps"),
-            };
-            format!(
-                "Delete {what}, {}, and empty the list? The files they were copied from are not \
-                 touched, and neither are those that are used in place.",
-                text::bytes(app.maps.size)
-            )
+            let size = text::bytes(app.maps.size);
+            match copies {
+                0 => tr!("map-delete-rest", size = size),
+                n => tr!("map-delete-all", n = n, size = size),
+            }
         }
     };
     carbon::notification(ui, Severity::Warning, |ui| {
         ui.add(egui::Label::new(says).wrap());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            let keep = ui.add(Button::secondary("Cancel").size(Size::Xs).width(96.0));
-            let delete = ui.add(Button::danger("Delete").size(Size::Xs).width(96.0));
+            let keep = ui.add(Button::secondary(tr!("common-cancel")).size(Size::Xs).width(96.0));
+            let delete = ui.add(Button::danger(tr!("map-delete")).size(Size::Xs).width(96.0));
             (geom.keep, geom.delete) = (Some(keep.rect), Some(delete.rect));
             if keep.clicked() {
                 dialog.sure = None;

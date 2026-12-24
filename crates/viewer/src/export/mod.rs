@@ -24,6 +24,7 @@ use crate::geo::picture as geo;
 use crate::layout::ItemId;
 use crate::names::Name;
 use crate::tab::Tab;
+use crate::tr;
 
 pub mod pdf;
 pub mod picture;
@@ -60,10 +61,10 @@ impl Format {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Format::Png => "Pixels, without loss",
-            Format::Jpg => "Pixels, with some loss and nothing transparent",
-            Format::Svg => "Shapes, as sharp at any size: for the web and drawing programs",
-            Format::Pdf => "Shapes, as sharp at any size: for documents and print",
+            Format::Png => tr!("export-png.hint"),
+            Format::Jpg => tr!("export-jpg.hint"),
+            Format::Svg => tr!("export-svg.hint"),
+            Format::Pdf => tr!("export-pdf.hint"),
         }
     }
 
@@ -211,7 +212,7 @@ impl Page {
     fn draw(&self, studio: &mut Studio, subject: &Subject) -> Result<Sheet, String> {
         if !size::fits(self.look.pixels) {
             let [w, h] = self.look.pixels;
-            return Err(format!("{w} × {h} pixels are too many for a picture"));
+            return Err(tr!("export-too-many-pixels", w = w, h = h));
         }
         if !subject.tables.is_empty() {
             return studio.draw_tables(subject, &subject.tables[self.plots.clone()], &self.look);
@@ -319,7 +320,7 @@ impl Board {
         match self {
             Board::Own(copy) => *copy = Some((size, bytes)),
             Board::System(open) => {
-                let failed = |e: arboard::Error| format!("the clipboard cannot be used: {e}");
+                let failed = |e: arboard::Error| tr!("export-no-clipboard", e = e.to_string());
                 let board = match open {
                     Some(board) => board,
                     None => open.insert(arboard::Clipboard::new().map_err(failed)?),
@@ -363,7 +364,7 @@ pub struct Export {
     pub answer: Option<Option<PathBuf>>,
 }
 
-/// What pictures are of, as it is said.
+/// What pictures are of, as the texts that say it tell it apart.
 const PLOT: &str = "plot";
 const MAP: &str = "map";
 /// All plots of a page of the Analysis tab, or all tables of one of the KPIs tab.
@@ -392,7 +393,7 @@ fn hold<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What `work` makes; a panic is a bug, but must not leave the window waiting for ever.
 fn surely<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .unwrap_or_else(|_| Err("drawing it failed (a bug)".to_owned()))
+        .unwrap_or_else(|_| Err(tr!("export-bug").to_owned()))
 }
 
 /// Pictures to make, and what with.
@@ -422,7 +423,7 @@ pub(crate) type Drawing = Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>;
 fn copy_job(jobs: &Jobs, order: Order, board: Arc<Mutex<Board>>) {
     jobs.spawn(move |send| {
         let copied = order.with(|studio| {
-            let page = order.pages.first().ok_or("there is nothing to copy")?;
+            let page = order.pages.first().ok_or(tr!("export-nothing-to-copy"))?;
             let map = page.draw(studio, &order.subject)?.pixels()?;
             hold(&board).put(&map)?;
             Ok([map.width(), map.height()])
@@ -534,7 +535,7 @@ fn save_job(jobs: &Jobs, order: Order, ask: Ask) {
 fn preview_job(jobs: &Jobs, order: Order, size: [u32; 2], stamp: u64) {
     jobs.spawn_quietly(move |send| {
         let drawn = order.with(|studio| {
-            let page = order.pages.first().ok_or("there is nothing to show")?;
+            let page = order.pages.first().ok_or(tr!("export-nothing-to-show"))?;
             let map = page.draw(studio, &order.subject)?.pixels_at(size)?;
             let size = [map.width() as usize, map.height() as usize];
             Ok(egui::ColorImage::from_rgba_premultiplied(size, map.data()))
@@ -667,7 +668,7 @@ impl App {
             }
         };
         let longest = |pages: &[Page]| pages.iter().flat_map(|p| p.look.pixels).max().unwrap_or(1);
-        let none = || "There is nothing to see there: nothing is plotted".to_owned();
+        let none = || tr!("export-nothing-plotted").to_owned();
         let (subject, pages) = now(1.0).ok_or_else(none)?;
         if subject.loading {
             return Ok(None);
@@ -684,7 +685,7 @@ impl App {
         let order = self.order(subject, pages, false);
         Ok(Some(Box::new(move || {
             order.with(|studio| {
-                let page = order.pages.first().ok_or("there is nothing to see")?;
+                let page = order.pages.first().ok_or(tr!("export-nothing-to-see"))?;
                 Format::Png.write(&page.draw(studio, &order.subject)?)
             })
         })))
@@ -714,16 +715,16 @@ impl App {
 
     fn copy(&mut self, noun: &'static str, order: Order) {
         self.export.noun = noun;
-        self.export.doing = Some(format!("Copying the {noun}…"));
+        self.export.doing = Some(tr!("export-copying", noun = noun));
         copy_job(&self.jobs, order, self.export.board.clone());
     }
 
     fn save(&mut self, noun: &'static str, order: Order, name: Option<String>, format: Format) {
         self.export.noun = noun;
-        self.export.doing = Some(format!("Saving the {noun}…"));
+        self.export.doing = Some(tr!("export-saving", noun = noun));
         let title = match name {
-            Some(_) => format!("Save {}", capital(noun)),
-            None => format!("Export All {}s", capital(noun)),
+            Some(_) => tr!("export-save-title", noun = noun),
+            None => tr!("export-export-all-title", noun = noun),
         };
         let start = self.settings.export.start();
         let answer = self.export.answer.clone();
@@ -748,16 +749,20 @@ impl App {
             return;
         };
         self.export.noun = TABLE;
-        self.export.doing = Some(format!("Saving the {TABLE}…"));
+        self.export.doing = Some(tr!("export-saving", noun = TABLE));
         let ask = Ask {
             start: self.settings.export.start(),
             name: Some(file_name(table.name.text())),
-            title: "Save as CSV".to_owned(),
+            title: tr!("kpi-as-csv").to_owned(),
             format: Format::default(),
             csv: true,
             answer: self.export.answer.clone(),
         };
-        save_text_job(&self.jobs, crate::kpi::picture::csv(&table.table), ask);
+        save_text_job(
+            &self.jobs,
+            crate::kpi::picture::csv(&table.table, self.settings.locale.sheet),
+            ask,
+        );
     }
 
     /// Put a picture of all plots of the tab that is open on the clipboard.
@@ -805,9 +810,11 @@ impl App {
                 match (window, result) {
                     (Some(window), result) => window.copied(result),
                     (None, Ok([w, h])) => {
-                        self.notify(format!("{named} copied, {w} × {h} pixels"), false);
+                        self.notify(tr!("export-copied-size", named = named, w = w, h = h), false);
                     }
-                    (None, Err(e)) => self.notify(format!("The {noun} was not copied: {e}"), true),
+                    (None, Err(e)) => {
+                        self.notify(tr!("export-not-copied", noun = noun, e = e), true)
+                    }
                 }
             }
             Done::Saved(result) => {
@@ -824,7 +831,7 @@ impl App {
                     }
                     Err(e) => match window {
                         Some(window) => window.failed(e),
-                        None => self.notify(format!("The {noun} was not saved: {e}"), true),
+                        None => self.notify(tr!("export-not-saved", noun = noun, e = e), true),
                     },
                 }
             }
@@ -835,10 +842,10 @@ impl App {
 /// What pictures are of, as it begins what is said.
 fn capital(noun: &str) -> &'static str {
     match noun {
-        MAP => "Map",
-        TAB => "Tab",
-        TABLE => "Table",
-        _ => "Plot",
+        MAP => tr!("map-name"),
+        TAB => tr!("export-tab"),
+        TABLE => tr!("kpi-as-table"),
+        _ => tr!("export-plot"),
     }
 }
 
@@ -854,10 +861,10 @@ fn noun_of(item: ItemId) -> &'static str {
 /// What is said of files that were written.
 fn saved(paths: &[PathBuf], noun: &str) -> String {
     match paths {
-        [one] => format!("Saved as {}", one.display()),
+        [one] => tr!("export-saved-as", path = one.display()),
         _ => {
             let folder = paths.first().and_then(|p| p.parent()).unwrap_or(Path::new(""));
-            format!("{} {noun}s saved in {}", paths.len(), folder.display())
+            tr!("export-saved-many", n = paths.len(), noun = noun, folder = folder.display())
         }
     }
 }

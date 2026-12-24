@@ -17,6 +17,7 @@ use super::table::{value, written, By, Mark, Shown, Table, View};
 use crate::carbon::{self, Tokens};
 use crate::names::Name;
 use crate::text;
+use crate::tr;
 use crate::units::shown;
 
 /// Bars are no thinner and no thicker than that, and so far apart: Carbon Charts' `maxWidth` and the
@@ -119,7 +120,7 @@ impl Chart {
             By::Row => {
                 let all = table.columns.iter().enumerate();
                 all.map(|(c, column)| Part {
-                    name: Name::plain(column.name.clone()),
+                    name: Name::plain(column.name.as_str()),
                     colours: palette(c),
                     of: of_column(c),
                 })
@@ -167,7 +168,7 @@ impl Chart {
                 By::Kpi => columns
                     .clone()
                     .map(|c| Group {
-                        name: Name::plain(table.columns[c].name.clone()),
+                        name: Name::plain(table.columns[c].name.as_str()),
                         of: of_column(c),
                         bits: rows.clone().filter_map(|r| bit(unit, r, c)).collect(),
                     })
@@ -629,8 +630,8 @@ impl Chart {
             };
             // Parts of a sum are not what is below zero, and of nothing there are none.
             if group.bits.iter().any(|b| b.value < 0.0) || total <= 0.0 {
-                let why = if total == 0.0 { "all are zero" } else { "negative values" };
-                say(&mut out, "Not drawn", why);
+                let why = if total == 0.0 { tr!("kpi-all-zero") } else { tr!("kpi-negative") };
+                say(&mut out, tr!("kpi-not-drawn"), why);
                 out.none.push((centre, across / 2.0));
                 continue;
             }

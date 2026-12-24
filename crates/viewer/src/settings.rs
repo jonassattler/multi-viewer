@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::files::FileKind;
 use crate::names::Legend;
+use crate::tr;
 
 /// Light, dark, or whatever the system is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,9 +23,9 @@ impl Theme {
 
     pub fn label(self) -> &'static str {
         match self {
-            Theme::System => "System",
-            Theme::Light => "Light",
-            Theme::Dark => "Dark",
+            Theme::System => tr!("options-theme-system"),
+            Theme::Light => tr!("options-theme-light"),
+            Theme::Dark => tr!("options-theme-dark"),
         }
     }
 
@@ -61,25 +62,22 @@ impl LineMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            LineMode::Stroke => "Line",
-            LineMode::Bars => "Bars",
-            LineMode::Adaptive => "Adaptive",
+            LineMode::Stroke => tr!("options-line-stroke"),
+            LineMode::Bars => tr!("options-line-bars"),
+            LineMode::Adaptive => tr!("options-line-adaptive"),
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
             LineMode::Stroke => {
-                "A line through the extremes of each pixel column: smooth, but a dense band \
-                 shows slits"
+                tr!("options-line-stroke.hint")
             }
             LineMode::Bars => {
-                "One bar per pixel column, from its smallest to its largest value: a dense \
-                 band is solid, a slow line looks stepped"
+                tr!("options-line-bars.hint")
             }
             LineMode::Adaptive => {
-                "Bars where the samples fill their columns, a line elsewhere: the closest to \
-                 drawing every sample"
+                tr!("options-line-adaptive.hint")
             }
         }
     }
@@ -174,6 +172,8 @@ pub struct Settings {
     /// off, they keep their y. Their time follows either way, and the plot under the
     /// pointer never refits.
     pub auto_fit_other: bool,
+    /// The Language & Formatting dialog: the language, and how numbers are written.
+    pub locale: crate::i18n::LocaleSettings,
     /// Times as seconds, with their unit; off, as a clock, `h:mm:ss.fraction`.
     pub only_seconds: bool,
     /// Every plot has a cursor at the time of the one under the pointer, not only that one.
@@ -227,6 +227,7 @@ impl Default for Settings {
             antialias: true,
             palette: DEFAULT_PALETTE.to_owned(),
             auto_fit_other: true,
+            locale: crate::i18n::LocaleSettings::default(),
             only_seconds: false,
             multi_cursor: false,
             units_in_readout: true,

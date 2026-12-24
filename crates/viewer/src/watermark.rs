@@ -18,6 +18,7 @@ use crate::export::sheet::{Fonts, Ink as Shade, Sheet, What};
 use crate::files::{Jobs, Msg};
 use crate::lettering;
 use crate::text;
+use crate::tr;
 use resvg::tiny_skia::PathBuilder;
 
 // --- what is set -----------------------------------------------------------------------------
@@ -50,13 +51,13 @@ impl Ink {
 
     pub fn label(self) -> &'static str {
         match self {
-            Ink::Red => "Red",
-            Ink::Magenta => "Magenta",
-            Ink::Purple => "Purple",
-            Ink::Blue => "Blue",
-            Ink::Teal => "Teal",
-            Ink::Green => "Green",
-            Ink::Gray => "Gray",
+            Ink::Red => tr!("options-ink-red"),
+            Ink::Magenta => tr!("options-ink-magenta"),
+            Ink::Purple => tr!("options-ink-purple"),
+            Ink::Blue => tr!("options-ink-blue"),
+            Ink::Teal => tr!("options-ink-teal"),
+            Ink::Green => tr!("options-ink-green"),
+            Ink::Gray => tr!("options-ink-gray"),
         }
     }
 
@@ -94,10 +95,10 @@ impl Direction {
 
     pub fn label(self) -> &'static str {
         match self {
-            Direction::Vertical => "Vertical",
-            Direction::Horizontal => "Horizontal",
-            Direction::Rising => "Diagonal, up to the right",
-            Direction::Falling => "Diagonal, down to the right",
+            Direction::Vertical => tr!("options-vertical"),
+            Direction::Horizontal => tr!("options-horizontal"),
+            Direction::Rising => tr!("options-rising"),
+            Direction::Falling => tr!("options-falling"),
         }
     }
 
@@ -308,15 +309,13 @@ fn read_svg(bytes: &[u8]) -> Result<ColorImage, String> {
         .map_err(text::quoted)?;
     // It is drawn without fonts, and a logo without its name is worse than none.
     if bytes.windows(5).any(|w| w == b"<text") {
-        return Err("it has text in it, which cannot be drawn: turn it into paths, or take a PNG \
-                    of it"
-            .to_owned());
+        return Err(tr!("options-svg-text").to_owned());
     }
     let size = tree.size();
     let scale = IMAGE_MOST as f32 / size.width().max(size.height());
     let pixels = |side: f32| (side * scale).round().clamp(1.0, IMAGE_MOST as f32) as u32;
     let (w, h) = (pixels(size.width()), pixels(size.height()));
-    let mut map = tiny_skia::Pixmap::new(w, h).ok_or("it has no size")?;
+    let mut map = tiny_skia::Pixmap::new(w, h).ok_or(tr!("options-svg-size"))?;
     let scale = tiny_skia::Transform::from_scale(scale, scale);
     resvg::render(&tree, scale, &mut map.as_mut());
     Ok(ColorImage::from_rgba_premultiplied([w as usize, h as usize], map.data()))
@@ -392,11 +391,11 @@ pub fn image_of(mark: &Watermark) -> Result<Option<ColorImage>, String> {
     }
     let path = mark.image.trim();
     let read = if path.is_empty() {
-        Err("no image is set".to_owned())
+        Err(tr!("options-no-image").to_owned())
     } else {
         read_image(Path::new(path))
     };
-    read.map(Some).map_err(|why| format!("the watermark cannot be read from {path}: {why}"))
+    read.map(Some).map_err(|why| tr!("options-watermark-unread", path = path, why = why))
 }
 
 /// Put it over all of a picture, as it is over the whole window, whether it is switched on or
@@ -600,16 +599,17 @@ pub fn window(
 ) -> Option<Answer> {
     let mut answer = None;
     let modal = carbon::modal(ctx, "watermarking", MODAL_W, |ui| {
-        carbon::modal_body(ui, "Watermarking", |ui| {
-            let enabled = carbon::checkbox(ui, &mut draft.enabled, "Show Watermark");
+        carbon::modal_body(ui, tr!("chrome-watermark"), |ui| {
+            let enabled = carbon::checkbox(ui, &mut draft.enabled, tr!("options-watermark-show"));
             geom.enabled = enabled.rect;
-            enabled.hint("Over the whole application. The Options menu switches it too");
+            enabled.hint(tr!("options-watermark-show.hint"));
             ui.add_space(4.0);
 
-            ui.label(carbon::key(ui, "Watermark"));
+            ui.label(carbon::key(ui, tr!("export-watermark")));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
-                let kinds = [(Kind::Text, "Text"), (Kind::Image, "Image")];
+                let kinds =
+                    [(Kind::Text, tr!("options-text")), (Kind::Image, tr!("options-image"))];
                 geom.kinds = kinds
                     .map(|(kind, name)| carbon::radio_value(ui, &mut draft.kind, kind, name).rect);
             });
@@ -630,38 +630,39 @@ pub fn window(
                         let field =
                             carbon::text_field(ui, &mut draft.image, "watermark image", hint, size);
                         geom.field = field.rect;
-                        if ui.add(Button::secondary("Choose…").width(CHOOSE_W)).clicked() {
+                        if ui.add(Button::secondary(tr!("post-choose")).width(CHOOSE_W)).clicked() {
                             answer = Some(Answer::Choose);
                         }
                     });
                     if let Some(why) = draft.wants_image().and_then(|path| picture.failure(path)) {
                         carbon::notification(ui, Severity::Error, |ui| {
-                            ui.add(egui::Label::new(format!("It cannot be read: {why}")).wrap())
+                            ui.add(egui::Label::new(tr!("options-image-unread", why = why)).wrap())
                         });
                     }
                 }
             }
             ui.add_space(4.0);
 
-            ui.label(carbon::key(ui, "Color"));
+            ui.label(carbon::key(ui, tr!("options-color")));
             let text = draft.kind == Kind::Text;
             ui.add_enabled_ui(text, |ui| geom.inks = swatches(ui, &mut draft.ink));
             ui.add_space(4.0);
-            geom.opacity = percent(ui, "Opacity", &mut draft.opacity, true);
+            geom.opacity = percent(ui, tr!("options-opacity"), &mut draft.opacity, true);
 
             ui.add_space(8.0);
-            let lines = carbon::checkbox(ui, &mut draft.lines, "Lines");
+            let lines = carbon::checkbox(ui, &mut draft.lines, tr!("options-lines"));
             geom.lines = lines.rect;
-            lines.hint("Below the text or the image, over all the rest");
+            lines.hint(tr!("options-pattern.hint"));
             ui.add_enabled_ui(draft.lines, |ui| {
                 let all = Direction::ALL.map(|d| (d, d.icon(), d.label()));
                 geom.directions = carbon::icon_switcher(ui, &mut draft.direction, all);
             });
-            geom.density = percent(ui, "Density", &mut draft.density, draft.lines);
+            geom.density = percent(ui, tr!("options-density"), &mut draft.density, draft.lines);
             geom.lines_opacity =
-                percent(ui, "Opacity of the Lines", &mut draft.lines_opacity, draft.lines);
+                percent(ui, tr!("options-lines-opacity"), &mut draft.lines_opacity, draft.lines);
         });
-        let [discard, apply] = carbon::modal_buttons(ui, MODAL_W, "Discard", "Apply");
+        let [discard, apply] =
+            carbon::modal_buttons(ui, MODAL_W, tr!("common-discard"), tr!("common-apply"));
         if discard.clicked() {
             answer = Some(Answer::Discard);
         }
@@ -705,7 +706,7 @@ fn swatches(ui: &mut Ui, ink: &mut Ink) -> [Rect; Ink::ALL.len()] {
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, picked, one.label())
             });
-            response.hint(one.label()).hint_disabled("An image keeps its own colors");
+            response.hint(one.label()).hint_disabled(tr!("options-ink.disabled"));
             rect
         })
     })

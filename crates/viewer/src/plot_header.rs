@@ -6,7 +6,6 @@ use egui::{
     Ui, UiBuilder, Vec2,
 };
 
-use crate::ai::pane::{ASK_AI, ASK_AI_HINT};
 use crate::analysis::layout::is_here;
 use crate::analysis::{arrange, Act};
 use crate::app::{Action, App, LineColour, Selection};
@@ -20,6 +19,7 @@ use crate::names::{FilePart, Name, Named};
 use crate::post;
 use crate::style::{self};
 use crate::tab::Tab;
+use crate::tr;
 
 /// A plot, group or series being dragged.
 #[derive(Clone, Debug)]
@@ -127,23 +127,15 @@ pub(crate) fn export_button(
     acts: &mut Vec<Action>,
     seen: &mut Vec<(String, Rect)>,
 ) {
-    let hint = if item.is_group() {
-        "Export the group: copy it, or save it as a picture"
-    } else {
-        "Export the plot: copy it, or save it as a picture"
-    };
+    let hint = if item.is_group() { tr!("plots-export-group") } else { tr!("plots-export-plot") };
     let id = Id::unique(("plot export", item.id));
     let response = menu_button(ui, rect, id, Icon::Export, hint);
-    let copy = format!("Copy it as it is shown. {} does too, over a plot", copy_keys(ui));
+    let copy = tr!("plots-copy.hint", keys = copy_keys(ui));
     carbon::menu(&response).show(|ui| {
         let items = [
-            ("Copy Plot", copy.as_str(), Action::CopyPlot(item.id)),
-            (
-                "Save Plot",
-                "Save it as it is shown: PNG, JPG, SVG or PDF",
-                Action::SavePlot(item.id),
-            ),
-            ("Export Plot", "Set its size, title, legend and theme first", Action::Export(item.id)),
+            (tr!("plots-copy"), copy.as_str(), Action::CopyPlot(item.id)),
+            (tr!("plots-save"), tr!("plots-save.hint"), Action::SavePlot(item.id)),
+            (tr!("plots-export"), tr!("plots-export.hint"), Action::Export(item.id)),
         ];
         for (name, hint, action) in items {
             let item = carbon::menu_item(ui, name);
@@ -199,13 +191,15 @@ pub(crate) fn map_button(
         }
     }
     let hint = match (is, item.is_group(), paths.is_empty()) {
-        (true, false, _) => "It is on the map beside its path. Take it off the map",
-        (true, true, _) => "They are on the map beside their paths. Take them off the map",
-        (false, _, true) => "Add it to the map, which asks for its position",
-        (false, false, _) => "Add it to the map, beside its path",
-        (false, true, _) => "Add all of them to the map, beside their paths",
+        (true, false, _) => tr!("plots-map-off"),
+        (true, true, _) => tr!("plots-map-off-all"),
+        (false, _, true) => tr!("plots-map-ask"),
+        (false, false, _) => tr!("plots-map-add"),
+        (false, true, _) => tr!("plots-map-add-all"),
     };
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, is, "On the map"));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, is, tr!("plots-on-map"))
+    });
     response.hint(hint);
     true
 }
@@ -236,11 +230,8 @@ pub(crate) fn options_button(
     acts: &mut Vec<Action>,
     seen: &mut Vec<(String, Rect)>,
 ) {
-    let hint = if item.is_group() {
-        "Plot Options of the plots in this group: their colors, marks, and the line"
-    } else {
-        "Plot Options: the color, marks, and the line"
-    };
+    let hint =
+        if item.is_group() { tr!("plots-options-group.hint") } else { tr!("plots-options.hint") };
     let id = Id::unique(("plot options", item.id));
     let response = menu_button(ui, rect, id, Icon::Settings, hint);
     carbon::menu(&response).show(|ui| {
@@ -265,9 +256,9 @@ fn axes_options(
     seen: &mut Vec<(String, Rect)>,
 ) {
     let logs = app.logs_of(item);
-    for (axis, name) in ["X Axis", "Y Axis"].into_iter().enumerate() {
+    for (axis, name) in [tr!("plots-x-axis"), tr!("plots-y-axis")].into_iter().enumerate() {
         let of = carbon::submenu(ui, name, None, |ui| {
-            for (log, scale) in [(false, "Linear"), (true, "Logarithmic")] {
+            for (log, scale) in [(false, tr!("plots-linear")), (true, tr!("plots-log"))] {
                 let is = logs[axis] == log;
                 let row = carbon::menu_radio(ui, scale, is);
                 seen.push((format!("{name}: {scale}"), row.rect));
@@ -291,18 +282,18 @@ pub fn plot_options(
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut note = |text: &str, rect: Rect| seen.push((text.to_owned(), rect));
-    let other = carbon::menu_item(ui, "Different Color");
-    note("Different Color", other.rect);
-    if other.hint("The next of the palette's colors that no other plot has").clicked() {
+    let other = carbon::menu_item(ui, tr!("plots-other-color"));
+    note(tr!("plots-other-color"), other.rect);
+    if other.hint(tr!("plots-other-color.hint")).clicked() {
         acts.push(Action::OtherColour(key));
     }
     let now = app.colour_of(key);
-    let choose = carbon::submenu(ui, "Choose Color", None, |ui| {
+    let choose = carbon::submenu(ui, tr!("plots-choose-color"), None, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let choices = app.colour_choices();
         let custom = now.filter(|c| choices.iter().all(|(.., of)| of != c));
         let mut picker = None;
-        let own = carbon::submenu(ui, "Custom", custom.map(Swatch::One), |ui| {
+        let own = carbon::submenu(ui, tr!("plots-custom"), custom.map(Swatch::One), |ui| {
             carbon::in_menu(ui, |ui| {
                 let mut colour = now.unwrap_or(ui.visuals().text_color());
                 let opaque = egui::color_picker::Alpha::Opaque;
@@ -314,9 +305,9 @@ pub fn plot_options(
                 picker = Some(ui.min_rect());
             });
         });
-        note("Custom", own.rect);
+        note(tr!("plots-custom"), own.rect);
         if let Some(r) = picker {
-            note("Custom color", r);
+            note(tr!("plots-custom-color"), r);
         }
         carbon::menu_divider(ui);
         for (name, choice, colour) in choices {
@@ -327,11 +318,11 @@ pub fn plot_options(
             }
         }
     });
-    note("Choose Color", choose.rect);
-    let mapped = carbon::submenu(ui, "Color Map", None, |ui| {
+    note(tr!("plots-choose-color"), choose.rect);
+    let mapped = carbon::submenu(ui, tr!("plots-color-map"), None, |ui| {
         colourmap::menu(ui, app, key, true, acts, seen);
     });
-    seen.push(("Color Map".to_owned(), mapped.rect));
+    seen.push((tr!("plots-color-map").to_owned(), mapped.rect));
     carbon::menu_divider(ui);
     if let Some(s) = style::options_menu(ui, app.style(key), app.default_style(key)) {
         acts.push(Action::SetStyle(key, s));
@@ -347,7 +338,7 @@ pub(crate) fn group_options(
     seen: &mut Vec<(String, Rect)>,
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in This Group")));
+    carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, tr!("plots-in-group"))));
     for &key in members {
         let name = in_menu(ui, &app.label(key));
         carbon::submenu(ui, name, app.swatch(key), |ui| plot_options(ui, app, key, acts, seen));
@@ -380,12 +371,12 @@ pub(crate) fn plot_menu(
     seen: &mut Vec<(String, Rect)>,
 ) {
     carbon::context_menu(response).show(|ui| {
-        let settings = carbon::submenu(ui, "Plot Settings", None, |ui| match members {
+        let settings = carbon::submenu(ui, tr!("plots-settings"), None, |ui| match members {
             [key] => plot_options(ui, app, *key, acts, seen),
             _ => group_options(ui, app, members, acts, seen),
         });
-        seen.push(("Plot Settings".to_owned(), settings.rect));
-        let scripts = carbon::submenu(ui, "Post Processing", None, |ui| {
+        seen.push((tr!("plots-settings").to_owned(), settings.rect));
+        let scripts = carbon::submenu(ui, tr!("chrome-post"), None, |ui| {
             // Python is started, or the folder looked at, once the menu is opened.
             let id = Id::unique("scripts of a plot asked for");
             let now = ui.ctx().cumulative_frame_nr();
@@ -398,7 +389,7 @@ pub(crate) fn plot_menu(
                 return;
             }
             ui.spacing_mut().item_spacing.y = 0.0;
-            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "Plots in This Group")));
+            carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, tr!("plots-in-group"))));
             for &key in members {
                 let name = app.label(key);
                 let item = in_menu(ui, &name);
@@ -408,36 +399,35 @@ pub(crate) fn plot_menu(
                 seen.push((name.to_string(), of.rect));
             }
         });
-        seen.push(("Post Processing".to_owned(), scripts.rect));
-        let ask = carbon::menu_item(ui, ASK_AI);
-        seen.push((ASK_AI.to_owned(), ask.rect));
-        if ask.hint(ASK_AI_HINT).clicked() {
+        seen.push((tr!("chrome-post").to_owned(), scripts.rect));
+        let ask = carbon::menu_item(ui, tr!("ai-ask"));
+        seen.push((tr!("ai-ask").to_owned(), ask.rect));
+        if ask.hint(tr!("ai-ask.hint")).clicked() {
             acts.push(Action::AskAi(members.iter().map(|&key| key.into()).collect()));
             ui.close();
         }
         if let Some(Pins { pointed, any }) = pins {
             let there = pointed.is_some();
-            let pin = ui.add_enabled_ui(there, |ui| carbon::menu_item(ui, "Pin Cursor")).inner;
-            seen.push(("Pin Cursor".to_owned(), pin.rect));
-            let hint = "Keep the cursor on this sample, with its time and its value. With Multi \
-                        Cursor on, in every plot";
-            let pin = pin.hint(hint).hint_disabled("There is no sample where you clicked");
+            let pin = ui.add_enabled_ui(there, |ui| carbon::menu_item(ui, tr!("plots-pin"))).inner;
+            seen.push((tr!("plots-pin").to_owned(), pin.rect));
+            let hint = tr!("plots-pin.hint");
+            let pin = pin.hint(hint).hint_disabled(tr!("plots-pin.disabled"));
             if let Some(pointed) = pointed.filter(|_| pin.clicked()) {
                 acts.push(Action::Pin(pointed));
                 ui.close();
             }
             let remove =
-                ui.add_enabled_ui(any, |ui| carbon::menu_item(ui, "Remove Pinned Cursors")).inner;
-            seen.push(("Remove Pinned Cursors".to_owned(), remove.rect));
-            if remove.hint_disabled("None is pinned in this plot").clicked() {
+                ui.add_enabled_ui(any, |ui| carbon::menu_item(ui, tr!("plots-unpin"))).inner;
+            seen.push((tr!("plots-unpin").to_owned(), remove.rect));
+            if remove.hint_disabled(tr!("plots-unpin.disabled")).clicked() {
                 acts.push(Action::Unpin(members.to_vec()));
                 ui.close();
             }
         }
         // One plot: what its group's chip has no button for.
         if let [key] = *members {
-            let remove = carbon::menu_item(ui, "Remove Plot");
-            seen.push(("Remove Plot".to_owned(), remove.rect));
+            let remove = carbon::menu_item(ui, tr!("plots-remove"));
+            seen.push((tr!("plots-remove").to_owned(), remove.rect));
             if remove.clicked() {
                 acts.push(Action::Unplot(key));
                 ui.close();
@@ -504,7 +494,7 @@ pub(crate) fn header(
     let first = if app.tab == Tab::Geospatial { map } else { export };
     not_dragged(ui, header.with_min_x(first.left()), Id::unique(("buttons of", item.id)));
     let group = item.is_group();
-    let hint = if group { "Remove the group and its plots" } else { "Remove the plot" };
+    let hint = if group { tr!("plots-remove-group.hint") } else { tr!("plots-remove.hint") };
     let x = chrome::close_button(ui, close, Id::unique(("remove item", item.id)), hint);
     if x.clicked() {
         acts.push(if group {
@@ -514,10 +504,10 @@ pub(crate) fn header(
         });
     }
     let minimised = match (item.collapsed, group) {
-        (false, false) => (Icon::Subtract, "Minimize: only this line of the plot stays"),
-        (false, true) => (Icon::Subtract, "Minimize: only this line of the group stays"),
-        (true, false) => (Icon::Maximize, "Show the plot again"),
-        (true, true) => (Icon::Maximize, "Show the group's plots again"),
+        (false, false) => (Icon::Subtract, tr!("plots-minimize")),
+        (false, true) => (Icon::Subtract, tr!("plots-minimize-group")),
+        (true, false) => (Icon::Maximize, tr!("plots-restore")),
+        (true, true) => (Icon::Maximize, tr!("plots-restore-group")),
     };
     let id = Id::unique(("collapse item", item.id));
     if let Some((icon, hint)) = Some(minimised).filter(|_| !here) {
@@ -586,7 +576,7 @@ pub(crate) fn header(
             FilePart::Name | FilePart::Alias => Name::default(),
         };
         if !app.transform(key).is_identity() {
-            rest = rest.with("  (transformed)");
+            rest = rest.with("  ").with(tr!("plots-transformed"));
         }
         let room = right - end - 8.0;
         if room > 20.0 {
@@ -603,6 +593,8 @@ pub(crate) fn header(
 /// Between two chips, and what one is not made narrower than.
 const CHIP_GAP: f32 = 4.0;
 const LEAST_CHIP: f32 = 90.0;
+/// How many more there are than there is room for.
+const MORE_W: f32 = 30.0;
 
 /// The chips of an item's series from the header's left, up to `right`: Carbon's tags,
 /// the selected one inverted. Drag one to move it (a plot alone, or out of its group),
@@ -636,7 +628,7 @@ fn chips(
     let warn_w = |key| if unclear(key) { 4.0 + 12.0 } else { 0.0 };
     let fixed = |key| 6.0 + 12.0 + 4.0 + sign_w(key) + 8.0 + 6.0 + end_w + warn_w(key);
     // Room for "+N" when not all fit. One that needs less than its part leaves it to the others.
-    let more_w = if n > 1 { 30.0 } else { 0.0 };
+    let more_w = if n > 1 { MORE_W } else { 0.0 };
     let room = right - x - CHIP_GAP * n.saturating_sub(1) as f32;
     let max_w = if n as f32 * LEAST_CHIP < room {
         let need = |&key: &SeriesKey| app.legend(key).width(ui.ctx(), &font) + fixed(key);
@@ -647,7 +639,7 @@ fn chips(
     let made = |key: SeriesKey| {
         let d = app.result(key.file)?;
         let alias = app.aliases.of(Named::Series(key)).map(Name::alias);
-        Some(alias.unwrap_or_else(|| Name::plain(&d.name)).made(d.kind))
+        Some(alias.unwrap_or_else(|| Name::plain(d.name.as_str())).made(d.kind))
     };
     for (index, &key) in item.members.iter().enumerate() {
         if app.info(key).is_none() {
@@ -672,7 +664,7 @@ fn chips(
             let hidden: Vec<Name> = item.members[index..].iter().map(|&k| app.label(k)).collect();
             let r = Rect::from_min_size(
                 Pos2::new(x, row.top() + 2.0),
-                Vec2::new(more_w, row.height() - 4.0),
+                Vec2::new(MORE_W, row.height() - 4.0),
             );
             ui.painter().text(
                 r.left_center(),
@@ -729,14 +721,12 @@ fn chips(
         // The times it is of, where that is not all there is.
         let made = app.result(key.file).filter(|d| d.window().is_some());
         let made = made.map(|d| format!("\n{}", d.caption(app.settings.only_seconds)));
-        let mut hint = whole.clone().with(&made.unwrap_or_default()).with(
-            "\nClick to transform it or see its details; right click for its Plot \
-             Settings and Post Processing",
-        );
+        let mut hint =
+            whole.clone().with(&made.unwrap_or_default()).with("\n").with(tr!("plots-chip.hint"));
         if unclear {
             let at = Pos2::new(text_x + name_w + 4.0 + 6.0, cy);
             carbon::paint_warning(ui.painter(), Rect::from_center_size(at, Vec2::splat(12.0)), t);
-            hint = hint.with("\nIts time is unclear: select it to check or set it");
+            hint = hint.with("\n").with(tr!("plots-chip-unclear"));
         }
         if response.clicked() && !on_button {
             acts.push(Action::Select(Selection::Series(key)));
@@ -749,10 +739,10 @@ fn chips(
             };
             held.start(what, name, app.swatch(key));
         }
-        hint = hint.with(if group {
-            "\nDrag it out of the group to plot it alone, or onto another plot"
+        hint = hint.with("\n").with(if group {
+            tr!("plots-chip-drag-out")
         } else {
-            "\nDrag it to move the plot, or onto another plot to group them"
+            tr!("plots-chip-drag")
         });
         plot_menu(&response, app, &[key], None, acts, held.menu);
         it.chips.push((key, chip));
@@ -777,9 +767,9 @@ fn chips(
             if detach.clicked() {
                 acts.push(Action::Detach(item.id, key));
             }
-            detach.on_hover_cursor(CursorIcon::PointingHand).hint(
-                Name::plain("Detach ").and(&whole).with(": a plot of its own, below the group"),
-            );
+            detach
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .hint(Name::around("plots-detach", &whole));
         }
         if !on_button {
             response.on_hover_cursor(CursorIcon::Grab).hint(hint);
@@ -816,7 +806,7 @@ impl Held<'_> {
 
     pub fn drag_item(&mut self, app: &App, item: &Item) {
         let (label, colour) = if item.is_group() {
-            (Name::plain(format!("{} plots", item.members.len())), None)
+            (Name::plain(tr!("plots-count", n = item.members.len())), None)
         } else {
             let key = item.members[0];
             (app.legend(key), app.swatch(key))

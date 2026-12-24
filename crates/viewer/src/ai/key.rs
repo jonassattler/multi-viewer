@@ -2,6 +2,7 @@
 //! environment. All of this may wait for the user to unlock something, so none of it is done on the
 //! thread of the UI.
 
+use crate::tr;
 use llm::Connection;
 
 use super::settings::{Key, Server};
@@ -16,7 +17,7 @@ fn why(e: &keyring::Error) -> String {
     match e {
         keyring::Error::NoDefaultStore => {
             let status = keyring::Entry::store_status().as_ref().err().map(ToString::to_string);
-            status.unwrap_or_else(|| "the system has no keyring".to_owned())
+            status.unwrap_or_else(|| tr!("ai-no-keyring").to_owned())
         }
         e => e.to_string(),
     }
@@ -29,14 +30,12 @@ pub fn read(server: &Server) -> Result<Option<String>, String> {
         Key::Settings(key) => Ok(Some(key.trim().to_owned())),
         Key::Variable(name) => match std::env::var(name.trim()) {
             Ok(key) if !key.trim().is_empty() => Ok(Some(key.trim().to_owned())),
-            _ => Err(format!("The environment variable {} is not set", name.trim())),
+            _ => Err(tr!("ai-key-variable", name = name.trim())),
         },
         Key::System => match entry(server)?.get_password() {
             Ok(key) => Ok(Some(key)),
-            Err(keyring::Error::NoEntry) => {
-                Err(format!("The keyring of the system has no key for {}", host(server)))
-            }
-            Err(e) => Err(format!("The keyring of the system cannot be read: {}", why(&e))),
+            Err(keyring::Error::NoEntry) => Err(tr!("ai-key-missing", host = host(server))),
+            Err(e) => Err(tr!("ai-key-unread", why = why(&e))),
         },
     }
 }
@@ -44,7 +43,7 @@ pub fn read(server: &Server) -> Result<Option<String>, String> {
 /// Keep the key of a server in the keyring of the system.
 pub fn keep(server: &Server, key: &str) -> Result<(), String> {
     let kept = entry(server).and_then(|entry| entry.set_password(key).map_err(|e| why(&e)));
-    kept.map_err(|why| format!("The keyring of the system cannot keep the key: {why}"))
+    kept.map_err(|why| tr!("ai-key-not-kept", why = why))
 }
 
 /// Take it out of there again. That it was not there is as good.

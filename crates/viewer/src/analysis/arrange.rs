@@ -10,6 +10,7 @@ use crate::app::App;
 use crate::carbon::{self, Dropdown, Hint};
 use crate::layout::{Arrangement, Item};
 use crate::plot_header::seen_on;
+use crate::tr;
 
 /// The drawing in the list, and the one in the header.
 const DRAWING: Vec2 = vec2(72.0, 44.0);
@@ -25,11 +26,11 @@ const PAD: f32 = 16.0;
 const FIELD_PAD: f32 = 8.0;
 
 /// The parts of the list, each with what is in it.
-const PARTS: [(&str, &[Arrangement]); 3] = [
-    ("Stacked, One Below the Other", &[Arrangement::Stacked, Arrangement::StackedOwnX]),
-    ("Side by Side", &[Arrangement::Beside, Arrangement::BesideCommonX]),
+const PARTS: [(Part, &[Arrangement]); 3] = [
+    (Part::Stacked, &[Arrangement::Stacked, Arrangement::StackedOwnX]),
+    (Part::Beside, &[Arrangement::Beside, Arrangement::BesideCommonX]),
     (
-        "In One Plot",
+        Part::Together,
         &[
             Arrangement::Together,
             Arrangement::TogetherOwnY,
@@ -39,37 +40,59 @@ const PARTS: [(&str, &[Arrangement]); 3] = [
     ),
 ];
 
-const FOOT: &str = "An axis in the color of a plot is its own, a gray one is common to all";
+/// How the plots of a group are to one another.
+#[derive(Clone, Copy)]
+enum Part {
+    Stacked,
+    Beside,
+    Together,
+}
+
+impl Part {
+    fn label(self) -> &'static str {
+        match self {
+            Part::Stacked => tr!("analysis-part-stacked"),
+            Part::Beside => tr!("analysis-part-beside"),
+            Part::Together => tr!("analysis-part-together"),
+        }
+    }
+}
 
 /// What the header says of it.
 pub fn label(of: Arrangement) -> &'static str {
     match of {
-        Arrangement::Stacked => "Stacked, Common X",
-        Arrangement::StackedOwnX => "Stacked, Own X",
-        Arrangement::Beside => "Side by Side, Own X",
-        Arrangement::BesideCommonX => "Side by Side, Common X",
-        Arrangement::Together => "One Plot, Common Axes",
-        Arrangement::TogetherOwnY => "One Plot, Own Y",
-        Arrangement::TogetherOwnX => "One Plot, Own X",
-        Arrangement::TogetherOwnXY => "One Plot, Own X and Y",
+        Arrangement::Stacked => tr!("analysis-stacked"),
+        Arrangement::StackedOwnX => tr!("analysis-stacked-own-x"),
+        Arrangement::Beside => tr!("analysis-beside"),
+        Arrangement::BesideCommonX => tr!("analysis-beside-common-x"),
+        Arrangement::Together => tr!("analysis-together"),
+        Arrangement::TogetherOwnY => tr!("analysis-together-own-y"),
+        Arrangement::TogetherOwnX => tr!("analysis-together-own-x"),
+        Arrangement::TogetherOwnXY => tr!("analysis-together-own-xy"),
     }
 }
 
 /// What it is called in its part of the list, and what one gets.
 fn says(of: Arrangement) -> [&'static str; 2] {
     match of {
-        Arrangement::Stacked => ["Common X Axis", "One X scale, zoomed and moved together"],
-        Arrangement::StackedOwnX => ["Own X Axes", "Each has its own X scale, zoomed by itself"],
-        Arrangement::Beside => {
-            ["Common Y Axis, Own X Axes", "Heights compare directly, each has its own X scale"]
+        Arrangement::Stacked => [tr!("analysis-axes-common-x"), tr!("analysis-stacked.hint")],
+        Arrangement::StackedOwnX => {
+            [tr!("analysis-axes-own-x"), tr!("analysis-stacked-own-x.hint")]
         }
+        Arrangement::Beside => [tr!("analysis-axes-common-y-own-x"), tr!("analysis-beside.hint")],
         Arrangement::BesideCommonX => {
-            ["Common X and Y Axes", "The same scales in all, zoomed and moved together"]
+            [tr!("analysis-axes-common"), tr!("analysis-beside-common-x.hint")]
         }
-        Arrangement::Together => ["Common X and Y Axes", "All lines share the same scales"],
-        Arrangement::TogetherOwnY => ["Common X Axis, Own Y Axes", "Each line has its own Y scale"],
-        Arrangement::TogetherOwnX => ["Common Y Axis, Own X Axes", "Each line has its own X scale"],
-        Arrangement::TogetherOwnXY => ["Own X and Y Axes", "Each line fills the whole plot"],
+        Arrangement::Together => [tr!("analysis-axes-common"), tr!("analysis-together.hint")],
+        Arrangement::TogetherOwnY => {
+            [tr!("analysis-axes-common-x-own-y"), tr!("analysis-together-own-y.hint")]
+        }
+        Arrangement::TogetherOwnX => {
+            [tr!("analysis-axes-common-y-own-x"), tr!("analysis-together-own-x.hint")]
+        }
+        Arrangement::TogetherOwnXY => {
+            [tr!("analysis-axes-own"), tr!("analysis-together-own-xy.hint")]
+        }
     }
 }
 
@@ -78,20 +101,20 @@ fn says(of: Arrangement) -> [&'static str; 2] {
 fn special(app: &App, item: &Item, of: Arrangement) -> Option<(&'static str, bool)> {
     let lines = item.members.iter().filter(|&&key| !app.is_grid(key)).count();
     if of.in_one() && lines < 2 {
-        return Some(("Only for lines: heat maps would hide one another", true));
+        return Some((tr!("analysis-lines-only"), true));
     }
     let same = |axis: &dyn Fn(crate::files::SeriesKey) -> super::axes::Along| {
         let mut all = item.members.iter().map(|&key| axis(key));
         all.next().is_none_or(|first| all.all(|other| other.goes_with(&first)))
     };
     if of.side_by_side() && !same(&|key| app.y_axis(key)) {
-        return Some(("Only values in the same unit have a common Y axis", false));
+        return Some((tr!("analysis-same-unit-only"), false));
     }
     if of.common_x() && !same(&|key| app.x_axis(key)) {
-        return Some(("The same numbers along X, though they are in different units", false));
+        return Some((tr!("analysis-numbers-x"), false));
     }
     if of.in_one() && of.common_y() && !same(&|key| app.y_axis(key)) {
-        return Some(("The same numbers along Y, though they are in different units", false));
+        return Some((tr!("analysis-numbers-y"), false));
     }
     None
 }
@@ -268,7 +291,7 @@ pub fn field(
         .show(&mut ui, |ui| {
             carbon::on_layer(ui);
             for (part, all) in PARTS {
-                heading(ui, part);
+                heading(ui, part.label());
                 for &of in all {
                     let special = special(app, item, of);
                     let entry = entry(ui, app, item, of, of == now, special);
@@ -285,7 +308,7 @@ pub fn field(
                 ui.painter(),
                 foot.left() + PAD,
                 foot.center().y,
-                FOOT,
+                tr!("analysis-own-axes"),
                 carbon::sans(carbon::LABEL),
                 ink,
             );
@@ -294,15 +317,12 @@ pub fn field(
     let inks = Inks::of(app, item, t.layer_01, t.icon_secondary);
     draw(ui.painter(), Rect::from_min_size(at, SMALL), now, inks);
     let [name, what] = says(now);
-    shown.hint(format!(
-        "How the plots of this group are arranged.\n{}: {name}. {what}",
-        part_of(now)
-    ));
+    shown.hint(tr!("analysis-arrange.hint", part = part_of(now), name = name, what = what));
     picked
 }
 
 fn part_of(of: Arrangement) -> &'static str {
-    PARTS.iter().find(|(_, all)| all.contains(&of)).map_or("", |(part, _)| part)
+    PARTS.iter().find(|(_, all)| all.contains(&of)).map_or("", |(part, _)| part.label())
 }
 
 /// The list is as wide as the longest it says.
@@ -311,10 +331,10 @@ fn list_width(ui: &Ui) -> f32 {
         let font = carbon::sans(carbon::LABEL);
         ui.painter().layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().x
     };
-    let special = "The same numbers along X, though they are in different units";
+    let special = tr!("analysis-numbers-x");
     let texts = Arrangement::ALL.iter().map(|of| wide(says(*of)[1])).chain([wide(special)]);
     let entries = PAD + DRAWING.x + PAD + texts.fold(0.0, f32::max) + PAD + 16.0 + PAD;
-    entries.max(PAD + wide(FOOT) + PAD).ceil()
+    entries.max(PAD + wide(tr!("analysis-own-axes")) + PAD).ceil()
 }
 
 fn text(p: &Painter, left: f32, middle: f32, says: &str, font: FontId, ink: Color32) {

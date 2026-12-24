@@ -10,8 +10,8 @@ use tsmodel::{SeriesId, TimeBaseId, Unit};
 
 use super::read::{self, script_of};
 use super::{
-    all_called, all_series_of, called, cut, flag, id_of, number, one_of, result_of, series_of,
-    source_of, text, texts, whole, Fields, Input, Kind, Later, Returned, Step, Tool,
+    all_called, all_series_of, and_on_the_map, called, cut, flag, id_of, number, one_of, result_of,
+    series_of, source_of, text, texts, whole, Fields, Input, Kind, Later, Returned, Step, Tool,
 };
 use crate::analysis::layout::{Holds, PageId, Pages, Place, Side};
 use crate::analysis::Act;
@@ -20,12 +20,14 @@ use crate::colourmap::{ColourMap, Scheme};
 use crate::figure::Pin;
 use crate::files::{DbcSource, FileId, SeriesKey, Status};
 use crate::geo::{self, Channels, PathKey, PathState};
+use crate::i18n::{self, Spoken};
 use crate::kpi::table::{self, By, Reference, Shown, Sorted};
 use crate::layout::{Arrangement, Dragged, GroupMode, ItemId, Target};
 use crate::names::Named;
 use crate::post::{self, Changed, MadeOf, Order, Range, Registry, Script, ScriptKind};
 use crate::style::{Interp, Marks};
 use crate::tab::Tab;
+use crate::tr;
 use crate::units::{self, UnitConvert, UnitPick};
 
 const TABS: [&str; 4] = ["time_series", "geospatial", "analysis", "kpis"];
@@ -72,7 +74,7 @@ pub static TOOLS: &[Tool] = &[
         input: || Fields::none().need("tab", one_of("Which", &TABS)),
         says: |_, input| {
             let tab = input.text("tab").and_then(|t| tab_of(&t).ok());
-            format!("Open the tab {}", tab.map_or("…", Tab::label))
+            tr!("ai-does-tab", tab = tab.map_or("…", Tab::label))
         },
         run: |app, input| {
             app.apply(Action::ShowTab(tab_of(&input.need("tab")?)?));
@@ -99,8 +101,8 @@ pub static TOOLS: &[Tool] = &[
         says: |app, input| {
             let what = all_called(app, &input.texts("series"));
             match input.text("together") {
-                Some(_) => format!("Plot {what} together"),
-                None => format!("Plot {what}"),
+                Some(_) => tr!("ai-does-plot-together", of = what),
+                None => tr!("ai-does-plot", of = what),
             }
         },
         run: plot,
@@ -117,11 +119,11 @@ pub static TOOLS: &[Tool] = &[
                 .may("all", flag("Every plot over time"))
         },
         says: |app, input| match input.flag("all") {
-            Some(true) => "Take all plots away".to_owned(),
+            Some(true) => tr!("ai-does-unplot-all").to_owned(),
             _ if input.get("series").is_none() => {
-                format!("Take the plots {} away", input.texts("plots").join(", "))
+                tr!("ai-does-unplot-plots", plots = input.texts("plots").join(", "))
             }
-            _ => format!("Take {} off the plots", all_called(app, &input.texts("series"))),
+            _ => tr!("ai-does-unplot", of = all_called(app, &input.texts("series"))),
         },
         run: unplot,
     },
@@ -153,7 +155,7 @@ pub static TOOLS: &[Tool] = &[
         },
         says: |app, input| {
             let plot = input.text("plot").unwrap_or_default();
-            format!("Arrange the plot of {}", plot_called(app, &plot))
+            tr!("ai-does-arrange", of = plot_called(app, &plot))
         },
         run: arrange,
     },
@@ -174,9 +176,9 @@ pub static TOOLS: &[Tool] = &[
         says: |app, input| match (input.number("from"), input.number("to")) {
             (Ok(Some(from)), Ok(Some(to))) => {
                 let time = |t| crate::text::time(t, app.settings.only_seconds);
-                format!("Show the time from {} to {}", time(from), time(to))
+                tr!("ai-does-time", from = time(from), to = time(to))
             }
-            _ => "Show all times".to_owned(),
+            _ => tr!("ai-does-time-all").to_owned(),
         },
         run: window,
     },
@@ -187,7 +189,9 @@ pub static TOOLS: &[Tool] = &[
         about: "Selects a file, a group, a series or what a script made in the tree at the left. The \
                 Info panel says what is selected.",
         input: || Fields::none().need("id", text("Its id, as 1, 1:g3, 1:12 or 7:0")),
-        says: |app, input| format!("Select {}", called(app, &input.text("id").unwrap_or_default())),
+        says: |app, input| {
+            tr!("ai-does-select", of = called(app, &input.text("id").unwrap_or_default()))
+        },
         run: |app, input| {
             let of = source_of(app, &input.need("id")?)?;
             app.apply(Action::Select(match of {
@@ -224,22 +228,20 @@ pub static TOOLS: &[Tool] = &[
         },
         says: |app, input| {
             let key = input.text("script").unwrap_or_default();
-            let script = script_of(app, &key).map_or(key.clone(), |s| s.title.clone());
+            let script = script_of(app, &key).map_or(key.clone(), |s| s.title.to_string());
             let set = input.get("settings").and_then(Value::as_object);
-            let set = set.into_iter().flatten().map(|(k, v)| format!("{k} = {}", post::said(v)));
+            let set = set.into_iter().flatten().map(|(k, v)| format!("{k} = {}", post::shown(v)));
             let set: Vec<String> = set.collect();
-            let set = if set.is_empty() { String::new() } else { format!(" ({})", set.join(", ")) };
+            let set = if set.is_empty() { String::new() } else { format!(" ({})", set.join(i18n::between())) };
             let times = match range_of(input) {
                 Ok(Some(Range::Times(times))) => {
                     format!(", {}", post::derived::span(times, app.settings.only_seconds))
                 }
                 _ => String::new(),
             };
-            let map = match input.flag("on_map") {
-                Some(true) => ", and show it on the map",
-                _ => "",
-            };
-            format!("Run {script}{set} on {}{times}{map}", all_called(app, &input.texts("on")))
+            let of = all_called(app, &input.texts("on"));
+            let says = tr!("ai-does-run", script = script + &set, of = of);
+            says + &times + &and_on_the_map(input)
         },
         run: |app, input| {
             let input = input.0.clone();
@@ -267,7 +269,7 @@ pub static TOOLS: &[Tool] = &[
                 .may("again", flag("Make it again though nothing is changed"))
         },
         says: |app, input| {
-            format!("Change {}", called(app, &input.text("result").unwrap_or_default()))
+            tr!("ai-does-change", of = called(app, &input.text("result").unwrap_or_default()))
         },
         run: |app, input| {
             let input = input.0.clone();
@@ -281,7 +283,9 @@ pub static TOOLS: &[Tool] = &[
         about: "Removes what scripts made, and what was made from that. The scripts and the files \
                 stay. Remove only what you made, unless the user asks for more.",
         input: || Fields::none().need("results", texts("Ids of the results, as [\"7:0\"]")),
-        says: |app, input| format!("Remove {}", all_called(app, &input.texts("results"))),
+        says: |app, input| {
+            tr!("ai-does-remove", of = all_called(app, &input.texts("results")))
+        },
         run: |app, input| {
             let ids = input.texts("results");
             let ids = ids.iter().map(|id| result_of(app, id)).collect::<Result<Vec<_>, _>>()?;
@@ -310,8 +314,8 @@ pub static TOOLS: &[Tool] = &[
         says: |app, input| {
             let what = all_called(app, &input.texts("series"));
             match input.flag("remove") {
-                Some(true) => format!("Take {what} off the map"),
-                _ => format!("Show {what} on the map"),
+                Some(true) => tr!("ai-does-off-map", of = what),
+                _ => tr!("ai-does-map", of = what),
             }
         },
         run: show_on_map,
@@ -337,8 +341,10 @@ pub static TOOLS: &[Tool] = &[
             let of = called(app, &input.text("series").unwrap_or_default());
             let channels = [input.texts("y"), input.texts("x")].concat();
             match input.flag("remove") {
-                Some(true) => format!("Forget the position of {of}"),
-                _ => format!("Take {} as the position of {of}", all_called(app, &channels)),
+                Some(true) => tr!("ai-does-forget", of = of),
+                _ => {
+                    tr!("ai-does-position", channels = all_called(app, &channels), of = of)
+                },
             }
         },
         run: set_position,
@@ -373,19 +379,19 @@ pub static TOOLS: &[Tool] = &[
         says: |app, input| {
             let what = all_called(app, &input.texts("series"));
             let mut set: Vec<String> = Vec::new();
-            for (name, title) in [
-                ("alias", "alias"), ("unit", "unit"), ("show_in", "shown in"), ("colour", "color"),
-                ("colour_by_value", "colors"), ("line", "line"), ("marks", "marks"),
-                ("shift", "shift"), ("offset", "offset"), ("scale", "scale"),
+            for name in [
+                "alias", "unit", "show_in", "colour", "colour_by_value", "line", "marks", "shift",
+                "offset", "scale",
             ] {
                 if let Some(v) = input.text(name) {
-                    set.push(format!("{title} {v}"));
+                    let v = if v.parse::<f64>().is_ok() { i18n::localised(v) } else { v };
+                    set.push(tr!("ai-set-one", what = name, v = v));
                 }
             }
             if input.flag("reset") == Some(true) {
-                set.insert(0, "not moved".to_owned());
+                set.insert(0, tr!("ai-set-reset").to_owned());
             }
-            format!("Set {what}: {}", set.join(", "))
+            tr!("ai-does-set", of = what, set = set.join(i18n::between()))
         },
         run: set_series,
     },
@@ -406,12 +412,14 @@ pub static TOOLS: &[Tool] = &[
                 .may("name", text("The new name"))
         },
         says: |_, input| {
-            let page = input.text("page").map_or_else(|| "a page".to_owned(), |p| format!("page {p}"));
+            let page = input.text("page");
+            let page = page
+                .map_or_else(|| tr!("ai-page-open").to_owned(), |p| tr!("ai-page-of", page = p));
             let does = input.text("do").unwrap_or_default();
-            let name = input.text("name").map(|name| format!(" to {name}")).unwrap_or_default();
-            let mut says = format!("{does} {page}{name}");
-            says[..1].make_ascii_uppercase();
-            says
+            match input.text("name") {
+                Some(name) => tr!("ai-does-page-to", does = does, page = page, name = name),
+                None => tr!("ai-does-page", does = does, page = page),
+            }
         },
         run: page,
     },
@@ -438,8 +446,8 @@ pub static TOOLS: &[Tool] = &[
                                                  divided by; \"none\" for no longer"))
         },
         says: |_, input| match input.text("shown") {
-            Some(shown) => format!("Show a table as {shown}"),
-            None => "Change how a table is shown".to_owned(),
+            Some(shown) => tr!("ai-does-table-as", shown = shown),
+            None => tr!("ai-does-table").to_owned(),
         },
         run: table_view,
     },
@@ -459,12 +467,12 @@ pub static TOOLS: &[Tool] = &[
         says: |app, input| {
             let of = called(app, &input.text("series").unwrap_or_default());
             match (input.flag("remove"), input.number("time")) {
-                (Some(true), _) => format!("Take the pinned cursors off {of}"),
+                (Some(true), _) => tr!("ai-does-unpin", of = of),
                 (_, Ok(Some(t))) => {
                     let t = crate::text::time(t, app.settings.only_seconds);
-                    format!("Pin a cursor on {of} at {t}")
+                    tr!("ai-does-pin-at", of = of, t = t)
                 }
-                _ => format!("Pin a cursor on {of}"),
+                _ => tr!("ai-does-pin", of = of),
             }
         },
         run: pin,
@@ -483,8 +491,10 @@ pub static TOOLS: &[Tool] = &[
         says: |app, input| {
             let path = input.text("path").unwrap_or_default();
             match input.text("decode") {
-                Some(file) => format!("Decode {} with {path}", called(app, &file)),
-                None => format!("Open {path}"),
+                Some(file) => {
+                    tr!("ai-does-decode", of = called(app, &file), path = path)
+                },
+                None => tr!("ai-does-open", path = path),
             }
         },
         run: open_file,
@@ -498,7 +508,7 @@ pub static TOOLS: &[Tool] = &[
         input: || Fields::none().need("file", text("Its id, as 1")),
         says: |app, input| {
             let file = called(app, &input.text("file").unwrap_or_default());
-            format!("Close {file}, with its plots and what was derived from it")
+            tr!("ai-does-close", file = file)
         },
         run: |app, input| match source_of(app, &input.need("file")?)? {
             MadeOf::File(file) => {
@@ -522,7 +532,9 @@ pub static TOOLS: &[Tool] = &[
                 .may("options", texts("Two to five short answers to choose from"))
                 .may("several", flag("Whether more than one can be chosen"))
         },
-        says: |_, input| format!("Ask: {}", input.text("question").unwrap_or_default()),
+        says: |_, input| {
+            tr!("ai-does-ask", question = input.text("question").unwrap_or_default())
+        },
         // The chat has the answer: it never comes here.
         run: |_, _| Err("The user did not answer".to_owned()),
     },
@@ -1099,7 +1111,9 @@ fn settings_of(
     let Some(given) = given else { return Ok(out) };
     let given = given.as_object().ok_or("\"settings\" has to be an object, as {\"limit\": 20}")?;
     for (name, v) in given {
-        let is = |s: &&post::Setting| s.name == *name || s.title().eq_ignore_ascii_case(name);
+        let is = |s: &&post::Setting| {
+            s.name == *name || s.title.every().any(|title| title.eq_ignore_ascii_case(name))
+        };
         let Some(setting) = script.settings.iter().find(is) else {
             let all: Vec<&str> = script.settings.iter().map(|s| s.name.as_str()).collect();
             return Err(match all.is_empty() {
@@ -1130,8 +1144,10 @@ fn settings_of(
             post::Kind::Text => json!(post::said(v)),
             post::Kind::Choice(all) => {
                 let said = post::said(v);
-                let found = all.iter().find(|c| c.eq_ignore_ascii_case(said.trim()));
-                json!(found.ok_or_else(|| wrong(&format!("one of {}", all.join(", "))))?)
+                let is = |c: &&Spoken| c.every().any(|c| c.eq_ignore_ascii_case(said.trim()));
+                let found = all.iter().find(is).map(Spoken::original);
+                let there: Vec<&str> = all.iter().map(Spoken::original).collect();
+                json!(found.ok_or_else(|| wrong(&format!("one of {}", there.join(", "))))?)
             }
             post::Kind::Channel(_) => {
                 let key = series_of(app, &post::said(v))?;
@@ -1718,11 +1734,13 @@ fn table_view(app: &mut App, input: &Input) -> Result<Step, String> {
     let id = plot_of(app, &input.need("table")?)?;
     let item = app.kpi.pages.item(id).cloned().ok_or("That is no table of the kpis tab")?;
     let mut view = app.kpi.view(id);
-    let columns: Vec<String> =
-        app.kpi_table(&item, &view).columns.iter().map(|c| c.name.clone()).collect();
+    let table = app.kpi_table(&item, &view);
+    let columns: Vec<Spoken> = table.columns.iter().map(|c| c.name.clone()).collect();
     let column = |name: &str| {
-        let found = columns.iter().find(|c| c.eq_ignore_ascii_case(name)).cloned();
-        found.ok_or_else(|| format!("There is no {name} in it: there are {}", columns.join(", ")))
+        let is = |c: &&Spoken| c.every().any(|c| c.eq_ignore_ascii_case(name));
+        let found = columns.iter().find(is).map(|c| c.original().to_owned());
+        let there = || columns.iter().map(Spoken::as_str).collect::<Vec<_>>().join(", ");
+        found.ok_or_else(|| format!("There is no {name} in it: there are {}", there()))
     };
     if let Some(shown) = input.text("shown") {
         let all = [("table", Shown::Table), ("bars", Shown::Bars), ("donuts", Shown::Donuts)];

@@ -19,6 +19,7 @@ use crate::carbon::{self, Hint};
 use crate::colourmap::{self, Swatch};
 use crate::files::SeriesKey;
 use crate::search::Pattern;
+use crate::tr;
 
 /// How wide the list of the series to add is, and how tall it gets and one of them is.
 const LIST_W: f32 = 300.0;
@@ -64,14 +65,14 @@ pub fn show(
     carbon::menu(button).show(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let swatch = Some(Swatch::One(colour));
-        let item = carbon::submenu(ui, "Path Color", swatch, |ui| {
+        let item = carbon::submenu(ui, tr!("map-path-color"), swatch, |ui| {
             colours(ui, app, path, colour, &mut acts, seen);
         });
-        seen.push(("Path Color".to_owned(), item.rect));
-        let item = carbon::submenu(ui, "Add Time Series", None, |ui| {
+        seen.push((tr!("map-path-color").to_owned(), item.rect));
+        let item = carbon::submenu(ui, tr!("map-add-series"), None, |ui| {
             add(ui, app, path, find, &mut acts, seen);
         });
-        seen.push(("Add Time Series".to_owned(), item.rect));
+        seen.push((tr!("map-add-series").to_owned(), item.rect));
         let on_map = app.geo.on_map().iter().copied();
         let those: Vec<SeriesKey> =
             on_map.filter(|&key| app.path_of(key).as_ref() == Some(path)).collect();
@@ -79,7 +80,7 @@ pub fn show(
             return;
         }
         carbon::menu_divider(ui);
-        carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, "On the Map")));
+        carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, tr!("map-on-the-map"))));
         for key in those {
             let name = app.label(key);
             let text = crate::plot_header::in_menu(ui, &name);
@@ -102,11 +103,11 @@ pub fn of_series(
 ) {
     colourmap::menu(ui, app, key, false, acts, seen);
     carbon::menu_divider(ui);
-    let off = carbon::menu_item(ui, "Remove from Map");
-    seen.push(("Remove from Map".to_owned(), off.rect));
+    let off = carbon::menu_item(ui, tr!("tree-off-map"));
+    seen.push((tr!("tree-off-map").to_owned(), off.rect));
     let hint = match app.pane.model.contains(key) {
-        true => "Its plot stays, and stays in these colors until its Plot Settings say otherwise",
-        false => "It is not plotted: it is nowhere then",
+        true => tr!("map-off-stays"),
+        false => tr!("map-off-gone"),
     };
     if off.hint(hint).clicked() {
         acts.push(Action::TakeOffMap(key));
@@ -126,7 +127,7 @@ fn colours(
     ui.spacing_mut().item_spacing.y = 0.0;
     let place = app.geo.place_of_colour(path);
     let custom = place.is_none().then_some(Swatch::One(colour));
-    let own = carbon::submenu(ui, "Custom", custom, |ui| {
+    let own = carbon::submenu(ui, tr!("plots-custom"), custom, |ui| {
         carbon::in_menu(ui, |ui| {
             let mut colour = colour;
             let opaque = egui::color_picker::Alpha::Opaque;
@@ -135,17 +136,18 @@ fn colours(
             if egui::color_picker::color_picker_color32(ui, &mut colour, opaque) {
                 acts.push(Action::SetPathColour(path.clone(), LineColour::Custom(colour)));
             }
-            seen.push(("Custom color".to_owned(), ui.min_rect()));
+            seen.push((tr!("plots-custom-color").to_owned(), ui.min_rect()));
         });
     });
-    seen.push(("Custom".to_owned(), own.rect));
+    seen.push((tr!("plots-custom").to_owned(), own.rect));
     carbon::menu_divider(ui);
     let dark = usize::from(app.dark);
     for (i, (name, c)) in carbon::PATH_NAMES[dark].into_iter().zip(carbon::PATHS[dark]).enumerate()
     {
-        let item = carbon::menu_colour(ui, name, c, place == Some(i));
-        seen.push((name.to_owned(), item.rect));
-        if item.hint("Another path that has it gets the color this one has").clicked() {
+        let name = carbon::colour_name(name);
+        let item = carbon::menu_colour(ui, &name, c, place == Some(i));
+        seen.push((name, item.rect));
+        if item.hint(tr!("map-color-taken.hint")).clicked() {
             acts.push(Action::SetPathColour(path.clone(), LineColour::Place(i)));
         }
     }
@@ -164,8 +166,9 @@ fn add(
 ) {
     ui.set_width(LIST_W);
     ui.spacing_mut().item_spacing.y = 0.0;
-    let search = carbon::search(ui, &mut find.query, "series query", "Search time series", 32.0);
-    seen.push(("Search time series".to_owned(), search.rect));
+    let search =
+        carbon::search(ui, &mut find.query, "series query", tr!("map-search-series"), 32.0);
+    seen.push((tr!("map-search-series").to_owned(), search.rect));
     let now = ui.ctx().cumulative_frame_nr();
     if std::mem::replace(&mut find.open, now) + 1 < now {
         search.request_focus();
@@ -184,8 +187,8 @@ fn add(
     let Some((_, list)) = find.list.clone() else { return };
     if list.is_empty() {
         let says = match find.query.is_empty() {
-            true => "Every time series of this path is on the map",
-            false => "No time series is called that",
+            true => tr!("map-all-on-map"),
+            false => tr!("map-no-series"),
         };
         carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, says)));
     }
@@ -254,7 +257,7 @@ fn rows(app: &App, path: &PathKey, query: &str) -> Vec<Row> {
         let heading = (!keys.is_empty()).then_some(Row::Heading(says));
         heading.into_iter().chain(keys.into_iter().map(Row::Series))
     };
-    part("In the plots", plotted).chain(part("Others", others)).collect()
+    part(tr!("map-in-plots"), plotted).chain(part(tr!("map-others-heading"), others)).collect()
 }
 
 /// What the button of a path is known by.

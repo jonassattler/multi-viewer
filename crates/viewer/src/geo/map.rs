@@ -43,6 +43,7 @@ use crate::export::{self, ui::Has};
 use crate::figure::{self, Paint};
 use crate::files::{FileId, SeriesKey};
 use crate::highlights::Group;
+use crate::i18n;
 use crate::layout::Dragged;
 use crate::names::Name;
 use crate::pane;
@@ -51,6 +52,7 @@ use crate::same::Same;
 use crate::settings::Side;
 use crate::slider::{Hold, Marked, Moved, Slider};
 use crate::text;
+use crate::tr;
 
 /// How much of the height the map has, until it is dragged.
 pub const SHARE: f32 = 0.55;
@@ -89,8 +91,6 @@ const PATH_H: f32 = 24.0;
 const SWATCH: f32 = 16.0;
 const PATH_PAD: f32 = 8.0;
 const CHANNELS_W: f32 = 200.0;
-/// What makes a picture of the map.
-const EXPORT: &str = "Export";
 /// How large the mark is where what the plots show of a path begins or ends.
 const END: f32 = 8.5;
 /// The line of a path where the plots do not show it, and where they do.
@@ -651,9 +651,7 @@ fn drag_divider(ui: &Ui, app: &mut App, full: Rect, band: Rect) {
         app.settings.map_share = SHARE;
     }
     app.map.last.divider = Some(band);
-    response
-        .on_hover_cursor(CursorIcon::ResizeVertical)
-        .hint("Drag to give the map or the plots more room; double click: as it was");
+    response.on_hover_cursor(CursorIcon::ResizeVertical).hint(tr!("map-divider.hint"));
 }
 
 impl MapState {
@@ -738,7 +736,7 @@ impl MapState {
         self.head(ui, app, head, kind);
         let Some(kind) = kind else {
             if nothing {
-                let says = "Plot a time series, or drag one here, to see where it was recorded";
+                let says = tr!("map-empty");
                 carbon::say_in(ui, body, says);
             } else if !missing.is_empty() {
                 let size = Vec2::new(DIALOG_ALONE_W.min(body.width()), body.height());
@@ -893,29 +891,28 @@ impl MapState {
             let r = ui.painter().text(at, Align2::RIGHT_TOP, says, font, t.text_secondary);
             let names = Name::list(&more, 20);
             ui.interact(r, Id::unique("more sliders"), Sense::hover())
-                .hint(format!("There is no room for the sliders of {}", names.text()));
+                .hint(tr!("map-no-room", names = names.text()));
         }
     }
 
     /// The line over the map: what shows all of it, what its colours are, and what is under it.
     fn head(&mut self, ui: &mut Ui, app: &mut App, bar: Rect, kind: Option<Kind>) {
-        const FIT: &str = "Fit";
-        let size = Vec2::new(carbon::tool_width(ui, FIT), bar.height());
+        let says = tr!("plots-fit");
+        let size = Vec2::new(carbon::tool_width(ui, says), bar.height());
         let rect = Rect::from_min_size(bar.min, size);
         let id = Id::unique("fit map");
         let any = kind.is_some();
-        let fit = carbon::tool_button(ui, rect, id, Icon::FitToScreen, Some(FIT), any);
+        let fit = carbon::tool_button(ui, rect, id, Icon::FitToScreen, Some(says), any);
         self.last.fit = Some(rect);
         if any && fit.clicked() {
             self.fit();
         }
-        fit.hint("Show all of every path, as a double click on the map does");
+        fit.hint(tr!("map-fit.hint"));
         let mut left = rect.right();
         // Where there is little room the icons say it.
         let named = bar.width() >= 560.0;
         if kind == Some(Kind::LatLon) {
-            const BEST: &str = "Rotate & Fit";
-            let named = named.then_some(BEST);
+            let named = named.then_some(tr!("map-rotate-fit"));
             let wide = named.map_or(40.0, |name| carbon::tool_width(ui, name));
             let size = Vec2::new(wide, bar.height());
             let rect = Rect::from_min_size(Pos2::new(left, bar.top()), size);
@@ -926,11 +923,9 @@ impl MapState {
                 self.earth.best = Some(None);
                 ui.ctx().request_repaint();
             }
-            best.hint(
-                "Show all of every path, on the map turned for them to be as large as can be",
-            );
+            best.hint(tr!("map-rotate-fit.hint"));
         }
-        let named = named.then_some(EXPORT);
+        let named = named.then_some(tr!("kpi-export"));
         let wide = named.map_or(40.0, |name| carbon::tool_width(ui, name));
         let rect = Rect::from_min_size(Pos2::new(left, bar.top()), Vec2::new(wide, bar.height()));
         self.export(ui, app, rect, kind, named);
@@ -1009,30 +1004,26 @@ impl MapState {
                 };
                 ui.set_min_width(220.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                carbon::menu_heading(ui, "On the Picture");
+                carbon::menu_heading(ui, tr!("map-on-picture"));
                 let choices = &mut app.settings.export;
                 let (boxes, legend) = carbon::in_menu(ui, |ui| {
                     let boxes = export::ui::boxes_of(ui, &mut choices.map, has);
-                    let legend = carbon::checkbox(ui, &mut choices.legend, "Legend");
-                    let says = "Which path is which, and what the colors of the series stand for";
+                    let legend = carbon::checkbox(ui, &mut choices.legend, tr!("map-legend"));
+                    let says = tr!("map-legend.hint");
                     (boxes, legend.hint(says).rect)
                 });
                 let boxes = [
-                    ("Plots", boxes.plots),
-                    ("Background Map", boxes.tiles),
-                    ("Scale and Wind Rose", boxes.scale),
-                    ("Legend", legend),
+                    (tr!("map-plots"), boxes.plots),
+                    (tr!("map-background"), boxes.tiles),
+                    (tr!("map-scale-rose"), boxes.scale),
+                    (tr!("map-legend"), legend),
                 ];
                 self.last.menu.extend(boxes.map(|(name, rect)| (name.to_owned(), rect)));
                 carbon::menu_divider(ui);
                 let items = [
-                    ("Copy Map", "Copy it as it is shown", Action::CopyMap),
-                    ("Save Map", "Save it as it is shown: PNG, JPG, SVG or PDF", Action::SaveMap),
-                    (
-                        "Export Map",
-                        "Set its size, title, legend and theme first",
-                        Action::ExportMap,
-                    ),
+                    (tr!("map-copy"), tr!("map-copy.hint"), Action::CopyMap),
+                    (tr!("map-save"), tr!("plots-save.hint"), Action::SaveMap),
+                    (tr!("map-export"), tr!("plots-export.hint"), Action::ExportMap),
                 ];
                 for (name, hint, action) in items {
                     let item = carbon::menu_item(ui, name);
@@ -1044,7 +1035,7 @@ impl MapState {
                 }
             });
         }
-        button.hint("Copy the map or save it as a picture, alone or with the plots below it");
+        button.hint(tr!("map-export-button.hint"));
     }
 
     /// The button of a path over the map: its colour, what it is called, which channels of its file
@@ -1111,16 +1102,16 @@ impl MapState {
             };
             // It may be a dot among paths that are far from one another.
             let says = match earth {
-                true => "Show all of this path, on the map as it is turned",
-                false => "Show all of this path",
+                true => tr!("map-path-fit-turned"),
+                false => tr!("map-path-fit"),
             };
-            if item(ui, "Fit", says) {
+            if item(ui, tr!("plots-fit"), says) {
                 let only = if earth { &mut self.earth.only } else { &mut self.plane.only };
                 *only = Some(path.clone());
             }
             if earth {
-                let says = "Turn the map for all of this path to be as large as it can be";
-                if item(ui, "Rotate & Fit", says) {
+                let says = tr!("map-path-rotate-fit");
+                if item(ui, tr!("map-rotate-fit"), says) {
                     self.earth.best = Some(Some(path.clone()));
                 }
             }
@@ -1128,8 +1119,8 @@ impl MapState {
             let mut of = of.filter(|&key| app.path_of(key).as_ref() == Some(path));
             if let Some(key) = of.next() {
                 carbon::menu_divider(ui);
-                let says = "See what it is made of, and change that, in the panel at the right";
-                if item(ui, "Position…", says) {
+                let says = tr!("map-path-position.hint");
+                if item(ui, tr!("map-path-position"), says) {
                     app.act(Action::Select(Selection::Series(key)));
                     app.act(Action::ShowSide(Side::Info));
                 }
@@ -1142,11 +1133,13 @@ impl MapState {
         let mut hint = format!("{}\n{cy}: {y_of}\n{cx}: {x_of}", name.text());
         if let Some(track) = app.geo.track(path) {
             let long = super::distance(track.length(), app.geo.in_metres(path));
-            hint.push_str(&format!("\n{long} long, {} positions", track.len()));
+            hint.push('\n');
+            hint.push_str(&tr!("map-path-long", long = long, n = track.len()));
             // What is between them was not measured, and it may not have gone that way.
             if track.usual() > 0.0 {
                 let apart = text::reading(track.usual());
-                hint.push_str(&format!(", {apart} s apart with a straight line between them"));
+                hint.push_str(", ");
+                hint.push_str(&tr!("map-path-apart", apart = apart));
             }
         }
         response.hint(hint);
@@ -1197,8 +1190,8 @@ impl MapState {
                 egui::WidgetInfo::selected(egui::Role::Tab, true, is, kind.label())
             });
             response.hint(match kind {
-                Kind::LatLon => "The paths given by a latitude and a longitude",
-                Kind::Plane => "The paths given by an x and a y",
+                Kind::LatLon => tr!("map-tab-geo.hint"),
+                Kind::Plane => tr!("map-tab-plane.hint"),
             });
             self.last.tabs.push((kind, rect));
         }
@@ -1290,7 +1283,7 @@ impl MapState {
         let window = if stood { slider.whole } else { view.map(along) };
         let mut window = window;
         if stood {
-            ui.interact(track, id, Sense::hover()).hint(format!("{}\nIt never moved", says(app)));
+            ui.interact(track, id, Sense::hover()).hint(tr!("map-never-moved", path = says(app)));
             return Some((slider, window));
         }
         let mut hold = self.hold.filter(|(of, _)| *of == id).map(|(_, hold)| hold);
@@ -1317,12 +1310,7 @@ impl MapState {
             // Where it is now, and not where it was before it was moved.
             window = app.pane.x_view.unwrap_or(whole).map(along);
         }
-        response.hint(format!(
-            "{}\n\
-             Drag the window to move it, its edges to resize it, the wheel to zoom; double click: \
-             everything",
-            says(app)
-        ));
+        response.hint(tr!("map-slider.hint", path = says(app)));
         Some((slider, window))
     }
 
@@ -1343,7 +1331,7 @@ impl MapState {
         let metres = app.geo.in_metres(&path.key);
         let what = |app: &App| {
             let name = app.path_name(&path.key);
-            format!("How far along the path of {} the part the plots show is.", name.text())
+            tr!("map-slider-path", path = name.text())
         };
         let Some((slider, window)) = self.slide(ui, app, path, track, id, what) else {
             return Vec::new();
@@ -1354,6 +1342,7 @@ impl MapState {
         slider.paint_ground(ui);
         let (unit, per) = if metres { length_unit(far) } else { ("", 1.0) };
         let ruler = self.ruler.get_or_insert_with(figure::base_figure);
+        figure::numbered(ruler, i18n::current().decimal);
         let height = f64::from(track.height());
         let steps = if stood {
             vec![(0.0, "0".to_owned())]
@@ -1470,9 +1459,7 @@ impl MapState {
         let what = |app: &App| {
             let (name, of) = (app.label(key), app.path_name(&path.key));
             let (name, of) = (name.text(), of.text());
-            format!(
-                "{name} along the path of {of}, and how far along it the part the plots show is."
-            )
+            tr!("map-slider-series", name = name, of = of)
         };
         let Some((slider, window)) = self.slide(ui, app, path, track, id, what) else { return };
         slider.paint_ground(ui);
@@ -1513,8 +1500,11 @@ impl MapState {
         if button.clicked() {
             app.act(Action::TakeOffMap(key));
         }
-        let stays = if app.pane.model.contains(key) { ": its plot stays" } else { "" };
-        button.hint(format!("Remove {} from the map{stays}", app.label(key).text()));
+        let name = app.label(key);
+        button.hint(match app.pane.model.contains(key) {
+            true => tr!("map-take-off-stays", name = name.text()),
+            false => tr!("map-take-off", name = name.text()),
+        });
     }
 
     /// The name of a series beside its slider, as its plot has it and turned to stand, at the
@@ -1567,13 +1557,11 @@ impl MapState {
         for act in acts {
             app.act(act);
         }
-        let plot =
-            if app.pane.model.contains(key) { "" } else { ", drag it to the plots to plot it" };
-        response.on_hover_cursor(CursorIcon::Grab).hint(format!(
-            "{}\nClick to see its details{plot}; right click for its color map and to take it off \
-             the map",
-            app.label(key).text()
-        ));
+        let name = app.label(key);
+        response.on_hover_cursor(CursorIcon::Grab).hint(match app.pane.model.contains(key) {
+            true => tr!("map-chip.hint", name = name.text()),
+            false => tr!("map-chip-drag.hint", name = name.text()),
+        });
         rect
     }
 
@@ -1585,10 +1573,7 @@ impl MapState {
         for act in path_menu::show(&button, app, &path.key, path.colour, find, seen) {
             app.act(act);
         }
-        button.hint(format!(
-            "The color of the path of {}, and the time series beside it",
-            app.path_name(&path.key).text()
-        ));
+        button.hint(tr!("map-path-menu.hint", path = app.path_name(&path.key).text()));
         self.last.settings.push((path.key.clone(), rect));
     }
 }
@@ -1782,7 +1767,7 @@ fn spots(app: &App, shown: &[Shown]) -> Vec<Spot> {
 /// A number to as many places as tell it from one `apart` from it.
 pub(super) fn about(x: f64, apart: f64) -> String {
     let places = if apart > 0.0 { (-apart.log10()).ceil().clamp(0.0, 9.0) } else { 0.0 };
-    format!("{x:.*}", places as usize)
+    i18n::to_decimals(x, places as usize)
 }
 
 /// The plots' window once that of a path is moved to the distances `to`: what did not move of it
@@ -1835,7 +1820,7 @@ impl Map {
             let mut figure = figure::base_figure();
             // All of these are done here, for both ways at once.
             let _ = figure.set_bool("viewGestures", false);
-            figure::view_of(figure).with_label("Map")
+            figure::view_of(figure).with_label(tr!("map-name"))
         });
         view.strokes = if app.settings.antialias { Strokes::Feathered } else { Strokes::Triangles };
         let paint = Paint {
@@ -1845,6 +1830,7 @@ impl Map {
             ground: t.background,
             pane: t.background,
             crosshair: false,
+            decimal: i18n::current().decimal,
         };
         if self.paint != Some(paint) {
             paint.apply(&mut view.figure);

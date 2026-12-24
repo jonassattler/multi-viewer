@@ -16,11 +16,13 @@ use crate::ai::store;
 use crate::app::{App, Selection};
 use crate::files::{FileId, SeriesKey, Status};
 use crate::geo::{PathKey, Where};
+use crate::i18n::{self, Spoken};
 use crate::names::{Name, Named};
 use crate::post::made::{unit_text, Shape, Span};
 use crate::post::{self, Derived, MadeOf, Range, Registry, Script, ScriptKind};
 use crate::search::Pattern;
 use crate::tab::Tab;
+use crate::tr;
 use crate::units;
 
 const FROM: &str = "Only from this time on, in the time of the series";
@@ -35,7 +37,7 @@ pub static TOOLS: &[Tool] = &[
                 the time window, what scripts made, what is on the map and on the pages. The user's \
                 messages come with this already: call it only to see what changed since.",
         input: Fields::none,
-        says: |_, _| "Look at what is open".to_owned(),
+        says: |_, _| tr!("ai-does-look").to_owned(),
         run: |app, _| Ok(state(app).into()),
     },
     Tool {
@@ -53,11 +55,14 @@ pub static TOOLS: &[Tool] = &[
                 .may("limit", whole("So many at the most: 50, unless said otherwise"))
         },
         says: |app, input| {
-            let within = input.text("within").map(|id| format!(" in {}", called(app, &id)));
-            let within = within.unwrap_or_default();
-            match input.text("query") {
-                Some(query) => format!("Look for series called \"{query}\"{within}"),
-                None => format!("List the series{within}"),
+            let within = input.text("within").map(|id| called(app, &id));
+            match (input.text("query"), within) {
+                (Some(query), Some(within)) => {
+                    tr!("ai-does-find-in", query = query, within = within)
+                }
+                (Some(query), None) => tr!("ai-does-find", query = query),
+                (None, Some(within)) => tr!("ai-does-list-in", within = within),
+                (None, None) => tr!("ai-does-list").to_owned(),
             }
         },
         run: |app, input| find_series(app, input).map(Step::from),
@@ -71,7 +76,7 @@ pub static TOOLS: &[Tool] = &[
                 recorded, and how the user has it shown.",
         input: || Fields::none().need("id", text("Id of a file (1), a group (1:g3) or a series (1:12)")),
         says: |app, input| {
-            format!("Read what is said of {}", called(app, &input.text("id").unwrap_or_default()))
+            tr!("ai-does-describe", of = called(app, &input.text("id").unwrap_or_default()))
         },
         run: describe,
     },
@@ -91,7 +96,7 @@ pub static TOOLS: &[Tool] = &[
                 .may("to", number(TO))
         },
         says: |app, input| {
-            format!("Work out key figures of {}", all_called(app, &input.texts("series")))
+            tr!("ai-does-figures", of = all_called(app, &input.texts("series")))
         },
         run: |app, input| {
             let keys = super::series_within(app, input, "series", false, 50)?;
@@ -124,10 +129,12 @@ pub static TOOLS: &[Tool] = &[
         },
         says: |app, input| {
             let of = all_called(app, &input.texts("series"));
-            let time = |name: &str| input.number(name).ok().flatten().map(|t| t.to_string());
+            let time = |name: &str| input.number(name).ok().flatten().map(crate::text::number);
             match (time("from"), time("to")) {
-                (Some(from), Some(to)) => format!("Read samples of {of} from {from} to {to}"),
-                _ => format!("Read samples of {of}"),
+                (Some(from), Some(to)) => {
+                    tr!("ai-does-samples-from", of = of, from = from, to = to)
+                },
+                _ => tr!("ai-does-samples", of = of),
             }
         },
         run: |app, input| {
@@ -167,9 +174,9 @@ pub static TOOLS: &[Tool] = &[
         says: |app, input| {
             let of = all_called(app, &input.texts("series"));
             match input.numbers("times").unwrap_or_default().as_slice() {
-                [] => format!("Read {of} at some distances"),
-                [t] => format!("Read {of} at {t}"),
-                times => format!("Read {of} at {} times", times.len()),
+                [] => tr!("ai-does-values-far", of = of),
+                [t] => tr!("ai-does-values-at", of = of, t = t.to_string()),
+                times => tr!("ai-does-values", of = of, n = times.len()),
             }
         },
         run: values_at,
@@ -187,8 +194,8 @@ pub static TOOLS: &[Tool] = &[
             Fields::none().may("kind", one_of("Only those of this kind", &kinds))
         },
         says: |_, input| match input.text("kind").and_then(|k| ScriptKind::of_folder(&k)) {
-            Some(kind) => format!("See which scripts there are for {}", kind.title()),
-            None => "See which scripts there are".to_owned(),
+            Some(kind) => tr!("ai-does-scripts-for", kind = kind.title()),
+            None => tr!("ai-does-scripts").to_owned(),
         },
         run: |app, input| {
             let kind = input.text("kind");
@@ -205,7 +212,9 @@ pub static TOOLS: &[Tool] = &[
         always: false,
         about: "The Python source of a script, to see what it does or to write one like it.",
         input: || Fields::none().need("script", text("Its key, as highlights/peaks")),
-        says: |_, input| format!("Read the script {}", input.text("script").unwrap_or_default()),
+        says: |_, input| {
+            tr!("ai-does-script", script = input.text("script").unwrap_or_default())
+        },
         run: |app, input| {
             let key = input.need("script")?;
             let script = script_of(app, &key)?;
@@ -229,7 +238,7 @@ pub static TOOLS: &[Tool] = &[
                 .may("limit", whole("So many highlights or values at the most: 50, up to 1000"))
         },
         says: |app, input| {
-            format!("Read what {} found", called(app, &input.text("result").unwrap_or_default()))
+            tr!("ai-does-found", of = called(app, &input.text("result").unwrap_or_default()))
         },
         run: |app, input| {
             let id = result_of(app, &input.need("result")?)?;
@@ -246,8 +255,8 @@ pub static TOOLS: &[Tool] = &[
                 you made looks right. For numbers use samples and statistics: they are exact.",
         input: || Fields::none().may("plot", text("Only this one: its id, as p2, a1 or k1")),
         says: |_, input| match input.text("plot") {
-            Some(_) => "Look at a plot".to_owned(),
-            None => "Look at what is shown".to_owned(),
+            Some(_) => tr!("ai-does-see-plot").to_owned(),
+            None => tr!("ai-does-see").to_owned(),
         },
         run: look,
     },
@@ -264,8 +273,8 @@ pub static TOOLS: &[Tool] = &[
                 .may("all", flag("Read all of them"))
         },
         says: |_, input| match input.text("file") {
-            Some(file) => format!("Read {file} in the knowledge base"),
-            None => "Look at the knowledge base".to_owned(),
+            Some(file) => tr!("ai-does-note-read", file = file),
+            None => tr!("ai-does-note-look").to_owned(),
         },
         run: |app, input| {
             let folder = app.settings.ai.folder();
@@ -592,6 +601,10 @@ pub fn of_result(app: &App, d: &Derived) -> Value {
         ("script".to_owned(), json!(d.script)),
         ("of".to_owned(), json!(id_of(d.source))),
     ]);
+    let seen = i18n::with(app.settings.locale.into(), || d.label());
+    if seen != d.label() {
+        out.insert("user_sees_name".into(), json!(seen));
+    }
     if let Some(alias) = app.aliases.of(Named::Series(d.key())) {
         out.insert("alias".into(), json!(alias));
     }
@@ -957,7 +970,7 @@ fn scripts(app: &App, kind: Option<ScriptKind>) -> Option<Result<Value, String>>
         Registry::Failed(why) => Some(Err(format!("The scripts cannot be read: {}", why.text))),
         Registry::Unknown | Registry::Loaded(_) => {
             let all = app.post.scripts().iter().filter(|s| kind.is_none_or(|kind| s.kind == kind));
-            let all: Vec<Value> = all.map(script_told).collect();
+            let all: Vec<Value> = all.map(|s| script_told(app, s)).collect();
             let mut out = json!({"scripts": all});
             if all.is_empty() {
                 out["note"] = json!("There are none of these: write one with write_script");
@@ -979,9 +992,15 @@ pub fn runs_on(input: post::Input) -> &'static str {
 }
 
 /// What a script is, and what can be set of it.
-pub fn script_told(s: &Script) -> Value {
-    let mut out =
-        Map::from_iter([("script".to_owned(), json!(s.key)), ("name".to_owned(), json!(s.title))]);
+pub fn script_told(app: &App, s: &Script) -> Value {
+    let mut out = Map::from_iter([
+        ("script".to_owned(), json!(s.key)),
+        ("name".to_owned(), json!(s.title.as_str())),
+    ]);
+    let seen = i18n::with(app.settings.locale.into(), || s.title.to_string());
+    if seen != s.title.as_str() {
+        out.insert("user_sees_name".into(), json!(seen));
+    }
     if !s.description.is_empty() {
         // What a setting is in, such as a share of the range, stands further down.
         let notes: String = s.notes.chars().take(600).collect();
@@ -994,7 +1013,10 @@ pub fn script_told(s: &Script) -> Value {
             ("usual".to_owned(), setting.default.clone()),
         ]);
         match &setting.kind {
-            post::Kind::Choice(all) => _ = out.insert("one_of".into(), json!(all)),
+            post::Kind::Choice(all) => {
+                let all: Vec<&str> = all.iter().map(Spoken::original).collect();
+                out.insert("one_of".into(), json!(all));
+            }
             post::Kind::Channel(find) => {
                 out.insert("is".into(), json!("the id of a series of the same file"));
                 out.insert("found_by".into(), json!(find));
@@ -1138,7 +1160,7 @@ fn told(app: &App, id: FileId, offset: usize, limit: usize) -> Step {
                     }
                     for (name, text) in [("label", &h.label), ("note", &h.note)] {
                         if !text.is_empty() {
-                            out.insert(name.into(), json!(text));
+                            out.insert(name.into(), json!(text.as_str()));
                         }
                     }
                     if let (Some(places), Some(x)) = (&places, h.x) {
@@ -1173,7 +1195,7 @@ fn told(app: &App, id: FileId, offset: usize, limit: usize) -> Step {
         ScriptKind::Kpi => {
             let all = d.kpis().into_iter().flat_map(|all| all.iter()).skip(offset).take(limit);
             let one = |k: &post::made::Kpi| {
-                json!([k.name, k.value.map_or(Value::Null, value), unit_seen(&k.unit)])
+                json!([k.name.as_str(), k.value.map_or(Value::Null, value), unit_seen(&k.unit)])
             };
             out["columns"] = json!(["name", "value", "unit"]);
             out["rows"] = all.map(one).collect();

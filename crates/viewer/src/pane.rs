@@ -59,14 +59,15 @@ use crate::cursor::{self, Line, Note};
 use crate::export::{LineLook, Plot, Row, Subject};
 use crate::figure::{
     axis_seen, base_figure, boxes_in, build_cost, crossed, fit_shown, free_axes, hairs, in_time,
-    keep_axis, line_of, make, new_fig, overlay, paint_band_marks, paint_marks, put_axes, recipe,
-    same_series, same_window, say, series_at, series_meant, show_x, signature, time_in, told_at,
-    under, unit_shown, view_of, Built, Dress, Fig, Look, Made, Makers, Paint, Pin, RowId, RowRects,
-    Said, Samples, Taken, Told, Under, BUILD_BUDGET_NS, GUTTERS, INLINE_NS,
+    keep_axis, line_of, make, new_fig, numbered, overlay, paint_band_marks, paint_marks, put_axes,
+    recipe, same_series, same_window, say, say_why, series_at, series_meant, show_x, signature,
+    time_in, told_at, under, unit_shown, view_of, Built, Dress, Fig, Look, Made, Makers, Paint,
+    Pin, RowId, RowRects, Said, Samples, Taken, Told, Under, BUILD_BUDGET_NS, GUTTERS, INLINE_NS,
 };
 use crate::files::{FileId, SeriesKey};
 use crate::geo;
 use crate::highlights;
+use crate::i18n;
 use crate::layout::{Dragged, GroupMode, Item, ItemId, Pane, Target};
 use crate::names::Name;
 use crate::pixels::{self, Pixels};
@@ -76,6 +77,7 @@ use crate::plot_header::{
 use crate::slider::{Hold, Marked, Slider, STEP_INSET};
 use crate::tab::Tab;
 use crate::text;
+use crate::tr;
 
 /// The bar over the stack, and the room under it.
 pub(crate) const BAR_H: f32 = carbon::HEAD_H;
@@ -608,7 +610,7 @@ pub fn file_drop(ui: &Ui, rect: Rect) -> Option<Rect> {
     paint_target(&p, t, rect);
     // On a ground of its own: there can be anything under it.
     let font = carbon::sans(carbon::BODY);
-    let says = p.layout_no_wrap("Drop to open".to_owned(), font, t.text_on_color);
+    let says = p.layout_no_wrap(tr!("plots-drop").to_owned(), font, t.text_on_color);
     let ground = Rect::from_center_size(rect.center(), says.size() + Vec2::new(32.0, 14.0));
     p.rect_filled(ground, CornerRadius::ZERO, t.button_primary);
     p.galley(ground.center() - says.size() / 2.0, says, t.text_on_color);
@@ -654,15 +656,15 @@ pub fn show(ui: &mut Ui, app: &mut App) {
 /// and at the right the tick of Multi Cursor, which stays on. The buttons are icons alone, and
 /// the tick is without its name, where there is no room for them.
 fn top_bar(ui: &mut Ui, app: &App, bar: Rect, empty: bool, acts: &mut Vec<Action>) -> [Rect; 4] {
-    const MULTI: &str = "Multi Cursor";
+    let multi_cursor = tr!("plots-multi-cursor");
     carbon::head_line(ui, bar);
     let buttons = [
-        (Icon::FitToScreen, "Fit", "Show everything in every plot, as a double click does"),
-        (Icon::HorizontalView, "Equalize", "Give every plot the same height"),
-        (Icon::Export, "Export All", "Copy or save every plot, as one picture or a file each"),
+        (Icon::FitToScreen, tr!("plots-fit"), tr!("plots-fit.hint")),
+        (Icon::HorizontalView, tr!("plots-equalize"), tr!("plots-equalize.hint")),
+        (Icon::Export, tr!("plots-export-all"), tr!("plots-export-all.hint")),
     ];
     let widths = buttons.map(|(_, name, _)| carbon::tool_width(ui, name));
-    let tick = carbon::checkbox_width(ui, MULTI);
+    let tick = carbon::checkbox_width(ui, multi_cursor);
     let room = bar.width() - 2.0 * MARGIN;
     let named = widths.iter().sum::<f32>() + tick <= room;
     let says = named || 3.0 * BAR_H + tick <= room;
@@ -695,13 +697,13 @@ fn top_bar(ui: &mut Ui, app: &App, bar: Rect, empty: bool, acts: &mut Vec<Action
     let at = bar.with_min_x(bar.right() - MARGIN - width).with_max_x(bar.right() - MARGIN);
     let middle = egui::Layout::left_to_right(egui::Align::Center);
     let mut at = ui.new_child(UiBuilder::new().max_rect(at).layout(middle).id_salt("multi"));
-    let tick = carbon::checkbox(&mut at, &mut multi, if says { MULTI } else { "" });
+    let tick = carbon::checkbox(&mut at, &mut multi, if says { multi_cursor } else { "" });
     rects[3] = tick.rect;
     if tick.changed() {
         acts.push(Action::MultiCursor(multi));
     }
-    let hint = "A cursor in every plot, on the sample nearest in time to the one under the pointer";
-    tick.hint(if says { hint.to_owned() } else { format!("{MULTI}: {hint}") });
+    let hint = tr!("plots-multi-cursor.hint");
+    tick.hint(if says { hint.to_owned() } else { format!("{multi_cursor}: {hint}") });
     rects
 }
 
@@ -774,6 +776,7 @@ impl PaneState {
             ground: if item.is_group() { ink.group } else { ink.ground },
             pane: ink.pane,
             crosshair: app.settings.controls.snap == Snap::Nearest,
+            decimal: i18n::current().decimal,
         };
         let strokes = if app.settings.antialias { Strokes::Feathered } else { Strokes::Triangles };
         let rows: Vec<(usize, RowId)> = self
@@ -1279,6 +1282,14 @@ impl PaneState {
                     None => fig.marked.clear(),
                 }
                 overlay(ui, app, &members, row);
+                if let Some(scene) = fig.view.last_scene() {
+                    say_why(
+                        ui.painter(),
+                        scene,
+                        row.figure.min.to_vec2(),
+                        carbon::of(ui).text_primary,
+                    );
+                }
                 let region = fig.view.last_scene().and_then(|scene| scene.band);
                 if let Some((region, band)) = region.zip(self.pressed.band) {
                     let ends = [
@@ -1330,11 +1341,8 @@ impl PaneState {
             self.scrollbar(ui, stack, n, &shown);
         }
         if items.is_empty() {
-            let hint = if app.files.is_empty() {
-                "Open files with Open… or drop them onto the window"
-            } else {
-                "Tick a time series on the left to plot it, or drag it here"
-            };
+            let hint =
+                if app.files.is_empty() { tr!("plots-empty-files") } else { tr!("plots-empty") };
             carbon::say_in(ui, stack, hint);
         }
 
@@ -1658,9 +1666,7 @@ impl PaneState {
             if response.dragged() && dy != 0.0 {
                 resize = Some((a.id, a.column.height(), b.id, b.column.height(), dy));
             }
-            response
-                .on_hover_cursor(CursorIcon::ResizeVertical)
-                .hint("Drag to give the plot above or below more room");
+            response.on_hover_cursor(CursorIcon::ResizeVertical).hint(tr!("plots-divider.hint"));
         }
         if let Some((a, ha, b, hb, dy)) = resize {
             let (Some(ia), Some(ib)) =
@@ -1696,9 +1702,7 @@ impl PaneState {
             let mut held = Held { drag: &mut self.drag, menu: &mut self.last.menu };
             held.drag_item(app, item);
         }
-        handle
-            .on_hover_cursor(CursorIcon::Grab)
-            .hint("Drag to move; drop onto another plot to group them");
+        handle.on_hover_cursor(CursorIcon::Grab).hint(tr!("plots-handle.hint"));
     }
 
     fn scrollbar(&mut self, ui: &mut Ui, stack: Rect, n: usize, shown: &[usize]) {
@@ -1722,11 +1726,7 @@ impl PaneState {
             let at = ((p.y - track.top()) / track.height() * n as f32 - count as f32 / 2.0).round();
             self.first = (at.max(0.0) as usize).min(n.saturating_sub(count));
         }
-        response.hint(format!(
-            "Plots {}–{} of {n}: the wheel over a plot's header pages through them",
-            first + 1,
-            first + count
-        ));
+        response.hint(tr!("plots-pages", first = first + 1, last = first + count, n = n));
         // The wheel pages wherever it does not zoom a figure.
         let pointer = ui.input(|i| i.pointer.hover_pos());
         let over_stack =
@@ -1778,7 +1778,8 @@ impl PaneState {
         let weak = t.text_secondary;
         if self.extent.is_none() {
             let font = carbon::sans(carbon::LABEL);
-            ui.painter().text(track.center(), Align2::CENTER_CENTER, "time range", font, weak);
+            let says = tr!("plots-no-timeline");
+            ui.painter().text(track.center(), Align2::CENTER_CENTER, says, font, weak);
             return;
         }
         let span = e1 - e0;
@@ -1790,16 +1791,14 @@ impl PaneState {
         if let Some((_, view)) = moved {
             self.show_window(ui, view);
         }
-        let _ = response.hint(
-            "The whole time range, and the part the plots show.\n\
-             Drag the window to move it, its edges to resize it, the wheel to zoom; double click: everything",
-        );
+        let _ = response.hint(tr!("plots-timeline.hint"));
 
         // The steps of the whole range, from a figure that numbers its time axis as the plots
         // number theirs.
         let only_seconds = app.settings.only_seconds;
         let ruler = self.ruler.get_or_insert_with(base_figure);
         let _ = ruler.set_bool("xClock", !only_seconds);
+        numbered(ruler, i18n::current().decimal);
         let steps = ruler.ticks_between(Axis::X, e0, e1, f64::from(width)).unwrap_or_default();
 
         // The window: Carbon's highlight, its edges the handles in the interactive blue.
@@ -2058,7 +2057,7 @@ impl PaneState {
                     let text = if matches!(drag.what, Dragged::Item(src) if src == id) {
                         ""
                     } else {
-                        "Group with this plot"
+                        tr!("plots-drop-group")
                     };
                     painter.text(
                         c.rect.center_top() + Vec2::new(0.0, 4.0),
@@ -2076,7 +2075,7 @@ impl PaneState {
             painter.text(
                 room.center_top() + Vec2::new(0.0, carbon::HEAD_H + 8.0),
                 Align2::CENTER_TOP,
-                "Show on the map",
+                tr!("plots-drop-map"),
                 carbon::semibold(carbon::BODY),
                 t.text_primary,
             );

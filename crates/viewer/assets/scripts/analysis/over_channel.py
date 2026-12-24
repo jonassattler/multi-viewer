@@ -18,3 +18,15 @@ def process(series, over):
         "label": series.name,
         "unit": series.unit,
     }
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Über Kanal",
+        "description": (
+            "Die Zeitreihe über einer anderen aus derselben Datei statt über der Zeit: Drehmoment "
+            "über Drehzahl."
+        ),
+        "settings": {"over": "Kanal"},
+    },
+}

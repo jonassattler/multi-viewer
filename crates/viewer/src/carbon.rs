@@ -26,7 +26,9 @@ use egui::{
 };
 
 use crate::colourmap::Swatch;
+use crate::i18n;
 use crate::names::Name;
+use crate::tr;
 
 // --- colour --------------------------------------------------------------------------------
 
@@ -36,6 +38,23 @@ pub struct Tag {
     pub background: Color32,
     pub text: Color32,
     pub hover: Color32,
+}
+
+/// What Python is written in ([`crate::code`]). The roles are those of Carbon's `syntax-*` tokens, and
+/// their colours are of the same palette, but not the same: of Carbon's some cannot be read on a
+/// field, a text has the colour of what is around it, and a number that of a comment. Here each role
+/// has a colour of its own, in its shade 70 on a light ground and 30 on a dark one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Syntax {
+    pub control_keyword: Color32,
+    pub keyword: Color32,
+    pub function: Color32,
+    pub type_name: Color32,
+    pub string: Color32,
+    pub escape: Color32,
+    pub number: Color32,
+    pub comment: Color32,
+    pub operator: Color32,
 }
 
 /// A Carbon theme's colour tokens, by Carbon's names for them.
@@ -165,6 +184,7 @@ pub struct Tokens {
     pub chat_button_hover: Color32,
     pub chat_button_text_hover: Color32,
     pub chat_button_active: Color32,
+    pub syntax: Syntax,
 }
 
 const fn hex(rgb: u32) -> Color32 {
@@ -291,6 +311,17 @@ pub const WHITE: Tokens = Tokens {
     chat_button_hover: alpha(0x8d8d8d, 31),
     chat_button_text_hover: hex(0x0043ce),
     chat_button_active: alpha(0x8d8d8d, 128),
+    syntax: Syntax {
+        control_keyword: hex(0x6929c4),
+        keyword: hex(0x0043ce),
+        function: hex(0x684e00),
+        type_name: hex(0x005d5d),
+        string: hex(0x9f1853),
+        escape: hex(0x8a3800),
+        number: hex(0x00539a),
+        comment: hex(0x0e6027),
+        operator: hex(0x343a3f),
+    },
 };
 
 /// Carbon's Gray 100 theme: the dark one, on a near black.
@@ -396,6 +427,17 @@ pub const G100: Tokens = Tokens {
     chat_button_hover: alpha(0x8d8d8d, 41),
     chat_button_text_hover: hex(0xa6c8ff),
     chat_button_active: alpha(0x8d8d8d, 102),
+    syntax: Syntax {
+        control_keyword: hex(0xd4bbff),
+        keyword: hex(0xa6c8ff),
+        function: hex(0xf1c21b),
+        type_name: hex(0x3ddbd9),
+        string: hex(0xffafd2),
+        escape: hex(0xffb784),
+        number: hex(0x82cfff),
+        comment: hex(0x6fdc8c),
+        operator: hex(0xe0e0e0),
+    },
 };
 
 /// The header of Carbon's UI shell, Gray 100 in either theme, as Carbon draws it.
@@ -515,6 +557,24 @@ pub const CATEGORICAL_NAMES: [[&str; 14]; 2] = [
         "Purple 30",
     ],
 ];
+
+/// One of the names above as the user reads it: the family in their language, and the grade.
+pub fn colour_name(name: &str) -> String {
+    let Some((family, grade)) = name.rsplit_once(' ') else { return name.to_owned() };
+    let family = match family {
+        "Red" => tr!("options-ink-red"),
+        "Magenta" => tr!("options-ink-magenta"),
+        "Purple" => tr!("options-ink-purple"),
+        "Blue" => tr!("options-ink-blue"),
+        "Cyan" => tr!("options-ink-cyan"),
+        "Teal" => tr!("options-ink-teal"),
+        "Green" => tr!("options-ink-green"),
+        "Yellow" => tr!("options-ink-yellow"),
+        "Orange" => tr!("options-ink-orange"),
+        other => other,
+    };
+    format!("{family} {grade}")
+}
 
 /// The tokens of a theme.
 pub fn tokens(dark: bool) -> &'static Tokens {
@@ -811,6 +871,8 @@ pub enum Icon {
     Square,
     Stop,
     Subtract,
+    /// A letter of here beside one of elsewhere: languages.
+    Translate,
     TrashCan,
     Undo,
     WarningAltFilled,
@@ -841,6 +903,7 @@ impl Icon {
             Icon::Save => icon!("save"),
             Icon::Send => icon!("send--alt--filled"),
             Icon::Stop => icon!("stop--filled--alt"),
+            Icon::Translate => icon!("translate"),
             Icon::TrashCan => icon!("trash-can"),
             Icon::Undo => icon!("undo"),
             Icon::ChartHistogram => icon!("chart--histogram"),
@@ -1057,7 +1120,7 @@ pub fn paint_ai_label(p: &Painter, t: &Tokens, rect: Rect, hot: bool) {
     };
     let edge = Stroke::new(1.0, t.border_inverse);
     p.rect(rect, CornerRadius::ZERO, ground, edge, StrokeKind::Inside);
-    p.text(rect.center(), egui::Align2::CENTER_CENTER, "AI", semibold(size), ink);
+    p.text(rect.center(), egui::Align2::CENTER_CENTER, tr!("common-ai"), semibold(size), ink);
 }
 
 /// The AI label at `rect`, which opens a popover that says why it is there.
@@ -1071,7 +1134,7 @@ pub fn ai_label_at(ui: &Ui, rect: Rect, id: Id, about: impl FnOnce(&mut Ui)) -> 
         let ring = Stroke::new(2.0, t.focus);
         ui.painter().rect_stroke(rect, CornerRadius::ZERO, ring, StrokeKind::Inside);
     }
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "AI"));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("common-ai")));
     ai_popover(&response, about);
     response
 }
@@ -1468,6 +1531,22 @@ pub struct Button {
 }
 
 impl Button {
+    /// Its height, and what is beside its text.
+    fn height_and_pad(&self) -> (f32, f32) {
+        match self.size {
+            Size::Xs => (24.0, 8.0),
+            Size::Sm => (32.0, 12.0),
+            Size::Lg => (48.0, 16.0),
+            Size::Xl => (64.0, 16.0),
+        }
+    }
+
+    /// As narrow as it can be: it has no text that is cut off.
+    pub fn least_width(&self, ui: &Ui) -> f32 {
+        let icon = if self.icon.is_some() { 16.0 + 8.0 } else { 0.0 };
+        text_width(ui, &self.text) + 2.0 * self.height_and_pad().1 + icon
+    }
+
     pub fn new(kind: Kind, text: impl Into<String>) -> Button {
         Button { text: text.into(), kind, size: Size::Sm, icon: None, width: None }
     }
@@ -1505,19 +1584,18 @@ impl Button {
     }
 }
 
+/// How wide a text is in the size of the body, which is that of buttons and fields.
+pub fn text_width(ui: &Ui, text: &str) -> f32 {
+    ui.painter().layout_no_wrap(text.to_owned(), sans(BODY), Color32::PLACEHOLDER).size().x
+}
+
 impl Widget for Button {
     fn ui(self, ui: &mut Ui) -> Response {
         let t = of(ui);
-        let (height, pad) = match self.size {
-            Size::Xs => (24.0, 8.0),
-            Size::Sm => (32.0, 12.0),
-            Size::Lg => (48.0, 16.0),
-            Size::Xl => (64.0, 16.0),
-        };
+        let (height, pad) = self.height_and_pad();
         let galley =
             ui.painter().layout_no_wrap(self.text.clone(), sans(BODY), Color32::PLACEHOLDER);
-        let icon_w = if self.icon.is_some() { 16.0 + 8.0 } else { 0.0 };
-        let natural = galley.size().x + 2.0 * pad + icon_w;
+        let natural = self.least_width(ui);
         let width = self.width.map_or(natural, |w| w.max(natural));
         let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
         let enabled = ui.is_enabled();
@@ -2692,7 +2770,7 @@ pub fn search(ui: &mut Ui, text: &mut String, id_salt: &str, hint: &str, height:
     if !text.is_empty() {
         let r = Rect::from_min_max(Pos2::new(rect.right() - clear, rect.top()), rect.max);
         let id = ui.scope_id().with((id_salt, "clear"));
-        if icon_button_at(ui, r, id, Icon::Close).hint("Clear the search").clicked() {
+        if icon_button_at(ui, r, id, Icon::Close).hint(tr!("common-clear-search.hint")).clicked() {
             text.clear();
             response.request_focus();
         }
@@ -2803,6 +2881,16 @@ pub fn number_field(ui: &mut Ui, size: Vec2, value: egui::DragValue<'_>) -> Resp
     response
 }
 
+/// What edits a number, for [`number_field`]: it is written as the user has numbers, and typed with
+/// a point or a comma, whatever that is.
+pub fn number<N: egui::emath::Numeric>(value: &mut N) -> egui::DragValue<'_> {
+    egui::DragValue::new(value)
+        .custom_formatter(|x, decimals| {
+            i18n::localised(egui::emath::format_with_decimals_in_range(x, decimals))
+        })
+        .custom_parser(i18n::parse_number)
+}
+
 /// A share in percent under its name, `width` wide: Carbon's slider, and beside it the number in a
 /// field `height` tall. The slider.
 pub fn percent(
@@ -2819,7 +2907,7 @@ pub fn percent(
     ui.allocate_ui_with_layout(vec2(width, height), line, |ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
         let slider = slider(ui, value, range.clone(), width - NUMBER - 16.0, name);
-        let number = egui::DragValue::new(value).range(range).suffix(" %");
+        let number = self::number(value).range(range).suffix(" %");
         number_field(ui, vec2(NUMBER, height), number.update_while_editing(false));
         slider
     })
@@ -3072,7 +3160,7 @@ pub fn modal_close(ui: &mut Ui) {
     let id = ui.scope_id().with("close the modal");
     let response = ui.interact(rect, id, Sense::click());
     paint_icon_button_of(ui, rect, &response, Icon::Close, 20.0);
-    if response.hint("Close").clicked() {
+    if response.hint(tr!("common-close")).clicked() {
         ui.close();
     }
 }

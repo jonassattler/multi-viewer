@@ -18,6 +18,7 @@ use tsmodel::{
 };
 
 use crate::text::quoted;
+use crate::tr;
 
 pub type FileId = u32;
 
@@ -496,15 +497,15 @@ pub enum Pick {
 impl Pick {
     fn title(self) -> &'static str {
         match self {
-            Pick::Open => "Open measurement files",
-            Pick::Dbc(_) => "Load DBC",
-            Pick::DbcAll => "Load DBC for all files",
-            Pick::Interpreter => "Python interpreter",
-            Pick::Environment => "Folder of a Python environment",
-            Pick::Scripts => "Folder of the post processing scripts",
-            Pick::Watermark => "Image of the watermark",
-            Pick::Map { copy: true } => "Map to copy",
-            Pick::Map { copy: false } => "Map to use where it is",
+            Pick::Open => tr!("chrome-pick-open"),
+            Pick::Dbc(_) => tr!("chrome-pick-dbc"),
+            Pick::DbcAll => tr!("chrome-pick-dbc-all"),
+            Pick::Interpreter => tr!("chrome-pick-python"),
+            Pick::Environment => tr!("chrome-pick-environment"),
+            Pick::Scripts => tr!("chrome-pick-scripts"),
+            Pick::Watermark => tr!("chrome-pick-watermark"),
+            Pick::Map { copy: true } => tr!("chrome-pick-map-copy"),
+            Pick::Map { copy: false } => tr!("chrome-pick-map-use"),
         }
     }
 }
@@ -536,8 +537,11 @@ impl Jobs {
         let tx = self.tx.clone();
         let busy = self.busy.clone();
         let repaint = self.repaint.clone();
+        // What it finds may be said to the user.
+        let locale = crate::i18n::current();
         busy.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
+            crate::i18n::set(locale);
             let send = |msg: Msg| {
                 let _ = tx.send(msg);
                 if let Some(ctx) = &repaint {
@@ -600,7 +604,7 @@ pub fn open_job(
         let open = || tsio::open_watched(&path, &options, &progress).map_err(quoted);
         // A panic is a bug, but must not leave the file "opening" for ever.
         let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open))
-            .unwrap_or_else(|_| Err("the reader failed on it (a bug)".to_owned()));
+            .unwrap_or_else(|_| Err(tr!("chrome-file-bug").to_owned()));
         let handle = match opened {
             Ok(h) => h,
             Err(e) => {
@@ -699,7 +703,7 @@ pub fn series_job(
 fn prepare(handle: &DatasetHandle, id: SeriesId) -> Result<Arc<Prepared>, String> {
     let values = handle.series(id).map_err(quoted)?;
     if !values.dtype().is_plottable() {
-        return Err(format!("{} values cannot be plotted", values.dtype()));
+        return Err(tr!("plots-no-values", dtype = values.dtype().to_string()));
     }
     let time = handle.time_of(id).map_err(quoted)?;
     // Reckoned when they were read.
@@ -753,7 +757,7 @@ pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
             dialog = dialog.set_directory(dir);
         }
         dialog = dialog.set_title(purpose.title());
-        let all = |d: rfd::FileDialog| d.add_filter("All files", &["*"]);
+        let all = |d: rfd::FileDialog| d.add_filter(tr!("chrome-filter-all"), &["*"]);
         let one = |picked: Option<PathBuf>| picked.into_iter().collect();
         let paths = match purpose {
             Pick::Open => {
@@ -762,7 +766,7 @@ pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
                     "parquet", "pq", "h5", "H5", "hdf5", "hdf", "he5", "nc", "mat", "csv", "CSV",
                     "tsv", "TSV", "tab",
                 ];
-                let dialog = all(dialog.add_filter("Measurement files", &formats));
+                let dialog = all(dialog.add_filter(tr!("chrome-filter-data"), &formats));
                 dialog.pick_files().unwrap_or_default()
             }
             Pick::Dbc(_) | Pick::DbcAll => {
@@ -770,14 +774,14 @@ pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
             }
             Pick::Watermark => {
                 let formats = ["png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "svg", "SVG"];
-                one(all(dialog.add_filter("Images", &formats)).pick_file())
+                one(all(dialog.add_filter(tr!("chrome-filter-images"), &formats)).pick_file())
             }
             Pick::Map { .. } => {
                 let formats = ["mbtiles", "MBTILES", "MBTiles"];
-                one(all(dialog.add_filter("Maps (MBTiles)", &formats)).pick_file())
+                one(all(dialog.add_filter(tr!("chrome-filter-maps"), &formats)).pick_file())
             }
             Pick::Interpreter if cfg!(windows) => {
-                one(all(dialog.add_filter("Programs", &["exe"])).pick_file())
+                one(all(dialog.add_filter(tr!("chrome-filter-programs"), &["exe"])).pick_file())
             }
             Pick::Interpreter => one(dialog.pick_file()),
             Pick::Environment | Pick::Scripts => one(dialog.pick_folder()),

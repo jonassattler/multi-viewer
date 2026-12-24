@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::sheet::{Extent, MOST_PIXELS};
 use crate::carbon;
+use crate::tr;
 
 /// Width to height.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +31,7 @@ impl Ratio {
             Ratio::Three => "3:2",
             Ratio::Square => "1:1",
             Ratio::Cinema => "21:9",
-            Ratio::Free => "Free",
+            Ratio::Free => tr!("export-ratio-free"),
         }
     }
 
@@ -134,18 +135,18 @@ impl Unit {
     }
 
     /// The sizes there are names for.
-    pub fn presets(self) -> &'static [(&'static str, [f64; 2])] {
+    pub fn presets(self) -> Vec<(&'static str, [f64; 2])> {
         match self {
-            Unit::Pixels => &[
+            Unit::Pixels => vec![
                 ("HD", [1280.0, 720.0]),
                 ("Full HD", [1920.0, 1080.0]),
                 ("1440p", [2560.0, 1440.0]),
                 ("4K", [3840.0, 2160.0]),
             ],
             // A journal's one column and two, and a sheet of paper lying.
-            Unit::Millimetres => &[
-                ("One Column", [89.0, 66.8]),
-                ("Two Columns", [183.0, 102.9]),
+            Unit::Millimetres => vec![
+                (tr!("export-one-column"), [89.0, 66.8]),
+                (tr!("export-two-columns"), [183.0, 102.9]),
                 ("A4", [297.0, 210.0]),
             ],
         }
@@ -221,8 +222,8 @@ impl Size {
 
     /// The name of the size it has, if it has one.
     pub fn preset(&self) -> Option<&'static str> {
-        let presets = self.unit.presets().iter();
-        presets.copied().find(|(_, sides)| self.sides().are(*sides)).map(|(name, _)| name)
+        let mut presets = self.unit.presets().into_iter();
+        presets.find(|(_, sides)| self.sides().are(*sides)).map(|(name, _)| name)
     }
 
     /// Whether it is that of some pixels on the screen.
@@ -323,12 +324,12 @@ mod tests {
         for unit in [Unit::Pixels, Unit::Millimetres] {
             size.unit = unit;
             for (name, sides) in unit.presets() {
-                size.sides_mut().set_both(*sides, unit);
-                assert_eq!(size.preset(), Some(*name));
+                size.sides_mut().set_both(sides, unit);
+                assert_eq!(size.preset(), Some(name));
                 let ratio = size.sides().ratio;
-                assert_eq!(ratio == Ratio::Free, *name == "A4", "{name}");
+                assert_eq!(ratio == Ratio::Free, name == "A4", "{name}");
                 size.sides_mut().set_width(sides[0], unit);
-                assert_eq!(size.preset(), Some(*name), "{:?}", size.sides());
+                assert_eq!(size.preset(), Some(name), "{:?}", size.sides());
             }
         }
     }

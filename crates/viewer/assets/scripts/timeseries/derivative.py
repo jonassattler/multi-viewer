@@ -23,3 +23,15 @@ def process(series):
         # Of values in no unit the derivative is in none either.
         "unit": f"{series.unit}/{per}" if series.unit else None,
     }
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Ableitung",
+        "description": "Ableitung nach der Zeit, aus den Abtastwerten beiderseits jedes Punktes.",
+        "notes": (
+            "Für die zweite Ableitung führen Sie das Skript mit seinem eigenen Ergebnis noch "
+            "einmal aus."
+        ),
+    },
+}

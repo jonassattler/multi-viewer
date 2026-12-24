@@ -16,7 +16,6 @@ use super::charts::{self, Chart, Over};
 use super::paint::{self, Frame, Hot, Widths};
 use super::picture::{self, Drawn};
 use super::table::{whole, By, Key, Mark, Reference, Shown, State, Table, View};
-use crate::ai::pane::{ASK_AI, ASK_AI_HINT};
 use crate::analysis::carry::{self, Hand, Room};
 use crate::analysis::layout::{Divider, Holds, Page, PageId, Pages, Place, Refused};
 use crate::analysis::tabs::{self, Bar, Menu};
@@ -26,12 +25,14 @@ use crate::chrome;
 use crate::colourmap::Swatch;
 use crate::export::Subject;
 use crate::files::{FileId, SeriesKey};
+use crate::i18n;
 use crate::layout::{Dragged, Item, ItemId};
 use crate::names::Name;
 use crate::pane::{BAR_GAP, BAR_H, MARGIN};
 use crate::plot_header::{self, menu_button, Drag, BUTTON_GAP};
 use crate::post;
 use crate::text;
+use crate::tr;
 use crate::units;
 
 /// The bar over a table, as high as a row is.
@@ -46,15 +47,6 @@ const TAG_H: f32 = 24.0;
 const TAG: f32 = 208.0;
 const TAG_PAD: f32 = 8.0;
 const TAG_GAP: f32 = 2.0;
-
-/// What is in the menus, for the tests too.
-pub const RELATIVE: &str = "Relative to This";
-pub const ABSOLUTE: &str = "Clear Relative";
-pub const HIDE: &str = "Hide Repeating";
-/// Before what everything is relative to.
-pub const RELATIVE_TO: &str = "Values relative to";
-pub const AS_TEXT: &str = "Copy as Text";
-pub const AS_CSV: &str = "Save as CSV";
 
 /// Where a table was drawn last frame.
 #[derive(Clone, Debug)]
@@ -262,17 +254,15 @@ impl KpiState {
     }
 
     /// Put the values of some tables on the clipboard, one below the other.
-    fn copy_text(&self, ui: &Ui, items: &[ItemId], acts: &mut Vec<Action>) {
+    fn copy_text(&self, ui: &Ui, items: &[ItemId], app: &App, acts: &mut Vec<Action>) {
         let kept: Vec<&Kept> = items.iter().filter_map(|id| self.kept.get(id)).collect();
-        let texts: Vec<String> = kept.iter().map(|kept| picture::tabbed(&kept.table)).collect();
+        let sheet = app.settings.locale.sheet;
+        let texts: Vec<String> =
+            kept.iter().map(|kept| picture::tabbed(&kept.table, sheet)).collect();
         ui.ctx().copy_text(texts.join("\n"));
         let rows: usize = kept.iter().map(|kept| kept.table.rows.len()).sum();
-        let what = match kept.len() {
-            1 => "Table".to_owned(),
-            n => format!("{n} tables"),
-        };
-        let s = if rows == 1 { "" } else { "s" };
-        acts.push(Action::Copied(format!("{what} copied as text, {rows} row{s}")));
+        let copied = tr!("kpi-copied", tables = kept.len(), rows = rows);
+        acts.push(Action::Copied(copied));
     }
 
     // --- drawing -------------------------------------------------------------------------------
@@ -287,7 +277,7 @@ impl KpiState {
         let rects: Vec<(ItemId, Rect)> = self.last.tables.iter().map(|t| (t.id, t.rect)).collect();
         if let Some(id) = plot_header::copied_over(ui, &rects) {
             match self.view(id).shown {
-                Shown::Table => self.copy_text(ui, &[id], acts),
+                Shown::Table => self.copy_text(ui, &[id], app, acts),
                 Shown::Bars | Shown::Donuts => acts.push(Action::CopyPlot(id)),
             }
         }
@@ -299,7 +289,7 @@ impl KpiState {
         if self.last.bar.as_text {
             let page = self.pages.active();
             let items: Vec<ItemId> = page.items().into_iter().map(|item| item.id).collect();
-            self.copy_text(ui, &items, acts);
+            self.copy_text(ui, &items, app, acts);
         }
         let area = full.with_min_y(bar.bottom() + BAR_GAP);
         self.last.area = area;
@@ -319,8 +309,8 @@ impl KpiState {
         carry::dividers(ui, &mut self.pages, &dividers, area);
         if tables.is_empty() {
             let hint = match app.files.is_empty() {
-                true => "Open files with Open… or drop them onto the window",
-                false => "Hover over a time series, a group or a file on the left and add KPIs",
+                true => tr!("plots-empty-files"),
+                false => tr!("kpi-empty"),
             };
             carbon::say_in(ui, area, hint);
         }
@@ -404,13 +394,13 @@ impl KpiState {
             let job = name.job(font, t.text_primary);
             ui.fonts_mut(|f| f.layout_job(job).size().x).ceil()
         };
-        let named = carbon::checkbox_width(ui, HIDE);
+        let named = carbon::checkbox_width(ui, tr!("kpi-hide"));
         let fits = InBar {
             title: wide(&called, &title),
             hide: named,
             lists: lists[0] + lists[1],
             tag: relative_to.map(|to| {
-                let words = Name::plain(RELATIVE_TO.to_owned());
+                let words = Name::plain(tr!("kpi-relative-to").to_owned());
                 [wide(&words, &carbon::sans(carbon::BODY)), wide(to, &carbon::sans(carbon::LABEL))]
             }),
         }
@@ -465,11 +455,11 @@ impl KpiState {
         let taken = bar.with_min_x(at.left() - wide);
         plot_header::not_dragged(ui, taken, Id::unique(("set for table", item.id)));
         let id = Id::unique(("remove table", item.id));
-        if chrome::close_button(ui, out.close, id, "Remove the table and its KPIs").clicked() {
+        if chrome::close_button(ui, out.close, id, tr!("kpi-remove-table")).clicked() {
             acts.push(Action::RemoveItem(item.id));
         }
 
-        self.export(ui, item, view.shown, out.export, acts);
+        self.export(ui, app, item, view.shown, out.export, acts);
         let menu = &mut self.last.menu;
         let is_named = fits.named;
         let mut right = match fits.lists_below {
@@ -481,11 +471,11 @@ impl KpiState {
         let middle = egui::Layout::left_to_right(egui::Align::Center);
         let mut cui =
             ui.new_child(UiBuilder::new().max_rect(at).layout(middle).id_salt(("hide", item.id)));
-        let hide = carbon::checkbox(&mut cui, &mut view.hide, if is_named { HIDE } else { "" });
+        let hide =
+            carbon::checkbox(&mut cui, &mut view.hide, if is_named { tr!("kpi-hide") } else { "" });
         out.hide = hide.rect;
-        let hint = "Leave out of the labels what all rows have in common: it is said over them \
-                    instead";
-        hide.hint(if is_named { hint.to_owned() } else { format!("{HIDE}: {hint}") });
+        let hint = tr!("kpi-hide.hint");
+        hide.hint(if is_named { hint.to_owned() } else { format!("{}: {hint}", tr!("kpi-hide")) });
 
         // What is picked from a list, at the left of what was drawn before it.
         let mut pick = |ui: &mut Ui, id: &str, now: &str, all: &[&str], wide: f32, hint: &str| {
@@ -510,12 +500,12 @@ impl KpiState {
             (rect, picked)
         };
         if in_chart {
-            let hint = format!("What is together. {}", view.by.hint());
+            let hint = tr!("kpi-by.hint", by = view.by.hint());
             let (rect, picked) = pick(ui, "chart by", view.by.label(), &by, lists[1], &hint);
             out.by = rect;
             view.by = picked.map_or(view.by, |i| By::ALL[i]);
         }
-        let hint = "What the KPIs are drawn as";
+        let hint = tr!("kpi-shown.hint");
         let now = view.shown.label();
         let (rect, picked) = pick(ui, "table shown as", now, &shown, lists[0], hint);
         out.shown = rect;
@@ -524,17 +514,25 @@ impl KpiState {
     }
 
     /// What makes a text or a picture of a table.
-    fn export(&mut self, ui: &Ui, item: &Item, shown: Shown, rect: Rect, acts: &mut Vec<Action>) {
-        let hint = "Export the table: copy it, or save it as text or as a picture";
+    fn export(
+        &mut self,
+        ui: &Ui,
+        app: &App,
+        item: &Item,
+        shown: Shown,
+        rect: Rect,
+        acts: &mut Vec<Action>,
+    ) {
+        let hint = tr!("kpi-export.hint");
         let id = Id::unique(("table export", item.id));
         let response = menu_button(ui, rect, id, Icon::Export, hint);
         let keys = plot_header::copy_keys(ui);
         let over = |of: Shown, what: &str| match (of == Shown::Table) == (shown == Shown::Table) {
-            true => format!("{what}. {keys} does too, over it"),
+            true => tr!("kpi-with-keys", what = what, keys = keys),
             false => what.to_owned(),
         };
-        let text = over(Shown::Table, "Copy its values for a spreadsheet, all digits of them");
-        let picture = over(Shown::Bars, "Copy it as a picture, as it is shown");
+        let text = over(Shown::Table, tr!("kpi-as-text.hint"));
+        let picture = over(Shown::Bars, tr!("kpi-copy-picture.hint"));
         let mut as_text = false;
         carbon::menu(&response).show(|ui| {
             let mut entry = |ui: &mut Ui, name: &str, hint: &str| {
@@ -546,23 +544,23 @@ impl KpiState {
                 }
                 clicked
             };
-            as_text = entry(ui, AS_TEXT, &text);
-            if entry(ui, AS_CSV, "Write its values into a file, with whole paths and units") {
+            as_text = entry(ui, tr!("kpi-as-text"), &text);
+            if entry(ui, tr!("kpi-as-csv"), tr!("kpi-as-csv.hint")) {
                 acts.push(Action::SaveCsv(item.id));
             }
             carbon::menu_divider(ui);
-            if entry(ui, "Copy Picture", &picture) {
+            if entry(ui, tr!("kpi-copy-picture"), &picture) {
                 acts.push(Action::CopyPlot(item.id));
             }
-            if entry(ui, "Save Picture", "Save it as it is shown: PNG, JPG, SVG or PDF") {
+            if entry(ui, tr!("kpi-save-picture"), tr!("plots-save.hint")) {
                 acts.push(Action::SavePlot(item.id));
             }
-            if entry(ui, "Export Picture…", "Set its size, title and theme first") {
+            if entry(ui, tr!("kpi-export-picture"), tr!("kpi-export-picture.hint")) {
                 acts.push(Action::Export(item.id));
             }
         });
         if as_text {
-            self.copy_text(ui, &[item.id], acts);
+            self.copy_text(ui, &[item.id], app, acts);
         }
     }
 
@@ -638,7 +636,7 @@ impl KpiState {
         let mut heads: Vec<(usize, Response)> = Vec::new();
         for c in frame.columns() {
             let rect = frame.head(c).intersect(frame.at.with_min_x(values.left()));
-            let id = Id::unique(("column of table", item.id, &table.columns[c].name));
+            let id = Id::unique(("column of table", item.id, table.columns[c].name.original()));
             let response = ui.interact(rect, id, Sense::click());
             if response.hovered() {
                 hot.head = Some(c);
@@ -690,19 +688,16 @@ impl KpiState {
             let column = &table.columns[c];
             out.heads.push((column.label(), response.rect));
             if response.clicked() {
-                view.sort(Key::Column(column.name.clone()));
+                view.sort(Key::Column(column.name.original().to_owned()));
             }
-            let to = Reference::Column(column.name.clone());
+            let to = Reference::Column(column.name.original().to_owned());
             let menu = &mut self.last.menu;
             carbon::context_menu(&response).show(|ui| relative_item(ui, view, to, menu));
-            let units = match column.unit {
-                Some(_) => "",
-                None => "\nIts values are in different units, each beside its own",
-            };
-            response.hint(format!(
-                "{}{units}\nClick to sort by it, right click to have every row relative to it",
-                column.label()
-            ));
+            let mut hint = column.label();
+            if column.unit.is_none() {
+                hint = format!("{hint}\n{}", tr!("kpi-units-differ"));
+            }
+            response.hint(format!("{hint}\n{}", tr!("kpi-column.hint")));
         }
         out.corner = corner.rect;
         if corner.clicked() {
@@ -710,10 +705,8 @@ impl KpiState {
         }
         let all = super::table::written(&table.corner);
         let hint = match table.corner.is_empty() {
-            true => Name::plain("Where the KPIs are from\nClick to sort by it"),
-            false => Name::plain("What all rows have in common: ")
-                .and(&all)
-                .with("\nClick to sort the rows by the rest"),
+            true => Name::plain(tr!("kpi-corner.hint")),
+            false => Name::around("kpi-corner-common.hint", &all),
         };
         corner.hint(hint);
 
@@ -738,7 +731,7 @@ impl KpiState {
                 let rect = frame.cell(r, c).intersect(values);
                 if !rect.is_negative() {
                     let text = table.said(r, c).unwrap_or_default();
-                    out.cells.push((row.id, table.columns[c].name.clone(), text, rect));
+                    out.cells.push((row.id, table.columns[c].name.to_string(), text, rect));
                 }
             }
         }
@@ -769,8 +762,7 @@ impl KpiState {
         let chart = Chart::of(table, view, |i| app.column_colours(i));
         if chart.panels.is_empty() {
             let waits = table.rows.iter().any(|row| row.state == State::Waits);
-            let why =
-                if waits { "The KPIs are being made…" } else { "There are no values to draw" };
+            let why = if waits { tr!("kpi-making") } else { tr!("kpi-no-values") };
             carbon::say_in(ui, body, why);
             return;
         }
@@ -783,6 +775,7 @@ impl KpiState {
         let foot = body.with_min_y(body.bottom() - high).with_min_x(left);
         let over = body.with_max_y(foot.top() - 12.0);
         let ruler = self.ruler.get_or_insert_with(crate::figure::base_figure);
+        crate::figure::numbered(ruler, i18n::current().decimal);
         let laid = chart.lay_scrolled(&ctx, ruler, over.size());
 
         let mut hot: Option<Over> = None;
@@ -841,7 +834,7 @@ impl KpiState {
             for (place, bit) in &laid.bits {
                 let p = place.middle() + at.to_vec2();
                 if room.contains(p) {
-                    let name = table.columns[bit.column].name.clone();
+                    let name = table.columns[bit.column].name.to_string();
                     let rect = Rect::from_center_size(p, Vec2::splat(2.0));
                     let text = super::table::value(bit.value);
                     out.cells.push((table.rows[bit.row].id, name, text, rect));
@@ -897,7 +890,7 @@ impl KpiState {
                     let text = laid.texts.iter().find(near);
                     let rect = text.map_or(response.rect, |text| text.rect.translate(at.to_vec2()));
                     carbon::only_at(&response, rect)
-                        .hint(format!("{name}\nRight click to have every row relative to it"));
+                        .hint(format!("{name}\n{}", tr!("kpi-row.hint")));
                 }
                 _ => {}
             }
@@ -933,21 +926,21 @@ impl KpiState {
         carbon::context_menu(&response).show(|ui| {
             relative_item(ui, view, Reference::Row(row.id), menu);
             carbon::menu_divider(ui);
-            let settings = carbon::menu_item(ui, "Settings");
-            menu.push(("Settings".to_owned(), settings.rect));
-            if settings.hint("The settings of the script that made it").clicked() {
+            let settings = carbon::menu_item(ui, tr!("kpi-settings"));
+            menu.push((tr!("kpi-settings").to_owned(), settings.rect));
+            if settings.hint(tr!("post-settings.hint")).clicked() {
                 open_settings = true;
                 ui.close();
             }
-            let ask = carbon::menu_item(ui, ASK_AI);
-            menu.push((ASK_AI.to_owned(), ask.rect));
-            if ask.hint(ASK_AI_HINT).clicked() {
+            let ask = carbon::menu_item(ui, tr!("ai-ask"));
+            menu.push((tr!("ai-ask").to_owned(), ask.rect));
+            if ask.hint(tr!("ai-ask.hint")).clicked() {
                 acts.push(Action::AskAi(vec![key.into()]));
                 ui.close();
             }
             carbon::menu_divider(ui);
-            let remove = carbon::menu_danger_item(ui, "Remove");
-            menu.push(("Remove".to_owned(), remove.rect));
+            let remove = carbon::menu_danger_item(ui, tr!("kpi-remove"));
+            menu.push((tr!("kpi-remove").to_owned(), remove.rect));
             if remove.clicked() {
                 acts.push(Action::RemoveResult(row.id));
                 ui.close();
@@ -966,10 +959,7 @@ impl KpiState {
             }
         }
         if !response.dragged() {
-            let hint = whole(&row.path).with(
-                "\nClick to see how it was made, right click for its settings. Drag it to another \
-                 table, or beside one to have a table of its own",
-            );
+            let hint = whole(&row.path).with("\n").with(tr!("kpi-label.hint"));
             let hint = match &row.state {
                 State::Failed(why) => Name::plain(format!("{why}\n")).and(&hint),
                 _ => hint,
@@ -986,18 +976,18 @@ fn tip(chart: &Chart, table: &Table, by: By, (r, c): (usize, usize), dark: bool)
     let line = |label: &str, value: Name| TipLine { label: label.to_owned(), value, colour: None };
     let value = row.cells[c].unwrap_or_default();
     let said = format!("{}{}", text::number(value), value_unit(&row.units[c]));
-    let of_row = line("Row", whole(&row.path));
-    let of_kpi = line("KPI", Name::plain(column.name.clone()));
+    let of_row = line(tr!("kpi-tip-row"), whole(&row.path));
+    let of_kpi = line(tr!("kpi-tip-kpi"), Name::plain(column.name.as_str()));
     let (first, mut last) = if by == By::Row { (of_row, of_kpi) } else { (of_kpi, of_row) };
     let part = if by == By::Row { c } else { r };
     last.colour = Some(chart.parts[part].colours[usize::from(dark)]);
-    let mut lines = vec![first, line("Value", Name::plain(said))];
+    let mut lines = vec![first, line(tr!("kpi-tip-value"), Name::plain(said))];
     if chart.donuts {
         let groups = chart.panels.iter().flat_map(|p| &p.groups);
         let is = |g: &&charts::Group| g.bits.iter().any(|b| (b.row, b.column) == (r, c));
         if let Some(group) = { groups }.find(is) {
             let all: f64 = group.bits.iter().map(|b| b.value).sum();
-            lines.push(line("Share", Name::plain(charts::percent(value / all))));
+            lines.push(line(tr!("kpi-tip-share"), Name::plain(charts::percent(value / all))));
         }
     }
     lines.push(last);
@@ -1007,17 +997,15 @@ fn tip(chart: &Chart, table: &Table, by: By, (r, c): (usize, usize), dark: bool)
 /// What a value is, whole.
 fn told(table: &Table, r: usize, c: usize) -> Name {
     let (row, column) = (&table.rows[r], &table.columns[c]);
-    let value = row.cells[c].map_or_else(|| "empty".to_owned(), text::number);
+    let value = row.cells[c].map_or_else(|| tr!("kpi-empty-value").to_owned(), text::number);
     let unit = value_unit(&row.units[c]);
-    Name::plain(format!("{} of ", column.name))
-        .and(&whole(&row.path))
-        .with(&format!("\n{value}{unit}"))
+    Name::plain(column.name.as_str()).of(&whole(&row.path)).with(&format!("\n{value}{unit}"))
 }
 
 /// What everything is relative to where that is a row, a column or a value of a table as it is now.
 fn reference(table: &Table, mark: Mark) -> Option<Reference> {
     let row = mark.row.map(|r| table.rows[r].id);
-    let column = mark.column.map(|c| table.columns[c].name.clone());
+    let column = mark.column.map(|c| table.columns[c].name.original().to_owned());
     match (row, column) {
         (Some(row), Some(column)) => Some(Reference::Value(row, column)),
         (Some(row), None) => Some(Reference::Row(row)),
@@ -1047,7 +1035,7 @@ fn key_of(id: FileId) -> SeriesKey {
 pub(super) fn name_of(app: &App, item: &Item) -> Name {
     let mut names: Vec<Name> = Vec::new();
     for d in item.members.iter().filter_map(|key| app.result(key.file)) {
-        let name = app.marked_if_ai(d.key(), Name::plain(d.name.clone()));
+        let name = app.marked_if_ai(d.key(), Name::plain(d.name.as_str()));
         if !names.contains(&name) {
             names.push(name);
         }
@@ -1059,14 +1047,10 @@ pub(super) fn name_of(app: &App, item: &Item) -> Name {
 fn relative_item(ui: &mut Ui, view: &mut View, to: Reference, menu: &mut Menu) {
     let is = view.relative.as_ref() == Some(&to);
     let (name, hint) = match (is, &to) {
-        (true, _) => (ABSOLUTE, "Show the values as they are again"),
-        (_, Reference::Value(..)) => (RELATIVE, "Divide every value of the table by this one"),
-        (_, Reference::Column(_)) => {
-            (RELATIVE, "Divide the values of each row by the one it has in this column")
-        }
-        (_, Reference::Row(_)) => {
-            (RELATIVE, "Divide the values of each column by the one in this row")
-        }
+        (true, _) => (tr!("kpi-absolute"), tr!("kpi-absolute.hint")),
+        (_, Reference::Value(..)) => (tr!("kpi-relative"), tr!("kpi-relative-value.hint")),
+        (_, Reference::Column(_)) => (tr!("kpi-relative"), tr!("kpi-relative-column.hint")),
+        (_, Reference::Row(_)) => (tr!("kpi-relative"), tr!("kpi-relative-row.hint")),
     };
     let item = carbon::menu_item(ui, name);
     menu.push((name.to_owned(), item.rect));
@@ -1075,9 +1059,9 @@ fn relative_item(ui: &mut Ui, view: &mut View, to: Reference, menu: &mut Menu) {
         ui.close();
     }
     if view.relative.is_some() && !is {
-        let clear = carbon::menu_item(ui, ABSOLUTE);
-        menu.push((ABSOLUTE.to_owned(), clear.rect));
-        if clear.hint("Show the values as they are again").clicked() {
+        let clear = carbon::menu_item(ui, tr!("kpi-absolute"));
+        menu.push((tr!("kpi-absolute").to_owned(), clear.rect));
+        if clear.hint(tr!("kpi-absolute.hint")).clicked() {
             view.relative = None;
             ui.close();
         }
@@ -1157,7 +1141,8 @@ fn relative_tag(ui: &mut Ui, id: ItemId, at: Pos2, room: f32, to: &Name) -> (Rec
     let t = carbon::of(ui);
     let cy = at.y;
     let font = carbon::sans(carbon::BODY);
-    let says = ui.painter().layout_no_wrap(RELATIVE_TO.to_owned(), font, t.text_secondary);
+    let says =
+        ui.painter().layout_no_wrap(tr!("kpi-relative-to").to_owned(), font, t.text_secondary);
     let left = at.x + says.size().x.ceil() + TAG_PAD;
     carbon::paint_centred(ui.painter(), at.x, cy, says, carbon::BODY, t.text_secondary);
 
@@ -1187,7 +1172,7 @@ fn relative_tag(ui: &mut Ui, id: ItemId, at: Pos2, room: f32, to: &Name) -> (Rec
         ui.painter().circle_stroke(close.center(), H / 2.0 - 1.0, Stroke::new(2.0, t.focus));
     }
     let clicked = response.clicked();
-    response.hint("Show the values as they are again");
+    response.hint(tr!("kpi-absolute.hint"));
     (close, clicked)
 }
 
@@ -1202,7 +1187,7 @@ fn tools(
     menu: &mut Menu,
 ) -> f32 {
     let empty = page.root.is_none();
-    let named = (bar.width() >= 700.0).then_some("Export");
+    let named = (bar.width() >= 700.0).then_some(tr!("kpi-export"));
     let wide = named.map_or(BAR_H, |name| carbon::tool_width(ui, name));
     out.export = bar.with_min_x(bar.right() - wide);
     let id = Id::unique("export tables");
@@ -1210,13 +1195,13 @@ fn tools(
     if !empty {
         carbon::menu(&export).show(|ui| {
             let items = [
-                ("Copy Tab", "Copy all tables of this tab as one picture", Action::CopyAll),
-                ("Save Tab", "Save them as one picture: PNG, JPG, SVG or PDF", Action::SaveAll),
-                ("Export Tab…", "Set its size, title and theme first", Action::ExportAll),
+                (tr!("kpi-copy-tab"), tr!("kpi-copy-tab.hint"), Action::CopyAll),
+                (tr!("kpi-save-tab"), tr!("kpi-save-tab.hint"), Action::SaveAll),
+                (tr!("kpi-export-tab"), tr!("kpi-export-picture.hint"), Action::ExportAll),
             ];
-            let text = carbon::menu_item(ui, AS_TEXT);
-            menu.push((AS_TEXT.to_owned(), text.rect));
-            let hint = "Copy the values of all tables for a spreadsheet, one below the other";
+            let text = carbon::menu_item(ui, tr!("kpi-as-text"));
+            menu.push((tr!("kpi-as-text").to_owned(), text.rect));
+            let hint = tr!("kpi-as-text-all.hint");
             if text.hint(hint).clicked() {
                 out.as_text = true;
                 ui.close();
@@ -1232,7 +1217,7 @@ fn tools(
             }
         });
     }
-    export.hint("Copy or save the tables of this tab");
+    export.hint(tr!("kpi-export-tab.hint"));
     let bar = bar.with_max_x(out.export.left() - 8.0);
     out.equalize = bar.with_min_x(bar.right() - BAR_H);
     let id = Id::unique("equalize tables");
@@ -1240,7 +1225,7 @@ fn tools(
     if !empty && same.clicked() {
         acts.push(Action::Equalize);
     }
-    same.hint("Equalize: give the tables beside one another the same room");
+    same.hint(tr!("kpi-equalize.hint"));
     out.equalize.left() - MARGIN
 }
 

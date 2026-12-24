@@ -5,11 +5,12 @@ use egui::{vec2, CornerRadius, Rect, RichText, Sense, Ui, UiBuilder, Vec2};
 use serde_json::Value;
 
 use super::browse::{self, Browse};
-use super::ui::{field, field_name, none_of, range_field, sentence, to_all, FIELD_W, START};
+use super::ui::{field, field_name, none_of, range_field, sentence, to_all, FIELD_W};
 use super::{Changed, MadeOf, Order, Range, Registry, Script, ScriptKind};
 use crate::app::{Action, App};
 use crate::carbon::{self, Button, Hint, Severity};
 use crate::names::Name;
+use crate::tr;
 
 /// The dialog while it is open.
 pub struct Derive {
@@ -110,7 +111,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     let height = (ctx.content_rect().height() - REST_H).clamp(120.0, BODY_H);
     let app_ref = &*app;
     let modal = carbon::modal(ctx, "start postprocessing", width, |ui| {
-        carbon::modal_body(ui, START, |ui| {
+        carbon::modal_body(ui, tr!("post-start"), |ui| {
             geom.source = made_of(ui, app_ref, draft.source);
             ui.add_space(8.0);
             let all = app_ref.scripts_for(draft.source);
@@ -133,7 +134,10 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
         let [cancel, add] = carbon::button_row(
             ui,
             width,
-            [(Button::secondary("Cancel"), true), (Button::primary("Add"), can)],
+            [
+                (Button::secondary(tr!("common-cancel")), true),
+                (Button::primary(tr!("post-add")), can),
+            ],
         );
         (geom.cancel, geom.add) = (cancel.rect, add.rect);
         if cancel.clicked() {
@@ -177,9 +181,9 @@ fn made_of(ui: &mut Ui, app: &App, source: MadeOf) -> Rect {
     ui.painter().rect_filled(mark, CornerRadius::ZERO, t.interactive);
 
     let what = match source {
-        MadeOf::Series(_) => "Selected Series",
-        MadeOf::Group(..) => "Selected Group",
-        MadeOf::File(_) => "Selected File",
+        MadeOf::Series(_) => tr!("post-selected-series"),
+        MadeOf::Group(..) => tr!("post-selected-group"),
+        MadeOf::File(_) => tr!("post-selected-file"),
     };
     let (left, right) = (rect.left() + 16.0, rect.right() - 16.0);
     let line = |y: f32, name: &Name, font: egui::FontId, ink, right: f32| {
@@ -214,7 +218,7 @@ fn scripts(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom, acts: &m
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.add(carbon::spinner(ui, 16.0));
-                ui.label("Reading the scripts…");
+                ui.label(tr!("post-reading"));
             });
             return;
         }
@@ -228,8 +232,8 @@ fn scripts(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom, acts: &m
     if all.is_empty() {
         ui.label(none_of(app, None));
         ui.add_space(8.0);
-        let add = ui.add(Button::secondary("Add Example Scripts"));
-        geom.list.scripts.push(("Add Example Scripts".to_owned(), add.rect));
+        let add = ui.add(Button::secondary(tr!("post-add-examples")));
+        geom.list.scripts.push((tr!("post-add-examples").to_owned(), add.rect));
         if add.clicked() {
             acts.push(Action::AddExamples);
         }
@@ -250,7 +254,7 @@ fn script(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom) {
         }
         ui.add_space(8.0);
         let salt = ("derive", draft.source);
-        for setting in &s.settings {
+        for setting in s.settings.iter() {
             let now = draft.settings.get(&setting.name).unwrap_or(&setting.default).clone();
             let of = Some(draft.source);
             let (rect, new) = field(ui, app, salt, of, setting, &now, &mut geom.options);
@@ -282,11 +286,11 @@ pub(super) fn about(ui: &mut Ui, s: &Script) -> bool {
         carbon::paint_icon(ui.painter(), rect, s.kind.icon(), s.kind.colour(t));
         if let Some(by) = &s.ai {
             carbon::ai_label(ui, carbon::AI_MINI, |ui| {
-                let what = format!("The script \"{}\" was written by an AI.", s.name);
+                let what = tr!("post-by-ai", script = s.name);
                 crate::ai::label::explain(ui, &what, by);
             });
         }
-        let name = RichText::new(&s.name).font(carbon::semibold(carbon::BODY));
+        let name = RichText::new(s.name.as_str()).font(carbon::semibold(carbon::BODY));
         ui.add(egui::Label::new(name.color(s.kind.colour(t))).truncate());
     });
     if let Some(error) = &s.error {
@@ -302,10 +306,11 @@ pub(super) fn about(ui: &mut Ui, s: &Script) -> bool {
 /// Another name for what is made.
 pub(super) fn alias_field(ui: &mut Ui, alias: &mut String) -> Rect {
     ui.horizontal(|ui| {
-        field_name(ui, "Alias");
+        field_name(ui, tr!("common-alias"));
         let size = vec2(FIELD_W, 24.0);
-        let field = carbon::text_field(ui, alias, "alias of what is made", "None", size);
-        field.hint("Another name for it, shown in italics before its own").rect
+        let field =
+            carbon::text_field(ui, alias, "alias of what is made", tr!("tree-alias-none"), size);
+        field.hint(tr!("tree-set-alias.hint")).rect
     })
     .inner
 }

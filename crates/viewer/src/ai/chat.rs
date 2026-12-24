@@ -13,6 +13,7 @@ use super::store::{self, Head, Kept};
 use super::tools::{self, code, Called, Input, Kind, Later, Returned, Rule, Step};
 use super::undo::Turns;
 use crate::app::App;
+use crate::{i18n, tr};
 
 /// Something in a chat, as the user sees it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -241,23 +242,20 @@ impl Chat {
     ) {
         let text = text.trim();
         if self.head.title.is_empty() {
-            let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("Chat").trim();
+            let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or(tr!("ai-chat")).trim();
             self.head.title = line.chars().take(80).collect();
         }
         self.entries.push(Entry::User { text: text.to_owned(), about });
         self.changed = true;
         let Some((provider, model)) = app.ai.provider(&app.settings.ai) else {
-            return self.fail("There is no connection to a model.");
+            return self.fail(tr!("ai-no-connection"));
         };
         if self.agent.is_none() {
             let history = match self.kept.take() {
                 Some(kept) if kept.api() != provider.api() => {
                     let was = kept.api().label();
                     self.kept = Some(kept);
-                    return self.fail(format!(
-                        "This chat was over the {was} API, and can only go on over that. Begin a \
-                         new one to use this server."
-                    ));
+                    return self.fail(tr!("ai-other-api", was = was));
                 }
                 Some(kept) => kept,
                 None => match super::prompt::begin(app, provider.api()) {
@@ -280,7 +278,7 @@ impl Chat {
             self.change(provider, model);
         }
         let mut said = String::new();
-        let state = tools::state(app).to_string();
+        let state = i18n::in_english(|| tools::state(app).to_string());
         if state != self.told {
             said.push_str(&format!("<viewer>\n{state}\n</viewer>\n\n"));
             self.told = state;
@@ -385,7 +383,7 @@ impl Chat {
             Event::Delta(Delta::CallInput(_)) => {}
             Event::Again => self.unwrite(),
             Event::Retrying(why, seconds) => {
-                self.waits = Some(format!("{}. Trying again in {seconds} s.", capital(&why)));
+                self.waits = Some(tr!("ai-retrying", why = capital(&why), seconds = seconds));
             }
             Event::Replied { text, thinking, calls, .. } => {
                 self.unwrite();
@@ -398,13 +396,10 @@ impl Chat {
                 self.entries.extend(calls.into_iter().map(|c| Entry::Did(Box::new(did(app, c)))));
             }
             Event::Summarising => {
-                self.waits = Some("The chat got long: it is being summed up.".to_owned());
+                self.waits = Some(tr!("ai-summing-up").to_owned());
             }
             Event::Summarised(detail) => {
-                let text =
-                    "The chat got longer than the model can take. It goes on with a summary \
-                            of what was said before this."
-                        .to_owned();
+                let text = tr!("ai-summed-up").to_owned();
                 self.told.clear();
                 self.note(Note { text, detail, ..Note::default() });
             }
@@ -418,27 +413,21 @@ impl Chat {
         let (text, error, goes_on) = match why {
             Finish::Done => {
                 if matches!(self.entries.last(), Some(Entry::User { .. } | Entry::Thought(_))) {
-                    self.note(Note {
-                        text: "The model had nothing to say.".into(),
-                        ..Note::default()
-                    });
+                    self.note(Note { text: tr!("ai-silent").into(), ..Note::default() });
                 }
                 return;
             }
-            Finish::Length => (
-                "The answer got as long as one can be, and stops here.".into(),
-                false,
-                Some("Go On"),
-            ),
+            Finish::Length => (tr!("ai-cut-off").into(), false, Some(tr!("ai-go-on"))),
             Finish::Refused(why) => {
-                let why = if why.is_empty() { why } else { format!(" It says: {why}") };
-                (format!("The model does not answer this.{why}"), true, None)
+                let text = match why.is_empty() {
+                    true => tr!("ai-refused").to_owned(),
+                    false => tr!("ai-refused-why", why = why),
+                };
+                (text, true, None)
             }
-            Finish::Stopped => ("Stopped.".into(), false, None),
-            Finish::Failed(e) => (format!("{}.", capital(&e)), true, Some("Try Again")),
-            Finish::Rounds(n) => {
-                (format!("It called tools {n} times in a row."), false, Some("Go On"))
-            }
+            Finish::Stopped => (tr!("ai-stopped").into(), false, None),
+            Finish::Failed(e) => (format!("{}.", capital(&e)), true, Some(tr!("ai-again"))),
+            Finish::Rounds(n) => (tr!("ai-rounds", n = n), false, Some(tr!("ai-go-on"))),
         };
         self.note(Note { text, error, goes_on, detail: String::new() });
     }
@@ -529,7 +518,7 @@ impl Chat {
                     self.returned(app, i, Err("It was not done.".to_owned()));
                     return true;
                 };
-                let Some(done) = (later.poll)(app) else { return false };
+                let Some(done) = i18n::in_english(|| (later.poll)(app)) else { return false };
                 self.later = None;
                 self.returned(app, i, done);
                 true
@@ -546,7 +535,10 @@ impl Chat {
         app.ai.current.clone_from(&self.head.id);
         let did = self.at(i);
         did.stage = Stage::Runs;
-        let done = Called::of(app, &did.tool).and_then(|tool| tool.run(app, &did.input));
+        // The model is told all in English, by the names its tools have for things.
+        let done = i18n::in_english(|| {
+            Called::of(app, &did.tool).and_then(|tool| tool.run(app, &did.input))
+        });
         match done {
             Ok(Step::Done(done)) => self.returned(app, i, Ok(done)),
             Ok(Step::Later(later)) => self.later = Some(later),
@@ -613,7 +605,7 @@ fn did(app: &App, call: Call) -> Did {
     let says = tool.as_ref().filter(|_| wrong.is_none()).map(|t| t.says(app, &Input(&input)));
     Did {
         call: id,
-        says: says.unwrap_or_else(|| format!("Call {name}")),
+        says: says.unwrap_or_else(|| tr!("ai-does-call", name = name)),
         kind: tool.map_or(Kind::Read, |t| t.kind()),
         tool: name,
         input,
@@ -631,7 +623,7 @@ fn asks(app: &App, did: &Did) -> Result<bool, String> {
     }
     let tool = Called::of(app, &did.tool)?;
     // What is wrong with it the model is told before the user is asked anything.
-    tool.check(app, &did.input)?;
+    i18n::in_english(|| tool.check(app, &did.input))?;
     let set = &app.settings.ai;
     // With a mistake in the file nobody knows what the user wanted.
     let rules = match store::rules(&set.folder()) {

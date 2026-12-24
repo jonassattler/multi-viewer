@@ -3,6 +3,7 @@
 use egui::{Context, Rect};
 
 use crate::carbon::{self, Hint};
+use crate::tr;
 
 const MODAL_W: f32 = 400.0;
 
@@ -26,16 +27,14 @@ impl Default for Geom {
 pub fn window(ctx: &Context, percent: &mut bool, geom: &mut Geom) -> Option<bool> {
     let mut answer = None;
     let modal = carbon::modal(ctx, "table settings", MODAL_W, |ui| {
-        carbon::modal_body(ui, "Table Settings", |ui| {
-            let tick = carbon::checkbox(ui, percent, "Relative Values as Percent");
+        carbon::modal_body(ui, tr!("chrome-table-settings"), |ui| {
+            let tick = carbon::checkbox(ui, percent, tr!("kpi-percent"));
             geom.percent = tick.rect;
-            tick.hint(
-                "What all values of a table are relative to is 100%. Off, it is 1. Values that \
-                 are divided by one in another unit are never percentages",
-            );
+            tick.hint(tr!("kpi-percent.hint"));
             ui.add_space(8.0);
         });
-        let [discard, apply] = carbon::modal_buttons(ui, MODAL_W, "Discard", "Apply");
+        let [discard, apply] =
+            carbon::modal_buttons(ui, MODAL_W, tr!("common-discard"), tr!("common-apply"));
         if discard.clicked() {
             answer = Some(false);
         }

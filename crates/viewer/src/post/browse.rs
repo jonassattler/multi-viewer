@@ -8,8 +8,10 @@ use egui::{vec2, Color32, CornerRadius, Id, Key, Modifiers, Rect, Sense, Ui, Vec
 
 use super::{Kind, Script, ScriptKind};
 use crate::carbon::{self, Hint, Icon};
+use crate::i18n::Spoken;
 use crate::names::Name;
 use crate::search::Pattern;
+use crate::tr;
 
 /// The search, the kinds, and the script that is picked.
 #[derive(Clone, Debug)]
@@ -108,7 +110,7 @@ impl Browse {
                 did.picked = self.step(scripts, by);
             }
         }
-        let hint = "Search names, descriptions and settings";
+        let hint = tr!("post-search");
         let field = carbon::search(ui, &mut self.search, "script search", hint, SEARCH_H);
         let has_keys = field.has_focus();
         ui.data_mut(|d| d.insert_temp(id, has_keys));
@@ -153,9 +155,15 @@ impl Browse {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(8.0);
             let of = |kind: ScriptKind| found.iter().filter(|f| f.script.kind == kind).count();
-            let all = carbon::selectable_tag(ui, None, "All", found.len(), self.kinds.is_empty());
+            let all = carbon::selectable_tag(
+                ui,
+                None,
+                tr!("post-all"),
+                found.len(),
+                self.kinds.is_empty(),
+            );
             drawn.all = all.rect;
-            if all.hint("Scripts of every kind").clicked() {
+            if all.hint(tr!("post-all.hint")).clicked() {
                 self.kinds.clear();
             }
             for kind in ScriptKind::ALL {
@@ -166,9 +174,9 @@ impl Browse {
                     carbon::selectable_tag(ui, Some(&icon), kind.title(), of(kind), on)
                 });
                 drawn.kinds.push((kind, tag.inner.rect, any || on));
-                let hint = "Only scripts of this kind, and of the others that are picked";
+                let hint = tr!("post-kind.hint");
                 let tag = tag.inner.hint(hint);
-                if tag.hint_disabled("There are none of this kind here").clicked() {
+                if tag.hint_disabled(tr!("post-kind.disabled")).clicked() {
                     on = !on;
                     self.kinds.retain(|k| *k != kind);
                     if on {
@@ -200,7 +208,7 @@ impl Browse {
         let area = egui::ScrollArea::vertical().auto_shrink(false).id_salt("scripts");
         area.show(ui, |ui| {
             if near {
-                let text = "No exact match. Similar scripts:";
+                let text = tr!("post-similar");
                 ui.add_space(4.0);
                 carbon::helper(ui, text);
                 ui.add_space(4.0);
@@ -238,7 +246,7 @@ impl Browse {
                 did.entered |= row.double_clicked();
                 if let Some(error) = &script.error {
                     let file = super::file_of(&script.key);
-                    row.hint(format!("{file} cannot be used: {}", error.text));
+                    row.hint(tr!("post-unusable", file = file, why = error.text));
                 }
             }
         });
@@ -251,15 +259,15 @@ impl Browse {
         let searched = !self.search.trim().is_empty();
         let kinds: Vec<&str> = self.kinds.iter().map(|kind| kind.title()).collect();
         let text = match (searched, everywhere) {
-            (true, 0) => "Nothing has that in it.".to_owned(),
-            (true, 1) => format!("Not in {}, but in a script of another kind.", listed(&kinds)),
-            (true, n) => format!("Not in {}, but in {n} scripts of other kinds.", listed(&kinds)),
-            (false, _) => "There are no scripts of that kind here.".to_owned(),
+            (true, 0) => tr!("post-found-none").to_owned(),
+            (true, 1) => tr!("post-found-other", kinds = listed(&kinds)),
+            (true, n) => tr!("post-found-others", kinds = listed(&kinds), n = n),
+            (false, _) => tr!("post-none-of-kind").to_owned(),
         };
         carbon::helper(ui, text);
         let (says, clear) = match everywhere {
-            0 => ("Clear the Search", true),
-            _ => ("Show All Kinds", false),
+            0 => (tr!("post-search-clear"), true),
+            _ => (tr!("post-kinds-all"), false),
         };
         if ui.add(carbon::Button::ghost(says).size(carbon::Size::Sm)).clicked() {
             match clear {
@@ -272,9 +280,9 @@ impl Browse {
 
 fn listed(names: &[&str]) -> String {
     match names {
-        [] => "any".to_owned(),
+        [] => String::new(),
         [one] => (*one).to_owned(),
-        [some @ .., last] => format!("{} or {last}", some.join(", ")),
+        [some @ .., last] => tr!("post-list-or", most = some.join(", "), last = last),
     }
 }
 
@@ -431,24 +439,37 @@ fn says(script: &Script) -> Vec<(u32, String, String)> {
         all.push((60, String::new(), folders.join(" › ")));
     }
     let file = place.rsplit('/').next().unwrap_or(place);
-    all.push((55, "File: ".to_owned(), format!("{file}.py")));
+    all.push((55, format!("{} ", tr!("post-search-in-file")), format!("{file}.py")));
     all.push((50, String::new(), script.kind.title().to_owned()));
-    for setting in &script.settings {
-        let title = setting.title();
-        all.push((40, "Setting: ".to_owned(), title.clone()));
+    for setting in script.settings.iter() {
+        let title = &setting.title;
+        for name in each(title) {
+            all.push((40, format!("{} ", tr!("post-search-in-setting")), name));
+        }
         match &setting.kind {
             Kind::Choice(choices) => {
-                for choice in choices {
-                    all.push((35, format!("{title}: "), choice.clone()));
+                for choice in choices.iter().flat_map(each) {
+                    all.push((35, format!("{title}: "), choice));
                 }
             }
             Kind::Channel(like) => all.push((35, format!("{title}: "), like.clone())),
             _ => {}
         }
     }
-    all.push((30, String::new(), script.description.clone()));
-    all.push((20, String::new(), script.notes.clone()));
+    for (much, text) in [(30, &script.description), (20, &script.notes)] {
+        all.extend(each(text).map(|text| (much, String::new(), text)));
+    }
+    // Where it is shown by another name, and what its file may be called after.
+    if script.title.translated().is_some() {
+        all.push((70, String::new(), script.title.original().to_owned()));
+    }
     all
+}
+
+/// A text as it is shown, and what the script has for it where that is another one.
+fn each(text: &Spoken) -> impl Iterator<Item = String> + '_ {
+    let original = text.translated().map(|_| text.original().to_owned());
+    std::iter::once(text.to_string()).chain(original)
 }
 
 /// Where every one of the words is in a script; None if one is nowhere.
@@ -640,7 +661,7 @@ mod tests {
     fn names(search: &str) -> (Vec<String>, bool) {
         let all = all();
         let (found, near) = found(&all.iter().collect::<Vec<_>>(), search);
-        (found.iter().map(|f| f.script.title.clone()).collect(), near)
+        (found.iter().map(|f| f.script.title.to_string()).collect(), near)
     }
 
     #[test]

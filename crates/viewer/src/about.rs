@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use egui::{Rect, RichText};
 
 use crate::carbon::{self, Button};
+use crate::tr;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LICENSE: &str = include_str!("../../../LICENSE");
@@ -61,12 +62,12 @@ pub fn window(ctx: &egui::Context, geom: &mut Option<Geom>) -> bool {
     let mut open = true;
     let (mut text, mut seen) = (Rect::NOTHING, [0; 3]);
     let modal = carbon::modal(ctx, "about", MODAL_W, |ui| {
-        carbon::modal_body(ui, "About multi-viewer", |ui| {
-            ui.label(format!("Version {VERSION}"));
-            ui.label("Copyright © 2026, Jonas Sattler. Under the BSD 3-Clause License.");
+        carbon::modal_body(ui, tr!("chrome-about-title"), |ui| {
+            ui.label(tr!("chrome-about-version", version = VERSION));
+            ui.label(tr!("chrome-about-copyright"));
             ui.hyperlink(env!("CARGO_PKG_REPOSITORY"));
             ui.add_space(8.0);
-            ui.label(carbon::key(ui, "Licenses of multi-viewer and of what it is made of"));
+            ui.label(carbon::key(ui, tr!("chrome-about-licenses")));
             let most = (ui.ctx().content_rect().height() - AROUND).clamp(4.0 * ROW_H, 400.0);
             let lines = lines();
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -85,7 +86,8 @@ pub fn window(ctx: &egui::Context, geom: &mut Option<Geom>) -> bool {
                 })
                 .inner_rect;
         });
-        let [close] = carbon::button_row(ui, MODAL_W, [(Button::primary("Close"), true)]);
+        let [close] =
+            carbon::button_row(ui, MODAL_W, [(Button::primary(tr!("common-close")), true)]);
         open = !close.clicked();
         close.rect
     });

@@ -19,6 +19,7 @@ use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::carbon::{self, Hint};
+use crate::tr;
 use crate::units::{pick_menu, ComboGeom};
 
 /// A key held with the mouse.
@@ -33,9 +34,9 @@ pub enum Key {
 impl Key {
     pub fn label(self) -> &'static str {
         match self {
-            Key::Ctrl => "Ctrl",
-            Key::Shift => "Shift",
-            Key::Alt => "Alt",
+            Key::Ctrl => tr!("options-key-ctrl"),
+            Key::Shift => tr!("options-key-shift"),
+            Key::Alt => tr!("options-key-alt"),
             Key::X => "X",
         }
     }
@@ -64,9 +65,9 @@ impl Role {
 
     pub fn label(self) -> &'static str {
         match self {
-            Role::Vertical => "Vertical Modifier",
-            Role::Horizontal => "Horizontal Modifier",
-            Role::Transform => "Transform Modifier",
+            Role::Vertical => tr!("options-role-vertical"),
+            Role::Horizontal => tr!("options-role-horizontal"),
+            Role::Transform => tr!("options-role-transform"),
         }
     }
 
@@ -80,15 +81,12 @@ impl Role {
 
     fn hint(self) -> &'static str {
         match self {
-            Role::Vertical => "Held, a gesture changes only the y axis",
+            Role::Vertical => tr!("options-role-vertical.hint"),
             Role::Horizontal => {
-                "Held, a gesture changes only the time axis; what it does with the wheel is in \
-                 the table"
+                tr!("options-role-horizontal.hint")
             }
             Role::Transform => {
-                "Held, a gesture moves or scales the plot itself rather than the view. Some \
-                 window managers take Alt and a drag for moving the window: pick another key \
-                 here, X for one, if yours does."
+                tr!("options-role-transform.hint")
             }
         }
     }
@@ -173,8 +171,8 @@ impl Snap {
 
     pub fn label(self) -> &'static str {
         match self {
-            Snap::Nearest => "Cursor Snaps to Nearest",
-            Snap::Time => "Cursor Snaps to Time",
+            Snap::Nearest => tr!("options-snap-nearest"),
+            Snap::Time => tr!("options-snap-time"),
         }
     }
 }
@@ -478,54 +476,40 @@ impl Controls {
         let mut view = Vec::new();
         for (mouse, says) in [
             (
-                "Left Mouse",
-                [
-                    "Drag View",
-                    "Drag View only in Vertical Direction",
-                    "Drag View only in Horizontal Direction",
-                ],
+                tr!("options-mouse-left"),
+                [tr!("options-drag-view"), tr!("options-drag-view-y"), tr!("options-drag-view-x")],
             ),
             (
-                "Scrollwheel",
-                [
-                    "Zoom View",
-                    "Zoom View only in Vertical Direction",
-                    "Zoom View only in Horizontal Direction",
-                ],
+                tr!("options-mouse-wheel"),
+                [tr!("options-zoom-view"), tr!("options-zoom-view-y"), tr!("options-zoom-view-x")],
             ),
             (
-                "Right Mouse",
-                [
-                    "Select Zoom Region",
-                    "Select Zoom Region only in Vertical Direction",
-                    "Select Zoom Region only in Horizontal Direction",
-                ],
+                tr!("options-mouse-right"),
+                [tr!("options-region"), tr!("options-region-y"), tr!("options-region-x")],
             ),
             (
-                "Double Click Left Mouse",
-                [
-                    "Reset Plot",
-                    "Fit Points in View only in Vertical Direction",
-                    "Fit Points in View only in Horizontal Direction",
-                ],
+                tr!("options-mouse-double"),
+                [tr!("options-reset-plot"), tr!("options-fit-y"), tr!("options-fit-x")],
             ),
         ] {
             for roles in [&[][..], &[Vertical], &[Horizontal]] {
                 let m = held(roles);
-                let axes = if mouse == "Scrollwheel" { self.wheel_axes(m) } else { self.axes(m) };
+                let axes = if mouse == tr!("options-mouse-wheel") {
+                    self.wheel_axes(m)
+                } else {
+                    self.axes(m)
+                };
                 view.push((name(roles, mouse), pick(axes, says)));
             }
         }
-        let drag = [
-            "Drag Plot, changing Shift and Offset",
-            "Drag Plot, changing only Offset",
-            "Drag Plot, changing only Shift",
-        ];
-        let moves =
-            |roles: &[Role]| (name(roles, "Left Mouse"), pick(self.axes(held(roles)), drag));
+        let drag =
+            [tr!("options-drag-plot"), tr!("options-drag-plot-y"), tr!("options-drag-plot-x")];
+        let moves = |roles: &[Role]| {
+            (name(roles, tr!("options-mouse-left")), pick(self.axes(held(roles)), drag))
+        };
         let plot = vec![
             moves(&[Transform]),
-            (name(&[Transform], "Scrollwheel"), "Change Scale of Plot"),
+            (name(&[Transform], tr!("options-mouse-wheel")), tr!("options-scale-plot")),
             moves(&[Vertical, Transform]),
             moves(&[Horizontal, Transform]),
         ];
@@ -538,32 +522,24 @@ impl Controls {
         let mut out = Vec::new();
         for (mouse, says) in [
             (
-                "Left Mouse",
-                [
-                    "Drag Map",
-                    "Drag Map only in Vertical Direction",
-                    "Drag Map only in Horizontal Direction",
-                ],
+                tr!("options-mouse-left"),
+                [tr!("options-drag-map"), tr!("options-drag-map-y"), tr!("options-drag-map-x")],
             ),
             (
-                "Right Mouse",
-                [
-                    "Select Zoom Region",
-                    "Select Zoom Region only in Vertical Direction",
-                    "Select Zoom Region only in Horizontal Direction",
-                ],
+                tr!("options-mouse-right"),
+                [tr!("options-region"), tr!("options-region-y"), tr!("options-region-x")],
             ),
         ] {
             out.push((mouse.to_owned(), says[0]));
             out.push((with(self.vertical, mouse), says[1]));
             out.push((with(self.horizontal, mouse), says[2]));
         }
-        let wheel = "Scrollwheel";
-        out.insert(3, (wheel.to_owned(), "Zoom Map"));
-        out.insert(4, (with(self.rotate, wheel), "Rotate Map around the Cursor, not on X/Y"));
-        let rose = format!("{wheel} on the Wind Rose");
-        out.insert(5, (rose, "Rotate Map around its Center, not on X/Y"));
-        out.push(("Double Click Left Mouse".to_owned(), "Show all Paths"));
+        let wheel = tr!("options-mouse-wheel");
+        out.insert(3, (wheel.to_owned(), tr!("options-zoom-map")));
+        out.insert(4, (with(self.rotate, wheel), tr!("options-rotate-cursor")));
+        let rose = tr!("options-wheel-on-rose", wheel = wheel);
+        out.insert(5, (rose, tr!("options-rotate-center")));
+        out.push((tr!("options-mouse-double").to_owned(), tr!("options-show-paths")));
         out
     }
 }
@@ -649,13 +625,12 @@ const MODAL_W: f32 = 720.0;
 /// Carbon's extra small row, and how wide the gestures are beside what they do.
 const ROW_H: f32 = 24.0;
 const GESTURE_W: f32 = 280.0;
-const KEY_W: f32 = 80.0;
+/// What a dropdown has beside its text.
+const AROUND_TEXT: f32 = 42.0;
 /// Between the gestures of the view and those of a plot.
 const PART_GAP: f32 = 12.0;
 /// What of the dialog is not its table: in a window too short for both, the table scrolls.
 const AROUND: f32 = 420.0;
-/// The dropdown of what the cursor snaps to.
-const SNAP_W: f32 = 232.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -685,8 +660,11 @@ pub fn window(
 ) -> Option<bool> {
     let mut answer = None;
     let modal = carbon::modal(ctx, "controls", MODAL_W, |ui| {
-        carbon::modal_body(ui, "Controls", |ui| {
-            let tabs = [(Tab::TimeSeries, "Time Series"), (Tab::Geospatial, "Geospatial")];
+        carbon::modal_body(ui, tr!("chrome-controls"), |ui| {
+            let tabs = [
+                (Tab::TimeSeries, tr!("chrome-tab-time-series")),
+                (Tab::Geospatial, tr!("chrome-tab-map")),
+            ];
             geom.tabs = carbon::tabs(ui, &mut showing.tab, &tabs);
             let room = ui.ctx().content_rect().height();
             if showing.tab == Tab::Geospatial {
@@ -699,7 +677,8 @@ pub fn window(
             let all = ui.scope(|ui| of_plots(ui, draft, geom)).response.rect;
             showing.height = all.height();
         });
-        let [discard, apply] = carbon::modal_buttons(ui, MODAL_W, "Discard", "Apply");
+        let [discard, apply] =
+            carbon::modal_buttons(ui, MODAL_W, tr!("common-discard"), tr!("common-apply"));
         if discard.clicked() {
             answer = Some(false);
         }
@@ -715,16 +694,28 @@ pub fn window(
     answer
 }
 
+/// How wide a dropdown is that has any of these texts in it.
+fn wide(ui: &Ui, texts: impl IntoIterator<Item = &'static str>) -> f32 {
+    let widest = texts.into_iter().map(|text| carbon::text_width(ui, text)).fold(0.0, f32::max);
+    (widest + AROUND_TEXT).ceil()
+}
+
+/// That of a key.
+fn key_width(ui: &Ui) -> f32 {
+    wide(ui, [Key::Ctrl, Key::Shift, Key::Alt].map(Key::label))
+}
+
 /// What the mouse does on a map.
 fn of_map(ui: &mut Ui, draft: &mut Controls, geom: &mut Geom) {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        ui.add(egui::Label::new("Rotate Modifier").extend())
-            .hint("Held, the wheel turns the map of the Earth around where the cursor is");
+        ui.add(egui::Label::new(tr!("options-role-rotate")).extend())
+            .hint(tr!("options-role-rotate.hint"));
         let choices = ROTATE_KEYS.map(|key| (key, key.label().to_owned()));
         let at = Some(&mut geom.rotate);
-        pick_menu(ui, "rotate", &mut draft.rotate, &choices, KEY_W, at);
+        let width = key_width(ui);
+        pick_menu(ui, "rotate", &mut draft.rotate, &choices, width, at);
     });
     ui.add_space(8.0);
     let most = (ui.ctx().content_rect().height() - AROUND).max(4.0 * ROW_H);
@@ -744,45 +735,43 @@ fn of_plots(ui: &mut Ui, draft: &mut Controls, geom: &mut Geom) {
         .show(ui, |ui| table(ui, draft.table().into(), geom));
     ui.add_space(8.0);
     ui.spacing_mut().item_spacing.y = 0.0;
-    let reverse = carbon::checkbox(ui, &mut draft.reverse_scroll, "Reverse Scrolling");
+    let reverse = carbon::checkbox(ui, &mut draft.reverse_scroll, tr!("options-reverse"));
     geom.reverse = reverse.rect;
-    reverse.hint("Turns the wheel the other way round, on the plots and on the timeline");
-    let both = carbon::checkbox(ui, &mut draft.scroll_both, "Scrollwheel also scrolls Vertical");
+    reverse.hint(tr!("options-reverse.hint"));
+    let both = carbon::checkbox(ui, &mut draft.scroll_both, tr!("options-scroll-both"));
     geom.both = both.rect;
-    both.hint(format!(
-        "The wheel alone zooms both directions, and {} with it only the horizontal one. \
-                 Off, it is the other way round.",
-        draft.horizontal.label()
-    ));
-    let region = "Flat or Narrow Zoom Region selects all of the other Direction";
+    both.hint(tr!("options-scroll-both.hint", key = draft.horizontal.label()));
+    let region = tr!("options-box-zoom");
     let region = carbon::checkbox(ui, &mut draft.box_zoom, region);
     geom.box_zoom = region.rect;
-    region.hint(
-        "A zoom region that is drawn with hardly any height zooms the time alone, and one with \
-         hardly any width the values alone. Off, it zooms to just what is in it.",
-    );
+    region.hint(tr!("options-box-zoom.hint"));
     ui.add_space(8.0);
     let choices = Snap::ALL.map(|snap| (snap, snap.label().to_owned()));
-    pick_menu(ui, "snap", &mut draft.snap, &choices, SNAP_W, Some(&mut geom.snap));
+    let width = wide(ui, Snap::ALL.map(Snap::label));
+    pick_menu(ui, "snap", &mut draft.snap, &choices, width, Some(&mut geom.snap));
 }
 
-/// The key of each role, side by side.
+/// The key of each role, side by side over the whole width.
 fn keys(ui: &mut Ui, draft: &mut Controls, geom: &mut Geom) {
-    ui.columns(Role::ALL.len(), |columns| {
-        for (ui, role) in columns.iter_mut().zip(Role::ALL) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.add(egui::Label::new(role.label()).extend()).hint(role.hint());
-                let mut key = draft.key(role);
-                let choices: Vec<_> =
-                    role.keys().iter().map(|&k| (k, k.label().to_owned())).collect();
-                let mut at = ComboGeom { id: None, button: Rect::NOTHING, items: Vec::new() };
-                pick_menu(ui, role.label(), &mut key, &choices, KEY_W, Some(&mut at));
-                geom.keys.push(at);
-                if key != draft.key(role) {
-                    draft.assign(role, key);
-                }
-            });
+    const GAP: f32 = 8.0;
+    let field = key_width(ui);
+    let need = Role::ALL.map(|role| carbon::text_width(ui, role.label()) + GAP + field);
+    let between = (ui.available_width() - need.iter().sum::<f32>()) / (need.len() - 1) as f32;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        for (n, role) in Role::ALL.into_iter().enumerate() {
+            if n > 0 {
+                ui.add_space((between - GAP).max(GAP).floor());
+            }
+            ui.add(egui::Label::new(role.label()).extend()).hint(role.hint());
+            let mut key = draft.key(role);
+            let choices: Vec<_> = role.keys().iter().map(|&k| (k, k.label().to_owned())).collect();
+            let mut at = ComboGeom { id: None, button: Rect::NOTHING, items: Vec::new() };
+            pick_menu(ui, &format!("{role:?}"), &mut key, &choices, field, Some(&mut at));
+            geom.keys.push(at);
+            if key != draft.key(role) {
+                draft.assign(role, key);
+            }
         }
     });
 }

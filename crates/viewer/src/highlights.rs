@@ -18,6 +18,7 @@ use crate::carbon;
 use crate::figure::rgba;
 use crate::files::{FileId, SeriesKey};
 use crate::geo::PathKey;
+use crate::i18n::in_text;
 use crate::names::Name;
 use crate::pixels::{self, Pixels};
 use crate::post::{Derived, Highlight, ScriptKind, Span};
@@ -160,7 +161,8 @@ impl App {
         let d = self.result(of)?;
         let h = d.highlights().get(n)?;
         let source = self.label(d.source.series()?).to_string();
-        let lines = [h.label.as_str(), h.note.as_str(), d.name.as_str()];
+        let (label, note) = (in_text(&h.label), in_text(&h.note));
+        let lines = [&*label, &*note, d.name.as_str()];
         let lines: Vec<&str> = lines.into_iter().filter(|l| !l.is_empty()).collect();
         let found = Name::plain(lines.join("\n"));
         let found = if self.is_by_ai(d.id) { found.by_ai() } else { found };
@@ -192,7 +194,7 @@ pub(crate) fn put_on(
         };
         for (n, h) in group.all.iter().enumerate() {
             let (x, y) = group.place(h);
-            if let Some(id) = put(f, x, y, h, &group.label(&h.label), line, dark) {
+            if let Some(id) = put(f, x, y, h, &group.label(&in_text(&h.label)), line, dark) {
                 if group.over {
                     let _ = f.set_reference_bool(id, "over", true);
                 }
@@ -244,7 +246,7 @@ fn put(
     let _ = f.set_reference_colour(id, "ground", Some(rgba(t.highlight_tag, 1.0)));
     let _ = f.set_reference_colour(id, "ink", Some(rgba(t.highlight_tag_ink, 1.0)));
     if !h.note.is_empty() {
-        let _ = f.set_reference_text(id, "note", &h.note);
+        let _ = f.set_reference_text(id, "note", &in_text(&h.note));
     }
     if let Some(line) = line {
         let _ = f.set_reference_number(id, "line", f64::from(line));
@@ -326,10 +328,6 @@ pub(crate) fn paint_tag(p: &egui::Painter, dark: bool, rect: Rect, text: Arc<egu
 }
 
 /// What a highlight is called where there is room for few words: its label, or its note.
-pub(crate) fn short(h: &Highlight) -> &str {
-    if h.label.is_empty() {
-        &h.note
-    } else {
-        &h.label
-    }
+pub(crate) fn short(h: &Highlight) -> Cow<'_, str> {
+    in_text(if h.label.is_empty() { &h.note } else { &h.label })
 }

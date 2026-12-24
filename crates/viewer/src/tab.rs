@@ -3,6 +3,7 @@
 use egui::Color32;
 
 use crate::carbon::{header, Icon};
+use crate::tr;
 
 /// What the middle of the window shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,19 +24,19 @@ impl Tab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Tab::TimeSeries => "Time Series",
-            Tab::Geospatial => "Geospatial",
-            Tab::Analysis => "Analysis",
-            Tab::Kpi => "KPIs",
+            Tab::TimeSeries => tr!("chrome-tab-time-series"),
+            Tab::Geospatial => tr!("chrome-tab-map"),
+            Tab::Analysis => tr!("chrome-tab-analysis"),
+            Tab::Kpi => tr!("chrome-tab-kpis"),
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            Tab::TimeSeries => "The plots",
-            Tab::Geospatial => "The plots, and a map of where they were recorded",
-            Tab::Analysis => "Spectra, histograms and whatever else scripts make of the series",
-            Tab::Kpi => "Tables and charts of the key figures that scripts make",
+            Tab::TimeSeries => tr!("chrome-tab-time-series.hint"),
+            Tab::Geospatial => tr!("chrome-tab-map.hint"),
+            Tab::Analysis => tr!("chrome-tab-analysis.hint"),
+            Tab::Kpi => tr!("chrome-tab-kpis.hint"),
         }
     }
 

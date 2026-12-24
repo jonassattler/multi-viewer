@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::carbon::{self, Button, Hint, Icon};
 use crate::geo::Kind;
+use crate::tr;
 
 /// The terms as they are written.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -29,12 +30,8 @@ pub struct SearchTerms {
 pub type Part = (Kind, usize);
 
 /// In the order of the dialog.
-pub const PARTS: [(Part, &str); 4] = [
-    ((Kind::LatLon, 1), "Latitude"),
-    ((Kind::LatLon, 0), "Longitude"),
-    ((Kind::Plane, 0), "X"),
-    ((Kind::Plane, 1), "Y"),
-];
+pub const PARTS: [Part; 4] =
+    [(Kind::LatLon, 1), (Kind::LatLon, 0), (Kind::Plane, 0), (Kind::Plane, 1)];
 
 impl SearchTerms {
     pub fn part(&self, part: Part) -> &Vec<String> {
@@ -58,7 +55,7 @@ impl SearchTerms {
     /// Without those that say nothing.
     fn trimmed(mut self) -> SearchTerms {
         self.time = self.time.trim().to_owned();
-        for (part, _) in PARTS {
+        for part in PARTS {
             let of = self.part_mut(part);
             of.iter_mut().for_each(|term| *term = term.trim().to_owned());
             of.retain(|term| !term.is_empty());
@@ -86,7 +83,7 @@ impl SearchTerms {
 fn read(term: &str) -> Result<Regex, String> {
     let made = RegexBuilder::new(term.trim()).case_insensitive(true).build();
     made.map_err(|e| match e {
-        regex::Error::CompiledTooBig(_) => "it stands for too much".to_owned(),
+        regex::Error::CompiledTooBig(_) => tr!("options-term-too-large").to_owned(),
         // It shows where, in several lines; the last one says what.
         e => {
             let says = e.to_string();
@@ -164,8 +161,8 @@ pub fn window(
 ) -> Option<Option<SearchTerms>> {
     let mut answer = None;
     let modal = carbon::modal(ctx, "advanced", MODAL_W, |ui| {
-        carbon::modal_body(ui, "Advanced", |ui| {
-            let tabs = [(Tab::SearchTerms, "Additional Search Terms")];
+        carbon::modal_body(ui, tr!("chrome-advanced"), |ui| {
+            let tabs = [(Tab::SearchTerms, tr!("options-terms"))];
             geom.tabs = carbon::tabs(ui, &mut draft.tab, &tabs);
             ui.add_space(4.0);
             let most = (ui.ctx().content_rect().height() - AROUND).max(80.0);
@@ -174,12 +171,12 @@ pub fn window(
             });
         });
         let buttons = [
-            (Button::secondary("Discard"), true),
-            (Button::primary("Apply"), geom.wrong.is_empty()),
+            (Button::secondary(tr!("common-discard")), true),
+            (Button::primary(tr!("common-apply")), geom.wrong.is_empty()),
         ];
         let [discard, apply] = carbon::button_row(ui, MODAL_W, buttons);
         (geom.discard, geom.apply) = (Some(discard.rect), Some(apply.rect));
-        let apply = apply.hint_disabled("A search term is no regular expression");
+        let apply = apply.hint_disabled(tr!("options-term-wrong"));
         if discard.clicked() {
             answer = Some(None);
         }
@@ -195,9 +192,7 @@ pub fn window(
 }
 
 fn fields(ui: &mut Ui, terms: &mut SearchTerms, geom: &mut Geom) {
-    let about = "What channels are called in your files that are a time or a position, beside the \
-                 names the viewer knows. Each is a regular expression that is found anywhere in a \
-                 name, in capitals or not: GPS_B|Breite finds either, ^t$ only t itself.";
+    let about = tr!("options-terms-about");
     carbon::helper(ui, about);
     ui.add_space(4.0);
     let heading = |ui: &mut Ui, text: &str, says: &str| {
@@ -205,20 +200,12 @@ fn fields(ui: &mut Ui, terms: &mut SearchTerms, geom: &mut Geom) {
         ui.label(RichText::new(text).font(carbon::semibold(carbon::BODY)));
         carbon::helper(ui, says);
     };
-    heading(
-        ui,
-        "Time",
-        "For Parquet, HDF5 and CSV files, when they are opened. Others say it themselves.",
-    );
-    let name = "Time";
+    heading(ui, tr!("info-time"), tr!("options-terms-time"));
+    let name = tr!("info-time");
     geom.time = Some(row(ui, (name, 0), &mut terms.time, true, geom, |_| {}));
-    heading(
-        ui,
-        "Position",
-        "Picked already where a position is asked for. Where it is the sum of several channels, \
-         add a field for each of them.",
-    );
-    for (part, name) in PARTS {
+    heading(ui, tr!("info-position"), tr!("options-terms-position"));
+    for part in PARTS {
+        let name = part.0.axes()[part.1];
         let of = terms.part_mut(part);
         if of.is_empty() {
             of.push(String::new());
@@ -231,12 +218,12 @@ fn fields(ui: &mut Ui, terms: &mut SearchTerms, geom: &mut Geom) {
                 if i == 0 {
                     let button = carbon::icon_button(ui, Icon::Add, FIELD_H);
                     add = button.rect;
-                    let hint = format!("Add another channel, whose values are added to the {name}");
+                    let hint = tr!("options-term-add", name = name);
                     more = button.hint(hint).clicked();
                 }
                 if many > 1 {
                     let button = carbon::icon_button(ui, Icon::Close, FIELD_H);
-                    if button.hint("Leave this channel out").clicked() {
+                    if button.hint(tr!("map-leave-out")).clicked() {
                         gone = Some(i);
                     }
                 }
@@ -274,14 +261,18 @@ fn row(
         let width = ui.available_width() - 2.0 * (FIELD_H + 4.0);
         let field = carbon::text_field(ui, term, ("term", name, i), "", vec2(width, FIELD_H));
         at = field.rect;
-        let says = if i == 0 { name.to_owned() } else { format!("{name}, channel {}", i + 1) };
+        let says = if i == 0 {
+            name.to_owned()
+        } else {
+            tr!("options-term-channel", name = name, n = i + 1)
+        };
         field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &says));
         after(ui);
     });
     if let Some(why) = Some(&*term).filter(|s| !s.trim().is_empty()).and_then(|s| read(s).err()) {
         ui.horizontal(|ui| {
             ui.add_space(NAME_W + 4.0);
-            let says = format!("No regular expression: {why}");
+            let says = tr!("options-term-invalid", why = why);
             ui.label(RichText::new(&says).size(carbon::LABEL).color(t.text_error));
             geom.wrong.push(says);
         });

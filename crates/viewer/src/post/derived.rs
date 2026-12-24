@@ -15,10 +15,15 @@ use super::made::{
 };
 use super::place::Placed;
 use super::python::{Config, Nobody, Python, Stopper};
-use super::{file_of, said, spoken, Changed, Failure, Input, Kind, Registry, Script, ScriptKind};
+use super::{
+    file_of, shown, spoken, Changed, Failure, Input, Kind, Registry, Script, ScriptKind, Setting,
+    Translations,
+};
 use crate::app::{App, SeriesData};
 use crate::files::{FileId, Jobs, Msg, SeriesKey};
+use crate::i18n::{self, Lang, Spoken};
 use crate::names::Named;
+use crate::tr;
 
 /// How long a result may take to be made again before its row says so: less, and the row would
 /// flicker while a setting is dragged.
@@ -73,9 +78,9 @@ pub enum Range {
 impl Range {
     pub fn label(self) -> &'static str {
         match self {
-            Range::Whole => "Whole Series",
-            Range::Window => "Time Window",
-            Range::Times(_) => "Fixed Range",
+            Range::Whole => tr!("post-range-whole"),
+            Range::Window => tr!("post-range-window"),
+            Range::Times(_) => tr!("post-range-times"),
         }
     }
 }
@@ -114,9 +119,10 @@ pub struct Derived {
     /// Its id, out of the same numbers as the files'.
     pub id: FileId,
     pub source: MadeOf,
-    /// The script's key, and its name when it was last read.
+    /// The script's key, and its name and what can be set of it when it was last read.
     pub script: String,
-    pub name: String,
+    pub name: Spoken,
+    declared: Arc<[Setting]>,
     pub kind: ScriptKind,
     /// What the script says of the AI it was written by, if it was.
     pub ai: Option<String>,
@@ -137,7 +143,7 @@ pub struct Derived {
     /// and the alias it gave.
     version: String,
     window: Option<[f64; 2]>,
-    alias: Option<String>,
+    alias: Option<Spoken>,
     /// Whether the script can look at the whole file, and the result with that depends on it.
     reads_file: bool,
     /// The number of the request Python works on for it, and of the last one it is from.
@@ -188,7 +194,7 @@ impl Derived {
     pub fn label(&self) -> String {
         self.told(match self.range {
             Range::Times(times) => span(times, false),
-            _ => "time window".to_owned(),
+            _ => tr!("post-time-window").to_owned(),
         })
     }
 
@@ -196,20 +202,23 @@ impl Derived {
     pub fn caption(&self, only_seconds: bool) -> String {
         self.told(match (self.range, self.window) {
             (Range::Times(times), _) | (_, Some(times)) => span(times, only_seconds),
-            _ => "time window".to_owned(),
+            _ => tr!("post-time-window").to_owned(),
         })
     }
 
     fn told(&self, window: String) -> String {
-        let mut set: Vec<String> =
-            self.settings.iter().map(|(k, v)| format!("{} = {}", spoken(k), said(v))).collect();
+        let told = |(k, v): (&String, &Value)| {
+            let setting = self.declared.iter().find(|s| s.name == *k);
+            setting.map_or_else(|| format!("{} = {}", spoken(k), shown(v)), |s| s.told(v))
+        };
+        let mut set: Vec<String> = self.settings.iter().map(told).collect();
         if self.range != Range::Whole {
             set.push(window);
         }
         if set.is_empty() {
-            return self.name.clone();
+            return self.name.to_string();
         }
-        format!("{} ({})", self.name, set.join(", "))
+        format!("{} ({})", self.name, set.join(i18n::between()))
     }
 
     /// What an analysis made, once it did.
@@ -292,19 +301,21 @@ struct Request {
     source: made::Source,
     /// The result's dataset but for its samples, its unit and its time.
     blank: Dataset,
+    /// What the script has in other languages.
+    words: Translations,
 }
 
 fn process_job(jobs: &Jobs, host: &Arc<super::python::Host>, config: Config, request: Request) {
     let host = host.clone();
     let stops = host.stops();
     jobs.spawn(move |send| {
-        let Request { id, stamp, kind, header, mut asked, source, blank } = request;
+        let Request { id, stamp, kind, header, mut asked, source, blank, words } = request;
         let result = host.call(&config, stops, &header, &mut asked).and_then(|answer| {
             let time = || {
-                let source = asked.source.ok_or_else(|| Failure::new("it has no time"))?;
+                let source = asked.source.ok_or_else(|| Failure::new(tr!("post-no-time")))?;
                 asked.handle.time_of(source).map_err(|e| Failure::new(e.to_string()))
             };
-            made::result(kind, blank, &source, time, answer)
+            made::result(kind, blank, &source, &words, time, answer)
         });
         send(Msg::Post { id, stamp, result });
     });
@@ -477,13 +488,13 @@ impl App {
         let part = |text: &str| {
             let text = text.trim();
             match text {
-                "" => Err("The script needs a name.".to_owned()),
+                "" => Err(tr!("post-name-missing").to_owned()),
                 // Those are left out when the scripts are read.
                 _ if text.starts_with(['_', '.']) => {
-                    Err(format!("{text} cannot begin with {}.", &text[..1]))
+                    Err(tr!("post-name-begins", text = text, sign = &text[..1]))
                 }
                 _ if text.contains(odd) || text.contains('/') || text.ends_with('.') => {
-                    Err(format!("{text} cannot be the name of a file."))
+                    Err(tr!("post-name-invalid", text = text))
                 }
                 _ => Ok(text.to_owned()),
             }
@@ -506,7 +517,7 @@ impl App {
             .and_then(|mut file| std::io::Write::write_all(&mut file, &text));
         written.map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => {
-                format!("There is a script {key} already. Choose another name.")
+                tr!("post-name-taken", key = key)
             }
             _ => failed(&to, e),
         })?;
@@ -541,13 +552,11 @@ impl App {
             Ok(scripts) => {
                 for d in &mut self.post.results {
                     let failure = match scripts.iter().find(|s| s.key == d.script) {
-                        None => Failure::new(format!(
-                            "there is no script {} any more",
-                            file_of(&d.script)
-                        )),
+                        None => Failure::new(tr!("post-gone", file = file_of(&d.script))),
                         Some(Script { error: Some(e), .. }) => e.clone(),
                         Some(script) => {
                             d.name = script.name.clone();
+                            d.declared = script.settings.clone();
                             d.ai = script.ai.clone();
                             let before = d.settings.len();
                             d.settings.retain(|k, v| {
@@ -569,7 +578,7 @@ impl App {
             }
             Err(failure) => {
                 if failure != Failure::stopped() {
-                    self.notify(format!("Post processing: {}", failure.text), true);
+                    self.notify(tr!("post-failed", why = failure.text), true);
                 }
                 self.post.registry = Registry::Failed(failure);
             }
@@ -690,6 +699,7 @@ impl App {
             source,
             script: script.key,
             name: script.name,
+            declared: script.settings,
             ai: script.ai,
             kind: script.kind,
             settings,
@@ -726,14 +736,14 @@ impl App {
         let doing = self.post.host.doing().map(|d| d.says()).unwrap_or_default();
         let mut parts = Vec::new();
         if self.post.registry == Registry::Loading {
-            parts.push("Reading the scripts".to_owned());
+            parts.push(tr!("post-doing-scripts").to_owned());
         } else {
             let d = self.post.results.iter().find(|d| d.running.is_some())?;
             let (done, all) = self.post.batch;
             if all > 1 {
-                parts.push(format!("{} of {all}", (done + 1).min(all)));
+                parts.push(tr!("post-doing-of", n = (done + 1).min(all), all = all));
             }
-            parts.push(format!("{} on {}", d.name, self.plain_name(d.source)));
+            parts.push(tr!("post-doing-on", script = d.name, source = self.plain_name(d.source)));
         }
         parts.push(doing);
         parts.retain(|p| !p.is_empty());
@@ -886,15 +896,38 @@ impl App {
     /// result of that name, without samples. One that has a result keeps its name until there
     /// is the new one.
     fn name_result(&mut self, id: FileId) -> Option<Dataset> {
-        let d = self.result(id)?;
-        let name = format!("{} › {}", self.plain_name(d.source), d.label());
-        let mut ds = (*d.dataset).clone();
-        ds.series[0].name = name;
+        let ds = self.named(id)?;
         let d = self.result_mut(id)?;
         if d.handle.is_none() {
             d.dataset = Arc::new(ds.clone());
         }
         Some(nothing(&ds))
+    }
+
+    /// A result's dataset, called as it would be now.
+    fn named(&self, id: FileId) -> Option<Dataset> {
+        let d = self.result(id)?;
+        let mut ds = (*d.dataset).clone();
+        ds.series[0].name = format!("{} › {}", self.plain_name(d.source), d.label());
+        Some(ds)
+    }
+
+    /// Call the results in the language that is spoken now, which was another one before.
+    pub(crate) fn rename_results(&mut self, before: Lang) {
+        let ids: Vec<FileId> = self.post.results.iter().map(|d| d.id).collect();
+        for id in ids {
+            let named = self.named(id);
+            let Some((d, named)) = self.result_mut(id).zip(named) else { continue };
+            d.dataset = Arc::new(named);
+            // What the script called it. One the user gave stays.
+            let (of, alias) = (Named::Series(d.key()), d.alias.clone());
+            let Some(alias) = alias.filter(|a| a.in_language(before) != a.as_str()) else {
+                continue;
+            };
+            if self.aliases.typed(of) == alias.in_language(before) {
+                self.aliases.set(of, alias.to_string());
+            }
+        }
     }
 
     /// A file as a script can ask for it, with the aliases of its series if that may be of all.
@@ -938,6 +971,11 @@ impl App {
         self.post.extents.forget(file);
     }
 
+    /// What the script of a result has in other languages.
+    fn words_of(&self, d: &Derived) -> Translations {
+        self.post.script(&d.script).map(|s| s.words.clone()).unwrap_or_default()
+    }
+
     /// The times a result is to be made of now.
     fn times_for(&self, d: &Derived) -> Option<[f64; 2]> {
         match d.range {
@@ -949,7 +987,7 @@ impl App {
 
     /// What is asked of Python for a result, or why nothing can be.
     fn request_for(&mut self, id: FileId) -> Result<Request, Failure> {
-        let gone = || Failure::new("what it is made from is not there");
+        let gone = || Failure::new(tr!("post-source-gone"));
         let blank = self.name_result(id).ok_or_else(gone)?;
         let d = self.result(id).ok_or_else(gone)?;
         let all = d.reads_file || d.channels().next().is_some();
@@ -1009,6 +1047,7 @@ impl App {
             },
             source: made::Source { unit, base },
             blank,
+            words: self.words_of(d),
         })
     }
 
@@ -1041,6 +1080,7 @@ impl App {
                 base: TimeBase::uniform(TimeBaseId(0), "", 0, 0.0, 1.0),
             },
             blank,
+            words: self.words_of(d),
         }
     }
 
@@ -1146,6 +1186,13 @@ impl App {
                 d.output = made.output;
                 d.failure = None;
                 alias = Some((std::mem::replace(&mut d.alias, made.alias.clone()), made.alias));
+                // Another language may be spoken than when it was asked for.
+                if !d.stale {
+                    let named = self.named(id);
+                    if let Some((d, named)) = self.result_mut(id).zip(named) {
+                        d.dataset = Arc::new(named);
+                    }
+                }
                 None
             }
             Err(failure) => {
@@ -1163,8 +1210,8 @@ impl App {
         // One the user gave stays.
         if let Some((before, now)) = alias.filter(|(before, now)| before != now) {
             let of = Named::Series(key);
-            if self.aliases.typed(of) == before.unwrap_or_default() {
-                self.aliases.set(of, now.unwrap_or_default());
+            if self.aliases.typed(of) == before.as_deref().unwrap_or_default() {
+                self.aliases.set(of, now.map_or_else(String::new, |now| now.to_string()));
             }
         }
         if let Some(text) = failed {

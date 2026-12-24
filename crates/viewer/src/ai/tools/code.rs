@@ -12,8 +12,8 @@ use super::data::Samples;
 use super::read::brief;
 use super::ui::{run_script, with_scripts, ON_MAP};
 use super::{
-    all_called, called, flag, id_of, one_of, series_of, series_within, text, texts, whole, Fields,
-    Input, Kind, Returned, Step, Tool,
+    all_called, and_on_the_map, called, flag, id_of, one_of, series_of, series_within, text, texts,
+    whole, Fields, Input, Kind, Returned, Step, Tool,
 };
 use crate::ai::own::Own;
 use crate::ai::run::{self, End, Job, Ran, Stop};
@@ -21,6 +21,7 @@ use crate::ai::{label, store};
 use crate::app::App;
 use crate::files::{replace, SeriesKey};
 use crate::post::{self, MadeOf, ScriptKind, DRAFT};
+use crate::tr;
 
 const KINDS: [&str; 4] = ["highlights", "timeseries", "analysis", "kpi"];
 
@@ -47,7 +48,7 @@ pub static TOOLS: &[Tool] = &[
         input: || Fields::none().need("kind", one_of("Which kind", &KINDS)),
         says: |_, input| {
             let kind = input.text("kind").unwrap_or_default();
-            format!("Read how {kind} scripts are written")
+            tr!("ai-does-guide", kind = kind)
         },
         run: |_, input| {
             let kind = kind_of(input)?.folder();
@@ -60,9 +61,9 @@ pub static TOOLS: &[Tool] = &[
         name: WRITE_SCRIPT,
         kind: Kind::Code,
         always: false,
-        about: "Writes a script of your own, as a draft that is used like any other script: run_script \
-                runs it by the key this returns. The user is shown the code and allows it. To keep \
-                it, they click Save to Scripts… under it in the chat, which you cannot do for them. Write \
+        about: "Writes a script of your own, where none of those in list_scripts fits, as a draft that \
+                is used like any other script: run_script runs it by the key this returns. The user is shown the code and allows it. To keep \
+                it, they click {save_script} under it in the chat, which you cannot do for them. Write \
                 the same name again to change it.\n\
                 A script has a docstring that says what it does, NAME = \"...\", SETTINGS = {\"limit\": \
                 20.0} with the usual values of what can be set, and def process(series, limit): an \
@@ -86,12 +87,8 @@ pub static TOOLS: &[Tool] = &[
                 .need("code", text("All of its Python source"))
         },
         says: |_, input| {
-            let kind = match input.text("kind").as_deref() {
-                Some("timeseries") => "time series".to_owned(),
-                Some("kpi") => "KPI".to_owned(),
-                kind => kind.unwrap_or_default().to_owned(),
-            };
-            format!("Write the {kind} script {}", input.text("name").unwrap_or_default())
+            let kind = input.text("kind").unwrap_or_default();
+            tr!("ai-does-write", kind = kind, name = input.text("name").unwrap_or_default())
         },
         run: write_script,
     },
@@ -121,10 +118,10 @@ pub static TOOLS: &[Tool] = &[
                 .may("seconds", whole("Stop it after so long: 60, up to 900"))
         },
         says: |app, input| {
-            let purpose = input.text("purpose").unwrap_or_else(|| "something".to_owned());
+            let purpose = input.text("purpose").unwrap_or_else(|| tr!("ai-something").to_owned());
             match input.texts("series").as_slice() {
-                [] => format!("Run Python: {purpose}"),
-                of => format!("Run Python on {}: {purpose}", all_called(app, of)),
+                [] => tr!("ai-does-python", purpose = purpose),
+                of => tr!("ai-does-python-on", of = all_called(app, of), purpose = purpose),
             }
         },
         run: run_python,
@@ -160,14 +157,8 @@ pub static TOOLS: &[Tool] = &[
         says: |app, input| {
             let of = called(app, &input.text("series").unwrap_or_default());
             let name = input.text("name").unwrap_or_default();
-            let map = match input.flag("on_map") {
-                Some(true) => ", and show it on the map",
-                _ => "",
-            };
-            match input.list("marks").len() {
-                1 => format!("Mark a time of {of}: {name}{map}"),
-                n => format!("Mark {n} times of {of}: {name}{map}"),
-            }
+            let n = input.list("marks").len();
+            tr!("ai-does-mark", n = n, of = of, name = name) + &and_on_the_map(input)
         },
         run: mark,
     },
@@ -193,9 +184,9 @@ pub static TOOLS: &[Tool] = &[
             let folder = app.settings.ai.folder();
             let there = store::knowledge_file(&folder, &file).is_ok_and(|path| path.exists());
             match (there, input.flag("replace")) {
-                (true, Some(true)) => format!("Write {file} in the knowledge base anew: all that is in it goes"),
-                (true, _) => format!("Add to {file} in the knowledge base"),
-                _ => format!("Write {file} into the knowledge base"),
+                (true, Some(true)) => tr!("ai-does-note-anew", file = file),
+                (true, _) => tr!("ai-does-note-add", file = file),
+                _ => tr!("ai-does-note", file = file),
             }
         },
         run: |app, input| {
@@ -297,7 +288,7 @@ fn write_script(app: &mut App, input: &Input) -> Result<Step, String> {
         })?;
         match &script.error {
             Some(e) => Err(format!("It cannot be used as it is: {}", why(e))),
-            None => Ok(super::read::script_told(script).into()),
+            None => Ok(super::read::script_told(app, script).into()),
         }
     })
 }

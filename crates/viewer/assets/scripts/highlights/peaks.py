@@ -52,3 +52,29 @@ def process(given, count, look_for, apart, least_height):
         }
         for n, i in enumerate(found, 1)
     ]
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Spitzenwerte",
+        "description": (
+            "Die höchsten oder die niedrigsten Spitzen einer Zeitreihe, eines Spektrums oder eines "
+            "Histogramms."
+        ),
+        "notes": (
+            "Zwei Spitzen haben mindestens den Mindestabstand voneinander, in % der x-Achse. Was "
+            "die Mindesthöhe nicht überschreitet, in % vom niedrigsten bis zum höchsten Wert, gilt "
+            "als Rauschen."
+        ),
+        "settings": {
+            "count": "Anzahl",
+            "look_for": {
+                "name": "Suchen",
+                "choices": {"highest": "höchste", "lowest": "niedrigste"},
+            },
+            "apart": "Mindestabstand",
+            "least_height": "Mindesthöhe",
+        },
+        "results": {"Peak {}: {} at {}": "Spitze {}: {} bei {}"},
+    },
+}

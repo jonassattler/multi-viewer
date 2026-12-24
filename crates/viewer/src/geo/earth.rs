@@ -17,6 +17,7 @@ use super::{rose, PathKey};
 use crate::app::App;
 use crate::carbon;
 use crate::same::Same;
+use crate::tr;
 
 /// What is between the map and the sliders at its right.
 const BESIDE: f32 = 14.0;
@@ -139,7 +140,7 @@ impl Earth {
         let all = self.over(&shown.iter().collect::<Vec<_>>(), size);
         let id = Id::unique("the map of the Earth");
         let response = ui.interact(pane, id, Sense::click_and_drag());
-        let label = || egui::WidgetInfo::labeled(egui::Role::Image, true, "Map");
+        let label = || egui::WidgetInfo::labeled(egui::Role::Image, true, tr!("map-name"));
         response.widget_info(label);
         // While there is no path yet, it is loading: there is nothing to show.
         if let Some(all) = all {
@@ -208,16 +209,14 @@ impl Earth {
                 let name = &map.name;
                 let elsewhere = map.about.bounds.is_some_and(|of| !meet(of, view.bounds()));
                 self.note = match (self.sight, failure) {
-                    (None, _) => Some(format!("{name}: its file is not there any more")),
-                    (Some(Sight::TooFar), _) if !elsewhere => {
-                        Some(format!("Zoom in to see {name}"))
-                    }
+                    (None, _) => Some(tr!("map-file-gone", name = name)),
+                    (Some(Sight::TooFar), _) if !elsewhere => Some(tr!("map-zoom-in", name = name)),
                     (Some(Sight::Nothing), Some(why)) => Some(format!("{name}: {why}")),
                     (Some(Sight::Rough), _) if !elsewhere => {
-                        Some(format!("{name} has no closer look at this"))
+                        Some(tr!("map-no-closer", name = name))
                     }
                     (Some(Sight::Nothing | Sight::TooFar | Sight::Rough), _) => {
-                        Some(format!("{name} has nothing here"))
+                        Some(tr!("map-nothing-here", name = name))
                     }
                     (Some(Sight::Map | Sight::Loading), _) => None,
                 };
@@ -232,7 +231,7 @@ impl Earth {
             self.told = Told::paint(&p, t, pane, spots, under, |[lon, lat]| {
                 // A path can go on past 180°, and a place there is said as it is on any map.
                 let lon = lon - 360.0 * ((lon + 180.0) / 360.0).floor();
-                basemap::coordinates([lon, lat], view.metres_per_point(lat))
+                super::place_said([lon, lat], view.metres_per_point(lat))
             });
             notes.extend(self.told.rect);
             if let Some((rose, clicked)) = rose::show(ui, &p, pane, view.camera().turn()) {

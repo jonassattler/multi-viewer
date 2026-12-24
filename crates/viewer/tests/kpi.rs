@@ -15,11 +15,12 @@ use multi_viewer::analysis::Act;
 use multi_viewer::app::{Action, App, Selection};
 use multi_viewer::export::Board;
 use multi_viewer::files::{FileId, SeriesKey, Status};
-use multi_viewer::kpi::pane::{TableRects, ABSOLUTE, AS_CSV, AS_TEXT, HIDE, RELATIVE};
+use multi_viewer::kpi::pane::TableRects;
 use multi_viewer::kpi::table::{By, Shown};
 use multi_viewer::post::{self, MadeOf, Order, PostSettings, Range, ScriptKind};
 use multi_viewer::settings::Settings;
 use multi_viewer::tab::Tab;
+use multi_viewer::tr;
 use tsmodel::{GroupId, SeriesId};
 
 /// A Python with numpy, if there is one.
@@ -364,7 +365,7 @@ fn kpis_are_added_under_a_row_and_nothing_is_ticked() {
     // And so does the menu of a group.
     let (_, at) = rig.tree(run);
     rig.click_right(at);
-    rig.click(rig.tree_menu(multi_viewer::tree::REMOVE_KPIS));
+    rig.click(rig.tree_menu(tr!("tree-remove-kpis")));
     assert_eq!(rig.app.post.results.len(), 1);
     rig.act(Action::RemoveAll);
     assert!(rig.app.post.results.is_empty() && rig.tables().is_empty());
@@ -427,7 +428,7 @@ fn labels_hide_what_repeats() {
     assert_eq!(rig.label(0, a).0, "… › run_1 › …");
     assert_eq!(rig.label(0, b).0, "… › run_2 › …");
     rig.click(rig.table(0).hide.left_center() + Vec2::new(8.0, 0.0));
-    assert_eq!(rig.label(0, a).0, whole, "{HIDE} is off");
+    assert_eq!(rig.label(0, a).0, whole, "{} is off", tr!("kpi-hide"));
 }
 
 #[test]
@@ -438,18 +439,18 @@ fn values_are_shown_relative_to_what_is_right_clicked() {
     let before: Vec<String> = rig.row_values(0, a).iter().map(|s| s.to_string()).collect();
     // To a row.
     rig.click_right(rig.label(0, a).1);
-    rig.click(rig.menu(RELATIVE));
+    rig.click(rig.menu(tr!("kpi-relative")));
     assert_eq!(rig.table(0).relative.as_ref().unwrap().0, "run_1");
     assert_eq!(rig.row_values(0, a)[2], "1");
     assert_eq!(rig.heads(0), ["Low", "High", "Samples"], "there are no units left");
     // To a column.
     rig.click_right(rig.head(0, "High"));
-    rig.click(rig.menu(RELATIVE));
+    rig.click(rig.menu(tr!("kpi-relative")));
     assert_eq!(rig.table(0).relative.as_ref().unwrap().0, "High");
     assert_eq!([rig.cell(0, a, "High").0, rig.cell(0, b, "High").0], ["1", "1"]);
     // To a value, as a percentage.
     rig.click_right(rig.cell(0, b, "Samples").1);
-    rig.click(rig.menu(RELATIVE));
+    rig.click(rig.menu(tr!("kpi-relative")));
     assert!(rig.table(0).relative.as_ref().unwrap().0.starts_with("Samples of run_2: "));
     assert_eq!(rig.cell(0, b, "Samples").0, "1");
     rig.act(Action::ShowTab(Tab::Kpi));
@@ -464,16 +465,16 @@ fn values_are_shown_relative_to_what_is_right_clicked() {
 
     // The menu of what it is relative to ends that, as the × of the tag does.
     rig.click_right(rig.cell(0, b, "Samples").1);
-    rig.click(rig.menu(ABSOLUTE));
+    rig.click(rig.menu(tr!("kpi-absolute")));
     assert!(rig.table(0).relative.is_none());
     assert_eq!(rig.row_values(0, a), before);
     rig.click_right(rig.label(0, b).1);
-    rig.click(rig.menu(RELATIVE));
+    rig.click(rig.menu(tr!("kpi-relative")));
     rig.click(rig.table(0).relative.as_ref().unwrap().1.center());
     assert!(rig.table(0).relative.is_none());
     // What it was relative to is gone.
     rig.click_right(rig.label(0, b).1);
-    rig.click(rig.menu(RELATIVE));
+    rig.click(rig.menu(tr!("kpi-relative")));
     rig.act(Action::RemoveResult(b));
     assert!(rig.table(0).relative.is_none() && rig.row_values(0, a) == before);
 }
@@ -557,7 +558,7 @@ fn a_table_is_dragged_by_its_bar_but_not_by_what_is_on_it() {
     let a = rig.run(rig.series("run_1", "odd"), "range");
     let b = rig.run(rig.series("run_1", "odd"), "other");
     rig.click_right(rig.label(0, a).1);
-    rig.click(rig.menu(RELATIVE));
+    rig.click(rig.menu(tr!("kpi-relative")));
     let (tables, rects) = (rig.tables(), [0, 1].map(|n| rig.table(n).rect));
     assert_eq!(tables, [vec![a], vec![b]]);
     let table = rig.table(0).clone();
@@ -597,7 +598,7 @@ fn kpis_are_added_to_all_that_is_called_the_same() {
         let items = &rig.app.post.last.items;
         items.iter().find(|(of, _)| of == name).unwrap_or_else(|| panic!("{items:?}")).1
     };
-    rig.click(item(&rig, post::ui::TO_ALL).left_center() + Vec2::new(8.0, 0.0));
+    rig.click(item(&rig, tr!("post-to-all")).left_center() + Vec2::new(8.0, 0.0));
     assert!(rig.app.post.to_all);
     rig.click(item(&rig, "Range").center());
     assert_eq!(rig.tables().len(), 1);
@@ -695,13 +696,13 @@ fn a_table_is_drawn_as_bars_and_as_donuts() {
     rig.click(rig.cell(0, b, "High").1);
     assert_eq!(rig.app.selection, Selection::Series(key(b)));
     rig.click_right(rig.cell(0, a, "High").1);
-    rig.click(rig.menu(RELATIVE));
+    rig.click(rig.menu(tr!("kpi-relative")));
     assert!(rig.table(0).relative.as_ref().unwrap().0.starts_with("High of run_1"));
     rig.click_right(rig.label(0, b).1);
-    rig.click(rig.menu(RELATIVE));
+    rig.click(rig.menu(tr!("kpi-relative")));
     assert_eq!(rig.table(0).relative.as_ref().unwrap().0, "run_2");
     rig.click_right(rig.head(0, "Samples"));
-    rig.click(rig.menu(RELATIVE));
+    rig.click(rig.menu(tr!("kpi-relative")));
     assert_eq!(rig.table(0).relative.as_ref().unwrap().0, "Samples");
     rig.click(rig.table(0).relative.as_ref().unwrap().1.center());
     // Of what is below zero there is no donut.
@@ -743,17 +744,17 @@ fn a_table_is_copied_and_saved() {
     assert!(lines[1].starts_with("runs.h5 › run_1 › Engine › odd › Range\t-2."), "{text}");
     rig.text = None;
     rig.click(rig.table(at).export.center());
-    rig.click(rig.menu(AS_TEXT));
+    rig.click(rig.menu(tr!("kpi-as-text")));
     assert_eq!(rig.text.as_ref(), Some(&text));
     rig.click(rig.app.kpi.last.bar.export.center());
-    rig.click(rig.menu(AS_TEXT));
+    rig.click(rig.menu(tr!("kpi-as-text")));
     assert_eq!(rig.text.as_ref().unwrap().lines().count(), 3 + 1 + 2, "both, and a line between");
 
     let file = |rig: &Rig, name: &str| rig.folder.join(name);
     let csv = file(&rig, "kpis");
     rig.app.export.answer = Some(Some(csv.clone()));
     rig.click(rig.table(at).export.center());
-    rig.click(rig.menu(AS_CSV));
+    rig.click(rig.menu(tr!("kpi-as-csv")));
     let written = std::fs::read_to_string(csv.with_extension("csv")).unwrap();
     assert_eq!(written, text.replace('\t', ","));
 
@@ -814,7 +815,7 @@ fn kpis_can_be_of_the_time_that_is_shown() {
     let b = rig.run(group, "group");
     let samples = |rig: &Rig, id: FileId| {
         let kpis = rig.app.result(id).unwrap().kpis().unwrap();
-        kpis.iter().find(|kpi| kpi.name == "Samples").unwrap().value.unwrap()
+        kpis.iter().find(|kpi| &*kpi.name == "Samples").unwrap().value.unwrap()
     };
     let (all, of_all) = (samples(&rig, a), samples(&rig, b));
     assert_eq!(all, time.len() as f64);
@@ -860,7 +861,7 @@ fn a_table_is_right_under_its_bar_and_fills_its_room() {
     // What its values are relative to is in it as well.
     let row = table.labels[0].2.center();
     rig.click_right(row);
-    rig.click(rig.menu(RELATIVE));
+    rig.click(rig.menu(tr!("kpi-relative")));
     let table = rig.table(0).clone();
     let tag = table.relative.as_ref().expect("a tag").1;
     assert!(table.header.contains_rect(tag) && tag.right() <= table.shown.left(), "{tag:?}");

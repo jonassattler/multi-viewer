@@ -192,8 +192,8 @@ impl Asked {
     pub fn tell(analysis: &Analysis, told: &mut Map<String, Value>) {
         let mut put = |k: &str, v: Value| told.insert(k.to_owned(), v);
         let scale = |log: bool| json!(if log { "log" } else { "linear" });
-        put("label", json!(analysis.label));
-        put("x_label", json!(analysis.x_label));
+        put("label", json!(analysis.label.original()));
+        put("x_label", json!(analysis.x_label.original()));
         put("x_scale", scale(analysis.log[0]));
         put("y_scale", scale(analysis.log[1]));
         put(
@@ -205,7 +205,7 @@ impl Asked {
             }),
         );
         if let Shape::Grid { y_label, y_unit, .. } = &analysis.shape {
-            put("y_label", json!(y_label));
+            put("y_label", json!(y_label.original()));
             put("y_unit", json!(unit_text(y_unit)));
         }
         // What a time is called where there is one.

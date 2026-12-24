@@ -17,3 +17,22 @@ def process(series, lower, upper, beyond):
         inside = (series.values >= lower) & (series.values <= upper)
         return np.where(inside, series.values, np.nan)
     return np.clip(series.values, lower, upper)
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Begrenzen",
+        "description": (
+            "Hält die Werte zwischen einer Unter- und einer Obergrenze oder lässt sie außerhalb "
+            "davon weg."
+        ),
+        "settings": {
+            "lower": "Untergrenze",
+            "upper": "Obergrenze",
+            "beyond": {
+                "name": "Außerhalb",
+                "choices": {"hold the limit": "Grenzwert halten", "leave a gap": "Lücke lassen"},
+            },
+        },
+    },
+}

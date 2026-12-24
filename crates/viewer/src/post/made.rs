@@ -15,7 +15,9 @@ use tsmodel::{
 };
 
 use super::python::Message;
-use super::{Failure, ScriptKind};
+use super::{Failure, ScriptKind, Translations};
+use crate::i18n::Spoken;
+use crate::tr;
 use crate::units::{self, Measure};
 
 /// What an analysis is drawn as.
@@ -26,7 +28,7 @@ pub enum Shape {
     /// A count between every two edges, of which there is one more.
     Bins { edges: F64s },
     /// A value at every x of every y, a row for each y.
-    Grid { x: F64s, y: F64s, y_label: String, y_unit: Unit },
+    Grid { x: F64s, y: F64s, y_label: Spoken, y_unit: Unit },
 }
 
 /// What an analysis says of itself besides its values.
@@ -34,8 +36,8 @@ pub enum Shape {
 pub struct Analysis {
     pub shape: Shape,
     /// What the values are, where the script says it.
-    pub label: String,
-    pub x_label: String,
+    pub label: Spoken,
+    pub x_label: Spoken,
     /// The axes that are logarithmic unless the user says otherwise.
     pub log: [bool; 2],
 }
@@ -80,14 +82,15 @@ impl Span {
 pub struct Highlight {
     pub x: Option<Span>,
     pub y: Option<Span>,
-    pub label: String,
-    pub note: String,
+    pub label: Spoken,
+    pub note: Spoken,
 }
 
 impl Highlight {
-    fn from_json(value: &Value) -> Option<Highlight> {
+    fn from_json(value: &Value, words: &Translations) -> Option<Highlight> {
         let text = |key: &str| {
-            value.get(key).and_then(Value::as_str).map(crate::text::quoted).unwrap_or_default()
+            let text = value.get(key).and_then(Value::as_str).map(crate::text::quoted);
+            text.map(|text| words.result(text)).unwrap_or_default()
         };
         let span = |key: &str| value.get(key).and_then(Span::from_json);
         let (x, y) = (span("x"), span("y"));
@@ -99,15 +102,16 @@ impl Highlight {
 /// A number with a name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kpi {
-    pub name: String,
+    /// It is the same one in every table that has it in the original.
+    pub name: Spoken,
     /// None where the script says that there is no value.
     pub value: Option<f64>,
     pub unit: Unit,
 }
 
 impl Kpi {
-    fn from_json(value: &Value, source: &Source) -> Option<Kpi> {
-        let name = crate::text::quoted(value.get(0)?.as_str()?.trim());
+    fn from_json(value: &Value, source: &Source, words: &Translations) -> Option<Kpi> {
+        let name = words.result(crate::text::quoted(value.get(0)?.as_str()?.trim()));
         let unit = source.unit_of(value.get(2).and_then(Value::as_str));
         Some(Kpi { name, value: value.get(1).and_then(Value::as_f64), unit })
     }
@@ -129,7 +133,7 @@ pub struct Made {
     pub handle: Arc<DatasetHandle>,
     pub output: Output,
     /// What the script calls it.
-    pub alias: Option<String>,
+    pub alias: Option<Spoken>,
 }
 
 // --- datasets ----------------------------------------------------------------------------------
@@ -199,32 +203,35 @@ impl Source {
     }
 }
 
-/// The result of a script out of its answer, in memory. `time` reads the source's.
+/// The result of a script out of its answer, in memory, with what the script has for the texts in it
+/// in other languages. `time` reads the source's.
 pub fn result(
     kind: ScriptKind,
     ds: Dataset,
     source: &Source,
+    words: &Translations,
     time: impl FnOnce() -> Result<TimeData, Failure>,
     answer: Message,
 ) -> Result<Made, Failure> {
     let alias = answer.header.get("alias").and_then(Value::as_str);
     let alias = alias.map(|a| crate::text::quoted(a.trim())).filter(|a| !a.is_empty());
+    let alias = alias.map(|alias| words.result(alias));
     let (handle, output) = match kind {
         ScriptKind::TimeSeries => (series(ds, source, time, answer)?, Output::Series),
         ScriptKind::Analysis => {
-            let (handle, analysis) = analysis(ds, source, answer)?;
+            let (handle, analysis) = analysis(ds, source, words, answer)?;
             (handle, Output::Analysis(Arc::new(analysis)))
         }
         ScriptKind::Highlight => {
             let given = answer.header.get("highlights").and_then(Value::as_array);
-            let given = given.into_iter().flatten().filter_map(Highlight::from_json);
+            let given = given.into_iter().flatten().filter_map(|h| Highlight::from_json(h, words));
             let all: Arc<[Highlight]> = given.collect();
             (keep(nothing(&ds), Vec::new(), None)?, Output::Highlights(all))
         }
         ScriptKind::Kpi => {
             let given = answer.header.get("kpis").and_then(Value::as_array);
             let given = given.into_iter().flatten();
-            let all: Arc<[Kpi]> = given.filter_map(|k| Kpi::from_json(k, source)).collect();
+            let all: Arc<[Kpi]> = given.filter_map(|k| Kpi::from_json(k, source, words)).collect();
             (keep(nothing(&ds), Vec::new(), None)?, Output::Kpis(all))
         }
     };
@@ -246,7 +253,7 @@ fn series(
     let tb = &source.base;
     let text = |key: &str| answer.header.get(key).and_then(Value::as_str);
     let mut arrays = answer.arrays.into_iter();
-    let values = arrays.next().ok_or_else(|| Failure::new("the script returned no values"))?;
+    let values = arrays.next().ok_or_else(|| Failure::new(tr!("post-returned-nothing")))?;
     let len = values.len() as u64;
     // The unit the script was told is the source's, however the file spells it.
     let unit = match text("unit") {
@@ -256,18 +263,16 @@ fn series(
     let mut new = TimeBase { id: TimeBaseId(0), len, source: 0, original: None, ..tb.clone() };
     let time = match arrays.next() {
         None => {
-            new.note = Some("that of the series it was made from".into());
+            new.note = Some(tr!("post-time-of-source").into());
             time()?
         }
         Some(mut times) => {
             new.name = "time".into();
-            new.note = Some("given by the script".into());
+            new.note = Some(tr!("post-time-of-script").into());
             new.kind = TimeKind::Source;
             if let Some(given) = text("time_unit").filter(|u| !u.trim().is_empty()) {
                 let from = seconds(given).ok_or_else(|| {
-                    Failure::new(format!(
-                        "the script returned values over {given:?}, which is no unit of time"
-                    ))
+                    Failure::new(tr!("post-time-unit", given = format!("{:?}", given)))
                 })?;
                 // In the unit of the source's time, so that the two line up; in seconds where
                 // that is none.
@@ -316,20 +321,23 @@ fn quantity(unit: &Unit) -> Quantity {
 fn analysis(
     mut ds: Dataset,
     source: &Source,
+    words: &Translations,
     answer: Message,
 ) -> Result<(Arc<DatasetHandle>, Analysis), Failure> {
     let text = |key: &str| answer.header.get(key).and_then(Value::as_str);
-    let label = |key: &str| text(key).map(crate::text::quoted).unwrap_or_default();
+    let label = |key: &str| -> Spoken {
+        text(key).map(|text| words.result(crate::text::quoted(text))).unwrap_or_default()
+    };
     let log = ["x_scale", "y_scale"].map(|key| text(key) == Some("log"));
     let mut arrays = answer.arrays.into_iter();
-    let mut next = || arrays.next().ok_or_else(|| Failure::new("the script returned too little"));
+    let mut next = || arrays.next().ok_or_else(|| Failure::new(tr!("post-returned-little")));
     let values = next()?;
     let unit = source.unit_of(text("x_unit"));
     let mut base = TimeBase {
-        name: label("x_label"),
+        name: label("x_label").to_string(),
         kind: TimeKind::Source,
         quantity: quantity(&unit),
-        note: Some("given by the script".into()),
+        note: Some(tr!("post-time-of-script").into()),
         confidence: Confidence::Certain,
         unit,
         ..TimeBase::uniform(TimeBaseId(0), "", values.len() as u64, 0.0, 1.0)
@@ -382,7 +390,7 @@ mod tests {
         let source = Source { unit: Unit::from_raw("km/h"), base };
         let header = header.as_object().unwrap().clone();
         let time = || Ok(TimeData::Uniform { start: 1.0, step: 0.5, len: 3 });
-        result(kind, empty(), &source, time, Message { header, arrays })
+        result(kind, empty(), &source, &Translations::default(), time, Message { header, arrays })
     }
 
     fn over_time(

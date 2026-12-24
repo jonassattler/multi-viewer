@@ -21,6 +21,7 @@ use serde_json::{json, Map, Value};
 use tsmodel::F64s;
 
 use crate::text::quoted;
+use crate::tr;
 
 /// What the process runs: it reads the scripts and answers the viewer.
 const HOST: &str = include_str!("host.py");
@@ -126,7 +127,7 @@ impl Failure {
     fn of(message: &Message) -> Failure {
         let text = |key: &str| message.header.get(key).and_then(Value::as_str).map(quoted);
         Failure {
-            text: text("error").unwrap_or_else(|| "the script failed, and did not say why".into()),
+            text: text("error").unwrap_or_else(|| tr!("post-failed-silent").into()),
             detail: text("traceback").unwrap_or_default(),
         }
     }
@@ -162,9 +163,9 @@ impl Doing {
     pub fn says(&self) -> String {
         let stage = match &self.stage {
             Stage::Asked | Stage::Running => String::new(),
-            Stage::Starting => "starting Python".to_owned(),
-            Stage::Importing(what) => format!("importing {what}"),
-            Stage::Reading(what) => format!("reading {what}"),
+            Stage::Starting => tr!("post-stage-starting").to_owned(),
+            Stage::Importing(what) => tr!("post-stage-importing", what = what),
+            Stage::Reading(what) => tr!("post-stage-reading", what = what),
             Stage::Progress(part, text) => {
                 let part = format!("{:.0} %", part * 100.0);
                 if text.is_empty() {
@@ -355,13 +356,14 @@ pub fn interpreter(setting: &str, windows: bool) -> Result<Interpreter, String> 
             &["bin/python3", "bin/python"]
         };
         places.iter().map(|p| given.join(p)).find(|p| p.is_file()).ok_or_else(|| {
-            let places = places.join(" nor ").replace('/', if windows { "\\" } else { "/" });
-            format!("{} is no Python environment: it has neither {places}", given.display())
+            let places =
+                places.join(tr!("post-path-nor")).replace('/', if windows { "\\" } else { "/" });
+            tr!("post-python-no-environment", path = given.display(), places = places)
         })?
     } else if given.is_file() {
         given
     } else {
-        return Err(format!("there is no {}", given.display()));
+        return Err(tr!("post-python-no-file", path = given.display()));
     };
     let root = exe.parent().unwrap_or(Path::new("")).to_path_buf();
     let path = if windows && root.join("conda-meta").is_dir() {
@@ -510,9 +512,9 @@ impl Python {
             Ok(Some(m)) if m.header.get("ok") == Some(&Value::Bool(true)) => return Ok(m),
             Ok(Some(m)) => return Err(Failure::of(&m)),
             // A script that exits without a word, or crashes in a library of C.
-            Ok(None) => "Python ended while it ran the script".to_owned(),
+            Ok(None) => tr!("post-python-ended").to_owned(),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => e.to_string(),
-            Err(_) => "Python ended while it ran the script".to_owned(),
+            Err(_) => tr!("post-python-ended").to_owned(),
         };
         self.end();
         if self.stopper.stops() != stops {
@@ -536,8 +538,8 @@ impl Python {
         let shown = command.get_program().to_string_lossy().into_owned();
         let mut child = command.spawn().map_err(|e| {
             Failure::new(match e.kind() {
-                io::ErrorKind::NotFound => format!("there is no Python called {shown}"),
-                _ => format!("{shown} could not be started: {e}"),
+                io::ErrorKind::NotFound => tr!("post-python-missing", shown = shown),
+                _ => tr!("post-python-not-started", shown = shown, e = e),
             })
         })?;
         let mut stdin = child.stdin.take().expect("piped");
@@ -570,8 +572,8 @@ impl Python {
                 Ok(())
             }
             Ok(Some(m)) => Err(Failure::of(&m)),
-            Ok(None) => Err(self.with_stderr(format!("{shown} ended at once"))),
-            Err(e) => Err(self.with_stderr(format!("{shown} did not answer as Python does: {e}"))),
+            Ok(None) => Err(self.with_stderr(tr!("post-python-ended-early", shown = shown))),
+            Err(e) => Err(self.with_stderr(tr!("post-python-odd", shown = shown, e = e))),
         }
     }
 

@@ -21,6 +21,11 @@ Embedded in the binary with `include_bytes!` (see `src/carbon.rs`), the scripts 
   categorical palette of `@carbon/charts` 1.27.28. Apache License 2.0 too.
 - The colours of paths on the map (`PATHS`) are of the same families, of which five were picked so
   that each is told from its neighbours without red or green, on white and on Gray 100.
+- `syntax/`: what Python looks like to [syntect](https://github.com/trishume/syntect), which colours
+  the scripts (`src/code.rs`): the syntax of [Sublime Text's
+  Packages](https://github.com/sublimehq/Packages), with changes that are listed at its top. See
+  `syntax/LICENSE`. Its colours are in `src/carbon.rs`, of the families that Carbon's own `syntax-*`
+  tokens are of, and dark or light enough to be read on every ground that code is on.
 - `scripts/`: the example scripts for post processing, and the README that says how one is
   written. "Add Example Scripts" writes them into the user's scripts folder.
 - `llm/`: the README of the folder of the AI, which is written into that. What the AI is told is in

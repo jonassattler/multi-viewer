@@ -9,6 +9,7 @@ use tsmodel::Unit;
 use crate::app::App;
 use crate::figure::unit_shown;
 use crate::files::{FileId, SeriesKey};
+use crate::i18n::Spoken;
 use crate::post::{Analysis, ScriptKind, Shape};
 use crate::units;
 
@@ -16,7 +17,7 @@ use crate::units;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Along {
     /// What it is of, `Frequency`, where the script says so.
-    pub label: String,
+    pub label: Spoken,
     pub unit: String,
     /// What the values the script gave are multiplied by to be in that.
     pub by: f64,
@@ -38,7 +39,11 @@ impl Along {
 
     /// What tells it from an axis of something else: its unit, or without one its name.
     pub fn quantity(&self) -> (bool, String) {
-        let of = if self.unit.is_empty() { self.label.to_lowercase() } else { self.unit.clone() };
+        let of = if self.unit.is_empty() {
+            self.label.original().to_lowercase()
+        } else {
+            self.unit.clone()
+        };
         (self.time, of)
     }
 }
@@ -98,7 +103,12 @@ impl App {
     /// The x axis of a series in the Analysis tab.
     pub fn x_axis(&self, key: SeriesKey) -> Along {
         if self.kind_of(key) != ScriptKind::Analysis {
-            return Along { label: "Time".into(), unit: "s".into(), by: 1.0, time: true };
+            return Along {
+                label: Spoken::ours("info-time"),
+                unit: "s".into(),
+                by: 1.0,
+                time: true,
+            };
         }
         let base = self.info(key).and_then(|s| self.dataset(key.file)?.time_base(s.time_base));
         let label = self.analysis_of(key).map(|a| a.x_label.clone()).unwrap_or_default();
@@ -106,7 +116,7 @@ impl App {
             return Along { label, unit: String::new(), by: 1.0, time: false };
         };
         let (unit, by) = self.unit_along(&base.unit);
-        let time = unit == "s" && label.eq_ignore_ascii_case("time");
+        let time = unit == "s" && label.original().eq_ignore_ascii_case("time");
         Along { label, unit, by, time }
     }
 

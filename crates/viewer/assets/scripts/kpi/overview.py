@@ -19,3 +19,15 @@ def process(group):
         known = series.values[np.isfinite(series.values)]
         found["Mean " + series.name] = (known.mean() if len(known) else None, series.unit)
     return found
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Übersicht",
+        "description": (
+            "Wie lange eine Gruppe aufgezeichnet wurde, und der Mittelwert jeder ihrer Zeitreihen "
+            "aus Zahlen."
+        ),
+        "results": {"Duration": "Dauer", "Mean {}": "Mittelwert {}"},
+    },
+}

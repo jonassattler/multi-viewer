@@ -31,7 +31,9 @@ use crate::colourmap::{Scale, Shows};
 use crate::export::picture::{self, AxisNames, Corner, Look};
 use crate::figure::{self, Paint};
 use crate::files::SeriesKey;
+use crate::i18n;
 use crate::names::{Name, Parts};
+use crate::tr;
 
 /// What is to be in a picture of the map, besides the paths. Kept for the next time.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -214,7 +216,7 @@ impl Chart {
     /// A name for its file: the paths on it.
     pub fn name(&self) -> Name {
         let names: Vec<Name> = self.paths.iter().map(|path| path.name.clone()).collect();
-        Name::plain("Map of ").and(&Name::list(&names, 3))
+        Name::around("map-of", &Name::list(&names, 3))
     }
 
     /// How much of what is on it is known: ever more, while that is being read.
@@ -294,8 +296,10 @@ impl Chart {
         let theme = self.colours.theme(look.dark);
         let (sight, image) = layer.still(ctx, view, look.scale, theme, PATIENCE);
         match (sight, layer.failure()) {
-            _ if layer.loading() => Err(format!("reading the map {} takes too long", map.name)),
-            (Sight::Nothing, Some(why)) => Err(format!("the map {}: {why}", map.name)),
+            _ if layer.loading() => Err(tr!("map-picture-slow", name = map.name)),
+            (Sight::Nothing, Some(why)) => {
+                Err(tr!("map-picture-failed", name = map.name, why = why))
+            }
             _ => Ok(image),
         }
     }
@@ -317,8 +321,16 @@ impl Chart {
         picture::measure_with(&mut figure, ctx);
         let drawing = crate::settings::LineMode::default();
         let clock = false;
-        Paint { dark: look.dark, drawing, clock, ground, pane: ground, crosshair: false }
-            .apply(&mut figure);
+        Paint {
+            dark: look.dark,
+            drawing,
+            clock,
+            ground,
+            pane: ground,
+            crosshair: false,
+            decimal: i18n::current().decimal,
+        }
+        .apply(&mut figure);
         let _ = figure.set_text("grid", if look.grid { "loose" } else { "none" });
         if look.axes != AxisNames::None {
             let [x, y] = map::axis_names(self.metres);
@@ -555,7 +567,7 @@ impl Laid<'_> {
         let mut fit = fits.count();
         if fit < all.len() {
             fit = fit.saturating_sub(1);
-            let says = format!("+{} more", all.len() - fit);
+            let says = tr!("map-more", n = all.len() - fit);
             all.truncate(fit);
             all.push(Entry::More(p.layout_no_wrap(says, sans.clone(), t.text_secondary)));
         }

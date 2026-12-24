@@ -13,6 +13,7 @@ use egui::{Color32, Context, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, 
 use super::table::{self, value, written, Key, Sorted, State, Table, CUT};
 use crate::carbon::{self, Severity, Sorting, Tokens, SORT_ICON};
 use crate::names::{Name, WITHIN};
+use crate::tr;
 use crate::units::shown;
 
 /// Carbon's small rows, and its header as tall as they are.
@@ -84,7 +85,7 @@ fn head_job(ctx: &Context, c: &table::Column, room: f32, inks: [Color32; 2]) -> 
     let small = carbon::sans(carbon::LABEL);
     let gap = if unit.is_empty() { 0.0 } else { 4.0 };
     let wide = width(ctx, plain(&unit, &small, inks[1])) + gap;
-    let name = Name::plain(c.name.clone()).fitted(ctx, &font, (room - wide).max(16.0));
+    let name = Name::plain(c.name.as_str()).fitted(ctx, &font, (room - wide).max(16.0));
     let mut job = name.job(&font, inks[0]);
     if !unit.is_empty() {
         job.append(&unit, gap, TextFormat::simple(small, inks[1]));
@@ -359,7 +360,7 @@ pub fn paint(
         // Why it has no values, over all of its columns.
         let says = match &row.state {
             State::Failed(why) => Some((why.as_str(), t.text_error)),
-            State::Waits if !row.there => Some(("Being made…", t.text_secondary)),
+            State::Waits if !row.there => Some((tr!("info-kpis-waiting"), t.text_secondary)),
             _ => None,
         };
         if let Some((why, ink)) = says {
@@ -415,7 +416,8 @@ pub fn paint(
         let rect = frame.head(c);
         let picked = is_mark(None, Some(c));
         let column = &table.columns[c];
-        let sort = sorted.filter(|s| s.by == Key::Column(column.name.clone()));
+        let sort =
+            sorted.filter(|s| matches!(&s.by, Key::Column(name) if name == column.name.original()));
         if picked {
             heads.rect_filled(rect, CornerRadius::ZERO, t.layer_accent_hover_01);
         }
@@ -433,7 +435,7 @@ pub fn paint(
     let corners = p.with_clip_rect(corner.intersect(p.clip_rect()));
     paint_sort(&corners, t, corner, sorted.filter(|s| s.by == Key::Label), hot.corner);
     let name = match table.corner.is_empty() {
-        true => Name::plain("Path"),
+        true => Name::plain(tr!("kpi-path")),
         false => written(&table.corner),
     };
     let heavy = carbon::semibold(carbon::BODY);
@@ -498,7 +500,7 @@ mod tests {
         let widths = Widths::of(&ctx, &table);
         for (c, wide) in table.columns.iter().zip(&widths.columns) {
             let job = head_job(&ctx, c, wide - PAD - SORT, [Color32::WHITE; 2]);
-            assert!(job.text.starts_with(&c.name), "{} in {wide}", job.text);
+            assert!(job.text.starts_with(&*c.name), "{} in {wide}", job.text);
         }
     }
 

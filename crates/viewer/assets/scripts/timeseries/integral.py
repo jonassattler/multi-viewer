@@ -28,3 +28,12 @@ def times(unit, per):
     if unit.endswith("/" + per):
         return unit[: -len(per) - 1]
     return f"({unit}).{per}" if "/" in unit else f"{unit}.{per}"
+
+
+TRANSLATIONS = {
+    "de": {
+        "name": "Integral",
+        "description": "Integral über die Zeit ab dem ersten Abtastwert, nach der Trapezregel.",
+        "settings": {"start": "Startwert", "remove_mean": "Mittelwert abziehen"},
+    },
+}

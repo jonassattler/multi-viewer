@@ -7,7 +7,8 @@ to stdout. What a script prints goes to stderr, so that it never mixes with them
 
 The viewer asks, one at a time:
   {"op": "describe"}        every script there is: its key, kind, name, description and settings,
-                            and what it takes, or why it cannot be used
+                            what it takes, and all that in the other languages it has it in, or why
+                            it cannot be used
   {"op": "process", ...}    a script on what "source" says: a series, or what an analysis made. In
                             "settings" what its settings are set to, in "range" the times it is
                             limited to, in "epoch" what the samples of the file are known by
@@ -58,7 +59,11 @@ KINDS = {
     "kpi": "a KPI script",
 }
 # What a script says of itself besides what it does.
-DECLARED = ("NAME", "SETTINGS", "INPUT", "ATTACH")
+DECLARED = ("NAME", "SETTINGS", "INPUT", "ATTACH", "TRANSLATIONS")
+# What of a script can be said in other languages, and what of each of its settings.
+TRANSLATED = ("name", "description", "notes", "settings", "results")
+TRANSLATED_SETTING = ("name", "description", "choices")
+LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]+)*")
 # Before the keys of the scripts that the AI wrote and nobody saved yet: they are in another folder.
 DRAFT = "draft:"
 # The line that says that a script is by an AI, and by which. The viewer looks for it as well.
@@ -481,6 +486,68 @@ def setting(name, default):
     return out
 
 
+def translated_text(at, text):
+    if not isinstance(text, str) or not text.strip():
+        raise Mistake("%s must be a string, not %r" % (at, text))
+    return " ".join(text.split())
+
+
+def translated_dict(at, given, keys, what):
+    """That something in TRANSLATIONS is a dict, with keys that there are."""
+    if not isinstance(given, dict):
+        raise Mistake("%s must be a dict, not %r" % (at, given))
+    for key in given:
+        if key not in keys:
+            there = ", ".join(map(repr, keys)) or "none"
+            raise Mistake("%s: there is no %s %r: there is %s" % (at, what, key, there))
+    return given
+
+
+def translated_setting(at, given, its):
+    """The name of a setting in another language, or that with what it is for and its choices."""
+    if isinstance(given, str):
+        given = {"name": given}
+    out = {}
+    for key, value in translated_dict(at, given, TRANSLATED_SETTING, "entry").items():
+        here = "%s[%r]" % (at, key)
+        if key == "choices":
+            value = translated_dict(here, value, its.get("choices", ()), "choice")
+            out[key] = {k: translated_text("%s[%r]" % (here, k), v) for k, v in value.items()}
+        else:
+            out[key] = translated_text(here, value)
+    return out
+
+
+def translations(given, settings):
+    """What a script says of itself in other languages, checked: by language, of what it has."""
+    if not isinstance(given, dict):
+        raise Mistake('TRANSLATIONS must be a dict of languages, as {"de": {"name": "..."}}')
+    out = {}
+    for language, says in given.items():
+        if not isinstance(language, str) or not LANGUAGE.fullmatch(language):
+            raise Mistake('TRANSLATIONS: %r is no language, as "de" is' % (language,))
+        at = "TRANSLATIONS[%r]" % language
+        told = out[language] = {}
+        for key, value in translated_dict(at, says, TRANSLATED, "entry").items():
+            here = "%s[%r]" % (at, key)
+            if key == "settings":
+                its = {s["name"]: s for s in settings}
+                value = translated_dict(here, value, its, "setting")
+                told[key] = {
+                    k: translated_setting("%s[%r]" % (here, k), v, its[k]) for k, v in value.items()
+                }
+            elif key == "results":
+                if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
+                    raise Mistake("%s must be a dict of texts, not %r" % (here, value))
+                told[key] = {k: translated_text("%s[%r]" % (here, k), v) for k, v in value.items()}
+                for k, v in told[key].items():
+                    if k.count("{}") != v.count("{}"):
+                        raise Mistake("%s[%r]: %r has not as many {} in it" % (here, k, v))
+            else:
+                told[key] = translated_text(here, value)
+    return out
+
+
 def declared(kind, given, signature, doc):
     """What a script declares, checked: `given` by its names, and the signature of process()."""
     name = given.get("NAME")
@@ -523,6 +590,7 @@ def declared(kind, given, signature, doc):
         "input": takes,
         "attach": attach == "time",
         "dataset": dataset,
+        "translations": translations(given.get("TRANSLATIONS", {}), settings),
     }
 
 

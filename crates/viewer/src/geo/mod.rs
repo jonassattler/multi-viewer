@@ -39,9 +39,11 @@ use crate::app::{App, LineColour};
 use crate::carbon;
 use crate::colourmap::{ColourMap, Scheme};
 use crate::files::{FileId, Jobs, Msg, SeriesKey};
+use crate::i18n;
 use crate::names::Name;
 use crate::tab::Tab;
 use crate::text;
+use crate::tr;
 use crate::units::{self, Measure};
 
 /// What a position is given in. The two are not on one map: nothing says where on the Earth an x
@@ -68,7 +70,7 @@ impl Kind {
     /// What its x and its y are called.
     pub fn axes(self) -> [&'static str; 2] {
         match self {
-            Kind::LatLon => ["Longitude", "Latitude"],
+            Kind::LatLon => [tr!("map-longitude"), tr!("map-latitude")],
             Kind::Plane => ["X", "Y"],
         }
     }
@@ -381,7 +383,7 @@ impl App {
         }
         self.time_of(key)?;
         let Some(path) = self.path_of(key) else {
-            return Some("it has no position. Set one on the map or in the Issues".to_owned());
+            return Some(tr!("map-no-position").to_owned());
         };
         match self.geo.state(&path) {
             Some(PathState::Failed(why)) => Some(why.clone()),
@@ -489,21 +491,24 @@ impl App {
 
     /// What a path is to be made of, or why none can be.
     fn made_of(&self, path: &PathKey) -> Result<MadeOf, String> {
-        let ds = self.dataset(path.file).ok_or("the file is not open")?;
+        let ds = self.dataset(path.file).ok_or(tr!("chrome-notice-not-open"))?;
         let mut metres = path.channels.kind == Kind::LatLon;
         let mut times = Vec::new();
         let mut factors = [Vec::new(), Vec::new()];
         for (ids, factors) in [&path.channels.x, &path.channels.y].into_iter().zip(&mut factors) {
             for &id in ids {
-                let s = ds.series(id).ok_or("a channel of its position is gone")?;
+                let s = ds.series(id).ok_or(tr!("map-channel-gone"))?;
                 let unit = self.unit_of(SeriesKey { file: path.file, series: id });
                 let factor = match path.channels.kind {
                     Kind::LatLon => to_degrees(&unit),
                     Kind::Plane => to_metres(&unit),
                 };
-                let factor = factor.map_err(|what| {
+                let factor = factor.map_err(|_| {
                     let unit = units::shown(unit.label());
-                    format!("{} is in {unit}, which is no {what}", s.name)
+                    match path.channels.kind {
+                        Kind::LatLon => tr!("map-no-angle", name = s.name, unit = unit),
+                        Kind::Plane => tr!("map-no-length", name = s.name, unit = unit),
+                    }
                 })?;
                 metres |= factor.is_some();
                 factors.push(factor.unwrap_or(1.0));
@@ -654,7 +659,7 @@ fn path_job(jobs: &Jobs, handle: Arc<DatasetHandle>, key: PathKey, stamp: u64, o
         let make = || track_of(&handle, &key.channels, &of);
         // A panic is a bug, but must not leave the path loading for ever.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make))
-            .unwrap_or_else(|_| Err("its path could not be made (a bug)".to_owned()));
+            .unwrap_or_else(|_| Err(tr!("map-path-bug").to_owned()));
         send(Msg::Path { key, stamp, result });
     });
 }
@@ -728,10 +733,8 @@ fn track_of(handle: &DatasetHandle, channels: &Channels, of: &MadeOf) -> Result<
         Track::measured(samples, scale, apart)
     };
     track.ok_or_else(|| match kind {
-        Kind::LatLon => "none of its samples is a place: a latitude is within 90 degrees, and a \
-                         longitude within 360"
-            .to_owned(),
-        Kind::Plane => "at none of its times there are both an x and a y".to_owned(),
+        Kind::LatLon => tr!("map-no-places").to_owned(),
+        Kind::Plane => tr!("map-no-pairs").to_owned(),
     })
 }
 
@@ -762,20 +765,20 @@ fn summed(
     let ds = handle.dataset();
     let mut out: Option<(TimeBaseId, Vec<f64>)> = None;
     for (&id, &factor) in ids.iter().zip(factors) {
-        let s = ds.series(id).ok_or("a channel of its position is gone")?;
+        let s = ds.series(id).ok_or(tr!("map-channel-gone"))?;
         let values = handle.series(id).map_err(text::quoted)?;
-        let values = F64s::of(&values).ok_or_else(|| format!("{} is not of numbers", s.name))?;
+        let values = F64s::of(&values).ok_or_else(|| tr!("map-no-numbers", name = s.name))?;
         match &mut out {
             None => out = Some((s.time_base, values.iter().map(|v| v * factor).collect())),
             Some((time, sum)) => {
                 if *time != s.time_base || sum.len() != values.len() {
-                    return Err(format!("{} has other times than what it is added to", s.name));
+                    return Err(tr!("map-other-times", name = s.name));
                 }
                 sum.iter_mut().zip(values.iter()).for_each(|(sum, v)| *sum += v * factor);
             }
         }
     }
-    out.ok_or_else(|| "a part of its position has no channel".to_owned())
+    out.ok_or_else(|| tr!("map-axis-empty").to_owned())
 }
 
 /// What lengths up to `most` metres are written in, and how many of it are a metre.
@@ -787,6 +790,19 @@ pub fn length_unit(most: f64) -> (&'static str, f64) {
     } else {
         ("mm", 1e3)
     }
+}
+
+/// A place as it is written, with as many digits as tell it from one `metres` away.
+pub fn place_said(place: [f64; 2], metres: f64) -> String {
+    let said = i18n::localised(basemap::coordinates(place, metres));
+    let letter = |c: char| match c {
+        'N' => tr!("map-rose-north").to_owned(),
+        'E' => tr!("map-rose-east").to_owned(),
+        'S' => tr!("map-rose-south").to_owned(),
+        'W' => tr!("map-rose-west").to_owned(),
+        c => c.to_string(),
+    };
+    said.chars().map(letter).collect()
 }
 
 /// A distance as it is written, in metres or in nobody says what.

@@ -30,8 +30,8 @@ rpc3.workspace = true
 egui.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 # Pinned to a commit, newer than the last tag. For work on both at once, uncomment the [patch] in the workspace Cargo.toml.
-plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "b179be9" }
-plotcore-egui = { git = "https://github.com/jonassattler/plotcore", rev = "b179be9" }
+plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "0d6a9ef" }
+plotcore-egui = { git = "https://github.com/jonassattler/plotcore", rev = "0d6a9ef" }
 rfd = "0.15"
 serde.workspace = true
 # What is said to and by the Python that runs the post processing scripts.
@@ -54,6 +54,12 @@ regex.workspace = true
 
 # What the AI says, which is Markdown: only its parser. It is drawn here, in the fonts of the rest.
 pulldown-cmark = { version = "0.13", default-features = false }
+# The texts of the app in its languages (i18n/), and which one the system is in.
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+sys-locale = "0.3"
+# What Python is coloured by, with the syntax in assets/syntax and none of its own.
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy", "yaml-load"] }
 # Where the key of the AI's provider is kept: what the system has for passwords.
 keyring = "4"
 

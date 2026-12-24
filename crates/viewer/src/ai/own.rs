@@ -12,8 +12,10 @@ use serde_json::{json, Map, Value};
 use super::run::{self, Job, Stop};
 use super::tools::{Fields, Input};
 use crate::app::App;
+use crate::i18n;
 use crate::post;
 use crate::text::quoted;
+use crate::tr;
 
 /// Before the names of all of them, so that none is taken for one of the viewer's.
 const MINE: &str = "my_";
@@ -42,10 +44,12 @@ impl Own {
     /// What a call of it does, for the user.
     pub fn says(&self, input: &Input) -> String {
         let given = input.0.as_object().into_iter().flatten();
-        let given: Vec<String> = given.map(|(k, v)| format!("{k} = {}", post::said(v))).collect();
+        let given: Vec<String> = given.map(|(k, v)| format!("{k} = {}", post::shown(v))).collect();
         match given.is_empty() {
-            true => format!("Run your tool {}", self.title),
-            false => format!("Run your tool {} ({})", self.title, given.join(", ")),
+            true => tr!("ai-does-own", name = self.title),
+            false => {
+                tr!("ai-does-own-with", name = self.title, given = given.join(i18n::between()))
+            }
         }
     }
 }
@@ -79,20 +83,19 @@ impl Owned {
         self.all.clear();
         let told = match read {
             Ok(told) => told,
-            Err(why) => return vec![format!("Your tools for the AI cannot be read: {why}")],
+            Err(why) => return vec![tr!("ai-own-unread", why = why)],
         };
         let mut wrong = Vec::new();
         for tool in told {
             let file = tool.file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let mut bad =
-                |why: &str| wrong.push(format!("The tool {file} for the AI is left out: {why}"));
+            let mut bad = |why: &str| wrong.push(tr!("ai-own-left-out", file = file, why = why));
             if !tool.wrong.is_empty() {
                 bad(&quoted(&tool.wrong));
                 continue;
             }
             let name = name_of(&tool.name);
             if name == MINE || self.get(&name).is_some() {
-                bad(&format!("another one is called {} as well", tool.name));
+                bad(&tr!("ai-own-twice", name = tool.name));
                 continue;
             }
             let about = tool.about;
@@ -181,7 +184,7 @@ impl App {
         self.jobs.spawn_quietly(move |send| {
             let read = run::run(&job, &Stop::default()).and_then(|ran| {
                 serde_json::from_str(&ran.out).map_err(|_| match ran.err.trim() {
-                    "" => "Python did not answer".to_owned(),
+                    "" => tr!("ai-no-answer").to_owned(),
                     err => quoted(err.lines().last().unwrap_or_default()),
                 })
             });

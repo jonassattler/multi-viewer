@@ -22,6 +22,7 @@ use egui::{
 use resvg::tiny_skia::{self, Path, PathBuilder, PathSegment, Pixmap, Transform};
 use resvg::usvg;
 
+use crate::tr;
 use crate::{carbon, lettering};
 
 /// A colour, and how much of it there is.
@@ -493,7 +494,7 @@ impl Sheet {
 
     /// It in `size` pixels, however many it has.
     pub fn pixels_at(&self, [w, h]: [u32; 2]) -> Result<Pixmap, String> {
-        let too_large = || format!("a picture of {w} × {h} pixels is too large");
+        let too_large = || tr!("export-too-large", w = w, h = h);
         if u64::from(w) * u64::from(h) > MOST_PIXELS {
             return Err(too_large());
         }

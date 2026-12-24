@@ -5,6 +5,7 @@
 //! usual one. Without either they are skipped, and say so.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Pos2, RawInput, Rect, Vec2};
@@ -13,6 +14,7 @@ use multi_viewer::app::{Action, App, Selection, SeriesData, Transform};
 use multi_viewer::export::{Look, Studio};
 use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::geo::{guess::guess, Kind};
+use multi_viewer::i18n::{Lang, Pick};
 use multi_viewer::layout::GroupMode;
 use multi_viewer::post::{
     self, Derived, Input, MadeOf, PostSettings, Range, Registry, ScriptKind, Shape, Span,
@@ -780,7 +782,7 @@ fn every_example_of_an_analysis_and_of_highlights_says_what_is_there() {
     rig.set(over, "over", post::channel(other.series, &name));
     let (y, x, says) = rig.analysis(over);
     assert_eq!((y, x), (rig.given(source).0, rig.given(other).0));
-    assert_eq!((&says.x_label, &says.shape), (&name, &Shape::Line));
+    assert_eq!((&says.x_label, &says.shape), (&name.as_str().into(), &Shape::Line));
 
     let extremes = rig.run(sine_key, "highlights/extremes");
     let marks = rig.result(extremes).highlights();
@@ -891,6 +893,139 @@ fn what_a_script_says_of_itself_is_checked() {
     assert_eq!(kinds, [channel("sp*"), channel(""), post::Kind::Int, choice]);
 }
 
+/// The app in a language, with everything made that this asks for.
+fn speak(rig: &mut Rig, lang: Lang) {
+    let mut settings = rig.app.settings.clone();
+    settings.locale.language = Pick::Of(lang);
+    rig.app.set_settings(settings);
+    rig.settle();
+}
+
+#[test]
+fn every_example_says_in_german_all_that_it_says() {
+    let Some(mut rig) = Rig::new("german examples", &post::EXAMPLES) else { return };
+    speak(&mut rig, Lang::GERMAN);
+    let scripts = rig.app.post.scripts().to_vec();
+    assert_eq!(scripts.len(), 18);
+    for s in &scripts {
+        let mut all = vec![&s.title, &s.description];
+        all.extend((!s.notes.is_empty()).then_some(&s.notes));
+        for setting in s.settings.iter() {
+            all.push(&setting.title);
+            if let post::Kind::Choice(choices) = &setting.kind {
+                all.extend(choices);
+            }
+        }
+        for text in all {
+            assert!(text.translated().is_some(), "{}: {:?}", s.key, text.original());
+        }
+    }
+    // Under both names it is found, and it is what it is called in the menus.
+    let mean = rig.app.post.script("timeseries/moving_average").unwrap();
+    assert_eq!((&*mean.name, mean.name.original()), ("Gleitender Mittelwert", "Moving average"));
+}
+
+#[test]
+fn what_a_script_made_is_called_as_the_language_has_it() {
+    use multi_viewer::names::Named;
+    let named = r#"
+NAME = "Named"
+SETTINGS = {"way": ["up", "down"], "n": 1}
+def process(series, way, n):
+    return {"values": series.values * n, "alias": "Going %s" % way}
+TRANSLATIONS = {
+    "de": {
+        "name": "Benannt",
+        "settings": {"way": {"name": "Richtung", "choices": {"up": "aufwärts"}}},
+        "results": {"Going up": "Aufwärts", "Going {}": "Richtung {}"},
+    },
+}
+"#;
+    let mut all = post::EXAMPLES.to_vec();
+    all.push(("timeseries/named.py", named));
+    let Some(mut rig) = Rig::new("german results", &all) else { return };
+    let key = rig.series(0);
+    let ids = ["named", "analysis/spectrum", "highlights/extremes", "kpi/statistics"]
+        .map(|script| rig.run(key, script));
+    let [line, spectrum, marks, kpis] = ids;
+    let of = Named::Series(rig.result(line).key());
+    let stamps = |rig: &Rig| ids.map(|id| rig.result(id).handle.clone().map(|h| Arc::as_ptr(&h)));
+    let seen = |rig: &Rig| {
+        let along = rig.app.x_axis(rig.result(spectrum).key());
+        let first = rig.result(marks).highlights()[0].label.to_string();
+        let kpis: Vec<_> =
+            rig.result(kpis).kpis().unwrap().iter().map(|k| k.name.to_string()).collect();
+        let file = &rig.result(line).dataset.series[0].name;
+        let after = file.split(" › ").last().unwrap().to_owned();
+        (after, along.name(), first.split(' ').next().unwrap().to_owned(), kpis[3].clone())
+    };
+    let texts = |a: &str, b: &str, c: &str, d: &str| (a.into(), b.into(), c.into(), d.into());
+    let english = texts("Named", "Frequency [Hz]", "Max", "Standard deviation");
+    let german = texts("Benannt", "Frequenz [Hz]", "Max.", "Standardabweichung");
+    let made = stamps(&rig);
+    assert_eq!((seen(&rig), rig.app.aliases.of(of)), (english.clone(), Some("Going up")));
+    speak(&mut rig, Lang::GERMAN);
+    assert_eq!((seen(&rig), rig.app.aliases.of(of)), (german, Some("Aufwärts")));
+    // What is set is what the script knows.
+    rig.set(line, "way", json!("down"));
+    assert_eq!(rig.app.aliases.of(of), Some("Richtung down"));
+    assert_eq!(rig.result(line).label(), "Benannt (Richtung = down)");
+    rig.set(line, "way", json!("up"));
+    rig.act(Action::SetAlias(of, "Mine".into()));
+    speak(&mut rig, Lang::ENGLISH);
+    // Nothing was run again for a language, and the user's name stays.
+    assert_eq!((seen(&rig), rig.app.aliases.of(of)), (english, Some("Mine")));
+    assert_eq!(stamps(&rig)[1..], made[1..]);
+}
+
+#[test]
+fn what_is_wrong_with_translations_is_said() {
+    let of = |says: &str| {
+        format!(
+            "NAME = 'x'\nSETTINGS = {{'way': ['up', 'down'], 'n': 1}}\nTRANSLATIONS = {says}\n\
+             def process(series, way, n): return series.values\n"
+        )
+    };
+    let wrong = [
+        ("a", "['de']", "TRANSLATIONS must be a dict of languages"),
+        ("b", "{1: {}}", "TRANSLATIONS: 1 is no language"),
+        ("c", "{'de': 'Name'}", "TRANSLATIONS['de'] must be a dict"),
+        ("d", "{'de': {'title': 'X'}}", "TRANSLATIONS['de']: there is no entry 'title'"),
+        ("e", "{'de': {'name': 3}}", "TRANSLATIONS['de']['name'] must be a string"),
+        ("f", "{'de': {'settings': {'m': 'M'}}}", "['settings']: there is no setting 'm'"),
+        (
+            "g",
+            "{'de': {'settings': {'way': {'choices': {'left': 'links'}}}}}",
+            "['way']['choices']: there is no choice 'left': there is 'up', 'down'",
+        ),
+        ("h", "{'de': {'settings': {'n': {'choices': {'1': 'eins'}}}}}", "there is no choice '1'"),
+        ("i", "{'de': {'results': {'Below {}': 'Unter'}}}", "has not as many {} in it"),
+    ];
+    let right = [
+        ("j", "{}", ("x", "Way")),
+        ("k", "{'de': {}, 'fr': {'name': 'Nom'}}", ("x", "Way")),
+        ("l", "{'de': {'settings': {'way': 'Richtung'}}}", ("x", "Richtung")),
+        ("m", "{'de-CH': {'name': 'Ixe'}}", ("Ixe", "Way")),
+        ("n", "dict(de=dict(name='Ix'))", ("Ix", "Way")),
+    ];
+    let every = wrong.iter().map(|w| (w.0, w.1)).chain(right.iter().map(|r| (r.0, r.1)));
+    let written: Vec<(String, String)> =
+        every.map(|(name, says)| (format!("timeseries/{name}.py"), of(says))).collect();
+    let all: Vec<(&str, &str)> = written.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    let Some(mut rig) = Rig::new("wrong translations", &all) else { return };
+    speak(&mut rig, Lang::GERMAN);
+    let script = |name: &str| rig.app.post.script(&format!("timeseries/{name}")).unwrap();
+    for (name, says, why) in wrong {
+        let error = &script(name).error.as_ref().expect(says).text;
+        assert!(error.contains(why), "{says}: {error}");
+    }
+    for (name, says, (title, way)) in right {
+        let s = script(name);
+        assert_eq!(s.error, None, "{says}");
+        assert_eq!((&*s.name, &*s.settings[0].title), (title, way), "{says}");
+    }
+}
+
 #[test]
 fn a_kpi_script_s_numbers_are_checked() {
     let there = "{'Most': (3, 'km/h'), 'Count': 7, 'Not there': None}";
@@ -963,7 +1098,7 @@ fn kpis_are_of_a_series_a_group_or_a_file() {
     let odd = ds.series.iter().find(|s| s.name == "odd" && s.group == Some(engine.id)).unwrap();
     let of_run = MadeOf::Group(rig.file, run.id);
     let names = |rig: &Rig, of: MadeOf| -> Vec<String> {
-        rig.app.scripts_for(of).iter().map(|s| s.name.clone()).collect()
+        rig.app.scripts_for(of).iter().map(|s| s.name.to_string()).collect()
     };
     let key = SeriesKey { file: rig.file, series: odd.id };
     assert_eq!(names(&rig, of_run), ["Given", "Within"]);
@@ -1013,7 +1148,7 @@ fn written_in(page: &str) -> Vec<(String, String)> {
 fn every_script_in_the_guide_runs() {
     let pages = post::EXAMPLES.iter().filter(|(name, _)| name.ends_with(".md"));
     let written: Vec<(String, String)> = pages.flat_map(|(_, page)| written_in(page)).collect();
-    assert_eq!(written.len(), 12);
+    assert_eq!(written.len(), 13);
     let all: Vec<(&str, &str)> = written.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
     let Some(mut rig) = Rig::new("guide", &all) else { return };
     // A file with several series that have something to do with one another.

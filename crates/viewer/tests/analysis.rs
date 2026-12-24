@@ -17,6 +17,7 @@ use multi_viewer::app::{Action, App, Selection, SeriesData};
 use multi_viewer::export::Board;
 use multi_viewer::figure::RowId;
 use multi_viewer::files::{FileId, SeriesKey, Status};
+use multi_viewer::i18n::{Lang, Pick};
 use multi_viewer::layout::{Arrangement, Dragged, GroupMode, ItemId};
 use multi_viewer::post::place::Spot;
 use multi_viewer::post::{self, Order, PostSettings, Range, ScriptKind, Span};
@@ -480,7 +481,7 @@ fn a_result_is_dragged_anywhere_in_the_list() {
     // Its menu has it back where it was made; and one whose place is gone is there by itself.
     rig.click_right(row(&rig, one).center());
     let menu = rig.app.tree.drawn.menu.clone();
-    let back = menu.iter().find(|(name, _)| name == multi_viewer::tree::MOVE_BACK).unwrap().1;
+    let back = menu.iter().find(|(name, _)| name == multi_viewer::tr!("tree-move-back")).unwrap().1;
     rig.click(back.center());
     rig.hover(away);
     assert_eq!(order(&rig)[..5], [a, three, one, two, b]);
@@ -904,6 +905,37 @@ fn a_click_moves_and_resizes_nothing() {
     rig.button(it.options.center() + Vec2::new(40.0, 200.0), PointerButton::Primary, false);
     rig.settle();
     still(&rig, "a button that is dragged");
+}
+
+#[test]
+fn a_page_that_nobody_named_is_called_as_the_language_has_it() {
+    let Some(mut rig) = Rig::new("language") else { return };
+    let first = rig.active();
+    for _ in 0..3 {
+        rig.page(Act::Add);
+    }
+    rig.page(Act::Rename(first, "Analysis of the rig".into()));
+    let last = rig.active();
+    rig.page(Act::Rename(last, "Analysis 7b".into()));
+    let names = |rig: &Rig| -> Vec<String> {
+        rig.app.analysis.pages.all.iter().map(|page| page.name.clone()).collect()
+    };
+    let speak = |rig: &mut Rig, lang| {
+        let mut settings = rig.app.settings.clone();
+        settings.locale.language = Pick::Of(lang);
+        rig.app.set_settings(settings);
+    };
+    let english = ["Analysis of the rig", "Analysis 2", "Analysis 3", "Analysis 7b"];
+    assert_eq!(names(&rig), english);
+    speak(&mut rig, Lang::GERMAN);
+    assert_eq!(names(&rig), ["Analysis of the rig", "Analyse 2", "Analyse 3", "Analysis 7b"]);
+    // One that is new is called so, too, and other settings change nothing.
+    rig.page(Act::Add);
+    assert_eq!(names(&rig)[4], "Analyse 1");
+    speak(&mut rig, Lang::GERMAN);
+    assert_eq!(names(&rig)[1], "Analyse 2");
+    speak(&mut rig, Lang::ENGLISH);
+    assert_eq!(names(&rig)[..4], english);
 }
 
 #[test]

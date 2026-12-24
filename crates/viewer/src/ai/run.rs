@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::post::python;
+use crate::tr;
 
 /// What the process runs.
 const RUNNER: &str = include_str!("run.py");
@@ -98,7 +99,7 @@ pub fn run(job: &Job, stop: &Stop) -> Result<Ran, String> {
     }
     let since = Instant::now();
     let mut child = command.spawn().map_err(|e| {
-        format!("{} could not be started: {e}", command.get_program().to_string_lossy())
+        tr!("post-python-not-started", shown = command.get_program().to_string_lossy(), e = e)
     })?;
     let mut stdin = child.stdin.take().expect("piped");
     let given = format!("{}\n", job.given);
@@ -117,7 +118,7 @@ pub fn run(job: &Job, stop: &Stop) -> Result<Ran, String> {
             Ok(None) => {}
             Err(e) => {
                 end_all(&mut child);
-                return Err(format!("Python cannot be waited for: {e}"));
+                return Err(tr!("ai-python-lost", e = e));
             }
         }
         let ends = match (stop.is(), since.elapsed() > job.most) {

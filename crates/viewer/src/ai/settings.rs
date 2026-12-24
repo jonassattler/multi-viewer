@@ -1,6 +1,7 @@
 //! What is set of the AI: where the models are, what the AI may do unasked, and the folder of its
 //! files.
 
+use crate::tr;
 use std::path::PathBuf;
 
 use llm::{Api, Connection};
@@ -31,9 +32,6 @@ impl std::fmt::Debug for Key {
         }
     }
 }
-
-/// Where a server is that is on none other.
-pub const HERE: &str = "this computer";
 
 /// Who has the models.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +66,7 @@ impl Server {
     pub fn place(&self) -> String {
         let connection = self.connection(None);
         if connection.is_here() {
-            HERE.to_owned()
+            tr!("ai-here").to_owned()
         } else {
             connection.host()
         }
