@@ -13,6 +13,7 @@ use egui::{Align, Color32, CornerRadius, Layout, Margin, Rect, RichText, Sense, 
 use serde_json::Value;
 
 use super::chat::{Chat, Decision, Did, Entry, Note, Question, Stage, ASK};
+use super::settings::Server;
 use super::tools::{code::WRITE_SCRIPT, Kind};
 use super::undo::Can;
 use super::{markdown, setup, Act, AiSettings, Link, Saving};
@@ -152,30 +153,29 @@ fn head(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
     );
     at.add(egui::Label::new(text).truncate());
     let model = app.ai.model(&app.settings.ai).map(|m| m.label().to_owned());
-    let server = app.settings.ai.server.as_ref().map(|s| s.connection(None));
-    let host = server.map(|s| if s.is_here() { HERE.to_owned() } else { s.host() });
+    let server = app.settings.ai.server.as_ref();
     carbon::ai_label_at(ui, label, ui.scope_id().with("ai label"), |ui| {
-        about(ui, model.as_deref(), host.as_deref());
+        about(ui, model.as_deref(), server);
     });
     drawn.label = Some(label);
     ui.advance_cursor_after_rect(row);
 }
 
-/// Where a server is that is on none other.
-const HERE: &str = "this computer";
-
 /// What the label of the chat says.
-fn about(ui: &mut Ui, model: Option<&str>, host: Option<&str>) {
+fn about(ui: &mut Ui, model: Option<&str>, server: Option<&Server>) {
     let says = "A language model answers here. It looks at your files and works the viewer with \
                 tools, and each one it uses has a line in the chat. It can be wrong: check what \
                 matters.";
-    let host = host.filter(|h| !h.is_empty());
-    let goes = host.map(|h| {
-        let goes = if h == HERE { "stays on" } else { "goes to" };
+    let place = server.map(Server::place).filter(|h| !h.is_empty());
+    let goes = place.map(|h| {
+        let goes = if h == super::settings::HERE { "stays on" } else { "goes to" };
         format!("What you write, and what it looks at to answer, {goes} {h}.")
     });
     let says: Vec<&str> = std::iter::once(says).chain(goes.as_deref()).collect();
     explained(ui, "AI Chat", &says, model);
+    if let Some(name) = server.map(|s| s.name.trim()).filter(|name| !name.is_empty()) {
+        fact(ui, "Connection", name);
+    }
 }
 
 /// The popover of a label in the chat: what it is about, what is to be known, and the model.
@@ -189,10 +189,15 @@ fn explained(ui: &mut Ui, title: &str, says: &[&str], model: Option<&str>) {
         ui.label(*says);
     }
     if let Some(model) = model {
-        ui.add_space(12.0);
-        ui.label(RichText::new("Model").size(carbon::LABEL).color(t.text_secondary));
-        ui.label(RichText::new(model).font(carbon::semibold(carbon::BODY)));
+        fact(ui, "Model", model);
     }
+}
+
+fn fact(ui: &mut Ui, what: &str, is: &str) {
+    ui.add_space(12.0);
+    let t = carbon::of(ui);
+    ui.label(RichText::new(what).size(carbon::LABEL).color(t.text_secondary));
+    ui.label(RichText::new(is).font(carbon::semibold(carbon::BODY)));
 }
 
 // --- the chats that are kept -------------------------------------------------------------------
@@ -958,11 +963,15 @@ const LINES: f32 = 9.0;
 fn below(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
     ui.spacing_mut().item_spacing.y = 6.0;
     ui.add_space(4.0);
+    // Said only where it has a name: the address is in the settings of the chat.
+    let server = app.settings.ai.server.as_ref().map(|s| s.name.trim());
+    let to = server.filter(|name| !name.is_empty()).map(|name| format!(" to {name}"));
+    let to = to.unwrap_or_default();
     match &app.ai.link {
         Link::Failed(why) => {
             let why = why.clone();
             carbon::notification(ui, Severity::Error, |ui| {
-                ui.add(egui::Label::new(format!("There is no connection. {why}")).wrap());
+                ui.add(egui::Label::new(format!("There is no connection{to}. {why}")).wrap());
                 ui.horizontal(|ui| {
                     if ui.add(Button::ghost("Try Again")).clicked() {
                         app.ai.act(Act::Connect);
@@ -976,7 +985,7 @@ fn below(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
         Link::Connecting => {
             ui.horizontal(|ui| {
                 ui.add(carbon::spinner(ui, 16.0));
-                ui.label("Connecting");
+                ui.label(format!("Connecting{to}"));
             });
         }
         _ => {}
@@ -1224,6 +1233,9 @@ fn models(ui: &mut Ui, app: &mut App, width: f32, drawn: &mut Drawn) {
         let wide = Dropdown::inline_width(ui, &name, 8.0, carbon::BODY).min(width).max(80.0);
         let list = Dropdown::new("model", name).width(wide).height(SEND).inline();
         list.show(ui, |ui| {
+            if let Some(server) = &app.settings.ai.server {
+                carbon::menu_heading(ui, &server.called());
+            }
             for model in &app.ai.models {
                 carbon::option(ui, &mut id, model.id.clone(), model.label());
             }

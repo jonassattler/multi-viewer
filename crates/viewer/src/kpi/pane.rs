@@ -778,7 +778,9 @@ impl KpiState {
         let legend = chart.legend(&ctx, body.width() - charts::SCROLL);
         // A long one leaves the chart most of the room, and is scrolled by itself.
         let high = legend.size.y.min((body.height() * 0.35).max(24.0));
-        let foot = body.with_min_y(body.bottom() - high);
+        // Its colours begin where the chart does.
+        let left = body.left() - charts::KEY_LEFT;
+        let foot = body.with_min_y(body.bottom() - high).with_min_x(left);
         let over = body.with_max_y(foot.top() - 12.0);
         let ruler = self.ruler.get_or_insert_with(crate::figure::base_figure);
         let laid = chart.lay_scrolled(&ctx, ruler, over.size());

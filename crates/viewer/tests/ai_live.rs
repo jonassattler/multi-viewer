@@ -80,7 +80,7 @@ impl Live {
             _ => Key::Variable("MULTI_VIEWER_LLM_KEY".into()),
         };
         let ai = AiSettings {
-            server: Some(Server { api, address, key }),
+            server: Some(Server { api, address, key, ..Server::default() }),
             model: var("MULTI_VIEWER_LLM_MODEL"),
             folder: folder.join("llm").display().to_string(),
             ..AiSettings::default()

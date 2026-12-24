@@ -590,6 +590,29 @@ impl App {
         }
     }
 
+    /// Where something is from that a script can be run on: its file, and the groups it is in there.
+    pub fn where_from(&self, source: MadeOf) -> String {
+        let root = self.root(source.file());
+        let file = self.file(root).map(OpenFile::name).unwrap_or_default();
+        let ds = self.dataset(source.file()).filter(|_| root == source.file());
+        let groups = ds.map(|ds| {
+            let within = match source {
+                MadeOf::Series(key) => ds.series(key.series).and_then(|s| s.group),
+                MadeOf::Group(_, group) => ds.group(group).and_then(|g| g.parent),
+                MadeOf::File(_) => None,
+            };
+            crate::inspector::group_path(ds, within)
+        });
+        match source {
+            MadeOf::File(_) => String::new(),
+            _ => [file, groups.unwrap_or_default()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" › "),
+        }
+    }
+
     /// A series' name with its unit, after its alias and the groups that tell it from another
     /// plotted series of that name.
     pub fn label(&self, key: SeriesKey) -> Name {

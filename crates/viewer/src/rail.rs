@@ -25,8 +25,7 @@ pub struct Drawn {
 pub fn show(ui: &mut Ui, app: &mut App) {
     let t = carbon::of(ui);
     let bar = ui.available_rect_before_wrap();
-    // Its first line ends where those of the panels do.
-    carbon::head_line(ui, bar.with_max_y(bar.top() + carbon::HEAD_H));
+    // The line under the first line of the panels ends at it: its buttons are taller than that.
     let open = app.settings.side;
     let mut buttons = Vec::new();
     let mut top = bar.top();

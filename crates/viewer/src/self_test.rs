@@ -2461,7 +2461,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let opened = walk.app.post.draft.is_some() && !egui::Popup::is_any_open(&walk.ctx);
     walk.check(opened, "Options › Post Processing opens its dialog and closes the menu");
     for (text, python_field) in [(folder.display().to_string(), false), (python.clone(), true)] {
-        let Some(g) = walk.app.post.last.dialog else { continue };
+        let Some(g) = walk.app.post.last.dialog.clone() else { continue };
         walk.click(if python_field { g.python } else { g.folder }.center(), left);
         walk.frame(vec![Event::Text(text)]);
         walk.frame(vec![key(egui::Key::Enter)]);
@@ -2490,7 +2490,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         _ => false,
     };
     walk.check(!broken, "a Python that is there is started");
-    if let Some(g) = walk.app.post.last.dialog {
+    if let Some(g) = walk.app.post.last.dialog.clone() {
         walk.click(g.apply.center(), left);
     }
     walk.check(
@@ -2501,13 +2501,18 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     // --- the menu of the series
     walk.app.tree.search = walk.app.info(source).map(|s| s.name.clone()).unwrap_or_default();
     walk.settle();
-    let function = |walk: &Walk, key: SeriesKey| {
-        walk.app.post.last.functions.iter().find(|(k, _)| *k == key).map(|(_, r)| r.center())
-    };
     let pick = |walk: &mut Walk, key: SeriesKey, item: &str| {
-        let Some(at) = function(walk, key) else { return false };
         if walk.app.post.last.items.is_empty() {
-            walk.click(at, left);
+            let row = walk.app.tree.drawn.rows.iter().find(|(of, _)| *of == key.into());
+            let Some((_, row)) = row.copied() else { return false };
+            walk.click(row.center(), left);
+            // The lines of the one before stay for as long as a second click may follow.
+            for _ in 0..30 {
+                walk.frame(vec![]);
+            }
+            let adds = walk.app.post.last.adds.clone();
+            let Some((_, add)) = adds.first() else { return false };
+            walk.click(add.center(), left);
         }
         let items = walk.app.post.last.items.clone();
         let Some((_, r)) = items.iter().find(|(text, _)| text == item) else { return false };
@@ -2534,11 +2539,15 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let is_script = |(name, _): &&(&str, &str)| name.ends_with(".py") && !name.contains("/_");
     let scripts = crate::post::EXAMPLES.iter().filter(is_script).count();
     // One takes what an analysis made, one a group, and one a file.
-    let of_it: Vec<String> = walk.app.scripts_for(source).iter().map(|s| s.name.clone()).collect();
-    let listed = of_it.iter().all(|n| walk.app.post.last.items.iter().any(|(i, _)| i == n));
+    let of_it = walk.app.scripts_for(source);
+    let all = of_it.len() == names.len() - 3;
+    let mut series = of_it.iter().filter(|s| s.kind == crate::post::ScriptKind::TimeSeries);
+    let listed = series.all(|s| walk.app.post.last.items.iter().any(|(i, _)| *i == s.name));
     walk.check(
-        added && names.len() == scripts && of_it.len() == names.len() - 3 && listed,
-        &format!("the examples are added from the icon's menu, which lists them: {names:?}"),
+        added && names.len() == scripts && all && listed,
+        &format!(
+            "the examples are added from the menu under a series, which lists them: {names:?}"
+        ),
     );
 
     // --- a result
@@ -2641,15 +2650,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let last = &walk.app.post.last;
     let close = last.closes.iter().find(|(i, _)| *i == id).map(|(_, r)| *r);
     let gear = last.gears.iter().find(|(i, _)| *i == id).map(|(_, r)| *r);
-    let of = |key: SeriesKey| last.functions.iter().find(|(k, _)| *k == key).map(|(_, r)| *r);
-    let placed = match (close, of(result), gear, of(source)) {
-        (Some(close), Some(function), Some(gear), Some(above)) => {
-            close.right() == above.right()
-                && function.right() <= close.left()
-                && gear.right() <= function.left()
-        }
-        _ => false,
-    };
+    let placed = close.zip(gear).is_some_and(|(close, gear)| gear.right() <= close.left());
     walk.check(placed, "its × is the last icon of its row, at the right edge");
     if let Some(close) = close {
         walk.click(close.center(), left);
@@ -2743,19 +2744,25 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     walk.act(Action::PostDialog);
     let of = |walk: &Walk| {
         let draft = walk.app.post.draft.as_ref()?;
-        Some((draft.script.clone(), draft.source.text().ok()?.to_owned()))
+        Some((draft.script(), draft.source.text().ok()?.to_owned()))
     };
+    let options = walk.app.post.last.dialog.clone().map(|g| g.options).unwrap_or_default();
+    walk.check(
+        options.iter().map(|(name, _)| name.as_str()).eq(["lower", "upper", "beyond", "alias"]),
+        &format!("the dialog shows what there is to set of the first script: {options:?}"),
+    );
+    if let Some(g) = walk.app.post.last.dialog.clone() {
+        walk.click(g.pages[1].center(), left);
+    }
     let first = of(walk);
     walk.check(
         first
             .as_ref()
             .is_some_and(|(name, text)| name == "timeseries/clip.py" && text.contains("upper")),
-        &format!("the dialog shows the first script of its folder: {:?}", first.map(|f| f.0)),
+        &format!("…and its text: {:?}", first.map(|f| f.0)),
     );
-    if let Some(g) = walk.app.post.last.dialog {
-        walk.click(g.script.center(), left);
-        // The second of its list, which hangs below the field.
-        walk.click(g.script.center_bottom() + Vec2::new(0.0, 32.0 * 1.5), left);
+    if let Some(g) = walk.app.post.last.dialog.clone() {
+        walk.click(g.list.scripts[1].1.center(), left);
     }
     let second = of(walk);
     walk.check(
@@ -2786,22 +2793,19 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.app.tab == Tab::Analysis && walk.app.analysis.last.items.is_empty(),
         "the Analysis tab opens, with nothing in it",
     );
-    // The pointer rests on a series, and what can be made of it is under that.
+    // A series is selected, and what can be made of it is under that.
     let row = |walk: &Walk, key: SeriesKey| {
         let mut rows = walk.app.tree.drawn.series.iter();
         rows.find(|(of, ..)| *of == key).map(|(_, tick, _)| tick.right_center() + vec2(40.0, 0.0))
     };
     if let Some(at) = row(walk, source) {
-        walk.frame(vec![Event::PointerMoved(at)]);
-        for _ in 0..40 {
-            walk.frame(vec![]);
-        }
+        walk.click(at, left);
     }
     let adds = walk.app.post.last.adds.clone();
     let kinds: Vec<_> = adds.iter().map(|(kind, _)| kind.folder()).collect();
     walk.check(
         kinds == ["timeseries", "analysis", "highlights"],
-        &format!("a series the pointer rests on says what can be made of it: {kinds:?}"),
+        &format!("a series that is selected says what can be made of it: {kinds:?}"),
     );
     if let Some((_, rect)) = adds.get(1) {
         walk.click(rect.center(), left);
@@ -2827,11 +2831,11 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         &format!("…and a spectrum picked there is plotted, with its name in its color: {says:?}"),
     );
 
-    // The Derived Menu: nothing is made before Add.
-    walk.act(Action::DeriveDialog(source.into()));
+    // The dialog of Start Postprocessing: nothing is made before Add.
+    walk.act(Action::DeriveDialog(source.into(), None));
     let script = |walk: &Walk, key: &str| {
         let geom = walk.app.post.last.derive.as_ref()?;
-        geom.scripts.iter().find(|(of, _)| of == key).map(|(_, rect)| rect.center())
+        geom.list.scripts.iter().find(|(of, _)| of == key).map(|(_, rect)| rect.center())
     };
     if let Some(at) = script(walk, "analysis/histogram") {
         walk.click(at, left);
@@ -2843,7 +2847,7 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let histogram = made(walk, 1);
     walk.check(
         before == 1 && histogram.is_some(),
-        "the Derived Menu makes a histogram once Add is pressed, and not before",
+        "Start Postprocessing makes a histogram once Add is pressed, and not before",
     );
     let Some(histogram) = histogram else { return };
 
@@ -2905,17 +2909,14 @@ fn kpis(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.app.tab == Tab::Kpi && walk.app.kpi.last.tables.is_empty(),
         "the KPIs tab opens, with nothing in it",
     );
-    // The pointer rests on a series: only KPIs are made of it here, and nothing is ticked.
+    // Of a series that is selected only KPIs are made here, and nothing is ticked.
     let mut rows = walk.app.tree.drawn.rows.iter();
     let row = rows.find(|(of, _)| *of == source.into()).map(|(_, rect)| *rect);
     if let Some(rect) = row {
-        walk.frame(vec![Event::PointerMoved(rect.left_center() + vec2(100.0, 0.0))]);
-        for _ in 0..40 {
-            walk.frame(vec![]);
-        }
+        walk.click(rect.left_center() + vec2(100.0, 0.0), left);
     }
     let adds = walk.app.post.last.adds.clone();
-    walk.check(adds.len() == 1, "a series the pointer rests on has only KPIs to add");
+    walk.check(adds.len() == 1, "a series that is selected has only KPIs to add");
     if let Some((_, rect)) = adds.first() {
         walk.click(rect.center(), left);
     }

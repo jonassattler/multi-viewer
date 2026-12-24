@@ -1,9 +1,9 @@
 //! What can be added to a series, a group or a file, in lines of their own right under its row in
-//! the tree: there once the pointer rests on the row, and what follows is moved down for them.
+//! the tree: there while the row is the one that is selected, and what follows is moved down for them.
 //!
-//! What the pointer is on never moves under it. A row further up keeps its lines for that while the
-//! pointer is below them, unless the list can be scrolled by as much; and has them no longer once
-//! the pointer has left the list, or went further up.
+//! Where the lines of the row that was selected before are above it, the list is scrolled by as much
+//! as they were, so that what is clicked stays under the pointer. Where it cannot be scrolled so far
+//! the row moves up, but only once a second click would not be on it any more.
 
 use std::time::Duration;
 
@@ -13,17 +13,19 @@ use super::ui::script_menu;
 use super::{MadeOf, ScriptKind};
 use crate::app::{Action, App};
 use crate::carbon::{self, Hint, Icon};
-use crate::tree::{Row, ROW_H};
+use crate::tree::{Row, MARK_W, ROW_H};
 
-/// How long the pointer rests on a row until what can be added to it is there.
-const REST: f64 = 0.3;
+/// How long after a click a second one may still be meant for the same row, a little more than egui
+/// has it: until then the row stays where it is.
+const TWICE: f64 = 0.35;
 
 /// What is around the icon and the name of what can be added.
 const PAD: f32 = 2.0;
 const ICON: f32 = 16.0;
 const END: f32 = 6.0;
 
-/// A row that has what can be added to it under it, in as many lines as it takes.
+/// The row that has what can be added to it under it, in as many lines as it takes: none where there
+/// is nothing.
 #[derive(Clone, Debug, PartialEq)]
 struct Open {
     of: MadeOf,
@@ -32,37 +34,34 @@ struct Open {
     lines: Vec<Vec<ScriptKind>>,
 }
 
-impl Open {
-    fn tall(&self) -> f32 {
-        self.lines.len() as f32 * ROW_H
-    }
-}
-
-/// The rows of the tree that have such lines.
+/// Where in the tree there are such lines.
 #[derive(Clone, Debug, Default)]
 pub struct Adds {
-    /// From the top down.
-    open: Vec<Open>,
-    /// The row the pointer is on, or whose lines it is on, and since when it rests there.
-    rests: Option<(MadeOf, f64)>,
+    open: Option<Open>,
+    /// What was selected and has none yet, and when it gets them.
+    next: Option<(MadeOf, f64)>,
+    /// When all of what was opened is to be in sight.
+    reveal: Option<f64>,
+    /// Whether the pointer is on the row or on one of its lines.
+    lit: bool,
 }
 
 /// What is in a line of the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
     Row(usize),
-    /// A line of what can be added, of one of those that are open.
-    Adds(usize, usize),
+    /// A line of what can be added.
+    Adds(usize),
 }
 
 /// How far the list is scrolled, and how much of it is seen.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Seen {
     pub offset: f32,
     pub tall: f32,
 }
 
-/// What can be added to something, as a script takes it.
+/// What can be added to something in the tab that is open, as a script takes it.
 fn offered(app: &App, of: MadeOf) -> &'static [ScriptKind] {
     use ScriptKind::{Analysis, Highlight, Kpi, TimeSeries};
     let kpis = app.on_kpis();
@@ -73,10 +72,12 @@ fn offered(app: &App, of: MadeOf) -> &'static [ScriptKind] {
         // In the KPIs tab nothing else can be added.
         TimeSeries if kpis => &[Kpi],
         _ if kpis => &[],
-        TimeSeries => &[TimeSeries, Analysis, Highlight],
+        TimeSeries if app.on_a_page() => &[TimeSeries, Analysis, Highlight],
+        // Of these two is what the plots over time and the map show.
+        TimeSeries => &[TimeSeries, Highlight],
         // It is not over time, and neither is what is made of it.
-        Analysis => &[Analysis, Highlight],
-        Highlight | Kpi => &[],
+        Analysis if app.on_a_page() => &[Analysis, Highlight],
+        Analysis | Highlight | Kpi => &[],
     }
 }
 
@@ -114,153 +115,118 @@ fn lines(widths: impl Iterator<Item = (ScriptKind, f32)>, room: f32) -> Vec<Vec<
 }
 
 impl Adds {
-    /// Go by the rows as they are now, in a list so wide.
-    pub fn refresh(&mut self, ui: &Ui, app: &App, rows: &[Row], wide: f32) {
-        if !(app.on_a_page() || app.on_kpis()) {
-            *self = Adds::default();
-            return;
-        }
-        let is = |i: usize, of: MadeOf| rows.get(i).and_then(Row::of) == Some(of);
-        self.open.retain_mut(|open| {
-            if !is(open.row, open.of) {
-                let Some(row) = (0..rows.len()).find(|i| is(*i, open.of)) else { return false };
-                open.row = row;
-            }
-            open.lines = lines_of(ui, app, &rows[open.row], wide);
-            !open.lines.is_empty()
-        });
-        self.open.sort_by_key(|open| open.row);
-    }
-
-    /// How many lines the list has with so many rows.
-    pub fn total(&self, rows: usize) -> usize {
-        rows + self.open.iter().map(|open| open.lines.len()).sum::<usize>()
-    }
-
-    pub fn at(&self, line: usize) -> At {
-        let mut before = 0;
-        for (i, open) in self.open.iter().enumerate() {
-            let first = open.row + 1 + before;
-            if line < first {
-                break;
-            }
-            if line < first + open.lines.len() {
-                return At::Adds(i, line - first);
-            }
-            before += open.lines.len();
-        }
-        At::Row(line - before)
-    }
-
-    /// The row a line is, or belongs to.
-    fn row_at(&self, line: usize) -> usize {
-        match self.at(line) {
-            At::Row(row) => row,
-            At::Adds(open, _) => self.open[open].row,
-        }
-    }
-
-    /// What the pointer is on, if it has such lines: it is one with them.
-    pub fn lit(&self) -> Option<MadeOf> {
-        let (on, _) = self.rests?;
-        self.open.iter().any(|open| open.of == on).then_some(on)
-    }
-
-    /// Without any, until the pointer is on another row; how far the list is scrolled then, for what
-    /// is seen first in it to stay where it is.
-    pub fn close(&mut self, seen: Seen) -> Option<f32> {
-        let first = self.row_at((seen.offset / ROW_H) as usize);
-        let above: f32 = self.open.iter().filter(|open| open.row < first).map(Open::tall).sum();
-        self.rests = self.rests.map(|(of, _)| (of, f64::INFINITY));
-        let any = !std::mem::take(&mut self.open).is_empty();
-        any.then(|| (seen.offset - above).max(0.0))
-    }
-
-    /// Open the lines of the row the pointer rests on, and close those of others. `on` is the line
-    /// it is on; how far the list is to be scrolled then, if that is another way than it is.
-    pub fn follow(
+    /// Go by the rows as they are now and by which of them is selected, in a list so wide; how far
+    /// the list is to be scrolled for what is clicked to stay where it is, if that is another way
+    /// than it is.
+    pub fn refresh(
         &mut self,
         ui: &Ui,
         app: &App,
         rows: &[Row],
         wide: f32,
-        on: Option<usize>,
         seen: Seen,
     ) -> Option<f32> {
-        // In a menu of one, or while something is dragged, all stays as it is.
-        let menu_open = egui::Popup::is_any_open(ui.ctx());
-        if menu_open || !ui.is_enabled() || ui.input(|i| i.pointer.any_down()) {
-            return None;
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.open.is_empty() {
-            return self.close(seen);
-        }
-        let on = on.map(|line| self.row_at(line));
-        let on = on.and_then(|row| Some((row, rows.get(row)?.of()?)));
-        let Some((row, of)) = on else {
-            let scrolled = self.close(seen);
-            self.rests = None;
-            return scrolled;
-        };
-        let (now, still) = ui.input(|i| (i.time, i.pointer.velocity().length() < 40.0));
-        let is_open = self.open.iter().any(|open| open.of == of);
-        let since = match self.rests {
-            Some((was, since)) if was == of && (still || is_open || since > now) => since,
-            _ => now,
-        };
-        self.rests = Some((of, since));
-        let left = REST - (now - since);
-        if left > 0.0 {
-            if left.is_finite() {
-                ui.ctx().request_repaint_after(Duration::from_secs_f64(left));
-            }
-            return None;
-        }
-        // Those further down are closed: nothing that is pointed at moves by that. Of those further
-        // up as many as the list can be scrolled for.
-        let mut offset = seen.offset;
-        let mut next: Vec<Open> = self.open.iter().filter(|open| open.row < row).cloned().collect();
-        next.retain(|open| {
-            let goes = open.tall() <= offset;
-            if goes {
-                offset -= open.tall();
-            }
-            !goes
+        let row_of = |of: MadeOf| rows.iter().position(|row| row.of() == Some(of));
+        // Looked for only where it is another row than it was: there may be very many.
+        let there = |open: &Open| rows.get(open.row).and_then(Row::of) == Some(open.of);
+        let was = self.open.take().and_then(|open| match there(&open) {
+            true => Some(open),
+            false => Some(Open { row: row_of(open.of)?, ..open }),
         });
-        let lines = lines_of(ui, app, &rows[row], wide);
-        if !lines.is_empty() {
-            next.push(Open { of, row, lines });
-        }
-        if next == self.open {
+        let of = app.selection.of();
+        let is = of.and_then(|of| {
+            let row = was.as_ref().filter(|was| was.of == of).map(|was| was.row);
+            let row = row.or_else(|| row_of(of))?;
+            Some(Open { of, row, lines: lines_of(ui, app, &rows[row], wide) })
+        });
+        self.change(was, is, seen, ui.input(|i| i.time))
+    }
+
+    /// Have the lines of another row, now or in a while.
+    fn change(&mut self, was: Option<Open>, is: Option<Open>, seen: Seen, now: f64) -> Option<f32> {
+        let next = is.as_ref().map(|open| open.of);
+        if was.as_ref().map(|open| open.of) == next {
+            (self.open, self.next) = (is, None);
             return None;
         }
-        self.open = next;
-        if !is_open {
-            // All of it is to be seen, under the last row in sight as well.
-            let above: f32 = self.open.iter().map(Open::tall).sum();
-            offset = offset.max((row + 1) as f32 * ROW_H + above - seen.tall);
+        // Of what is above it so much goes.
+        let above = was.as_ref().filter(|was| is.as_ref().is_some_and(|is| was.row < is.row));
+        let gone = above.map_or(0, |was| was.lines.len()) as f32 * ROW_H;
+        if let Some(of) = next.filter(|_| gone > seen.offset) {
+            let at = self.next.filter(|(which, _)| *which == of).map_or(now + TWICE, |(_, at)| at);
+            if now < at {
+                (self.open, self.next) = (was, Some((of, at)));
+                return None;
+            }
         }
-        ui.ctx().request_repaint();
-        Some(offset)
+        self.reveal = is.is_some().then_some(now + TWICE);
+        (self.open, self.next) = (is, None);
+        (gone > 0.0).then_some((seen.offset - gone).max(0.0))
+    }
+
+    /// How many lines the list has with so many rows.
+    pub fn total(&self, rows: usize) -> usize {
+        rows + self.open.as_ref().map_or(0, |open| open.lines.len())
+    }
+
+    pub fn at(&self, line: usize) -> At {
+        match &self.open {
+            Some(open) if line > open.row => match line - open.row - 1 {
+                n if n < open.lines.len() => At::Adds(n),
+                n => At::Row(open.row + 1 + n - open.lines.len()),
+            },
+            _ => At::Row(line),
+        }
+    }
+
+    /// What has such lines, where the pointer is on it or on one of these: it is one with them.
+    pub fn lit(&self) -> Option<MadeOf> {
+        self.open.as_ref().filter(|_| self.lit).map(|open| open.of)
+    }
+
+    /// See what the pointer is on: `on` is the line, if it is in the list. How far the list is to
+    /// be scrolled then, if that is another way than it is.
+    pub fn follow(&mut self, ui: &Ui, on: Option<usize>, seen: Seen) -> Option<f32> {
+        self.lit = on.is_some_and(|line| match self.at(line) {
+            At::Row(row) => self.open.as_ref().is_some_and(|open| open.row == row),
+            At::Adds(_) => true,
+        });
+        // While there is a menu of one, or something is dragged, all stays as it is.
+        if egui::Popup::is_any_open(ui.ctx()) || ui.input(|i| i.pointer.any_down()) {
+            return None;
+        }
+        let now = ui.input(|i| i.time);
+        let next = [self.next.map(|(_, at)| at), self.reveal].into_iter().flatten();
+        if let Some(at) = next.reduce(f64::min).filter(|at| *at > now) {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(at - now));
+        }
+        if self.reveal? > now {
+            return None;
+        }
+        self.reveal = None;
+        let open = self.open.as_ref()?;
+        let row = open.row as f32 * ROW_H;
+        // Not where the row itself is out of sight: it was selected in a plot.
+        let bottom = row + (1 + open.lines.len()) as f32 * ROW_H;
+        let sees = row >= seen.offset - ROW_H && row < seen.offset + seen.tall;
+        (sees && bottom > seen.offset + seen.tall).then_some(bottom - seen.tall)
     }
 
     /// Draw one of the lines, in line with what was made from the same.
-    pub fn show(
-        &self,
-        ui: &Ui,
-        app: &App,
-        rows: &[Row],
-        (open, line): (usize, usize),
-        rect: Rect,
-        out: &mut Added,
-    ) {
+    pub fn show(&self, ui: &Ui, app: &App, rows: &[Row], line: usize, rect: Rect, out: &mut Added) {
+        let Some(open) = &self.open else { return };
         let t = carbon::of(ui);
-        let open = &self.open[open];
         let of = open.of;
-        let here = self.lit() == Some(of);
-        if here {
-            // One with its row.
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, t.layer_hover_01);
+        // One with its row, which is the one that is selected, or was until just now.
+        let ground = match (app.selection.of() == Some(of), self.lit) {
+            (true, true) => t.layer_selected_hover_01,
+            (true, false) => t.layer_selected_01,
+            (false, _) => t.layer_01,
+        };
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, ground);
+        if app.selection.of() == Some(of) {
+            let mark = rect.with_max_x(rect.left() + MARK_W);
+            ui.painter().rect_filled(mark, CornerRadius::ZERO, t.interactive);
         }
         let mut x = rect.left() + rows[open.row].left_of_results() - PAD;
         for &kind in &open.lines[line] {
@@ -270,13 +236,9 @@ impl Adds {
             let response = ui.interact(button, Id::unique(("add to", of, kind)), Sense::click());
             let opened =
                 egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-            // Those of a row further up step back.
             let hot = response.hovered() || opened;
-            let ground = if hot { t.layer_selected_hover_01 } else { t.layer_hover_01 };
-            let (ink, plus) = match here || hot {
-                true => (kind.ink_on(ground), kind.ink_on(ground)),
-                false => (t.text_secondary, t.icon_secondary),
-            };
+            let ground = if hot { t.layer_active_01 } else { ground };
+            let ink = kind.ink_on(ground);
             if hot {
                 ui.painter().rect_filled(button, CornerRadius::ZERO, ground);
             }
@@ -284,7 +246,7 @@ impl Adds {
                 egui::pos2(button.left() + PAD + ICON / 2.0, button.center().y),
                 Vec2::splat(ICON),
             );
-            carbon::paint_icon(ui.painter(), icon, Icon::Add, plus);
+            carbon::paint_icon(ui.painter(), icon, Icon::Add, ink);
             let font = carbon::sans(carbon::LABEL);
             let name = ui.painter().layout_no_wrap(kind.title().to_owned(), font, ink);
             carbon::paint_centred(
@@ -300,9 +262,7 @@ impl Adds {
                 let inside = egui::StrokeKind::Inside;
                 ui.painter().rect_stroke(button, CornerRadius::ZERO, edge, inside);
             }
-            if here {
-                out.adds.push((kind, button));
-            }
+            out.adds.push((kind, button));
             out.wants |= response.clicked() && !opened;
             let shown = carbon::menu(&response)
                 .show(|ui| script_menu(ui, app, of, Some(kind), &mut out.acts));
@@ -317,7 +277,6 @@ impl Adds {
 /// What was done with the lines in a frame, and where they were.
 #[derive(Default)]
 pub struct Added {
-    /// Those of the row the pointer is on.
     pub adds: Vec<(ScriptKind, Rect)>,
     pub acts: Vec<Action>,
     /// Whether a menu was opened, which needs the scripts.
@@ -350,26 +309,56 @@ mod tests {
         assert!(lines(std::iter::empty(), 240.0).is_empty());
     }
 
-    #[test]
-    fn a_line_is_a_row_or_under_one() {
-        let open =
-            |row, n| Open { of: MadeOf::File(row as u32), row, lines: vec![vec![Analysis]; n] };
-        let adds = Adds { open: vec![open(1, 1), open(2, 2)], rests: None };
-        assert_eq!(adds.total(4), 7);
-        let all: Vec<At> = (0..7).map(|line| adds.at(line)).collect();
-        use At::{Adds as Of, Row};
-        assert_eq!(all, [Row(0), Row(1), Of(0, 0), Row(2), Of(1, 0), Of(1, 1), Row(3)]);
-        assert_eq!([2, 3, 5, 6].map(|line| adds.row_at(line)), [1, 2, 2, 3]);
+    fn open(row: usize, n: usize) -> Option<Open> {
+        Some(Open { of: MadeOf::File(row as u32), row, lines: vec![vec![Analysis]; n] })
     }
 
     #[test]
-    fn closed_what_is_seen_first_stays_where_it_is() {
-        let open = |row| Open { of: MadeOf::File(row as u32), row, lines: vec![vec![Analysis]] };
-        let adds = || Adds { open: vec![open(1), open(5)], rests: None };
-        let close = |offset| adds().close(Seen { offset, tall: 100.0 });
-        assert_eq!(close(0.0), Some(0.0));
-        assert_eq!(close(4.0 * ROW_H), Some(3.0 * ROW_H));
-        assert_eq!(close(10.0 * ROW_H), Some(8.0 * ROW_H));
-        assert_eq!(Adds::default().close(Seen { offset: 9.0, tall: 100.0 }), None);
+    fn a_line_is_a_row_or_under_one() {
+        use At::{Adds as Of, Row};
+        let adds = Adds { open: open(1, 2), ..Adds::default() };
+        assert_eq!(adds.total(4), 6);
+        let all: Vec<At> = (0..6).map(|line| adds.at(line)).collect();
+        assert_eq!(all, [Row(0), Row(1), Of(0), Of(1), Row(2), Row(3)]);
+        assert_eq!(Adds::default().at(3), Row(3));
+    }
+
+    /// Where the top of a row is in what is seen.
+    fn top(adds: &Adds, row: usize, offset: f32) -> f32 {
+        let line = (0..99).find(|line| adds.at(*line) == At::Row(row)).unwrap();
+        line as f32 * ROW_H - offset
+    }
+
+    #[test]
+    fn what_is_clicked_stays_where_it_is_as_long_as_it_may_be_clicked_twice() {
+        for from in [0.0, 10.0, 1.5 * ROW_H, 9.0 * ROW_H] {
+            let none = || open(7, 0);
+            for (a, b) in [
+                (open(3, 2), open(7, 1)),
+                (open(3, 2), none()),
+                (open(7, 1), open(3, 2)),
+                (none(), open(3, 2)),
+                (None, open(4, 1)),
+            ] {
+                let mut adds = Adds { open: a.clone(), ..Adds::default() };
+                let row = b.as_ref().unwrap().row;
+                let before = top(&adds, row, from);
+                let seen = Seen { offset: from, tall: 200.0 };
+                let mut offset = from;
+                for now in [1.0, 1.0 + TWICE / 2.0] {
+                    let was = adds.open.clone();
+                    offset = adds.change(was, b.clone(), seen, now).unwrap_or(offset);
+                    assert_eq!(top(&adds, row, offset), before, "{a:?} from {from}");
+                }
+                // It is open by then, wherever it can stay, and everywhere a little later.
+                let stays = row == 3 || a.is_none() || from >= 2.0 * ROW_H;
+                assert_eq!(adds.open == b, stays);
+                let was = adds.open.clone();
+                offset = adds.change(was, b.clone(), seen, 1.1 + TWICE).unwrap_or(offset);
+                assert_eq!((&adds.open, adds.next), (&b, None));
+                let moved = before - top(&adds, row, offset);
+                assert_eq!(moved, if stays { 0.0 } else { 2.0 * ROW_H - from });
+            }
+        }
     }
 }

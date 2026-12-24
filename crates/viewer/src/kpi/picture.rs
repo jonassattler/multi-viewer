@@ -106,7 +106,8 @@ impl Drawn {
         let mut over = room;
         if with.legend {
             let legend = chart.legend(ctx, room.width());
-            let at = Pos2::new(room.left(), room.bottom() - legend.size.y);
+            let left = room.left() - charts::KEY_LEFT;
+            let at = Pos2::new(left, room.bottom() - legend.size.y);
             over.max.y = at.y - LEGEND;
             charts::paint(p, t, &chart, &legend, at, None);
         }

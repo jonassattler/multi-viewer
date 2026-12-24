@@ -18,8 +18,8 @@ is in the menus under *vehicle ▸ axles*. Two scripts of a kind with the same `
 their folders as well, as *axles/Lift*. What a script imports is looked for beside it, then in each
 folder above it, up to this one. Folders whose name starts with `_` or `.` are left out.
 
-*Add Example Scripts*, in the menu of the function icon beside a series, makes the folders and puts
-the examples into them. It never writes over a file that is there.
+*Add Example Scripts*, in the menus that open under a series you click, makes the folders and puts the
+examples into them. It never writes over a file that is there.
 
 ## Setting it up
 
@@ -43,10 +43,10 @@ def process(series, seconds):
     return series.values - np.nanmean(series.values[first])
 ```
 
-Save it, and it is in the menu of the function icon beside every series. In the *Analysis* and *KPIs*
-tabs rest the pointer on a series instead, and pick from what appears below it. *Open Derived Menu*, with a
-right click on a series, shows all scripts that take it, and has their settings and an alias set
-before anything is made.
+Save it and click a series: under it is what can be made of it in the tab that is open, and the new
+script is in the menu of *Time Series*. *Start Postprocessing*, in the same menu and with a right click
+on a series, shows all scripts that take it, and has their settings and an alias set before anything
+is made. It finds them by what is said in them, too, so a good description is worth its while.
 
 ## What a script declares
 
@@ -229,8 +229,8 @@ def process(series, pieces):
 
 ## After a change
 
-*Reload Scripts*, in the menu of the function icon, reads the folders again, as opening that menu
-does. Only the results of scripts that changed are made anew, or whose `_helper.py` did.
+*Reload Scripts*, in the menus of the scripts, reads the folders again, as opening such a menu does.
+Only the results of scripts that changed are made anew, or whose `_helper.py` did.
 
 *Restart Python* is for what was installed or changed outside of these folders. It imports everything
 again and makes every result anew.

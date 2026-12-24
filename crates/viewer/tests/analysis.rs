@@ -1,6 +1,6 @@
-//! The Analysis tab, driven through egui headless: what floats under a series, the Derived Menu,
-//! pages that are split, grouped and moved between tabs, plots that are zoomed together, and what
-//! they say under the pointer.
+//! The Analysis tab, driven through egui headless: what opens under a series, the lists of
+//! scripts, pages that are split, grouped and moved between tabs, plots that are zoomed together, and
+//! what they say under the pointer.
 //!
 //! The scripts are run by a real Python with numpy: the one `MULTI_VIEWER_PYTHON` names, else the
 //! platform's usual one. Without either these tests are skipped, and say so.
@@ -330,10 +330,13 @@ fn what_can_be_made_of_a_series_is_in_a_line_under_its_row() {
     let key = rig.series(0);
     let (tick, _) = rig.row(key);
     let (next, _) = rig.row(rig.series(1));
-    rig.hover(tick.right_center() + Vec2::new(40.0, 0.0));
-    assert!(rig.app.post.last.adds.is_empty(), "not before the pointer rests");
-    rig.time += 0.4;
+    let at = tick.right_center() + Vec2::new(40.0, 0.0);
+    rig.hover(at);
+    rig.time += 1.0;
     rig.frames(2);
+    assert!(rig.app.post.last.adds.is_empty(), "not for the pointer to be there");
+    rig.click(at);
+    assert_eq!(rig.app.selection, Selection::Series(key));
     let adds = rig.app.post.last.adds.clone();
     let kinds: Vec<ScriptKind> = adds.iter().map(|(kind, _)| *kind).collect();
     use ScriptKind::{Analysis, Highlight, TimeSeries};
@@ -351,10 +354,8 @@ fn what_can_be_made_of_a_series_is_in_a_line_under_its_row() {
     rig.frames(3);
     let tip = rig.tip(key).expect("a tooltip");
     assert!(tip.bottom() <= row.top() && tip.height() > 40.0, "{tip:?} of {row:?}");
-    // The icon with which it is done in the other tabs is not there.
-    assert!(rig.app.post.last.functions.is_empty());
 
-    // It stays while the pointer goes to it, and lists the scripts of its category alone.
+    // A click on one lists the scripts of its category alone.
     rig.click(adds[1].1.center());
     let items: Vec<String> = rig.app.post.last.items.iter().map(|(name, _)| name.clone()).collect();
     assert!(items.contains(&"Count".to_owned()) && items.contains(&"Spectrum".to_owned()));
@@ -364,57 +365,63 @@ fn what_can_be_made_of_a_series_is_in_a_line_under_its_row() {
     let result = rig.app.post.results.last().expect("a result").key();
     assert_eq!(rig.items(), [vec![result]]);
     assert_eq!(rig.made_by(result), "Count");
-    assert!(rig.app.post.last.adds.is_empty(), "it is gone once something is picked");
+    assert_eq!(rig.app.post.last.adds.len(), 3, "the series is still the one that is selected");
 
     // Of what an analysis made no time series are made.
     let (tick, name) = rig.row(result);
     assert!(name.starts_with("Count"), "{name}");
-    rig.hover(tick.right_center() + Vec2::new(40.0, 0.0));
-    rig.time += 0.4;
+    rig.click(tick.right_center() + Vec2::new(40.0, 0.0));
+    rig.time += 1.0;
     rig.frames(2);
-    let kinds: Vec<ScriptKind> = rig.app.post.last.adds.iter().map(|(kind, _)| *kind).collect();
-    assert_eq!(kinds, [Analysis, Highlight]);
-    // Beside it, or with Escape, it is gone.
-    rig.key(egui::Key::Escape);
+    let kinds = |rig: &Rig| -> Vec<ScriptKind> {
+        rig.app.post.last.adds.iter().map(|(kind, _)| *kind).collect()
+    };
+    assert_eq!(kinds(&rig), [Analysis, Highlight]);
+    // In the other tabs is what these show, and nothing of an analysis.
+    for tab in [Tab::TimeSeries, Tab::Geospatial] {
+        rig.act(Action::ShowTab(tab));
+        rig.act(Action::Select(Selection::Series(result)));
+        rig.time += 1.0;
+        rig.frames(2);
+        assert_eq!(kinds(&rig), []);
+        rig.act(Action::Select(Selection::Series(key)));
+        assert_eq!(kinds(&rig), [TimeSeries, Highlight]);
+    }
+    rig.act(Action::Select(Selection::None));
     assert!(rig.app.post.last.adds.is_empty());
-    rig.act(Action::ShowTab(Tab::TimeSeries));
-    rig.hover(tick.right_center() + Vec2::new(40.0, 0.0));
-    rig.time += 0.4;
-    rig.frames(2);
-    assert!(rig.app.post.last.adds.is_empty() && !rig.app.post.last.functions.is_empty());
 }
 
 #[test]
-fn what_the_pointer_is_on_in_the_list_stays_there() {
+fn what_is_clicked_in_the_list_stays_there() {
     let Some(mut rig) = Rig::new("stay") else { return };
+    rig.act(Action::ShowTab(Tab::TimeSeries));
     let (a, b) = (rig.series(0), rig.series(1));
     let at = |rig: &Rig, key| rig.row(key).0.right_center() + Vec2::new(40.0, 0.0);
-    let rest = |rig: &mut Rig, p| {
-        rig.hover(p);
-        rig.time += 0.4;
-        rig.frames(3);
-    };
-    let (first, second) = (rig.row(a).0, rig.row(b).0);
-    let over_a = at(&rig, a);
-    rest(&mut rig, over_a);
-    // On to the next one, which is further down by now: it does not go from under the pointer when
-    // that rests there, and has the same under it.
-    let there = at(&rig, b);
-    let tall = there.y - second.center().y;
+    let (first, second) = (at(&rig, a), at(&rig, b));
+    let adds = |rig: &Rig| rig.app.post.last.adds.first().map(|(_, rect)| rect.center().y);
+    rig.click(first);
+    let tall = at(&rig, b).y - second.y;
     assert!(tall > 0.0);
-    rest(&mut rig, there);
-    assert_eq!(at(&rig, b), there);
-    let adds = rig.app.post.last.adds.clone();
-    assert_eq!(adds.len(), 3);
-    assert!(adds[0].1.top() >= there.y && adds[0].1.top() < there.y + tall, "{adds:?}");
-    // Back up, the one below has none any more.
-    rest(&mut rig, over_a);
-    assert_eq!(rig.row(b).0.center().y, second.center().y + tall);
-    assert_eq!(rig.app.post.last.adds[0].1.top(), first.center().y + tall / 2.0);
-    // And beside the list all is as it was.
-    rig.hover(Pos2::new(700.0, 500.0));
-    assert_eq!((rig.row(a).0, rig.row(b).0), (first, second));
-    assert!(rig.app.post.last.adds.is_empty());
+    assert_eq!(adds(&rig), Some(first.y + tall));
+    // The next one is further down by now. It does not go from under the pointer as long as a second
+    // click may follow, and that plots it.
+    let there = at(&rig, b);
+    rig.hover(there);
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            rig.button(there, PointerButton::Primary, pressed);
+        }
+        assert_eq!((at(&rig, b), rig.app.selection), (there, Selection::Series(b)));
+    }
+    assert!(rig.app.pane.model.contains(b) && !rig.app.pane.model.contains(a));
+    // Then it is where it was, with the same under it, and the one above has none.
+    rig.time += 0.5;
+    rig.frames(3);
+    assert_eq!((at(&rig, a), at(&rig, b)), (first, second));
+    assert_eq!(adds(&rig), Some(second.y + tall));
+    // Back up nothing has to wait.
+    rig.click(first);
+    assert_eq!((at(&rig, a), adds(&rig)), (first, Some(first.y + tall)));
 }
 
 #[test]
@@ -574,17 +581,18 @@ fn the_times_of_an_analysis_are_set_with_a_slider() {
 }
 
 #[test]
-fn the_derived_menu_sets_everything_before_anything_is_made() {
+fn start_postprocessing_sets_everything_before_anything_is_made() {
     let Some(mut rig) = Rig::new("menu") else { return };
     rig.act(Action::ShowTab(Tab::TimeSeries));
     let key = rig.series(0);
     let (tick, _) = rig.row(key);
     rig.click_right(tick.right_center() + Vec2::new(40.0, 0.0));
-    let open = rig.app.tree.drawn.menu.iter().find(|(name, _)| name == "Open Derived Menu");
+    let open = rig.app.tree.drawn.menu.iter().find(|(name, _)| name == "Start Postprocessing");
     let open = open.expect("an item of the menu").1.center();
     rig.click(open);
     let geom = rig.app.post.last.derive.clone().expect("the dialog");
-    let script = |name: &str| geom.scripts.iter().find(|(key, _)| key == name).map(|(_, r)| *r);
+    let script =
+        |name: &str| geom.list.scripts.iter().find(|(key, _)| key == name).map(|(_, r)| *r);
     assert!(script("timeseries/clip").is_some() && script("analysis/count").is_some());
     assert!(script("analysis/octave_smoothing").is_none(), "it takes analyses, and this is none");
     rig.click(script("analysis/count").unwrap().center());
@@ -594,10 +602,10 @@ fn the_derived_menu_sets_everything_before_anything_is_made() {
     let count = |rig: &Rig| rig.app.post.counted().scripts;
     let before = count(&rig);
     // Its search finds others, and the first of them is picked.
-    rig.click(geom.search.center());
+    rig.click(geom.list.search.center());
     rig.frame_with(vec![Event::Text("spectrum".to_owned())], Modifiers::NONE);
     rig.frames(3);
-    let picked = rig.app.post.derive.as_ref().unwrap().script.clone();
+    let picked = rig.app.post.derive.as_ref().unwrap().browse.picked.clone();
     assert_eq!(picked.as_deref(), Some("analysis/spectrum"));
     let geom = rig.app.post.last.derive.clone().unwrap();
     rig.click(geom.alias.center());
@@ -613,10 +621,119 @@ fn the_derived_menu_sets_everything_before_anything_is_made() {
     assert!(rig.row(result).1.starts_with("Order 2"), "{}", rig.row(result).1);
 
     // Left with Escape, nothing is made.
-    rig.act(Action::DeriveDialog(key.into()));
+    rig.act(Action::DeriveDialog(key.into(), None));
     assert!(rig.app.post.last.derive.is_some());
     rig.key(egui::Key::Escape);
     assert!(rig.app.post.last.derive.is_none() && rig.app.post.results.len() == 1);
+}
+
+#[test]
+fn scripts_are_filtered_by_kind_and_picked_with_the_keys() {
+    let Some(mut rig) = Rig::new("filter") else { return };
+    use ScriptKind::{Analysis, Highlight, Kpi, TimeSeries};
+    let key = rig.series(0);
+    rig.act(Action::DeriveDialog(key.into(), None));
+    let list = |rig: &Rig| rig.app.post.last.derive.clone().expect("the dialog").list;
+    let kinds = |rig: &Rig| {
+        let of = |key: &str| ScriptKind::of_folder(key.split('/').next().unwrap()).unwrap();
+        let mut kinds: Vec<ScriptKind> = list(rig).scripts.iter().map(|(key, _)| of(key)).collect();
+        kinds.dedup();
+        kinds
+    };
+    let tag = |rig: &Rig, kind: ScriptKind| {
+        list(rig).kinds.iter().find(|(of, ..)| *of == kind).map(|(_, r, _)| r.center()).unwrap()
+    };
+    assert!(kinds(&rig).starts_with(&[TimeSeries, Analysis]));
+    // One kind, then another with it, and all of them again.
+    rig.click(tag(&rig, Highlight));
+    assert_eq!(kinds(&rig), [Highlight]);
+    let picked = |rig: &Rig| rig.app.post.derive.as_ref().unwrap().browse.picked.clone().unwrap();
+    assert!(picked(&rig).starts_with("highlights/"), "what is picked is one that is seen");
+    rig.click(tag(&rig, TimeSeries));
+    assert_eq!(kinds(&rig), [TimeSeries, Highlight]);
+    rig.click(tag(&rig, TimeSeries));
+    assert_eq!(kinds(&rig), [Highlight]);
+    // A search is over what is left, and says that there is more of another kind.
+    rig.click(list(&rig).search.center());
+    rig.frame_with(vec![Event::Text("spectrum window".to_owned())], Modifiers::NONE);
+    rig.frames(3);
+    assert!(list(&rig).scripts.is_empty());
+    rig.click(list(&rig).all.center());
+    assert_eq!(list(&rig).scripts[0].0, "analysis/spectrum");
+    // Up and down go through the list from the search, and Enter takes what is picked.
+    rig.click(tag(&rig, TimeSeries));
+    rig.app.post.derive.as_mut().unwrap().browse.search.clear();
+    rig.frames(2);
+    let all: Vec<String> = list(&rig).scripts.into_iter().map(|(key, _)| key).collect();
+    rig.app.post.derive.as_mut().unwrap().browse.pick(all[0].clone());
+    rig.click(list(&rig).search.center());
+    rig.key(egui::Key::ArrowDown);
+    assert_eq!(picked(&rig), all[1]);
+    rig.key(egui::Key::ArrowUp);
+    assert_eq!(picked(&rig), all[0]);
+    rig.key(egui::Key::Enter);
+    rig.settle();
+    assert!(rig.app.post.derive.is_none());
+    assert_eq!(rig.app.post.results.last().expect("a result").script, all[0]);
+
+    // From the line of a kind only that is listed at first, and in the KPIs tab only KPIs.
+    rig.act(Action::DeriveDialog(key.into(), Some(Analysis)));
+    assert_eq!(kinds(&rig), [Analysis]);
+    rig.key(egui::Key::Escape);
+    rig.act(Action::ShowTab(Tab::Kpi));
+    rig.act(Action::DeriveDialog(key.into(), None));
+    assert_eq!(rig.app.post.derive.as_ref().unwrap().browse.kinds, [Kpi]);
+    // Of a file there is nothing else: the other kinds cannot be picked.
+    rig.key(egui::Key::Escape);
+    rig.act(Action::DeriveDialog(multi_viewer::post::MadeOf::File(key.file), None));
+    let can: Vec<ScriptKind> =
+        list(&rig).kinds.iter().filter(|(.., can)| *can).map(|(kind, ..)| *kind).collect();
+    assert_eq!(can, [Kpi]);
+}
+
+#[test]
+fn the_scripts_and_what_there_is_to_set_of_them_are_seen_in_the_options() {
+    let Some(mut rig) = Rig::new("options") else { return };
+    rig.act(Action::PostDialog);
+    rig.settle();
+    let dialog = |rig: &Rig| rig.app.post.last.dialog.clone().expect("the dialog");
+    let pick = |rig: &mut Rig, key: &str| {
+        let list = dialog(rig).list.scripts;
+        let at = list.iter().find(|(of, _)| of == key).unwrap_or_else(|| panic!("{list:?}")).1;
+        rig.click(at.center());
+    };
+    pick(&mut rig, "timeseries/clip");
+    let names = |rig: &Rig| -> Vec<String> {
+        dialog(rig).options.iter().map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(names(&rig), ["lower", "upper", "beyond", "alias"]);
+    // None of it can be set: a click into a field is one beside it.
+    let field = dialog(&rig).options[0].1;
+    rig.click(field.center());
+    rig.frame_with(vec![Event::Text("7".to_owned())], Modifiers::NONE);
+    rig.frames(2);
+    assert!(rig.ctx.memory(|m| m.focused()).is_none());
+    // It has the same search as the other dialog, and the text of what is picked.
+    rig.click(dialog(&rig).list.search.center());
+    rig.frame_with(vec![Event::Text("spectrum window".to_owned())], Modifiers::NONE);
+    rig.frames(3);
+    assert_eq!(rig.app.post.draft.as_ref().unwrap().script(), "analysis/spectrum.py");
+    assert!(names(&rig).ends_with(&["range".to_owned(), "alias".to_owned()]));
+    rig.click(dialog(&rig).pages[1].center());
+    let text = rig.app.post.draft.as_ref().unwrap().source.text().map(str::to_owned);
+    assert!(text.unwrap().contains("def process"));
+    // Of another folder only the files are known.
+    let other = std::env::temp_dir().join(format!("multi-viewer other {}", std::process::id()));
+    std::fs::create_dir_all(other.join("kpi")).unwrap();
+    std::fs::write(other.join("kpi/two_words.py"), "").unwrap();
+    let draft = rig.app.post.draft.as_mut().unwrap();
+    draft.folder = other.display().to_string();
+    draft.browse.search.clear();
+    draft.page = multi_viewer::post::ui::Page::Options;
+    rig.settle();
+    assert_eq!(rig.app.post.draft.as_ref().unwrap().script(), "kpi/two_words.py");
+    assert_eq!(names(&rig), [""; 0]);
+    std::fs::remove_dir_all(&other).unwrap();
 }
 
 #[test]

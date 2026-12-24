@@ -1,6 +1,5 @@
-//! What is seen of post processing but for the rows of the tree: the menu of scripts the
-//! function icon of a series opens, the menu of a result's settings, and the dialog of
-//! Options ▸ Post Processing.
+//! What is seen of post processing but for the rows of the tree: the menu of the scripts that take a
+//! series, the menu of a result's settings, and the dialog of Options ▸ Post Processing.
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -8,10 +7,11 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use egui::{vec2, CornerRadius, Id, Rect, RichText, Sense, Ui, Vec2};
+use egui::{vec2, CornerRadius, Id, Rect, RichText, Sense, Ui, UiBuilder, Vec2};
 use serde_json::{json, Value};
 use tsmodel::SeriesId;
 
+use super::browse::{self, Browse};
 use super::derived::check_job;
 use super::python::Stopper;
 use super::source::{scripts_in, Source};
@@ -34,8 +34,6 @@ use crate::slider::{Hold, Moved, Slider};
 /// only click where something is.
 #[derive(Clone, Debug, Default)]
 pub struct Last {
-    /// The function icon of every series whose row is in sight.
-    pub functions: Vec<(SeriesKey, Rect)>,
     /// The settings icon of every result that has settings, and the × of every one.
     pub gears: Vec<(FileId, Rect)>,
     pub closes: Vec<(FileId, Rect)>,
@@ -53,18 +51,22 @@ pub struct Last {
     /// The status line's Stop.
     pub stop: Option<Rect>,
     pub dialog: Option<Geom>,
-    /// What can be added to the row of the tree the pointer is on, and the Derived Menu.
+    /// What can be added to the row of the tree that is selected, and the dialog that starts it.
     pub adds: Vec<(ScriptKind, Rect)>,
     pub derive: Option<super::derive::Geom>,
 }
 
 /// Where the dialog drew its widgets.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Geom {
     pub python: Rect,
     pub folder: Rect,
-    /// The scripts in the folder, and the text of the one that is picked.
-    pub script: Rect,
+    /// The scripts in the folder.
+    pub list: browse::Drawn,
+    /// What is seen of the one that is picked: its options or its text.
+    pub pages: Vec<Rect>,
+    /// Its options, by the names of its settings.
+    pub options: Vec<(String, Rect)>,
     pub source: Rect,
     /// The toggle that says whether that is AI-generated.
     pub ai: Rect,
@@ -96,46 +98,15 @@ fn row_button(
     carbon::paint_icon(ui.painter(), at, icon, kind.colour(t));
 }
 
-/// The function icon of a series, and the menu of scripts it opens.
-pub fn function_button(ui: &mut Ui, app: &mut App, rect: Rect, key: SeriesKey, plottable: bool) {
-    let id = ui.scope_id().with(("function", key.file, key.series.0));
-    let t = carbon::of(ui);
-    app.post.last.functions.push((key, rect));
-    if !plottable {
-        let response = ui.interact(rect, id, Sense::hover());
-        let at = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
-        carbon::paint_icon(ui.painter(), at, Icon::FunctionMath, t.icon_disabled);
-        response.hint("Post processing takes numbers, and these are none");
-        return;
-    }
-    let response = ui.interact(rect, id, Sense::click());
-    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-    row_button(ui, rect, &response, (Icon::FunctionMath, ScriptKind::TimeSeries), open);
-    if response.clicked() && !open {
-        app.want_scripts();
-    }
-    let response = response.hint("Post processing: have a script make something of it");
-    let mut acts = Vec::new();
-    let shown =
-        carbon::menu(&response).show(|ui| script_menu(ui, app, key.into(), None, &mut acts));
-    if let Some(menu) = shown {
-        app.post.last.items = menu.inner.items;
-        app.post.last.says = menu.inner.says;
-    }
-    for a in acts {
-        app.act(a);
-    }
-}
-
 /// A sentence in a menu, which would space its words to fill the line as it makes its items
 /// fill it.
 pub(super) fn sentence(ui: &mut Ui, text: &str) {
     ui.vertical(|ui| ui.label(text));
 }
 
-/// What opens the Derived Menu, and what that is.
-pub const OPEN_DERIVED: &str = "Open Derived Menu";
-pub const DERIVED_HINT: &str =
+/// What opens the dialog of [`super::derive`], which has it as its heading, and what that is.
+pub const START: &str = "Start Postprocessing";
+pub const START_HINT: &str =
     "What the scripts can make of it, with their settings and an alias set first";
 
 /// How wide the menu of scripts is at most where it says something at length.
@@ -284,8 +255,8 @@ pub fn script_menu(
         items.push((text.to_owned(), response.rect));
         response
     };
-    if item(ui, OPEN_DERIVED).hint(DERIVED_HINT).clicked() {
-        acts.push(Action::DeriveDialog(source));
+    if item(ui, START).hint(START_HINT).clicked() {
+        acts.push(Action::DeriveDialog(source, only));
         ui.close();
     }
     let reading = matches!(registry, Registry::Loading);
@@ -628,7 +599,7 @@ pub fn settings_fields(
         ui.label(RichText::new(name).font(carbon::semibold(carbon::BODY)));
         for s in &settings {
             let now = set.get(&s.name).unwrap_or(&s.default);
-            let (rect, new) = field(ui, app, id, source, s, now, &mut options);
+            let (rect, new) = field(ui, app, id, Some(source), s, now, &mut options);
             fields.push((s.name.clone(), rect));
             if let Some(value) = new {
                 acts.push(Action::SetResult(id, Some((s.name.clone(), value))));
@@ -783,14 +754,14 @@ fn channel_field(
     (rect, new)
 }
 
-/// A setting: its name and its field, of the kind its default says, for a script on `source`.
-/// Where the field is, and what it was set to, if it was. What an open list of series offers goes
+/// A setting: its name and its field, of the kind its default says, for a script on `source`, or
+/// only to be seen where there is none. Where the field is, and what it was set to, if it was. What an open list of series offers goes
 /// into `options`.
 pub fn field(
     ui: &mut Ui,
     app: &App,
     id: impl Hash + Debug + Copy,
-    source: MadeOf,
+    source: Option<MadeOf>,
     s: &Setting,
     now: &Value,
     options: &mut Vec<(String, Rect)>,
@@ -803,7 +774,15 @@ pub fn field(
             carbon::number_field(ui, size, value.update_while_editing(false)).rect
         };
         match &s.kind {
-            Kind::Channel(_) => channel_field(ui, app, (id, &s.name), source, now, options),
+            Kind::Channel(like) => match source {
+                Some(source) => channel_field(ui, app, (id, &s.name), source, now, options),
+                // What it is depends on the file. It is looked for by this.
+                None => {
+                    let like = format!("Like {}", crate::text::quoted(like.clone()));
+                    let field = carbon::Dropdown::new(("post channel of none", id, &s.name), like);
+                    (field.width(FIELD_W).show(ui, |_| {}).rect, None)
+                }
+            },
             Kind::Bool => {
                 let mut on = now.as_bool().unwrap_or_default();
                 let response = carbon::checkbox(ui, &mut on, "");
@@ -863,15 +842,27 @@ pub struct Draft {
     asked: Option<String>,
     pub answer: Option<Result<Hello, Failure>>,
     stopper: Stopper,
-    /// The folder whose scripts are listed, its scripts or why there are none to list, and the
-    /// one of them that is shown.
+    /// The folder whose scripts are listed, and its scripts by their files alone, or why there are
+    /// none to list.
     listed: Option<PathBuf>,
-    scripts: Result<Vec<String>, String>,
-    pub script: String,
+    scripts: Result<Vec<Script>, String>,
+    /// The list of them, and what is seen of the one that is picked, with its text.
+    pub browse: Browse,
+    pub page: Page,
     pub source: Source,
     /// The scripts that are to say of themselves that they are AI-generated, or not any more, and
     /// how they are then.
     relabelled: BTreeMap<String, (bool, Source)>,
+}
+
+/// What is seen of the script that is picked in the dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    /// What there is to set of it.
+    #[default]
+    Options,
+    /// Its text, and whether an AI wrote that.
+    Script,
 }
 
 impl Drop for Draft {
@@ -891,15 +882,29 @@ impl Draft {
             stopper: Stopper::default(),
             listed: None,
             scripts: Ok(Vec::new()),
-            script: String::new(),
+            browse: Browse::new(&[]),
+            page: Page::default(),
             source: Source::default(),
             relabelled: BTreeMap::new(),
         }
     }
 
+    /// With the text of a script shown, to be reviewed.
+    pub fn of_script(s: &PostSettings, key: &str) -> Draft {
+        let mut draft = Draft::new(s);
+        draft.page = Page::Script;
+        draft.browse.pick(key);
+        draft
+    }
+
+    /// The file of the script that is picked, in the folder; empty if none is.
+    pub fn script(&self) -> String {
+        self.browse.picked.as_deref().map(super::file_of).unwrap_or_default()
+    }
+
     /// Whether the script that is shown is AI-generated: what it is to say of itself, or does.
     pub fn is_ai(&self) -> bool {
-        match self.relabelled.get(&self.script) {
+        match self.relabelled.get(&self.script()) {
             Some((ai, _)) => *ai,
             None => self.source.text().is_ok_and(|text| label::written_by(text).is_some()),
         }
@@ -909,10 +914,10 @@ impl Draft {
     pub fn set_ai(&mut self, ai: bool) {
         let Ok(text) = self.source.text() else { return };
         if label::written_by(text).is_some() == ai {
-            self.relabelled.remove(&self.script);
+            self.relabelled.remove(&self.script());
         } else {
             let text = Source::of_text(relabelled(text, ai));
-            self.relabelled.insert(self.script.clone(), (ai, text));
+            self.relabelled.insert(self.script(), (ai, text));
         }
     }
 
@@ -934,28 +939,26 @@ impl Draft {
         Ok(())
     }
 
-    /// List the scripts of the folder that is named, if it is another than the one listed, and
-    /// have the text of the one that is picked: the first, until another is.
+    /// List the scripts of the folder that is named, if it is another than the one listed.
     fn look(&mut self) {
         let folder = self.settings().folder();
-        if self.listed.as_ref() != Some(&folder) {
-            self.scripts = match scripts_in(&folder) {
-                Ok(scripts) if scripts.is_empty() => {
-                    Err("There are no scripts in this folder.".to_owned())
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    Err("There is no such folder yet.".to_owned())
-                }
-                other => other.map_err(|e| format!("The folder cannot be read: {e}")),
-            };
-            self.listed = Some(folder.clone());
+        if self.listed.as_ref() == Some(&folder) {
+            return;
         }
-        if let Ok(scripts) = &self.scripts {
-            if !scripts.contains(&self.script) {
-                self.script = scripts.first().cloned().unwrap_or_default();
+        self.scripts = match scripts_in(&folder) {
+            Ok(files) if files.is_empty() => Err("There are no scripts in this folder.".to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err("There is no such folder yet.".to_owned())
             }
-            self.source.read(&folder.join(&self.script), 0);
-        }
+            Ok(files) => Ok(files.iter().filter_map(|file| Script::of_file(file)).collect()),
+            Err(e) => Err(format!("The folder cannot be read: {e}")),
+        };
+        self.listed = Some(folder);
+    }
+
+    /// Whether the scripts that are listed are those that are in force.
+    fn is_in_force(&self, app: &App) -> bool {
+        self.listed.as_ref() == Some(&app.settings.post.folder())
     }
 
     fn settings(&self) -> PostSettings {
@@ -999,13 +1002,16 @@ fn relabelled(text: &str, ai: bool) -> String {
     }
 }
 
-const MODAL_W: f32 = 640.0;
+const MODAL_W: f32 = 720.0;
 /// The two buttons beside each field.
 const BUTTON_W: f32 = 120.0;
-/// The text of a script: how tall at the most and at the least, and how much of the window's
-/// height the rest of the dialog needs.
-const SOURCE_H: std::ops::RangeInclusive<f32> = 72.0..=240.0;
-const REST_H: f32 = 558.0;
+/// The scripts, and what is seen of the one that is picked: how tall at the least and at the most,
+/// and how much of the window's height the rest of the dialog needs.
+const BODY_H: std::ops::RangeInclusive<f32> = 160.0..=400.0;
+const REST_H: f32 = 480.0;
+/// Of that, what is said of the folder: only in a window that is at least so tall.
+const WHAT_H: f32 = 44.0;
+const ROOMY: f32 = 720.0;
 
 /// Options ▸ Post Processing, if it is open: a dialog over everything else.
 pub fn dialog(ctx: &egui::Context, app: &mut App) {
@@ -1016,13 +1022,16 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     let mut geom = Geom {
         python: Rect::NOTHING,
         folder: Rect::NOTHING,
-        script: Rect::NOTHING,
+        list: browse::Drawn::default(),
+        pages: Vec::new(),
+        options: Vec::new(),
         source: Rect::NOTHING,
         ai: Rect::NOTHING,
         discard: Rect::NOTHING,
         apply: Rect::NOTHING,
     };
-    let modal = carbon::modal(ctx, "post processing", MODAL_W, |ui| {
+    let width = MODAL_W.min(ctx.content_rect().width() - 32.0);
+    let modal = carbon::modal(ctx, "post processing", width, |ui| {
         carbon::modal_body(ui, "Post Processing", |ui| {
             let field_w = ui.available_width() - 2.0 * (BUTTON_W + 1.0);
             let line = |ui: &mut Ui, text: &mut String, id: &str, hint: &str, names: [&str; 2]| {
@@ -1068,11 +1077,17 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
                     app.notify(e, true);
                 }
             }
-            carbon::helper(
-                ui,
-                "Every Python file in its folders timeseries, analysis, highlights and kpi, and in \
-                 the folders in those, is a script, except those whose name begins with _.",
-            );
+            let what =
+                "Every Python file in its folders timeseries, analysis, highlights and kpi, \
+                        and in the folders in those, is a script, except those whose name begins \
+                        with _.";
+            // In a low window the scripts need the room.
+            let window = ui.ctx().content_rect().height();
+            let roomy = window >= ROOMY;
+            match roomy {
+                true => drop(carbon::helper(ui, what)),
+                false => drop(field.hint(what)),
+            }
 
             // Once a folder is written: what is in it.
             if !naming {
@@ -1080,76 +1095,11 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             }
             ui.add_space(8.0);
             ui.label(carbon::key(ui, "Scripts in This Folder"));
-            let scripts = draft.scripts.as_deref().unwrap_or_default();
-            let shown = if scripts.is_empty() { "No scripts" } else { &draft.script };
-            let mut picked = draft.script.clone();
-            let width = ui.available_width();
-            let field = ui.add_enabled_ui(!scripts.is_empty(), |ui| {
-                let list = carbon::Dropdown::new("post script", shown);
-                list.width(width).height(32.0).pad(16.0).show(ui, |ui| {
-                    for s in scripts {
-                        carbon::option(ui, &mut picked, s.clone(), s.as_str());
-                    }
-                })
-            });
-            geom.script = field.inner.rect;
-            let height = ui.ctx().content_rect().height() - REST_H;
-            let height = height.clamp(*SOURCE_H.start(), *SOURCE_H.end());
-            match &draft.scripts {
-                Ok(_) => {
-                    let new = draft.relabelled.get(&draft.script).map(|(_, text)| text);
-                    let source = new.unwrap_or(&draft.source);
-                    let mut ai = draft.is_ai();
-                    let before = ai;
-                    // At the upper right, where Carbon has the label of a field, beside the scroll bar.
-                    const LABEL: f32 = carbon::AI_XS;
-                    let room = ai.then_some(LABEL as i8 + 8);
-                    let shown = source.show_of(ui, "post source", height, false, room);
-                    geom.source = shown.rect;
-                    if ai {
-                        let by = source.text().ok().and_then(label::written_by);
-                        let corner = shown.rect.right_top() + Vec2::new(-16.0 - LABEL, 8.0);
-                        let at = egui::Rect::from_min_size(corner, Vec2::splat(LABEL));
-                        carbon::ai_label_at(
-                            ui,
-                            at,
-                            ui.scope_id().with("post source label"),
-                            |ui| {
-                                let what = format!("\"{}\" was written by an AI.", draft.script);
-                                label::explain(ui, &what, &by.unwrap_or_default());
-                            },
-                        );
-                    }
-                    let readable = draft.source.text().is_ok();
-                    ui.add_space(8.0);
-                    let toggle = |ui: &mut Ui| {
-                        carbon::toggle_field(ui, &mut ai, "AI-Generated", ["No", "Yes"])
-                    };
-                    geom.ai = ui.add_enabled_ui(readable, toggle).inner.rect;
-                    carbon::helper(
-                        ui,
-                        match before {
-                            true => {
-                                "Switch this off once you have checked the script: what it makes \
-                                 loses its AI label then."
-                            }
-                            false => {
-                                "Switch this on if an AI wrote the script: what it makes gets an AI \
-                                 label then."
-                            }
-                        },
-                    );
-                    if ai != before {
-                        draft.set_ai(ai);
-                    }
-                }
-                Err(why) => {
-                    carbon::helper(ui, why);
-                }
-            }
-            draft.script = picked;
+            let height = window - if roomy { REST_H } else { REST_H - WHAT_H };
+            let height = height.clamp(*BODY_H.start(), *BODY_H.end());
+            scripts(ui, app, &mut draft, height, &mut geom);
         });
-        let [discard, apply] = carbon::modal_buttons(ui, MODAL_W, "Discard", "Apply");
+        let [discard, apply] = carbon::modal_buttons(ui, width, "Discard", "Apply");
         if discard.clicked() {
             answer = Some(false);
         }
@@ -1182,6 +1132,149 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             }
             app.post.draft = Some(draft);
         }
+    }
+}
+
+/// The scripts of the folder with the search over them, and what there is to see of the one that is
+/// picked: all in so much height.
+fn scripts(ui: &mut Ui, app: &App, draft: &mut Draft, height: f32, geom: &mut Geom) {
+    let in_force = draft.is_in_force(app);
+    let files = match &draft.scripts {
+        Ok(files) => files.clone(),
+        Err(why) => {
+            carbon::helper(ui, why);
+            return;
+        }
+    };
+    // What Python said of them, or their names alone.
+    let known = |file: &Script| app.post.script(&file.key).filter(|_| in_force);
+    let all: Vec<&Script> = files.iter().map(|file| known(file).unwrap_or(file)).collect();
+    draft.browse.head(ui, &all, &mut geom.list);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let left = rect.with_max_x(rect.left() + browse::LIST_W);
+    let inside = |rect: Rect, id: &str| UiBuilder::new().max_rect(rect).id_salt(id.to_owned());
+    let mut list = ui.new_child(inside(left, "scripts"));
+    draft.browse.list(&mut list, &all, &mut geom.list);
+
+    let right = rect.with_min_x(left.right() + 24.0);
+    let mut ui = ui.new_child(inside(right, "script"));
+    let ui = &mut ui;
+    ui.set_clip_rect(right.expand(4.0).intersect(ui.clip_rect()));
+    let picked = draft.browse.picked.clone();
+    let Some(script) = picked.and_then(|key| all.iter().find(|s| s.key == key).copied()) else {
+        return;
+    };
+    ui.spacing_mut().item_spacing.y = 8.0;
+    let pages = [(Page::Options, "Options"), (Page::Script, "Script")];
+    geom.pages = carbon::tabs(ui, &mut draft.page, &pages);
+    match draft.page {
+        Page::Options => options(ui, app, script, in_force, geom),
+        Page::Script => {
+            let path = draft.settings().folder().join(draft.script());
+            draft.source.read(&path, 0);
+            text(ui, draft, geom);
+        }
+    }
+}
+
+/// What a script does, and what there is to set of it: to be seen and not to be set, as that is done
+/// for each series.
+fn options(ui: &mut Ui, app: &App, s: &Script, in_force: bool, geom: &mut Geom) {
+    let area = egui::ScrollArea::vertical().auto_shrink(false).id_salt("options of a script");
+    area.show(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+        if !super::derive::about(ui, s) {
+            return;
+        }
+        ui.add_space(4.0);
+        match &app.post.registry {
+            _ if !in_force => {
+                let text = "What it does and its options are shown once this folder is applied.";
+                carbon::helper(ui, text);
+                return;
+            }
+            Registry::Loaded(_) if app.post.script(&s.key).is_some() => {}
+            Registry::Loaded(_) => {
+                carbon::helper(ui, "It is new: its options are shown once it is read.");
+                return;
+            }
+            Registry::Unknown | Registry::Loading => {
+                ui.horizontal(|ui| {
+                    ui.add(carbon::spinner(ui, 16.0));
+                    ui.label("Reading the scripts…");
+                });
+                return;
+            }
+            Registry::Failed(_) => {
+                let text = "What it does and its options are not known: Python cannot read it.";
+                carbon::helper(ui, text);
+                return;
+            }
+        }
+        carbon::helper(ui, format!("Set for each series, with {START} in its menu."));
+        ui.add_space(4.0);
+        ui.add_enabled_ui(false, |ui| {
+            for setting in &s.settings {
+                let id = ("post options", &s.key);
+                let (rect, _) =
+                    field(ui, app, id, None, setting, &setting.default, &mut Vec::new());
+                geom.options.push((setting.name.clone(), rect));
+            }
+            if matches!(s.kind, ScriptKind::Analysis | ScriptKind::Kpi)
+                && s.input != super::Input::Analysis
+            {
+                ui.horizontal(|ui| {
+                    field_name(ui, "Range");
+                    let whole = Range::Whole.label();
+                    let field = carbon::Dropdown::new("post range of none", whole).width(FIELD_W);
+                    geom.options.push(("range".to_owned(), field.show(ui, |_| {}).rect));
+                });
+            }
+            let alias = super::derive::alias_field(ui, &mut String::new());
+            geom.options.push(("alias".to_owned(), alias));
+        });
+    });
+}
+
+/// The text of the script that is picked, and whether an AI wrote it.
+fn text(ui: &mut Ui, draft: &mut Draft, geom: &mut Geom) {
+    // The toggle, and what is said of it: in a low window the script needs that room.
+    let roomy = ui.ctx().content_rect().height() >= ROOMY;
+    let below = if roomy { 100.0 } else { 60.0 };
+    let height = (ui.available_height() - below).max(48.0);
+    let script = draft.script();
+    let source = draft.relabelled.get(&script).map_or(&draft.source, |(_, text)| text);
+    let mut ai = draft.is_ai();
+    let before = ai;
+    // At the upper right, where Carbon has the label of a field, beside the scroll bar.
+    const LABEL: f32 = carbon::AI_XS;
+    let room = ai.then_some(LABEL as i8 + 8);
+    let shown = source.show_of(ui, "post source", height, false, room);
+    geom.source = shown.rect;
+    if ai {
+        let by = source.text().ok().and_then(label::written_by);
+        let corner = shown.rect.right_top() + Vec2::new(-16.0 - LABEL, 8.0);
+        let at = Rect::from_min_size(corner, Vec2::splat(LABEL));
+        carbon::ai_label_at(ui, at, ui.scope_id().with("post source label"), |ui| {
+            let what = format!("\"{script}\" was written by an AI.");
+            label::explain(ui, &what, &by.unwrap_or_default());
+        });
+    }
+    let readable = draft.source.text().is_ok();
+    let toggle = |ui: &mut Ui| carbon::toggle_field(ui, &mut ai, "AI-Generated", ["No", "Yes"]);
+    let toggled = ui.add_enabled_ui(readable, toggle).inner;
+    geom.ai = toggled.rect;
+    let says = match before {
+        true => "Switch this off once you have checked the script: what it makes loses its AI label then.",
+        false => "Switch this on if an AI wrote the script: what it makes gets an AI label then.",
+    };
+    if roomy {
+        carbon::helper(ui, says);
+    } else {
+        toggled.hint(says);
+    }
+    if ai != before {
+        draft.set_ai(ai);
     }
 }
 

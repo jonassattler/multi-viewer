@@ -52,6 +52,10 @@ const KEY: f32 = 13.0;
 const KEY_GAP: f32 = 4.0;
 const KEYS: f32 = 10.0;
 const KEY_NAME: f32 = 260.0;
+/// How wide the line is around the colour that is pointed at, and what is left free for it before the
+/// first of them: that is at the edge of what is seen. A part of a pixel more, as it is put on those.
+const KEY_LINE: f32 = 2.0;
+pub const KEY_LEFT: f32 = KEY_LINE + 1.0;
 /// What is said over a chart that its names leave out.
 const COMMON: f32 = 24.0;
 /// How large what can be pointed at is at least.
@@ -674,18 +678,18 @@ impl Chart {
     /// Which colour is what, in as many rows as that needs.
     pub fn legend(&self, ctx: &Context, room: f32) -> Laid {
         let mut out = Laid::default();
-        let mut at = Pos2::ZERO;
+        let mut at = Pos2::new(KEY_LEFT, 0.0);
         for part in self.used() {
             let name = &self.parts[part].name;
             let before = out.texts.len();
             let left = KEY + KEY_GAP;
-            let most = KEY_NAME.min(room - left);
+            let most = KEY_NAME.min(room - KEY_LEFT - left);
             let place = (at + Vec2::new(left, KEY_H / 2.0), Align2::LEFT_CENTER);
             let style = (carbon::LABEL, false);
             let text = out.write(ctx, name, style, Ink::Secondary, place, most);
-            if text.right() > room && at.x > 0.0 {
+            if text.right() > room && at.x > KEY_LEFT {
                 out.texts.truncate(before);
-                at = Pos2::new(0.0, at.y + KEY_H);
+                at = Pos2::new(KEY_LEFT, at.y + KEY_H);
                 let place = (at + Vec2::new(left, KEY_H / 2.0), Align2::LEFT_CENTER);
                 out.write(ctx, name, style, Ink::Secondary, place, most);
             }
@@ -831,7 +835,7 @@ pub fn paint(p: &Painter, t: &Tokens, chart: &Chart, laid: &Laid, at: Pos2, hot:
         // A box with a line of the ground around the colour, and the focus around that.
         let key = key.translate(by).round_to_pixels(ppp);
         if marked == Some(part.of) {
-            p.rect_filled(key.expand(2.0), CornerRadius::same(3), t.interactive);
+            p.rect_filled(key.expand(KEY_LINE), CornerRadius::same(3), t.interactive);
             p.rect_filled(key, CornerRadius::same(2), t.background);
         }
         p.rect_filled(key.shrink(1.0), CornerRadius::same(1), colour);
@@ -1066,6 +1070,15 @@ pub(super) mod tests {
         let names: Vec<&str> = legend.texts.iter().map(|text| text.whole.text()).collect();
         assert_eq!((names, legend.size.y), (vec!["one", "three"], KEY_H));
         assert_eq!(chart.legend(&ctx, 60.0).size.y, 2.0 * KEY_H);
+        // The line around a colour that is pointed at is inside of it, too.
+        for room in [500.0, 60.0] {
+            let legend = chart.legend(&ctx, room);
+            let whole = Rect::from_min_size(Pos2::ZERO, legend.size);
+            assert!(legend
+                .keys
+                .iter()
+                .all(|(_, key, _)| whole.contains_rect(key.expand(KEY_LINE))));
+        }
         let of = Mark { row: None, column: Some(2) };
         assert_eq!(legend.over(legend.texts[1].rect.center()), Some(Over::Of(of)));
         assert_eq!(legend.over(legend.keys[1].1.center()), Some(Over::Of(of)), "its colour");

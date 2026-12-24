@@ -32,10 +32,15 @@ impl std::fmt::Debug for Key {
     }
 }
 
+/// Where a server is that is on none other.
+pub const HERE: &str = "this computer";
+
 /// Who has the models.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Server {
+    /// What the user calls it; empty if they gave it no name.
+    pub name: String,
     pub api: Api,
     pub address: String,
     pub key: Key,
@@ -44,6 +49,29 @@ pub struct Server {
 impl Server {
     pub fn connection(&self, key: Option<String>) -> Connection {
         Connection { api: self.api, address: self.address.trim().to_owned(), key }
+    }
+
+    /// Whether it is the same one, whatever it is called.
+    pub fn is(&self, other: &Server) -> bool {
+        (self.api, &self.address, &self.key) == (other.api, &other.address, &other.key)
+    }
+
+    /// What it is called: its name, or else where it is.
+    pub fn called(&self) -> String {
+        match self.name.trim() {
+            "" => self.place(),
+            name => name.to_owned(),
+        }
+    }
+
+    /// Where it is.
+    pub fn place(&self) -> String {
+        let connection = self.connection(None);
+        if connection.is_here() {
+            HERE.to_owned()
+        } else {
+            connection.host()
+        }
     }
 }
 

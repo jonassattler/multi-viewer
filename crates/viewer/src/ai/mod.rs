@@ -494,6 +494,14 @@ impl App {
     /// See whether what was entered for a server is one, and use it from then on.
     fn ai_try(&mut self) {
         let Some(draft) = &mut self.ai.setup else { return };
+        let was = self.settings.ai.server.as_ref();
+        if let Some(server) = draft.named(was).filter(|s| Some(s) != was) {
+            if self.ai.link == Link::Ready {
+                self.settings.ai.server = Some(server);
+                self.ai.setup = None;
+                return;
+            }
+        }
         let (server, key) = match draft.server(self.settings.ai.server.as_ref()) {
             Ok(entered) => entered,
             Err(why) => return draft.state = setup::State::Failed(why),
@@ -533,7 +541,7 @@ impl App {
                     Ok(linked) => {
                         let mut model = draft.model.trim().to_owned();
                         let was = &self.settings.ai;
-                        if model.is_empty() && was.server.as_ref() == Some(&server) {
+                        if model.is_empty() && was.server.as_ref().is_some_and(|w| w.is(&server)) {
                             model.clone_from(&was.model);
                         }
                         self.settings.ai.server = Some(server);

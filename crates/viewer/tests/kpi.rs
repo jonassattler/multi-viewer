@@ -326,8 +326,9 @@ fn kpis_are_added_under_a_row_and_nothing_is_ticked() {
     let run = MadeOf::Group(rig.file, rig.group("run_1"));
     for (of, script) in [(odd.into(), "Range"), (run, "Whole"), (MadeOf::File(rig.file), "Whole")] {
         let (_, at) = rig.tree(of);
-        rig.hover(at);
-        rig.time += 0.4;
+        rig.click(at);
+        // The row stays under the pointer for as long as it may be clicked twice.
+        rig.time += 0.5;
         rig.frames(2);
         let adds = rig.app.post.last.adds.clone();
         assert_eq!(adds.iter().map(|a| a.0).collect::<Vec<_>>(), [ScriptKind::Kpi], "{of:?}");
@@ -590,9 +591,7 @@ fn kpis_are_added_to_all_that_is_called_the_same() {
     let others = rig.app.others_like(one.into());
     assert!(others.contains(&rig.series("run_2", "odd").into()) && !others.contains(&one.into()));
     let (_, at) = rig.tree(one);
-    rig.hover(at);
-    rig.time += 0.4;
-    rig.frames(2);
+    rig.click(at);
     rig.click(rig.app.post.last.adds[0].1.center());
     let item = |rig: &Rig, name: &str| {
         let items = &rig.app.post.last.items;

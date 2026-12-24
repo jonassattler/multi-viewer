@@ -2855,6 +2855,59 @@ pub fn say_in(ui: &Ui, room: Rect, text: &str) {
     ui.painter().galley(at, galley, ink);
 }
 
+/// Carbon's selectable tag: a pill that is filled while it is `on`, as one of several filters. The
+/// icon is in the ink it has on the ground it is told; `n` is how many things it is of.
+pub fn selectable_tag(
+    ui: &mut Ui,
+    icon: Option<&dyn Fn(Color32) -> (Icon, Color32)>,
+    text: &str,
+    n: usize,
+    on: bool,
+) -> Response {
+    const HEIGHT: f32 = 24.0;
+    const PAD: f32 = 10.0;
+    const GAP: f32 = 6.0;
+    let (t, enabled) = (of(ui), ui.is_enabled());
+    let name = ui.painter().layout_no_wrap(text.to_owned(), sans(LABEL), Color32::PLACEHOLDER);
+    let many = ui.painter().layout_no_wrap(n.to_string(), sans(LABEL), Color32::PLACEHOLDER);
+    let left = if icon.is_some() { 16.0 + GAP } else { 0.0 };
+    let wide = PAD + left + name.size().x + GAP + many.size().x + PAD;
+    let (rect, response) = ui.allocate_exact_size(vec2(wide.ceil(), HEIGHT), Sense::click());
+    let (ground, ink, second) = match (enabled, on) {
+        (true, true) => (t.layer_selected_inverse, t.text_inverse, t.text_inverse),
+        (true, false) if response.hovered() => (t.layer_hover_01, t.text_primary, t.text_secondary),
+        (true, false) => (t.layer_01, t.text_primary, t.text_secondary),
+        (false, true) => (t.layer_selected_01, t.text_disabled, t.text_disabled),
+        (false, false) => (t.layer_01, t.text_disabled, t.text_disabled),
+    };
+    let p = painter(ui);
+    paint_tag(&p, rect, ground);
+    let round = CornerRadius::same((HEIGHT / 2.0) as u8);
+    let edge = match (enabled, on) {
+        (true, false) => Some(t.border_inverse),
+        (false, false) => Some(t.border_subtle_01),
+        (_, true) => None,
+    };
+    if let Some(edge) = edge {
+        p.rect_stroke(rect, round, Stroke::new(1.0, edge), StrokeKind::Inside);
+    }
+    let mut x = rect.left() + PAD;
+    if let Some(icon) = icon {
+        let at = Rect::from_center_size(Pos2::new(x + 8.0, rect.center().y), Vec2::splat(16.0));
+        let (icon, ink) = icon(ground);
+        paint_icon(&p, at, icon, if enabled { ink } else { t.icon_disabled });
+        x = at.right() + GAP;
+    }
+    let wide = name.size().x;
+    paint_centred(&p, x, rect.center().y, name, 0.0, ink);
+    paint_centred(&p, x + wide + GAP, rect.center().y, many, 0.0, second);
+    if response.has_focus() {
+        p.rect_stroke(rect, round, Stroke::new(2.0, t.focus), StrokeKind::Inside);
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, on, text));
+    response
+}
+
 /// A tag's ground: a pill.
 pub fn paint_tag(p: &Painter, rect: Rect, fill: Color32) {
     let r = (rect.height() / 2.0).round().clamp(0.0, 255.0) as u8;

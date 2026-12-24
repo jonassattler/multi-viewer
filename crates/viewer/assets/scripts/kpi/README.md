@@ -33,8 +33,8 @@ def process(series):
 | `INPUT = "group"` | A group of a file with all that is in it, such as one run of several |
 | `INPUT = "file"` | The whole file, the `dataset` of the other scripts |
 
-Such a script is offered under the row of a series, of a group or of a file. In the *KPIs* tab rest the
-pointer there; everywhere else a right click has *Open Derived Menu*.
+Such a script is offered under the row of a series, of a group or of a file. In the *KPIs* tab click
+that; everywhere else a right click has *Start Postprocessing*.
 
 Of a group there is what `dataset.groups` has of it, and this:
 

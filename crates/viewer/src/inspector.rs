@@ -182,7 +182,7 @@ fn selected_by_ai(app: &App) -> Option<SeriesKey> {
 }
 
 /// Whether the panel is about what an AI had a part in, and looks as Carbon has that.
-pub fn is_about_ai(app: &App) -> bool {
+fn is_about_ai(app: &App) -> bool {
     selected_by_ai(app).is_some()
 }
 
@@ -193,11 +193,15 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     app.geo.last.panel = None;
     count(app);
     let full = ui.available_rect_before_wrap();
+    let t = carbon::of(ui);
+    // Over the margins of the panel, too.
+    let ground = full.expand2(egui::vec2(MARGIN, 0.0)).with_max_y(full.bottom() + FOOT);
     if is_about_ai(app) {
-        // Over the margins of the panel, too.
-        let t = carbon::of(ui);
-        let ground = full.expand2(egui::vec2(MARGIN, 0.0)).with_max_y(full.bottom() + FOOT);
         carbon::ai_panel(ui.painter(), t, ground, t.background);
+    } else {
+        // Where that has its line, so that nothing moves from the one to the other.
+        let line = egui::Stroke::new(1.0, t.border_subtle_00);
+        ui.painter().vline(ground.left() + 0.5, ground.y_range(), line);
     }
     let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(full).id_salt("details"));
     details(&mut inside, app);
@@ -761,7 +765,7 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     }
 }
 
-fn group_path(ds: &Dataset, g: Option<GroupId>) -> String {
+pub(crate) fn group_path(ds: &Dataset, g: Option<GroupId>) -> String {
     groups_to(ds, g).join(" › ")
 }
 

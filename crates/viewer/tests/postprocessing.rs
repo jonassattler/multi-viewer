@@ -1673,10 +1673,6 @@ fn the_menu_of_scripts_has_their_folders() {
         }
         rig.settle();
     };
-    let function = |rig: &Rig| {
-        let all = &rig.app.post.last.functions;
-        all.iter().find(|(of, _)| *of == key).map(|(_, r)| r.center()).expect("its icon")
-    };
     let items = |rig: &Rig| -> Vec<String> {
         rig.app.post.last.items.iter().map(|(name, _)| name.clone()).collect()
     };
@@ -1684,8 +1680,9 @@ fn the_menu_of_scripts_has_their_folders() {
         let all = &rig.app.post.last.items;
         all.iter().find(|(n, _)| n == name).map(|(_, r)| r.center()).expect("an item")
     };
-    let function = function(&rig);
-    click(&mut rig, function);
+    // Right below it, as it is selected.
+    let (_, add) = rig.app.post.last.adds[0];
+    click(&mut rig, add.center());
     let shown = items(&rig);
     assert!(shown.starts_with(&["Double".into(), "axles".into()]), "{shown:?}");
     let folder = at(&rig, "axles");
@@ -1756,7 +1753,7 @@ fn what_an_ai_wrote_is_marked_and_so_is_what_is_made_of_it() {
     let mut counted = rig.app.post.counted();
     rig.act(Action::ReviewScript("timeseries/twice".to_owned()));
     let draft = rig.app.post.draft.as_mut().expect("the dialog");
-    assert_eq!(draft.script, "timeseries/twice.py");
+    assert_eq!(draft.script(), "timeseries/twice.py");
     assert!(draft.is_ai());
     draft.set_ai(false);
     assert!(!draft.is_ai());
@@ -1779,7 +1776,7 @@ fn what_an_ai_wrote_is_marked_and_so_is_what_is_made_of_it() {
 /// Click Apply in the dialog of the scripts.
 fn apply(rig: &mut Rig) {
     rig.settle();
-    let at = rig.app.post.last.dialog.expect("the dialog").apply.center();
+    let at = rig.app.post.last.dialog.as_ref().expect("the dialog").apply.center();
     rig.hover(at);
     for pressed in [true, false] {
         let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);

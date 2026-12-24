@@ -2,9 +2,9 @@
 //! that put a series into the plot. A file with CAN frames has a DBC tag beside its name,
 //! green once a DBC decodes them. A series has an icon to process it with a script, and what
 //! scripts made of it ([`crate::post`]) is listed under it, or wherever it was dragged
-//! ([`crate::post::place`]). In the tabs of analyses and KPIs there is a line under the row the
-//! pointer rests on, for what can be made of that ([`crate::post::adds`]). A right click on a file
-//! or a series gives it an alias. Drawn as Carbon's tree view, extra small.
+//! ([`crate::post::place`]). Under the row that is selected there is a line for what can be made of
+//! that in the tab that is open ([`crate::post::adds`]). A right click on a file or a series gives
+//! it an alias. Drawn as Carbon's tree view, extra small.
 //!
 //! The tree is flattened into rows, rebuilt only when what they depend on changes, and drawn
 //! with `show_rows`, so a file of tens of thousands of channels scrolls as fast as one of
@@ -196,15 +196,17 @@ pub struct TreeState {
     pub selectable: Vec<SeriesKey>,
     /// What waits until the user says yes, as it is so much.
     pub confirm: Option<Confirm>,
-    /// The rows with what can be added to them under them.
+    /// What can be added to the row that is selected, under it.
     pub adds: Adds,
     /// The result that is dragged by its row.
     pub carried: Option<Carried>,
     /// The results that are under something else than their source.
     elsewhere: HashSet<FileId>,
-    /// How far the list is to be scrolled in the next frame, and how wide its rows are.
+    /// How far the list is to be scrolled in the next frame, how wide its rows are, and how far it
+    /// was scrolled.
     scroll_to: Option<f32>,
     drawn_wide: Option<f32>,
+    seen: Seen,
     /// What the pointer is on, or on what can be added to it.
     lit: Option<MadeOf>,
     pub units: Vec<(String, usize)>,
@@ -721,6 +723,8 @@ const INDENT: f32 = 16.0;
 const UNIT_GAP: f32 = 8.0;
 /// Before the caret, at the left of a file.
 const PAD: f32 = 8.0;
+/// The bar at the left of the row that is selected.
+pub(crate) const MARK_W: f32 = 4.0;
 /// The panel's margins at the left and the right, which the search reaches over.
 pub const MARGIN: f32 = 8.0;
 /// A caret, and what is between it and the icon.
@@ -818,7 +822,11 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let list = ui.available_rect_before_wrap();
     // As wide as the rows were, beside the scroll bar.
     let wide = app.tree.drawn_wide.unwrap_or(list.width());
-    adds.refresh(ui, app, &rows, wide);
+    let seen_of = match app.tree.scroll_to {
+        Some(offset) => Seen { offset, ..app.tree.seen },
+        None => app.tree.seen,
+    };
+    app.tree.scroll_to = adds.refresh(ui, app, &rows, wide, seen_of).or(app.tree.scroll_to);
     app.tree.lit = adds.lit();
     let mut added = Added::default();
     let mut seen: Vec<(usize, Rect)> = Vec::new();
@@ -842,9 +850,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     carbon::say_above(ui.ctx(), false);
                     seen.push((row, rect));
                 }
-                At::Adds(open, line) => {
-                    adds.show(ui, app, &rows, (open, line), rect, &mut added);
-                }
+                At::Adds(line) => adds.show(ui, app, &rows, line, rect, &mut added),
             }
         }
     });
@@ -860,11 +866,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let line = line.filter(|line| *line < adds.total(rows.len()));
     let free = |p: &egui::Pos2| ui.ctx().layer_id_at(*p).is_none_or(|layer| layer == ui.layer_id());
     let on = line.filter(|_| pointer.as_ref().is_some_and(free));
-    let mut scroll_to = adds.follow(ui, app, &rows, inner.width(), on, seen_of);
-    if added.acts.iter().any(|act| !matches!(act, Action::ToAll(_))) {
-        scroll_to = adds.close(seen_of).or(scroll_to);
-    }
-    app.tree.scroll_to = scroll_to;
+    app.tree.seen = seen_of;
+    app.tree.scroll_to = adds.follow(ui, on, seen_of);
     app.post.last.adds = added.adds;
     if let Some((items, says)) = added.menu {
         (app.post.last.items, app.post.last.says) = (items, says);
@@ -1149,7 +1152,7 @@ fn row_background(ui: &Ui, rect: Rect, selected: bool, hovered: bool) {
         let fill = if hovered { t.layer_selected_hover_01 } else { t.layer_selected_01 };
         p.rect_filled(rect, 0.0, fill);
         p.rect_filled(
-            Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height())),
+            Rect::from_min_size(rect.min, Vec2::new(MARK_W, rect.height())),
             0.0,
             t.interactive,
         );
@@ -1570,9 +1573,8 @@ fn series_row(
         x += 8.0 + 8.0;
     }
 
-    // At the right, in from the edge: for what a script made the ×, below that of its file; the
-    // icon to process it with a script; and its settings, if it has any. They come last, so that
-    // the others are in the same place on every result.
+    // At the right, in from the edge: for what a script made the ×, below that of its file; and its
+    // settings, if it has any.
     let mut right = rect.right();
     let mut button = || {
         right -= rect.height();
@@ -1594,10 +1596,6 @@ fn series_row(
         post::ui::remove_button(ui, app, button(), key.file);
     } else if has_kpis {
         remove_kpis_button(ui, app, button(), key.into());
-    }
-    // On a page of the Analysis or the KPIs tab that is in lines under it.
-    if !marks && kind != ScriptKind::Kpi && !app.on_a_page() && !kpis {
-        post::ui::function_button(ui, app, button(), key, numbers);
     }
     if made.as_ref().is_some_and(|(_, has_settings, ..)| *has_settings) {
         post::ui::settings_button(ui, app, button(), key.file);
@@ -1744,10 +1742,10 @@ fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf) {
             alias_items(ui, app, of);
         }
         if derives {
-            let item = carbon::menu_item(ui, post::ui::OPEN_DERIVED);
-            app.tree.drawn.menu.push((post::ui::OPEN_DERIVED.to_owned(), item.rect));
-            if item.hint(post::ui::DERIVED_HINT).clicked() {
-                app.act(Action::DeriveDialog(source));
+            let item = carbon::menu_item(ui, post::ui::START);
+            app.tree.drawn.menu.push((post::ui::START.to_owned(), item.rect));
+            if item.hint(post::ui::START_HINT).clicked() {
+                app.act(Action::DeriveDialog(source, None));
                 ui.close();
             }
         }

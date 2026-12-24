@@ -41,7 +41,8 @@ impl Rig {
     fn new(name: &str, api: Api) -> Rig {
         let mut rig = Rig::unconnected(name, api);
         let address = rig.fake.connection(api).address;
-        let server = Some(Server { api, address, key: Key::Settings("key".into()) });
+        let server =
+            Some(Server { api, address, key: Key::Settings("key".into()), ..Server::default() });
         let ai = AiSettings { server, model: "fake".into(), ..rig.app.settings.ai.clone() };
         rig.app.set_settings(Settings { ai, ..rig.app.settings.clone() });
         rig.settle();
@@ -243,6 +244,7 @@ fn the_server_is_asked_for_the_first_time() {
     rig.fake.models(Answer::error(401, "wrong key"));
     let address = rig.fake.connection(rig.api).address;
     let draft = rig.app.ai.setup.as_mut().unwrap();
+    draft.name = " Mine ".into();
     draft.api = Api::OpenAi;
     draft.address = address.clone();
     draft.key = "secret".into();
@@ -257,7 +259,12 @@ fn the_server_is_asked_for_the_first_time() {
     rig.fake.models(Answer::whole(200, &models));
     let connect = rig.app.ai.last.setup.as_ref().unwrap().connect.unwrap();
     rig.click(connect.center());
-    let server = Server { api: Api::OpenAi, address, key: Key::Settings("secret".into()) };
+    let server = Server {
+        name: "Mine".into(),
+        api: Api::OpenAi,
+        address,
+        key: Key::Settings("secret".into()),
+    };
     assert_eq!(rig.app.settings.ai.server, Some(server));
     assert_eq!(rig.app.ai.link, Link::Ready);
     assert!(rig.app.ai.setup.is_none() && rig.app.ai.last.input.is_some());
@@ -274,6 +281,24 @@ fn the_server_is_asked_for_the_first_time() {
     assert!(draft.key.is_empty() && draft.address.starts_with("http://127.0.0.1"));
     let (same, new) = draft.server(rig.app.settings.ai.server.as_ref()).unwrap();
     assert_eq!((Some(same), new), (rig.app.settings.ai.server.clone(), None));
+    // Another name for it, and nobody is asked for that: neither the server nor the chat is another.
+    assert_eq!(draft.name, "Mine");
+    rig.app.ai.setup.as_mut().unwrap().name = "Yours".into();
+    rig.settle();
+    let asked = rig.fake.asked().len();
+    rig.click(rig.app.ai.last.setup.as_ref().unwrap().connect.unwrap().center());
+    let server = rig.app.settings.ai.server.clone().unwrap();
+    assert_eq!((server.name.as_str(), server.called()), ("Yours", "Yours".to_owned()));
+    assert_eq!((&rig.app.ai.link, rig.fake.asked().len()), (&Link::Ready, asked));
+    assert!(rig.app.ai.setup.is_none() && rig.app.ai.chat.is_some());
+    assert_eq!(rig.app.settings.ai.model, "large");
+    // Without one it is called after where it is.
+    let mut named = rig.app.settings.clone();
+    named.ai.server.as_mut().unwrap().name.clear();
+    rig.app.set_settings(named);
+    assert_eq!(rig.app.ai.link, Link::Ready);
+    assert_eq!(rig.app.settings.ai.server.as_ref().unwrap().called(), "this computer");
+    rig.act(Act::Setup(true));
     rig.act(Act::Disconnect);
     assert_eq!(rig.app.settings.ai.server, None);
     assert!(rig.app.ai.last.setup.is_some());
@@ -1444,7 +1469,7 @@ fn the_user_s_own_tools_are_called() {
     std::fs::write(tools.join("secret.py"), "def run():\n    return 1\n").unwrap();
     std::fs::write(rig.folder.join("llm/tools.json"), "{\"my_secret\": \"off\"}").unwrap();
     let address = rig.fake.connection(Api::OpenAi).address;
-    let server = Some(Server { api: Api::OpenAi, address, key: Key::None });
+    let server = Some(Server { api: Api::OpenAi, address, ..Server::default() });
     rig.app.settings.ai =
         AiSettings { server, model: "fake".into(), ..rig.app.settings.ai.clone() };
     rig.act(Act::Connect);
@@ -1565,7 +1590,7 @@ fn a_model_that_only_reads_is_not_told_to_look() {
     let list = json!({"data": [{"id": "reads", "capabilities": {"image_input": false}}]});
     rig.fake.models(Answer::whole(200, &list));
     let address = rig.fake.connection(Api::OpenAi).address;
-    let server = Some(Server { api: Api::OpenAi, address, key: Key::None });
+    let server = Some(Server { api: Api::OpenAi, address, ..Server::default() });
     rig.app.settings.ai = AiSettings { server, ..rig.app.settings.ai.clone() };
     rig.act(Act::Connect);
     let model = rig.app.ai.model(&rig.app.settings.ai).unwrap();

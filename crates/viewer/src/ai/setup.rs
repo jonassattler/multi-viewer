@@ -30,6 +30,8 @@ pub enum State {
 /// What is entered.
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
+    /// What the user calls the server.
+    pub name: String,
     pub api: Api,
     pub address: String,
     /// Empty where it stays what it is.
@@ -58,6 +60,7 @@ impl Draft {
             Key::Variable(name) => (Keep::Variable, name.clone()),
         };
         Draft {
+            name: was.name.clone(),
             api: was.api,
             address: was.address.clone(),
             keep,
@@ -78,10 +81,25 @@ impl Draft {
             && was.is_some_and(|w| w.api == self.api && w.address.trim() == self.address.trim())
     }
 
+    /// What was entered, but for the key.
+    fn keyless(&self) -> Server {
+        Server {
+            name: self.name.trim().to_owned(),
+            api: self.api,
+            address: self.address.trim().to_owned(),
+            key: Key::None,
+        }
+    }
+
+    /// The server that was entered, if it is the one that is set: at most its name is another.
+    pub fn named(&self, was: Option<&Server>) -> Option<Server> {
+        let (server, new) = self.server(was).ok()?;
+        (new.is_none() && !self.no_list && server.is(was?)).then_some(server)
+    }
+
     /// The server that was entered, and its key where that is a new one.
     pub fn server(&self, was: Option<&Server>) -> Result<(Server, Option<String>), String> {
-        let server =
-            |key: Key| Server { api: self.api, address: self.address.trim().to_owned(), key };
+        let server = |key: Key| Server { key, ..self.keyless() };
         let new = self.key.trim().to_owned();
         if self.keep == Keep::Variable {
             let name = self.variable.trim();
@@ -113,6 +131,7 @@ impl Draft {
 /// Where the widgets are, for the tests.
 #[derive(Clone, Debug, Default)]
 pub struct Drawn {
+    pub name: Option<egui::Rect>,
     pub apis: Vec<egui::Rect>,
     pub address: Option<egui::Rect>,
     pub key: Option<egui::Rect>,
@@ -130,6 +149,7 @@ const FIELD: f32 = 32.0;
 pub fn show(ui: &mut Ui, app: &mut App) -> Drawn {
     let mut drawn = Drawn::default();
     let was = app.settings.ai.server.clone();
+    let ready = app.ai.link == super::Link::Ready;
     let mut draft = app.ai.setup.take().unwrap_or_else(|| Draft::new(was.as_ref()));
     let mut acts = Vec::new();
     egui::ScrollArea::vertical().id_salt("ai setup").auto_shrink(false).show(ui, |ui| {
@@ -145,6 +165,13 @@ pub fn show(ui: &mut Ui, app: &mut App) -> Drawn {
         );
         ui.add_space(8.0);
         ui.add_enabled_ui(!draft.tries(), |ui| {
+            ui.label(carbon::key(ui, "Name (optional)"));
+            let hint = draft.keyless().place();
+            let size = egui::vec2(width, FIELD);
+            let field = carbon::text_field(ui, &mut draft.name, "ai name", &hint, size);
+            drawn.name = Some(field.rect);
+            carbon::helper(ui, "What you call this connection");
+            ui.add_space(8.0);
             ui.label(carbon::key(ui, "API"));
             for api in Api::ALL {
                 let before = draft.api;
@@ -161,7 +188,6 @@ pub fn show(ui: &mut Ui, app: &mut App) -> Drawn {
             }
             ui.add_space(8.0);
             ui.label(carbon::key(ui, "Address"));
-            let size = egui::vec2(width, FIELD);
             let hint = draft.api.usual_address();
             let field = carbon::text_field(ui, &mut draft.address, "ai address", hint, size);
             drawn.address = Some(field.rect);
@@ -211,10 +237,16 @@ pub fn show(ui: &mut Ui, app: &mut App) -> Drawn {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let can = !draft.tries() && !draft.address.trim().is_empty();
-            let connect = ui.add_enabled(can, Button::primary("Connect"));
-            drawn.connect = Some(connect.rect);
-            if connect.hint("Ask the server which models it has, and use it from then on").clicked()
+            // For another name nobody has to be asked.
+            let (says, hint) = match ready
+                && draft.named(was.as_ref()).is_some_and(|s| Some(s) != was)
             {
+                true => ("Save", "Keep the name of the connection"),
+                false => ("Connect", "Ask the server which models it has, and use it from then on"),
+            };
+            let connect = ui.add_enabled(can, Button::primary(says));
+            drawn.connect = Some(connect.rect);
+            if connect.hint(hint).clicked() {
                 acts.push(Act::Try);
             }
             if draft.tries() {
@@ -243,8 +275,7 @@ pub fn show(ui: &mut Ui, app: &mut App) -> Drawn {
 
 /// Who gets what is said, and whether others can read it.
 fn says_who(ui: &mut Ui, draft: &Draft) {
-    let server = Server { api: draft.api, address: draft.address.clone(), key: Key::None };
-    let connection = server.connection(None);
+    let connection = draft.keyless().connection(None);
     let host = connection.host();
     if host.is_empty() {
         return;

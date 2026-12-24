@@ -14,6 +14,7 @@
 
 pub mod adds;
 pub mod asked;
+pub mod browse;
 pub mod derive;
 pub mod derived;
 mod extent;
@@ -197,10 +198,13 @@ impl Setting {
 
     /// Its name as the menu writes it: `remove_mean` is Remove mean.
     pub fn title(&self) -> String {
-        let name = spoken(&self.name);
-        let mut c = name.chars();
-        c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+        capital(&spoken(&self.name))
     }
+}
+
+fn capital(name: &str) -> String {
+    let mut c = name.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
 /// A Python name as words.
@@ -289,6 +293,13 @@ impl Script {
             }),
             key,
         })
+    }
+
+    /// All that can be said of it by its file in the folder of the scripts: what it is called there.
+    fn of_file(file: &str) -> Option<Script> {
+        let key = file.strip_suffix(".py").unwrap_or(file);
+        let name = spoken(key.rsplit('/').next()?);
+        Script::from_json(&serde_json::json!({"key": key, "name": capital(&name)}))
     }
 
     /// Whether it can be run on this.
@@ -390,7 +401,7 @@ pub struct Post {
     pub to_all: bool,
     /// The dialog of Options ▸ Post Processing, while it is open.
     pub draft: Option<ui::Draft>,
-    /// The Derived Menu, while it is open.
+    /// The dialog of *Start Postprocessing*, while it is open.
     pub derive: Option<derive::Derive>,
     /// The script the right panel shows.
     pub source: source::Source,

@@ -103,6 +103,18 @@ pub enum Selection {
     Series(SeriesKey),
 }
 
+impl Selection {
+    /// What it is of, as scripts take it.
+    pub fn of(self) -> Option<MadeOf> {
+        match self {
+            Selection::None => None,
+            Selection::File(file) => Some(MadeOf::File(file)),
+            Selection::Group(file, group) => Some(MadeOf::Group(file, group)),
+            Selection::Series(key) => Some(MadeOf::Series(key)),
+        }
+    }
+}
+
 pub enum Action {
     Open(Vec<PathBuf>),
     /// Have the chat open, with these pointed at in what is said next.
@@ -150,8 +162,8 @@ pub enum Action {
     SetAlias(Named, String),
     /// Ask for the alias of a file or a series.
     AliasDialog(Named),
-    /// Open the Derived Menu of a series.
-    DeriveDialog(MadeOf),
+    /// Open the dialog of *Start Postprocessing*, with only scripts of a kind listed at first.
+    DeriveDialog(MadeOf, Option<ScriptKind>),
     /// What a series' Plot Options set.
     SetStyle(SeriesKey, LineStyle),
     /// The colour a series is drawn in, or another than it has.
@@ -465,7 +477,11 @@ impl App {
             self.palettes = [palette(&settings.palette, false), palette(&settings.palette, true)];
         }
         let drafts = settings.ai.folder != self.settings.ai.folder;
-        let other_ai = settings.ai.server != self.settings.ai.server;
+        // What it is called makes it no other one.
+        let other_ai = match (&settings.ai.server, &self.settings.ai.server) {
+            (Some(new), Some(old)) => !new.is(old),
+            (new, old) => new.is_some() != old.is_some(),
+        };
         let other_scripts = settings.post != self.settings.post || drafts;
         if settings.terms != self.settings.terms {
             self.terms = settings.terms.read();
@@ -1319,9 +1335,12 @@ impl App {
                 self.spoil_results(|k| k == key);
             }
             Action::SetAlias(what, alias) => self.aliases.set(what, alias),
-            Action::DeriveDialog(key) => {
+            Action::DeriveDialog(source, kind) => {
                 self.want_scripts();
-                self.post.derive = Some(post::derive::Derive::new(key));
+                // In the tab of the KPIs these are what is looked for.
+                let kind = kind.or(self.on_kpis().then_some(ScriptKind::Kpi));
+                let kinds: Vec<ScriptKind> = kind.into_iter().collect();
+                self.post.derive = Some(post::derive::Derive::new(source, &kinds));
             }
             Action::AliasDialog(what) => {
                 let alias = self.aliases.of(what).unwrap_or_default().to_owned();
@@ -1461,12 +1480,12 @@ impl App {
                 }
             }
             Action::PostDialog => {
+                self.want_scripts();
                 self.post.draft = Some(post::ui::Draft::new(&self.settings.post));
             }
             Action::ReviewScript(key) => {
-                let mut draft = post::ui::Draft::new(&self.settings.post);
-                draft.script = post::file_of(&key);
-                self.post.draft = Some(draft);
+                self.want_scripts();
+                self.post.draft = Some(post::ui::Draft::of_script(&self.settings.post, &key));
             }
             Action::PickPost(purpose) => {
                 let start = self.post.draft.as_ref().and_then(|d| d.start(purpose));
@@ -1547,10 +1566,12 @@ impl App {
         // Each is as wide as it was left when it is open again.
         match self.settings.side {
             Side::None => {}
+            // Both draw the line at their left themselves: that of what is an AI's is another one, and
+            // what is in them is not to move by it.
             Side::Info => {
                 egui::Panel::right("info")
                     .frame(frame(crate::inspector::MARGIN, crate::inspector::FOOT))
-                    .show_separator_line(!crate::inspector::is_about_ai(self))
+                    .show_separator_line(false)
                     .resizable(true)
                     .default_size(340.0)
                     .min_size(220.0)
@@ -1558,7 +1579,6 @@ impl App {
                     .show(ui, |ui| crate::inspector::show(ui, self));
             }
             Side::Chat => {
-                // It has the line of what is an AI's at its left, and not that of the others.
                 egui::Panel::right("chat")
                     .frame(frame(crate::ai::pane::MARGIN, 0.0))
                     .show_separator_line(false)

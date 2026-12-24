@@ -194,9 +194,11 @@ where the viewer has no letters for that.
 
 ### Analysis
 
-The function icon beside a series lists the scripts that take it, and *Add Example Scripts* there
-puts some to begin with into the scripts folder. What a script makes is listed below the series, in a
-colour and with an icon that say what it is:
+Click a series in the list and a line opens under it with what scripts can make of it: a time series
+or highlights in the *Time Series* and *Geospatial* tabs, an analysis as well in the *Analysis* tab.
+Each opens the menu of its scripts, and *Add Example Scripts* there puts some to begin with into the
+scripts folder. What a script makes is listed below the series, in a colour and with an icon that say
+what it is:
 
 | | |
 |---|---|
@@ -212,13 +214,17 @@ Drag what a script made to have it anywhere in the list: before or after another
 series, a group or a file. That changes where it is listed, and not what it is made from. *Move Back
 to Its Source*, with a right click, undoes it.
 
-In the *Analysis* tab, rest the pointer on a series and a line opens under it with what can be
-added: a time series, an analysis or highlights. What is below moves down for it. *Open Derived
-Menu*, with a right click, has all scripts that take the series, with their settings and an alias
-set before anything is made. *Range* says what times an analysis is made of: the *Whole Series*;
-the *Time Window*, which are the times the *Time Series* tab shows, and it is made again when those
-change; or a *Fixed Range*, which stays as it is. A slider under it, and two fields, set the times.
-To move the slider of a *Time Window* makes a *Fixed Range* of it.
+*Start Postprocessing*, in these menus and with a right click on a series, has all scripts that take
+the series, with their settings and an alias set before anything is made. Its search looks through
+names, folders, descriptions and settings, finds what is written a little wrong too, and lists the
+best first; the arrow keys go through what it found and Enter takes it. Under it are the kinds of
+scripts: pick one or several to see only these. *Options ▸ Post Processing* has the same list of all
+scripts, with what there is to set of each.
+
+*Range* says what times an analysis is made of: the *Whole Series*; the *Time Window*, which are the
+times the *Time Series* tab shows, and it is made again when those change; or a *Fixed Range*, which
+stays as it is. A slider under it, and two fields, set the times. To move the slider of a *Time
+Window* makes a *Fixed Range* of it.
 
 - **Tabs.** *+* adds one, a double click on its name renames it, and dragging it moves it.
 - **Dragging a plot,** by its header or out of the list, onto the edge of another puts it at that side.
@@ -240,8 +246,7 @@ To move the slider of a *Time Window* makes a *Fixed Range* of it.
 
 ### KPIs
 
-In the *KPIs* tab, rest the pointer on a series, a group or a file and a line with *+ KPIs* opens
-under it, with the scripts that take that. With *Add to All* the same KPIs are made of every series
+In the *KPIs* tab, click a series, a group or a file and a line with *+ KPIs* opens under it, with the scripts that take that. With *Add to All* the same KPIs are made of every series
 of that name in all open files, of all groups beside a group, or of all files. What has KPIs has its
 name in purple in the list, with an × that removes them.
 
@@ -272,8 +277,9 @@ selected, and *AI Chat*. A click opens a panel, and a click on the one that is o
 The first time the chat asks for a server: one with an **OpenAI-compatible** API, as local
 programs such as llama.cpp, Ollama, vLLM or LM Studio have it, or with an **Anthropic** one. It
 takes an address and, where one is needed, a key, which is kept in the keyring of the system, in
-the settings, or only as the name of an environment variable. *Connect* tries it, and says what is
-wrong if it does not work. The list under what you write then has the models of that server.
+the settings, or only as the name of an environment variable. The connection can have a name of your
+own, which is said wherever it is spoken of. *Connect* tries it, and says what is wrong if it does not
+work. The list under what you write then has the models of that server.
 
 Ask in your own words: "Where are large values in VehicleSpeed?" It looks for the series, runs a
 script that marks them or writes one if none fits, opens the tab that shows it best, and answers
