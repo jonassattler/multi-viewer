@@ -149,6 +149,27 @@ pub fn time_about(seconds: f64, only_seconds: bool, apart: f64, trim: bool) -> S
     format!("{} s", if nothing { &text[1..] } else { text })
 }
 
+/// The seconds that a time is, as somebody writes it: `75.5`, `75.5 s`, `1:15.5` or `1:02:05`.
+pub fn seconds(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let text = text.strip_suffix('s').unwrap_or(text).trim_end();
+    let (less, text) = match text.strip_prefix(['-', '−']) {
+        Some(rest) => (-1.0, rest.trim_start()),
+        None => (1.0, text),
+    };
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    let mut all = 0.0;
+    for part in parts {
+        let digits = part.replace(',', ".");
+        let n = digits.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)?;
+        all = all * 60.0 + n;
+    }
+    Some(less * all)
+}
+
 /// What a library or a script says, with what it has in backticks, as code is quoted, in
 /// quotation marks: in Plex a backtick after a letter reads as its accent. What this program
 /// says itself has none to begin with.
@@ -232,6 +253,18 @@ mod tests {
         assert_eq!(time(-65.5, false), "-1:05.5");
         assert_eq!(time(1.5e6, false), "416:40:00");
         assert_eq!(time(3725.5, true), "3725.5 s");
+    }
+
+    #[test]
+    fn a_time_is_read_as_it_is_written() {
+        for t in [0.0, 0.123, 5.25, -0.5, 65.0, 600.0, 3725.5, -65.5, 90061.25] {
+            assert_eq!(seconds(&time(t, false)), Some(t), "{}", time(t, false));
+            assert_eq!(seconds(&time(t, true)), Some(t));
+        }
+        assert_eq!((seconds(" 75,5 "), seconds("1:90")), (Some(75.5), Some(150.0)));
+        for wrong in ["", "s", ":", "1:", "1:2:3:4", "1:-5", "soon", "inf", "NaN"] {
+            assert_eq!(seconds(wrong), None, "{wrong}");
+        }
     }
 
     #[test]

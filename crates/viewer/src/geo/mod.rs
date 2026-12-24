@@ -91,7 +91,7 @@ pub struct PathKey {
 }
 
 /// The positions set for the times of a file.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 struct OfFile {
     /// That of every time that has none of its own; those that come later, of signals decoded
     /// from its frames, have it too.
@@ -151,7 +151,48 @@ pub struct Geo {
     pub last: dialog::Drawn,
 }
 
+/// What was said of where files were and of what is on the map, to have it so again.
+#[derive(Clone, Default)]
+pub(crate) struct Remembered {
+    positions: HashMap<FileId, OfFile>,
+    on_map: Vec<SeriesKey>,
+    colours: HashMap<PathKey, usize>,
+    custom: HashMap<PathKey, Color32>,
+}
+
+impl Remembered {
+    /// The files that any of it is of.
+    pub(crate) fn files(&self) -> impl Iterator<Item = FileId> + '_ {
+        let paths = self.colours.keys().chain(self.custom.keys()).map(|path| path.file);
+        self.positions.keys().copied().chain(self.on_map.iter().map(|key| key.file)).chain(paths)
+    }
+
+    /// Whether the user would see no difference. The colours that paths were given by themselves
+    /// are none.
+    pub(crate) fn same(&self, other: &Remembered) -> bool {
+        self.positions == other.positions
+            && self.on_map == other.on_map
+            && self.custom == other.custom
+    }
+}
+
 impl Geo {
+    pub(crate) fn remember(&self) -> Remembered {
+        Remembered {
+            positions: self.positions.clone(),
+            on_map: self.on_map.clone(),
+            colours: self.colours.clone(),
+            custom: self.custom.clone(),
+        }
+    }
+
+    pub(crate) fn restore(&mut self, was: &Remembered) {
+        let Remembered { positions, on_map, colours, custom } = was.clone();
+        (self.positions, self.on_map) = (positions, on_map);
+        (self.colours, self.custom) = (colours, custom);
+        self.edits.clear();
+    }
+
     /// The paths of what is plotted.
     pub fn shown(&self) -> &[PathKey] {
         &self.shown
@@ -298,6 +339,17 @@ impl App {
     pub fn path_of(&self, key: SeriesKey) -> Option<PathKey> {
         let (file, time) = self.time_of(key)?;
         Some(PathKey { file, channels: self.position(file, time)?.clone() })
+    }
+
+    /// Where a series was recorded, if it is said, whether it is on the map or not.
+    pub fn whereabouts(&self, key: SeriesKey) -> Option<Where> {
+        let path = self.path_of(key)?;
+        Some(Where {
+            handle: self.handle_of(path.file)?,
+            of: self.made_of(&path),
+            ready: self.geo.track(&path).cloned(),
+            channels: path.channels,
+        })
     }
 
     /// The path a series is beside on the map, while there is a map to see.
@@ -564,6 +616,35 @@ pub fn scale(kind: Kind, [.., y0, y1]: [f64; 4]) -> [f64; 2] {
             let across = ((y0 + y1) / 2.0).to_radians().cos().max(1e-3);
             [degree * across, degree]
         }
+    }
+}
+
+/// Where something was recorded, for another thread to find out.
+pub struct Where {
+    handle: Arc<DatasetHandle>,
+    channels: Arc<Channels>,
+    of: Result<MadeOf, String>,
+    /// The path, if it was made already.
+    ready: Option<Arc<Track>>,
+}
+
+impl Where {
+    /// The way it took, which may have to be read first.
+    pub fn track(&self) -> Result<Arc<Track>, String> {
+        match (&self.ready, &self.of) {
+            (Some(track), _) => Ok(track.clone()),
+            (None, Ok(of)) => track_of(&self.handle, &self.channels, of).map(Arc::new),
+            (None, Err(why)) => Err(why.clone()),
+        }
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.channels.kind
+    }
+
+    /// Whether the distances on it are in metres, and not in nobody says what.
+    pub fn metres(&self) -> bool {
+        self.of.as_ref().is_ok_and(|of| of.metres)
     }
 }
 

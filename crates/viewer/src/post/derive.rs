@@ -223,11 +223,20 @@ fn scripts(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom, acts: &m
     }
     egui::ScrollArea::vertical().auto_shrink(false).id_salt("derived scripts").show(ui, |ui| {
         let mut above = None;
+        let mut within: Vec<&str> = Vec::new();
         for s in found {
             if above.replace(s.kind) != Some(s.kind) {
                 ui.add_space(8.0);
                 super::ui::kind_heading(ui, s.kind);
+                within.clear();
             }
+            let folders = s.folders();
+            let same = within.iter().zip(&folders).take_while(|(a, b)| a == b).count();
+            for (deep, name) in folders.iter().enumerate().skip(same) {
+                folder(ui, name, deep);
+            }
+            within = folders;
+            let deep = within.len() as f32 * DEEPER;
             let size = vec2(ui.available_width(), ROW_H);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             geom.scripts.push((s.key.clone(), rect));
@@ -251,19 +260,44 @@ fn scripts(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom, acts: &m
                 (false, false) => t.text_secondary,
             };
             let font = carbon::sans(carbon::BODY);
-            let name = Name::plain(s.name.clone());
-            let name = name.fitted(ui.ctx(), &font, rect.width() - 32.0);
+            let mut left = rect.left() + 16.0 + deep;
+            if s.ai.is_some() {
+                let at = egui::pos2(left + carbon::AI_MINI / 2.0, rect.center().y);
+                let at = Rect::from_center_size(at, Vec2::splat(carbon::AI_MINI));
+                carbon::paint_ai_label(ui.painter(), t, at, false);
+                left += carbon::AI_MINI + 8.0;
+            }
+            let name = Name::plain(s.title.clone());
+            let name = name.fitted(ui.ctx(), &font, rect.right() - 16.0 - left);
             let galley = ui.fonts_mut(|f| f.layout_job(name.job(&font, ink)));
-            let at = egui::pos2(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0);
+            let at = egui::pos2(left, rect.center().y - galley.size().y / 2.0);
             ui.painter().galley(at, galley, ink);
             if response.clicked() && !picked {
                 draft.pick(app, s);
             }
             if let Some(error) = &s.error {
-                response.hint(format!("{}.py cannot be used: {}", s.key, error.text));
+                response.hint(format!("{} cannot be used: {}", super::file_of(&s.key), error.text));
             }
         }
     });
+}
+
+/// How much further in what is in a folder is than the folder.
+const DEEPER: f32 = 16.0;
+
+/// The line of a folder over the scripts in it.
+fn folder(ui: &mut Ui, name: &str, deep: usize) {
+    let t = carbon::of(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let left = rect.left() + 16.0 + deep as f32 * DEEPER;
+    let icon = egui::pos2(left + 8.0, rect.center().y);
+    let icon = Rect::from_center_size(icon, Vec2::splat(16.0));
+    carbon::paint_icon(ui.painter(), icon, carbon::Icon::Folder, t.icon_secondary);
+    let font = carbon::sans(carbon::LABEL);
+    let name = Name::plain(name).fitted(ui.ctx(), &font, rect.right() - 16.0 - icon.right() - 8.0);
+    let galley = ui.fonts_mut(|f| f.layout_job(name.job(&font, t.text_secondary)));
+    let left = icon.right() + 8.0;
+    carbon::paint_centred(ui.painter(), left, icon.center().y, galley, 0.0, t.text_secondary);
 }
 
 /// What the script that is picked does, and what there is to set of it.
@@ -276,6 +310,12 @@ fn script(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom) {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
             carbon::paint_icon(ui.painter(), rect, s.kind.icon(), s.kind.colour(t));
+            if let Some(by) = &s.ai {
+                carbon::ai_label(ui, carbon::AI_MINI, |ui| {
+                    let what = format!("The script \"{}\" was written by an AI.", s.name);
+                    crate::ai::label::explain(ui, &what, by);
+                });
+            }
             let name = RichText::new(&s.name).font(carbon::semibold(carbon::BODY));
             ui.add(egui::Label::new(name.color(s.kind.colour(t))).truncate());
         });
@@ -297,8 +337,7 @@ fn script(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom) {
             }
         }
         if app.can_be_limited(s.kind, draft.source) {
-            let (rect, new) = range_field(ui, salt, draft.range);
-            geom.fields.push(("range".to_owned(), rect));
+            let new = range_field(ui, app, salt, draft.source, draft.range, &mut geom.fields);
             draft.range = new.unwrap_or(draft.range);
         }
         ui.horizontal(|ui| {

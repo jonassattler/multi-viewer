@@ -20,6 +20,7 @@ use egui::text::TextFormat;
 use egui::{Align2, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
 use tsmodel::{Dataset, GroupId, GroupKind, SeriesId, SeriesInfo, Unit};
 
+use crate::ai::pane::{ASK_AI, ASK_AI_HINT};
 use crate::app::{Action, App, Selection, SeriesData};
 use crate::carbon::{self, Button, Hint, Icon, Size};
 use crate::chrome;
@@ -225,6 +226,8 @@ pub struct Drawn {
     pub files: Vec<(FileId, Rect)>,
     pub groups: Vec<(FileId, GroupId, Rect)>,
     pub series: Vec<(SeriesKey, Rect, String)>,
+    /// The AI labels before the names of what an AI had a part in.
+    pub ai: Vec<(SeriesKey, Rect)>,
     /// All of the row of each file, group and series.
     pub rows: Vec<(MadeOf, Rect)>,
     /// In the KPIs tab the × that removes the KPIs of a series or a group.
@@ -1626,6 +1629,17 @@ fn series_row(
         }
     }
 
+    // Before its name, that an AI had a part in it.
+    if app.is_by_ai(key.file) {
+        let at = egui::pos2(x + carbon::AI_MINI / 2.0, rect.center().y);
+        let at = Rect::from_center_size(at, Vec2::splat(carbon::AI_MINI));
+        let mut acts = Vec::new();
+        crate::ai::label::label_of(ui, app, key, at, &mut acts);
+        app.tree.drawn.ai.push((key, at));
+        acts.into_iter().for_each(|act| app.act(act));
+        x = at.right() + 6.0;
+    }
+
     // The name with what the search matched highlighted, then the unit. What a script made is
     // called after the script here, its source being the row above, unless it was put elsewhere.
     let (name, ink) = match &made {
@@ -1636,7 +1650,7 @@ fn series_row(
     // There it is called after that as well, and what made it is in its colour.
     let elsewhere = made.is_some() && app.tree.elsewhere.contains(&key.file);
     let name = match elsewhere {
-        true => app.series_name(key),
+        true => app.series_name(key).without_ai(),
         false => Name::after(app.aliases.of(Named::Series(key)), name),
     };
     let text_colour = if numbers { ink } else { t.text_disabled };
@@ -1724,9 +1738,6 @@ fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf) {
         MadeOf::Group(..) => None,
     };
     let (derives, has_kpis) = (app.can_process(source), app.has_kpis(source));
-    if named.is_none() && !derives && !has_kpis {
-        return;
-    }
     let menu = carbon::context_menu(response);
     menu.id(egui::Id::unique(("alias menu", source))).show(|ui| {
         if let Some(of) = named {
@@ -1739,6 +1750,12 @@ fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf) {
                 app.act(Action::DeriveDialog(source));
                 ui.close();
             }
+        }
+        let item = carbon::menu_item(ui, ASK_AI);
+        app.tree.drawn.menu.push((ASK_AI.to_owned(), item.rect));
+        if item.hint(ASK_AI_HINT).clicked() {
+            app.act(Action::AskAi(vec![source]));
+            ui.close();
         }
         if let Some(d) = app.result(source.file()).filter(|d| app.is_elsewhere(d.id)) {
             let (id, of) = (d.id, d.source);

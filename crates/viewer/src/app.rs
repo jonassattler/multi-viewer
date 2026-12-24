@@ -38,7 +38,7 @@ use crate::names::{Aliases, Named};
 use crate::pane::PaneState;
 use crate::plot_settings;
 use crate::post::{self, MadeOf, Order, Post, ScriptKind};
-use crate::settings::Settings;
+use crate::settings::{Settings, Side};
 use crate::style::{LineStyle, Styled};
 use crate::tab::Tab;
 use crate::tree::TreeState;
@@ -105,6 +105,8 @@ pub enum Selection {
 
 pub enum Action {
     Open(Vec<PathBuf>),
+    /// Have the chat open, with these pointed at in what is said next.
+    AskAi(Vec<MadeOf>),
     OpenDialog,
     /// Empty the Recent menu.
     ForgetRecent,
@@ -200,6 +202,8 @@ pub enum Action {
     OpenScripts,
     /// Options ▸ Post Processing.
     PostDialog,
+    /// The same with this script shown, by its key.
+    ReviewScript(String),
     /// Ask for a file or a folder for that dialog.
     PickPost(Pick),
     /// Ask for an image for the Watermarking dialog.
@@ -244,8 +248,10 @@ pub enum Action {
     ShowMap(Option<i64>),
     /// And in what colours, if it has none of its own.
     ColourMap(crate::geo::maps::Colours),
-    /// The right panel down to a bar, or open again.
-    CollapseInfo(bool),
+    /// Open a panel at the right, or none.
+    ShowSide(Side),
+    /// Set what the plots show of the time.
+    SetWindow([f64; 2]),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -296,6 +302,10 @@ pub struct App {
     pub maps: Maps,
     /// Where the right panel drew a series' parts last frame.
     pub inspector: crate::inspector::Drawn,
+    /// Where the rail beside it drew its buttons.
+    pub rail: crate::rail::Drawn,
+    /// The AI: its connection and the chat with it.
+    pub ai: crate::ai::Ai,
     /// What it counted of what is selected.
     pub counted: crate::inspector::Counted,
     /// Where the Options menu and the Units window drew their widgets, for the self-test.
@@ -356,7 +366,7 @@ pub struct App {
     next_stamp: u64,
     wanted: Vec<SeriesKey>,
     /// Each series' place in the palette, kept so it keeps its colour.
-    colours: HashMap<SeriesKey, LineColour>,
+    pub(crate) colours: HashMap<SeriesKey, LineColour>,
     next_colour: usize,
     /// The palette of the settings, for a light and a dark ground.
     palettes: [Vec<Rgba>; 2],
@@ -393,6 +403,8 @@ impl App {
             map: MapState::default(),
             maps: Maps::default(),
             inspector: crate::inspector::Drawn::default(),
+            rail: crate::rail::Drawn::default(),
+            ai: crate::ai::Ai::default(),
             counted: crate::inspector::Counted::default(),
             chrome: crate::chrome::Last::default(),
             units_draft: None,
@@ -452,7 +464,9 @@ impl App {
         if settings.palette != self.settings.palette {
             self.palettes = [palette(&settings.palette, false), palette(&settings.palette, true)];
         }
-        let other_scripts = settings.post != self.settings.post;
+        let drafts = settings.ai.folder != self.settings.ai.folder;
+        let other_ai = settings.ai.server != self.settings.ai.server;
+        let other_scripts = settings.post != self.settings.post || drafts;
         if settings.terms != self.settings.terms {
             self.terms = settings.terms.read();
             self.options.time_names = self.terms.time.clone();
@@ -462,6 +476,9 @@ impl App {
         self.settings = settings;
         if other_scripts {
             self.post_settings_changed();
+        }
+        if other_ai {
+            self.ai.disconnect();
         }
     }
 
@@ -883,6 +900,7 @@ impl App {
             }
             Msg::Export(done) => self.exported(done),
             Msg::Maps(done) => self.maps_done(done),
+            Msg::Ai(done) => self.ai_done(done),
             Msg::Picked { paths, purpose } => {
                 for p in paths {
                     let name = p
@@ -1065,7 +1083,7 @@ impl App {
             && self.info(key).is_some_and(|s| s.dtype.is_plottable())
     }
 
-    fn apply(&mut self, action: Action) {
+    pub(crate) fn apply(&mut self, action: Action) {
         match action {
             Action::Open(paths) => {
                 for p in paths {
@@ -1364,6 +1382,7 @@ impl App {
             }
             Action::SaveCsv(item) => self.save_csv(item),
             Action::Copied(what) => self.notify(what, false),
+            Action::AskAi(about) => self.ask_ai(about),
             Action::CopyPlot(item) => self.copy_plot(item, self.pixels_per_point),
             Action::SavePlot(item) => self.save_plot(item, self.pixels_per_point),
             Action::Export(item) => self.open_export(Of::Plot(item)),
@@ -1374,7 +1393,13 @@ impl App {
             Action::CopyMap => self.copy_map(self.pixels_per_point),
             Action::SaveMap => self.save_map(self.pixels_per_point),
             Action::ExportMap => self.open_export(Of::Map),
-            Action::CollapseInfo(yes) => self.settings.info_collapsed = yes,
+            Action::ShowSide(side) => self.settings.side = side,
+            Action::SetWindow([from, to]) => {
+                if from.is_finite() && to.is_finite() && from < to {
+                    self.pane.x_view = Some([from, to]);
+                    self.pane.x_follow = false;
+                }
+            }
             Action::MapsDialog => self.open_maps(),
             Action::PickMap(copy) => pick_job(&self.jobs, Pick::Map { copy }, None),
             Action::AddMap(path, copy) => self.add_map(&path, copy),
@@ -1438,6 +1463,11 @@ impl App {
             Action::PostDialog => {
                 self.post.draft = Some(post::ui::Draft::new(&self.settings.post));
             }
+            Action::ReviewScript(key) => {
+                let mut draft = post::ui::Draft::new(&self.settings.post);
+                draft.script = post::file_of(&key);
+                self.post.draft = Some(draft);
+            }
             Action::PickPost(purpose) => {
                 let start = self.post.draft.as_ref().and_then(|d| d.start(purpose));
                 pick_job(&self.jobs, purpose, start.as_deref());
@@ -1464,6 +1494,7 @@ impl App {
         controls::hear_x(ui.ctx());
         self.post.last = post::ui::Last::default();
         self.poll();
+        self.ai_work(ui.ctx());
         let dropped: Vec<PathBuf> = ui.input(|i| {
             i.raw
                 .dropped_files
@@ -1506,21 +1537,37 @@ impl App {
             .min_size(200.0)
             .max_size(side_max)
             .show(ui, |ui| crate::tree::show(ui, self));
-        if self.settings.info_collapsed {
-            // Of an id of its own: the panel is as wide as it was once it is open again.
-            egui::Panel::right("info collapsed")
-                .frame(frame(0.0, 8.0))
-                .resizable(false)
-                .exact_size(crate::inspector::COLLAPSED_W)
-                .show(ui, |ui| crate::inspector::collapsed(ui, self));
-        } else {
-            egui::Panel::right("info")
-                .frame(frame(crate::inspector::MARGIN, 8.0))
-                .resizable(true)
-                .default_size(340.0)
-                .min_size(220.0)
-                .max_size(side_max)
-                .show(ui, |ui| crate::inspector::show(ui, self));
+        egui::Panel::right("rail")
+            .frame(frame(0.0, 8.0))
+            .resizable(false)
+            .exact_size(crate::rail::WIDTH)
+            .show(ui, |ui| crate::rail::show(ui, self));
+        self.inspector = crate::inspector::Drawn::default();
+        self.ai.last = crate::ai::pane::Drawn::default();
+        // Each is as wide as it was left when it is open again.
+        match self.settings.side {
+            Side::None => {}
+            Side::Info => {
+                egui::Panel::right("info")
+                    .frame(frame(crate::inspector::MARGIN, crate::inspector::FOOT))
+                    .show_separator_line(!crate::inspector::is_about_ai(self))
+                    .resizable(true)
+                    .default_size(340.0)
+                    .min_size(220.0)
+                    .max_size(side_max)
+                    .show(ui, |ui| crate::inspector::show(ui, self));
+            }
+            Side::Chat => {
+                // It has the line of what is an AI's at its left, and not that of the others.
+                egui::Panel::right("chat")
+                    .frame(frame(crate::ai::pane::MARGIN, 0.0))
+                    .show_separator_line(false)
+                    .resizable(true)
+                    .default_size(400.0)
+                    .min_size(280.0)
+                    .max_size(side_max.max(280.0))
+                    .show(ui, |ui| crate::ai::pane::show(ui, self));
+            }
         }
         egui::CentralPanel::default().frame(frame(crate::pane::MARGIN, 8.0)).show(ui, |ui| {
             match self.tab {
@@ -1723,6 +1770,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // A script that never ends would go on without the viewer.
         self.stop_scripts();
+        self.ai_exit();
         self.leave_maps();
     }
 }

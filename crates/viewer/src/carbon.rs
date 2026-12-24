@@ -130,6 +130,41 @@ pub struct Tokens {
     pub tag_magenta: Tag,
     pub shadow: Color32,
     pub overlay: Color32,
+    /// The track of a toggle that is off.
+    pub toggle_off: Color32,
+    /// The outline and the letters of the AI label.
+    pub border_inverse: Color32,
+    /// Carbon for AI: the light that comes from the bottom of what an AI made, or from the left in
+    /// a row, and what is around that.
+    pub ai_aura_start: Color32,
+    pub ai_aura_start_sm: Color32,
+    pub ai_border_start: Color32,
+    pub ai_border_end: Color32,
+    pub ai_border_strong: Color32,
+    /// The same of a row under the pointer, and the ground it is on then.
+    pub ai_aura_hover_start: Color32,
+    pub ai_aura_hover_background: Color32,
+    /// The glow inside at its foot, and the shadow under it.
+    pub ai_inner_shadow: Color32,
+    pub ai_drop_shadow: Color32,
+    pub ai_popover_background: Color32,
+    pub ai_popover_shadow_outer_01: Color32,
+    pub ai_popover_shadow_outer_02: Color32,
+    /// What is there while an AI makes something, and the light that goes over it.
+    pub ai_skeleton_background: Color32,
+    pub ai_skeleton_element_background: Color32,
+    /// The ground of a chat, of what is written in it, and the line around a card in it.
+    pub chat_shell_background: Color32,
+    pub chat_prompt_background: Color32,
+    pub chat_bubble_border: Color32,
+    /// What a person said in a chat, and what is around it.
+    pub chat_bubble_user: Color32,
+    pub chat_bubble_user_text: Color32,
+    /// What can be said with a click.
+    pub chat_button: Color32,
+    pub chat_button_hover: Color32,
+    pub chat_button_text_hover: Color32,
+    pub chat_button_active: Color32,
 }
 
 const fn hex(rgb: u32) -> Color32 {
@@ -231,6 +266,31 @@ pub const WHITE: Tokens = Tokens {
     tag_magenta: tag(0xffd6e8, 0x9f1853, 0xffbdda),
     shadow: alpha(0x000000, 77),
     overlay: alpha(0x000000, 153),
+    toggle_off: hex(0x8d8d8d),
+    border_inverse: hex(0x161616),
+    ai_aura_start: alpha(0x4589ff, 26),
+    ai_aura_start_sm: alpha(0x4589ff, 41),
+    ai_border_start: alpha(0xa6c8ff, 163),
+    ai_border_end: hex(0x78a9ff),
+    ai_border_strong: hex(0x4589ff),
+    ai_aura_hover_start: alpha(0x4589ff, 82),
+    ai_aura_hover_background: hex(0xedf5ff),
+    ai_inner_shadow: alpha(0x4589ff, 26),
+    ai_drop_shadow: alpha(0x0f62fe, 26),
+    ai_popover_background: hex(0xffffff),
+    ai_popover_shadow_outer_01: alpha(0x0043ce, 15),
+    ai_popover_shadow_outer_02: alpha(0x000000, 10),
+    ai_skeleton_background: hex(0xd0e2ff),
+    ai_skeleton_element_background: hex(0x4589ff),
+    chat_shell_background: hex(0xffffff),
+    chat_prompt_background: hex(0xffffff),
+    chat_bubble_border: hex(0xe0e0e0),
+    chat_bubble_user: hex(0xe0e0e0),
+    chat_bubble_user_text: hex(0x161616),
+    chat_button: hex(0x0f62fe),
+    chat_button_hover: alpha(0x8d8d8d, 31),
+    chat_button_text_hover: hex(0x0043ce),
+    chat_button_active: alpha(0x8d8d8d, 128),
 };
 
 /// Carbon's Gray 100 theme: the dark one, on a near black.
@@ -311,6 +371,31 @@ pub const G100: Tokens = Tokens {
     tag_magenta: tag(0x9f1853, 0xffd6e8, 0xbf1d63),
     shadow: alpha(0x000000, 204),
     overlay: alpha(0x000000, 153),
+    toggle_off: hex(0x6f6f6f),
+    border_inverse: hex(0xf4f4f4),
+    ai_aura_start: alpha(0x4589ff, 26),
+    ai_aura_start_sm: alpha(0x4589ff, 41),
+    ai_border_start: alpha(0xa6c8ff, 92),
+    ai_border_end: hex(0x4589ff),
+    ai_border_strong: hex(0x78a9ff),
+    ai_aura_hover_start: alpha(0x4589ff, 102),
+    ai_aura_hover_background: hex(0x333333),
+    ai_inner_shadow: alpha(0x4589ff, 41),
+    ai_drop_shadow: alpha(0x000000, 71),
+    ai_popover_background: hex(0x161616),
+    ai_popover_shadow_outer_01: alpha(0x000000, 31),
+    ai_popover_shadow_outer_02: alpha(0x000000, 20),
+    ai_skeleton_background: alpha(0x78a9ff, 128),
+    ai_skeleton_element_background: alpha(0x78a9ff, 77),
+    chat_shell_background: hex(0x262626),
+    chat_prompt_background: hex(0x161616),
+    chat_bubble_border: hex(0x525252),
+    chat_bubble_user: hex(0x393939),
+    chat_bubble_user_text: hex(0xf4f4f4),
+    chat_button: hex(0x78a9ff),
+    chat_button_hover: alpha(0x8d8d8d, 41),
+    chat_button_text_hover: hex(0xa6c8ff),
+    chat_button_active: alpha(0x8d8d8d, 102),
 };
 
 /// The header of Carbon's UI shell, Gray 100 in either theme, as Carbon draws it.
@@ -654,7 +739,16 @@ pub fn install(ctx: &Context) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Add,
+    /// "AI" in a box with a spark at its corner: the chat with it.
+    AiGenerate,
+    /// "AI" and an arrow: what opens the chat with it.
+    AiLaunch,
+    /// "AI" in a box, as the AI label is: what an AI wrote.
+    AiLabel,
+    ArrowUp,
     ArrowsHorizontal,
+    /// What is to be known.
+    Book,
     CaretDown,
     CaretRight,
     /// Bars side by side over two axes: what an analysis makes.
@@ -664,7 +758,11 @@ pub enum Icon {
     Checkmark,
     CheckmarkFilled,
     ChevronDown,
+    ChevronRight,
     Close,
+    /// Angle brackets: a program.
+    Code,
+    Copy,
     Draggable,
     Email,
     ErrorFilled,
@@ -673,11 +771,14 @@ pub enum Icon {
     FitToScreen,
     /// What marks a place: highlights.
     Flag,
+    Folder,
     FolderOpen,
     /// A function of x: post processing.
     FunctionMath,
     /// Two equal rows, one above the other: as much room for every plot.
     HorizontalView,
+    Image,
+    Information,
     InformationFilled,
     /// An arrow out of a box: what takes something out to stand on its own.
     Launch,
@@ -698,16 +799,20 @@ pub enum Icon {
     RotateFit,
     /// Two windows, one over the other: a maximised window back to its size.
     Popup,
+    /// A clock with an arrow around it: what was before.
+    Recent,
     /// An arrow in a circle: back to what it was.
     Reset,
-    /// The panel at the right, closed or opened.
-    RightPanelClose,
-    RightPanelOpen,
+    Save,
     Search,
+    Send,
     Settings,
     /// Carbon's empty checkbox: a window's outline, for maximising it.
     Square,
+    Stop,
     Subtract,
+    TrashCan,
+    Undo,
     WarningAltFilled,
 }
 
@@ -721,6 +826,23 @@ impl Icon {
     fn svg(self) -> &'static [u8] {
         match self {
             Icon::Add => icon!("add"),
+            Icon::AiGenerate => icon!("ai-generate"),
+            Icon::AiLaunch => icon!("ai-launch"),
+            Icon::AiLabel => icon!("ai-label"),
+            Icon::ArrowUp => icon!("arrow--up"),
+            Icon::Book => icon!("book"),
+            Icon::ChevronRight => icon!("chevron--right"),
+            Icon::Code => icon!("code"),
+            Icon::Copy => icon!("copy"),
+            Icon::Folder => icon!("folder"),
+            Icon::Image => icon!("image"),
+            Icon::Information => icon!("information"),
+            Icon::Recent => icon!("recently-viewed"),
+            Icon::Save => icon!("save"),
+            Icon::Send => icon!("send--alt--filled"),
+            Icon::Stop => icon!("stop--filled--alt"),
+            Icon::TrashCan => icon!("trash-can"),
+            Icon::Undo => icon!("undo"),
             Icon::ChartHistogram => icon!("chart--histogram"),
             Icon::ChartLine => icon!("chart--line"),
             Icon::Flag => icon!("flag"),
@@ -753,8 +875,6 @@ impl Icon {
             Icon::RotateFit => icon!("rotate-fit"),
             Icon::Popup => icon!("popup"),
             Icon::Reset => icon!("reset"),
-            Icon::RightPanelClose => icon!("right-panel--close"),
-            Icon::RightPanelOpen => icon!("right-panel--open"),
             Icon::Search => icon!("search"),
             Icon::Settings => icon!("settings"),
             Icon::Square => icon!("checkbox"),
@@ -914,6 +1034,374 @@ pub fn paint_sorting(painter: &Painter, centre: Pos2, sorting: Sorting, colour: 
             arrow(23.0, 4.0, 26.6, 5.3);
         }
     }
+}
+
+// --- what an AI made ------------------------------------------------------------------------
+
+/// The AI label's sizes, by its height: Carbon's mini, extra small and small.
+pub const AI_MINI: f32 = 16.0;
+pub const AI_XS: f32 = 24.0;
+pub const AI_SM: f32 = 32.0;
+
+/// Carbon's AI label in `rect`, a square: what an AI made is always marked by it, and nothing else
+/// is. Under the pointer it is the inverse of itself.
+pub fn paint_ai_label(p: &Painter, t: &Tokens, rect: Rect, hot: bool) {
+    let (ground, ink) = match hot {
+        true => (t.border_inverse, t.text_inverse),
+        false => (Color32::TRANSPARENT, t.text_primary),
+    };
+    let size = match rect.height() {
+        h if h < 18.0 => 9.0,
+        h if h < 28.0 => 12.0,
+        _ => 16.0,
+    };
+    let edge = Stroke::new(1.0, t.border_inverse);
+    p.rect(rect, CornerRadius::ZERO, ground, edge, StrokeKind::Inside);
+    p.text(rect.center(), egui::Align2::CENTER_CENTER, "AI", semibold(size), ink);
+}
+
+/// The AI label at `rect`, which opens a popover that says why it is there.
+pub fn ai_label_at(ui: &Ui, rect: Rect, id: Id, about: impl FnOnce(&mut Ui)) -> Response {
+    let response =
+        ui.interact(rect.expand((24.0 - rect.height()).max(0.0) / 2.0), id, Sense::click());
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let t = of(ui);
+    paint_ai_label(ui.painter(), t, rect, response.hovered() || open);
+    if response.has_focus() {
+        let ring = Stroke::new(2.0, t.focus);
+        ui.painter().rect_stroke(rect, CornerRadius::ZERO, ring, StrokeKind::Inside);
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "AI"));
+    ai_popover(&response, about);
+    response
+}
+
+/// The same where the next thing goes.
+pub fn ai_label(ui: &mut Ui, size: f32, about: impl FnOnce(&mut Ui)) -> Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let id = ui.next_auto_id().with("ai label");
+    ui.skip_ahead_auto_ids(1);
+    ai_label_at(ui, rect, id, about)
+}
+
+/// How round the corners are of what floats or stands on its own in Carbon for AI: the popover of
+/// the label, a card in a chat, and what is written in there.
+pub const AI_ROUND: f32 = 8.0;
+
+/// The popover of the AI label.
+fn ai_popover(label: &Response, about: impl FnOnce(&mut Ui)) {
+    /// How far its caret stands out, and half of how wide that is.
+    const CARET: f32 = 6.0;
+    let t = tokens(label.ctx.global_style().visuals.dark_mode);
+    let shadow =
+        Shadow { offset: [0, 12], blur: 32, spread: 0, color: t.ai_popover_shadow_outer_01 };
+    let frame = egui::Frame::new()
+        .fill(t.ai_popover_background)
+        .corner_radius(AI_ROUND)
+        .shadow(shadow)
+        .inner_margin(Margin::same(24));
+    egui::Popup::menu(label)
+        .frame(frame)
+        .gap(CARET + 2.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(280.0);
+            let under: Vec<_> = (0..5).map(|_| ui.painter().add(Shape::Noop)).collect();
+            // Not as a menu has it, which stretches its lines from edge to edge.
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), about);
+            let rect = ui.min_rect().expand(24.0);
+            // The caret points at the label from below it, or from over it, unless that is beside.
+            let below = rect.center().y > label.rect.center().y;
+            let (edge, turn, ink) = match below {
+                true => (rect.top(), -1.0, t.ai_border_start),
+                false => (rect.bottom(), 1.0, t.ai_border_end),
+            };
+            // As near to the middle of the label as the round corners let it be.
+            let along = rect.x_range().shrink(AI_ROUND + CARET);
+            let x = along.clamp(label.rect.center().x);
+            let caret = label.rect.x_range().contains(x).then(|| {
+                let at = |x: f32, out: f32| Pos2::new(x, edge + turn * out);
+                [at(x - CARET, -1.0), at(x, CARET), at(x + CARET, -1.0)]
+            });
+            let [ground, line] = match caret {
+                Some(caret) => [
+                    Shape::convex_polygon(caret.to_vec(), t.ai_popover_background, Stroke::NONE),
+                    Shape::line(caret.to_vec(), Stroke::new(1.0, ink)),
+                ],
+                None => [Shape::Noop, Shape::Noop],
+            };
+            let shapes = [
+                aura(rect, AI_ROUND, t.ai_aura_start),
+                foot_glow(rect, AI_ROUND, t.ai_inner_shadow),
+                ai_edge(rect, AI_ROUND, t),
+                ground,
+                line,
+            ];
+            let outside = ui.painter().with_clip_rect(rect.expand(2.0 * CARET));
+            under.into_iter().zip(shapes).for_each(|(at, shape)| outside.set(at, shape));
+        });
+}
+
+/// What an AI made, or wants to do: Carbon's tile with an AI label, which is lit from below, glows
+/// at its foot and has a line around it that gets stronger towards that.
+pub fn ai_tile<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let t = of(ui);
+    let shadow = Shadow { offset: [0, 4], blur: 8, spread: 0, color: t.ai_drop_shadow };
+    let frame = chat_frame(t).shadow(shadow);
+    frame.show(ui, |ui| {
+        let under: Vec<_> = (0..3).map(|_| ui.painter().add(Shape::Noop)).collect();
+        ui.set_width(ui.available_width());
+        let inner = add(ui);
+        let rect = ui.min_rect().expand(CARD_PAD);
+        let shapes = [
+            aura(rect, AI_ROUND, t.ai_aura_start),
+            foot_glow(rect, AI_ROUND, t.ai_inner_shadow),
+            ai_edge(rect, AI_ROUND, t),
+        ];
+        under.into_iter().zip(shapes).for_each(|(at, shape)| ui.painter().set(at, shape));
+        inner
+    })
+}
+
+/// Carbon's card in a chat, of what no AI made.
+pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let t = of(ui);
+    let shown = chat_frame(t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui)
+    });
+    let line = Stroke::new(1.0, t.chat_bubble_border);
+    ui.painter().rect_stroke(shown.response.rect, AI_ROUND, line, StrokeKind::Inside);
+    shown
+}
+
+/// What is around the content of a card.
+const CARD_PAD: f32 = 16.0;
+
+fn chat_frame(t: &Tokens) -> egui::Frame {
+    egui::Frame::new()
+        .fill(t.chat_shell_background)
+        .corner_radius(AI_ROUND)
+        .inner_margin(Margin::same(CARD_PAD as i8))
+}
+
+/// The ground of a panel in which an AI answers, or that is about what one made, over all of
+/// `rect`: `fill`, lit from below, with a glow at the foot, and Carbon's line for it at the left,
+/// where the panel ends.
+pub fn ai_panel(p: &Painter, t: &Tokens, rect: Rect, fill: Color32) {
+    p.rect_filled(rect, CornerRadius::ZERO, fill);
+    p.add(aura(rect, 0.0, t.ai_aura_start_sm));
+    p.add(foot_glow(rect, 0.0, t.ai_inner_shadow));
+    let mut line = Mesh::default();
+    let edge = rect.with_max_x(rect.left() + 1.0);
+    for (y, ink) in [(edge.top(), t.ai_border_start), (edge.bottom(), t.ai_border_end)] {
+        line.colored_vertex(Pos2::new(edge.left(), y), ink);
+        line.colored_vertex(Pos2::new(edge.right(), y), ink);
+    }
+    line.add_triangle(0, 1, 2);
+    line.add_triangle(1, 3, 2);
+    p.add(Shape::mesh(line));
+}
+
+/// Widgets on the ground of a chat: that is a layer in the dark theme, and none in the light one.
+pub fn on_chat(ui: &mut Ui) {
+    if of(ui).chat_shell_background == of(ui).layer_01 {
+        on_layer(ui);
+    }
+}
+
+/// The line around what an AI made: it gets stronger towards the bottom.
+pub fn ai_edge(rect: Rect, round: f32, t: &Tokens) -> Shape {
+    let inside = rect.shrink(0.5 + round);
+    let corners =
+        [inside.right_bottom(), inside.left_bottom(), inside.left_top(), inside.right_top()];
+    let arc = |(quarter, centre): (usize, Pos2)| {
+        (0..=6).map(move |i| {
+            let turn = (quarter as f32 + i as f32 / 6.0) * PI / 2.0;
+            centre + round * vec2(turn.cos(), turn.sin())
+        })
+    };
+    let points = corners.into_iter().enumerate().flat_map(arc).collect();
+    let (from, to) = (t.ai_border_start, t.ai_border_end);
+    let (top, tall) = (rect.top(), rect.height().max(1.0));
+    let stroke = egui::epaint::PathStroke::new_uv(1.0, move |_, at| {
+        from.lerp_to_gamma(to, ((at.y - top) / tall).clamp(0.0, 1.0))
+    });
+    Shape::Path(egui::epaint::PathShape {
+        points,
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke,
+    })
+}
+
+/// How strong Carbon's `ai-gradient` is at a `part` of its way: half of it is gone at 30 %, which is
+/// what CSS's hint at 15 % of the whole means where the light ends at 50 %.
+fn fades(part: f32) -> f32 {
+    1.0 - part.clamp(0.0, 1.0).powf(0.5_f32.ln() / 0.3_f32.ln())
+}
+
+/// The light at the bottom of something an AI made: it is gone halfway up, and most of it within
+/// the first 15 %.
+pub fn aura(rect: Rect, round: f32, colour: Color32) -> Shape {
+    let half = rect.height() / 2.0;
+    from_below(rect, round, half, colour, |up| fades(up / half.max(1.0)))
+}
+
+/// The glow within the foot of what an AI made. Carbon has it as a shadow inside that begins 15 px
+/// over the edge and is blurred over 70 px, `inset 0 -80px 70px -65px`.
+pub fn foot_glow(rect: Rect, round: f32, colour: Color32) -> Shape {
+    // Of a blur's bell curve so much is left at that height.
+    let left = |up: f32| 1.0 / (1.0 + ((up - 15.0) / 35.0 * 1.7).exp());
+    from_below(rect, round, rect.height().min(120.0), colour, left)
+}
+
+/// `colour` in the lowest `tall` of `rect`, as strong at each height over its bottom as it `is`.
+fn from_below(
+    rect: Rect,
+    round: f32,
+    tall: f32,
+    colour: Color32,
+    is: impl Fn(f32) -> f32,
+) -> Shape {
+    let mut mesh = Mesh::default();
+    let round = round.min(tall).min(rect.width() / 2.0);
+    let corner = (0..=6).map(|i| round * i as f32 / 6.0);
+    let rest = (1..=16).map(|i| round + (tall - round) * i as f32 / 16.0);
+    for (row, up) in corner.chain(rest).enumerate() {
+        let inset = round - (round.powi(2) - (round - up).max(0.0).powi(2)).max(0.0).sqrt();
+        let left = colour.gamma_multiply(is(up));
+        let y = rect.bottom() - up;
+        mesh.colored_vertex(Pos2::new(rect.left() + inset, y), left);
+        mesh.colored_vertex(Pos2::new(rect.right() - inset, y), left);
+        if row > 0 {
+            let i = 2 * row as u32;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    Shape::mesh(mesh)
+}
+
+/// The light from the left, in a row of a table or a list.
+pub fn row_aura(rect: Rect, colour: Color32) -> Shape {
+    let mut mesh = Mesh::default();
+    for i in 0..=8u32 {
+        let part = i as f32 / 8.0;
+        let x = rect.left() + rect.width() / 2.0 * part;
+        let left = colour.gamma_multiply(fades(part));
+        mesh.colored_vertex(Pos2::new(x, rect.top()), left);
+        mesh.colored_vertex(Pos2::new(x, rect.bottom()), left);
+        if i > 0 {
+            let i = 2 * i;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    Shape::mesh(mesh)
+}
+
+/// The row of a table that an AI had a part in, over its ground, or what is like one, as the bar over
+/// a plot: light from the left, as Carbon has it, and a line at its left edge.
+pub fn ai_row(p: &Painter, t: &Tokens, rect: Rect, light: Color32) {
+    p.add(row_aura(rect, light));
+    p.vline(rect.left() + 0.5, rect.y_range(), Stroke::new(1.0, t.ai_border_strong));
+}
+
+/// Carbon's AI skeleton of a text, `width` wide: something that an AI is writing right now. A light
+/// goes over its lines.
+pub fn ai_skeleton(ui: &mut Ui, width: f32) {
+    for part in [1.0, 0.85, 0.6] {
+        let (line, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+        skeleton_line(ui, line.with_max_x(line.left() + width * part));
+        ui.add_space(8.0);
+    }
+}
+
+fn skeleton_line(ui: &Ui, rect: Rect) {
+    /// How long the light takes from one side to the other, in seconds.
+    const TURN: f64 = 1.25;
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.ctx().request_repaint();
+    let t = of(ui);
+    let round = AI_ROUND.min(rect.height() / 2.0);
+    ui.painter().rect_filled(rect, round, t.ai_skeleton_background);
+    let part = (ui.input(|i| i.time) / TURN).fract() as f32;
+    let eased = egui::emath::easing::quadratic_in_out(part);
+    // As wide as what it goes over, it is strongest in its middle.
+    let middle = rect.left() + rect.width() * (2.0 * eased - 0.5);
+    let mut mesh = Mesh::default();
+    let corner = |i: i32| round * i as f32 / 8.0;
+    let straight = rect.width() - 2.0 * round;
+    let steps = (0..8).map(corner).chain((0..=24).map(|i| round + straight * i as f32 / 24.0));
+    let steps = steps.chain((0..8).rev().map(|i| rect.width() - corner(i)));
+    for (i, along) in steps.enumerate() {
+        let side = along.min(rect.width() - along);
+        let inset = round - (round.powi(2) - (round - side).max(0.0).powi(2)).max(0.0).sqrt();
+        let x = rect.left() + along;
+        let strong = 0.5 * (1.0 - (x - middle).abs() / (rect.width() / 2.0)).max(0.0);
+        let ink = t.ai_skeleton_element_background.gamma_multiply(strong);
+        mesh.colored_vertex(Pos2::new(x, rect.top() + inset), ink);
+        mesh.colored_vertex(Pos2::new(x, rect.bottom() - inset), ink);
+        if i > 0 {
+            let i = 2 * i as u32;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    ui.painter().add(Shape::mesh(mesh));
+}
+
+/// The three dots of Carbon's chat, in the middle of `rect`: the model reads or thinks.
+pub fn processing(ui: &Ui, rect: Rect) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.ctx().request_repaint();
+    let ink = of(ui).interactive;
+    let (time, scale) = (ui.input(|i| i.time), rect.size().min_elem() / 32.0);
+    for dot in 0..3 {
+        // One after the other they swell, and shrink again more slowly.
+        let part = (time - f64::from(dot) / 6.0).rem_euclid(1.0) as f32;
+        let swollen = match part {
+            p if p < 0.25 => p / 0.25,
+            p => (1.0 - (p - 0.25) / 0.667).max(0.0),
+        };
+        let radius = egui::lerp(0.875..=2.5, swollen) + 0.86;
+        let at = rect.center() + vec2((dot as f32 - 1.0) * 8.0 * scale, 0.0);
+        ui.painter().circle_filled(at, radius * scale, ink);
+    }
+}
+
+/// Carbon's quick action in a chat: what can be said with a click. A long one takes more lines.
+pub fn chat_button(ui: &mut Ui, text: &str) -> Response {
+    let t = of(ui);
+    let most = (ui.available_width() - 32.0).max(16.0);
+    let job =
+        egui::text::LayoutJob::simple(text.to_owned(), sans(BODY), Color32::PLACEHOLDER, most);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let size = vec2(galley.size().x + 32.0, (galley.size().y + 14.0).max(32.0));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let round = 16.0;
+    let enabled = ui.is_enabled();
+    let (fill, line, ink) = match (enabled, response.is_pointer_button_down_on()) {
+        (false, _) => (Color32::TRANSPARENT, t.button_disabled, t.text_disabled),
+        (_, true) => (t.chat_button_active, Color32::TRANSPARENT, t.chat_button_text_hover),
+        _ if response.hovered() => {
+            (t.chat_button_hover, Color32::TRANSPARENT, t.chat_button_text_hover)
+        }
+        _ => (Color32::TRANSPARENT, t.chat_button, t.chat_button),
+    };
+    let p = painter(ui);
+    p.rect(rect, round, fill, Stroke::new(1.0, line), StrokeKind::Inside);
+    if response.has_focus() {
+        p.rect_stroke(rect, round, Stroke::new(2.0, t.focus), StrokeKind::Inside);
+    }
+    p.galley(rect.min + vec2(16.0, (size.y - galley.size().y) / 2.0), galley, ink);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
+    response
 }
 
 // --- controls ------------------------------------------------------------------------------
@@ -1222,7 +1710,13 @@ pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: Icon) {
 }
 
 /// The same with an icon that is `size` large.
-fn paint_icon_button_of(ui: &Ui, rect: Rect, response: &Response, icon: Icon, size: f32) {
+pub(crate) fn paint_icon_button_of(
+    ui: &Ui,
+    rect: Rect,
+    response: &Response,
+    icon: Icon,
+    size: f32,
+) {
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -1340,6 +1834,58 @@ pub fn checkbox_width(ui: &Ui, text: &str) -> f32 {
 /// A Carbon checkbox for `value`.
 pub fn checkbox(ui: &mut Ui, value: &mut bool, text: impl Into<WidgetText>) -> Response {
     ui.add(Checkbox::new(value, text))
+}
+
+/// Carbon's small toggle, 32 × 16 px, and what it is of after it: it switches something on or off,
+/// where a checkbox picks something.
+pub fn toggle(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
+    toggle_that_says(ui, value, text, text)
+}
+
+/// The same as a field of a form: its name is over it, and beside it stands what holds now.
+pub fn toggle_field(ui: &mut Ui, value: &mut bool, name: &str, off_on: [&str; 2]) -> Response {
+    ui.label(key(ui, name));
+    let says = off_on[usize::from(*value)];
+    toggle_that_says(ui, value, name, says)
+}
+
+fn toggle_that_says(ui: &mut Ui, value: &mut bool, name: &str, text: &str) -> Response {
+    const TRACK: Vec2 = vec2(32.0, 16.0);
+    let t = of(ui);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), sans(BODY), t.text_primary);
+    let size = vec2(TRACK.x + 8.0 + galley.size().x, TRACK.y.max(galley.size().y).max(24.0));
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    let (enabled, on) = (ui.is_enabled(), *value);
+    response.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, on, name));
+    let p = painter(ui);
+    let track =
+        Rect::from_center_size(Pos2::new(rect.left() + TRACK.x / 2.0, rect.center().y), TRACK);
+    let fill = match (enabled, on) {
+        (false, _) => t.button_disabled,
+        (_, true) => t.support_success,
+        (_, false) => t.toggle_off,
+    };
+    p.rect_filled(track, CornerRadius::same(8), fill);
+    let x = if on { track.right() - 8.0 } else { track.left() + 8.0 };
+    let knob = if enabled { t.text_on_color } else { t.icon_disabled };
+    p.circle_filled(Pos2::new(x, track.center().y), 5.0, knob);
+    if on {
+        // Carbon's own check mark for it, which is no icon: 6 × 5 px in the knob.
+        let from = Pos2::new(x - 3.0, track.center().y - 2.5);
+        let line = [vec2(0.5, 2.1), vec2(2.2, 3.85), vec2(5.5, 0.5)].map(|by| from + by);
+        p.add(Shape::line(line.to_vec(), Stroke::new(1.4, fill)));
+    }
+    let ink = if enabled { t.text_primary } else { t.text_disabled };
+    paint_centred(&p, track.right() + 8.0, rect.center().y, galley, 0.0, ink);
+    if response.has_focus() {
+        let ring = Stroke::new(2.0, t.focus);
+        p.rect_stroke(track.expand(3.0), CornerRadius::same(11), ring, StrokeKind::Inside);
+    }
+    response
 }
 
 /// A Carbon slider over `range`, `width` wide: a thin track, filled up to a round handle. It is
@@ -1583,6 +2129,7 @@ pub struct Dropdown {
     font: f32,
     inline: bool,
     in_menu: bool,
+    several: bool,
     list: Option<Vec2>,
 }
 
@@ -1601,6 +2148,7 @@ impl Dropdown {
             font: BODY,
             inline: false,
             in_menu: false,
+            several: false,
             list: None,
         }
     }
@@ -1636,6 +2184,13 @@ impl Dropdown {
     /// One in a [`menu`] or a [`submenu`], which stay open while its list is, and after.
     pub fn in_menu(mut self) -> Dropdown {
         self.in_menu = true;
+        self
+    }
+
+    /// A list with more than one thing to set, as checkboxes: it stays open until there is a click
+    /// beside it.
+    pub fn several(mut self) -> Dropdown {
+        self.several = true;
         self
     }
 
@@ -1711,6 +2266,10 @@ impl Dropdown {
         // open by itself, and for the menu a submenu of it: a click on an entry is not one
         // beside the menu, which would close it.
         let popup = if self.in_menu { popup.open_bool(&mut open) } else { popup };
+        let popup = match self.several {
+            true => popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            false => popup,
+        };
         let shown = popup.show(|ui| {
             ui.spacing_mut().button_padding.x = pad;
             ui.spacing_mut().interact_size.y = height;
@@ -2159,6 +2718,17 @@ pub fn text_field(
     name_field(ui, text, id_salt, hint, size, |text| text.into())
 }
 
+/// A [`text_field`] for a password: what is written in it is not seen.
+pub fn secret_field(
+    ui: &mut Ui,
+    text: &mut String,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    hint: &str,
+    size: Vec2,
+) -> Response {
+    field(ui, text, id_salt, hint, size, None)
+}
+
 /// A [`text_field`] for what is, or can be, an alias: `name` says what of the text is one, which
 /// is in italics there too.
 pub fn name_field(
@@ -2168,6 +2738,18 @@ pub fn name_field(
     hint: &str,
     size: Vec2,
     name: impl Fn(&str) -> Name,
+) -> Response {
+    field(ui, text, id_salt, hint, size, Some(&name))
+}
+
+/// A field for one line of text, set as `name` says, or hidden where there is none.
+fn field(
+    ui: &mut Ui,
+    text: &mut String,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    hint: &str,
+    size: Vec2,
+    name: Option<&dyn Fn(&str) -> Name>,
 ) -> Response {
     let t = of(ui);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -2182,10 +2764,12 @@ pub fn name_field(
     let font = TextStyle::Body.resolve(ui.style());
     let ink = ui.visuals().widgets.inactive.text_color();
     let mut set = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
-        ui.fonts_mut(|f| f.layout_job(name(text.as_str()).job(&font, ink)))
+        let set = name.map_or_else(|| text.as_str().into(), |name| name(text.as_str()));
+        ui.fonts_mut(|f| f.layout_job(set.job(&font, ink)))
     };
-    let edit = egui::TextEdit::singleline(text)
-        .layouter(&mut set)
+    let edit = egui::TextEdit::singleline(text);
+    let edit = if name.is_some() { edit.layouter(&mut set) } else { edit.password(true) };
+    let edit = edit
         .id_salt(id_salt)
         .frame(egui::Frame::NONE)
         .hint_text(RichText::new(hint).color(t.text_placeholder))
@@ -2826,6 +3410,23 @@ mod tests {
     fn every_icon_rasterises() {
         let all = [
             Icon::Add,
+            Icon::AiGenerate,
+            Icon::AiLaunch,
+            Icon::AiLabel,
+            Icon::ArrowUp,
+            Icon::Book,
+            Icon::ChevronRight,
+            Icon::Code,
+            Icon::Folder,
+            Icon::Image,
+            Icon::Information,
+            Icon::Recent,
+            Icon::Save,
+            Icon::Send,
+            Icon::Stop,
+            Icon::TrashCan,
+            Icon::Copy,
+            Icon::Undo,
             Icon::ArrowsHorizontal,
             Icon::CaretDown,
             Icon::CaretRight,
@@ -2857,8 +3458,6 @@ mod tests {
             Icon::Pointer,
             Icon::Popup,
             Icon::Reset,
-            Icon::RightPanelClose,
-            Icon::RightPanelOpen,
             Icon::RotateFit,
             Icon::Search,
             Icon::Settings,

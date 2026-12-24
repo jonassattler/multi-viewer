@@ -6,6 +6,7 @@
 //! where that is moved, scaled and converted to, and their labels are tags that keep off one
 //! another. So they are the same in a picture.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -38,6 +39,8 @@ pub(crate) struct Group {
     on: Option<SeriesKey>,
     /// They are over a heat map, which would hide what is under its lines.
     over: bool,
+    /// An AI had a part in them, which each says.
+    ai: bool,
     /// A place of theirs in the plot's: multiplied by the first, and the second added.
     x: [f64; 2],
     y: [f64; 2],
@@ -45,12 +48,21 @@ pub(crate) struct Group {
 
 impl PartialEq for Group {
     fn eq(&self, other: &Group) -> bool {
-        let of = |g: &Group| (g.of, g.on, g.over, g.x, g.y);
+        let of = |g: &Group| (g.of, g.on, g.over, g.ai, g.x, g.y);
         of(self) == of(other) && Arc::ptr_eq(&self.all, &other.all)
     }
 }
 
 impl Group {
+    /// A label of theirs as it is written beside what it is of. There is no room for the AI label
+    /// in it, so it is said in words.
+    pub fn label<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        match self.ai && !text.is_empty() {
+            true => format!("AI: {text}").into(),
+            false => text.into(),
+        }
+    }
+
     /// Where one is on the plot: what it says of the axes that count.
     fn place(&self, h: &Highlight) -> (Option<Span>, Option<Span>) {
         let to = |[by, add]: [f64; 2]| move |v: f64| v * by + add;
@@ -104,6 +116,7 @@ impl App {
                 all: d.all_highlights()?.clone(),
                 on: here.then_some(source),
                 over,
+                ai: self.is_by_ai(d.id),
                 x: [self.x_axis(source).by, self.time_shift(source, offsets)],
                 y,
             })
@@ -129,6 +142,7 @@ impl App {
                 all: d.all_highlights()?.clone(),
                 on: None,
                 over: false,
+                ai: self.is_by_ai(d.id),
                 x: [1.0, self.time_shift(source, offsets) - offset],
                 y: [1.0, 0.0],
             })
@@ -146,10 +160,11 @@ impl App {
         let d = self.result(of)?;
         let h = d.highlights().get(n)?;
         let source = self.label(d.source.series()?).to_string();
-        let found = format!("{} · {source}", d.name);
-        let lines = [h.label.as_str(), h.note.as_str(), found.as_str()];
+        let lines = [h.label.as_str(), h.note.as_str(), d.name.as_str()];
         let lines: Vec<&str> = lines.into_iter().filter(|l| !l.is_empty()).collect();
-        Some(Name::plain(lines.join("\n")))
+        let found = Name::plain(lines.join("\n"));
+        let found = if self.is_by_ai(d.id) { found.by_ai() } else { found };
+        Some(found.with(&format!(" · {source}")))
     }
 }
 
@@ -177,7 +192,7 @@ pub(crate) fn put_on(
         };
         for (n, h) in group.all.iter().enumerate() {
             let (x, y) = group.place(h);
-            if let Some(id) = put(f, x, y, h, line, dark) {
+            if let Some(id) = put(f, x, y, h, &group.label(&h.label), line, dark) {
                 if group.over {
                     let _ = f.set_reference_bool(id, "over", true);
                 }
@@ -193,6 +208,7 @@ fn put(
     x: Option<Span>,
     y: Option<Span>,
     h: &Highlight,
+    label: &str,
     line: Option<i32>,
     dark: bool,
 ) -> Option<i32> {
@@ -207,17 +223,17 @@ fn put(
     let id = match (x, y) {
         (None, None) => return None,
         (Some(Span::At(x)), Some(Span::At(y))) => {
-            let id = f.add_point(x, y, &h.label).ok()?;
+            let id = f.add_point(x, y, label).ok()?;
             let _ = f.set_reference_bool(id, "over", true);
             let _ = f.set_reference_number(id, "width", 2.0);
             // Its middle as the pane is: the line does not run through it.
             let _ = f.set_reference_colour(id, "fill", Some(rgba(t.background, 0.6)));
             id
         }
-        (Some(Span::At(x)), None) => f.add_rule(Axis::X, x, &h.label).ok()?,
-        (None, Some(Span::At(y))) => f.add_rule(Axis::Y, y, &h.label).ok()?,
+        (Some(Span::At(x)), None) => f.add_rule(Axis::X, x, label).ok()?,
+        (None, Some(Span::At(y))) => f.add_rule(Axis::Y, y, label).ok()?,
         _ => {
-            let id = f.add_box(ends(x), ends(y), &h.label).ok()?;
+            let id = f.add_box(ends(x), ends(y), label).ok()?;
             let _ = f.set_reference_colour(id, "fill", Some(rgba(t.post_highlight, REGION)));
             id
         }

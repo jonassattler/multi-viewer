@@ -1148,6 +1148,70 @@ fn convertible(m: Measure, src: &Unit) -> Vec<(&'static str, f64)> {
         .collect()
 }
 
+/// Some units that values in `src` can be shown in, as they are written.
+pub fn choices_for(src: &Unit) -> Vec<String> {
+    let Some(m) = classify(src) else { return Vec::new() };
+    let menu = || menu_picks(m).into_iter().filter(|p| pick_for(src, &p.label()).is_some());
+    let mut all: Vec<String> = match m.is_menu() {
+        true => menu().map(|p| shown(&p.label())).collect(),
+        false => convertible(m, src).into_iter().map(|(label, _)| shown(label)).collect(),
+    };
+    all.dedup();
+    all.truncate(12);
+    all
+}
+
+/// What values in `src` are shown in `to` by, a unit as somebody writes it: one that the menus have,
+/// if they do, or else one of the user's own with the factor between the two. None where the two are
+/// not of one quantity.
+pub fn pick_for(src: &Unit, to: &str) -> Option<UnitPick> {
+    let to = to.trim();
+    let same = |label: &str| shown(label) == shown(to);
+    let unit = Unit::from_raw(to);
+    if let Some(m) = classify(src).filter(|m| m.is_menu()) {
+        let code = src.ucum.as_deref()?;
+        let picks = menu_picks(m);
+        // `g` is what an acceleration is a multiple of there, and no gram.
+        let by_label = picks.iter().find(|p| same(&p.label()));
+        let found = by_label
+            .or_else(|| picks.iter().find(|p| unit.ucum.is_some() && p.ucum() == unit.ucum));
+        if let Some(pick) = found {
+            return convert_factor(code, pick).map(|_| pick.clone());
+        }
+    } else if let Some(m) = classify(src) {
+        if let Some((label, factor)) = convertible(m, src).into_iter().find(|(l, _)| same(l)) {
+            return Some(UnitPick::Custom { label: label.to_owned(), factor });
+        }
+    }
+    let factor = factor_between(src, &unit).filter(|f| f.is_finite() && *f != 0.0)?;
+    Some(UnitPick::Custom { label: to.to_owned(), factor })
+}
+
+/// Everything that can be picked for one of the six.
+fn menu_picks(m: Measure) -> Vec<UnitPick> {
+    use {ForceUnit as F, LengthUnit as L, TimeUnit as T};
+    let (lengths, times) = ([L::M, L::Mm, L::Km], [T::S, T::Min, T::H]);
+    let forces = [F::N, F::kN];
+    let each = |of: &dyn Fn(L, T) -> UnitPick| -> Vec<UnitPick> {
+        lengths.iter().flat_map(|&l| times.map(|t| of(l, t))).collect()
+    };
+    match m {
+        Measure::Displacement => lengths.map(UnitPick::Displacement).to_vec(),
+        Measure::Speed => each(&UnitPick::Speed),
+        Measure::Acceleration => {
+            let mut all = vec![UnitPick::Acceleration(AccelMode::G, L::M, T::S)];
+            all.extend(each(&|l, t| UnitPick::Acceleration(AccelMode::Base, l, t)));
+            all
+        }
+        Measure::Force => forces.map(UnitPick::Force).to_vec(),
+        Measure::Torque => {
+            forces.iter().flat_map(|&f| lengths.map(|l| UnitPick::Torque(f, l))).collect()
+        }
+        Measure::Frequency => times.map(UnitPick::Frequency).to_vec(),
+        _ => Vec::new(),
+    }
+}
+
 /// A dropdown of the units of a quantity outside the six; choosing one bakes in the ratio
 /// between the series' own unit and it: the pick then behaves like any custom one.
 fn catalog_menu(ui: &mut Ui, m: Measure, src: &Unit, conv: &mut UnitConvert) {
@@ -1231,6 +1295,40 @@ mod tests {
 
     fn u(raw: &str) -> Unit {
         Unit::from_raw(raw)
+    }
+
+    #[test]
+    fn a_unit_that_somebody_writes_is_one_of_the_menus_or_one_of_their_own() {
+        let factor = |from: &str, to: &str| {
+            let pick = pick_for(&u(from), to)?;
+            match &pick {
+                UnitPick::Custom { factor, .. } => Some(*factor),
+                pick => convert_factor(u(from).ucum.as_deref()?, pick),
+            }
+        };
+        let is = |from: &str, to: &str, f: f64| {
+            let found = factor(from, to);
+            assert!(found.is_some_and(|x| (x / f - 1.0).abs() < 1e-9), "{from} {to}: {found:?}");
+        };
+        is("m/s", "km/h", 3.6);
+        is("km/h", " m/s ", 1.0 / 3.6);
+        is("m", "mm", 1000.0);
+        is("N", "kN", 0.001);
+        is("m/s2", "g", 1.0 / 9.80665);
+        // Not in the menus, but of the same quantity.
+        is("m", "cm", 100.0);
+        assert!(!matches!(pick_for(&u("m/s"), "km/h"), Some(UnitPick::Custom { .. })));
+        assert!(matches!(pick_for(&u("m"), "cm"), Some(UnitPick::Custom { .. })));
+        // The derivative of a speed is an acceleration, and is told to be one.
+        is("km/h/s", "m/s2", 1.0 / 3.6);
+        assert!(choices_for(&u("km/h/s")).contains(&shown("m/s²")));
+        for from in ["km/h/s", "km/h", "N", "deg", "Pa"] {
+            let all = choices_for(&u(from));
+            assert!(!all.is_empty() && all.iter().all(|to| factor(from, to).is_some()), "{all:?}");
+        }
+        for (from, to) in [("m", "s"), ("N", "km/h"), ("m", "nonsense"), ("V", "")] {
+            assert_eq!(pick_for(&u(from), to), None, "{from} {to}");
+        }
     }
 
     #[test]

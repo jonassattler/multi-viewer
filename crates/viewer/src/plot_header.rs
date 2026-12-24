@@ -6,6 +6,7 @@ use egui::{
     Ui, UiBuilder, Vec2,
 };
 
+use crate::ai::pane::{ASK_AI, ASK_AI_HINT};
 use crate::analysis::layout::is_here;
 use crate::analysis::{arrange, Act};
 use crate::app::{Action, App, LineColour, Selection};
@@ -408,6 +409,12 @@ pub(crate) fn plot_menu(
             }
         });
         seen.push(("Post Processing".to_owned(), scripts.rect));
+        let ask = carbon::menu_item(ui, ASK_AI);
+        seen.push((ASK_AI.to_owned(), ask.rect));
+        if ask.hint(ASK_AI_HINT).clicked() {
+            acts.push(Action::AskAi(members.iter().map(|&key| key.into()).collect()));
+            ui.close();
+        }
         if let Some(Pins { pointed, any }) = pins {
             let there = pointed.is_some();
             let pin = ui.add_enabled_ui(there, |ui| carbon::menu_item(ui, "Pin Cursor")).inner;
@@ -470,6 +477,11 @@ pub(crate) fn header(
 ) {
     let header = it.header;
     let here = is_here(item.id);
+    // What an AI had a part in is lit in its bar, and not on the plot, whose colours are the data's.
+    if !item.members.is_empty() && item.members.iter().all(|key| app.is_by_ai(key.file)) {
+        let t = carbon::of(ui);
+        carbon::ai_row(ui.painter(), t, header, t.ai_aura_start_sm);
+    }
     if item.collapsed || here {
         // Its figures are gone, and the grip beside them with them: the header is it. In the
         // Analysis tab it is always, as the plots need the width.

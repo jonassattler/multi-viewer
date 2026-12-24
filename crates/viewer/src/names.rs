@@ -13,6 +13,7 @@ use tsmodel::SeriesInfo;
 
 use crate::app::App;
 use crate::carbon;
+use crate::colourmap::on_top_of;
 use crate::files::{FileId, OpenFile, SeriesKey};
 use crate::post::{MadeOf, ScriptKind};
 use crate::search::Pattern;
@@ -33,7 +34,13 @@ pub struct Name {
     aliases: Vec<Range<usize>>,
     /// Which of them say what a script made, and what that is.
     made: Vec<(Range<usize>, ScriptKind)>,
+    /// Which of them say that an AI had a part in it.
+    ai: Vec<Range<usize>>,
 }
+
+/// What is after the name of something an AI had a part in: Carbon's AI label, as far as a text can
+/// have one.
+const BY_AI: &str = "AI";
 
 impl Name {
     pub fn plain(text: impl Into<String>) -> Name {
@@ -44,7 +51,7 @@ impl Name {
         let text = text.into();
         let all = 0..text.len();
         let aliases = if text.is_empty() { Vec::new() } else { vec![all] };
-        Name { aliases, text, made: Vec::new() }
+        Name { aliases, text, ..Name::default() }
     }
 
     /// The same as what a script made: all of it.
@@ -56,6 +63,35 @@ impl Name {
     /// What of it says what a script made.
     pub fn of_scripts(&self) -> impl Iterator<Item = (&str, ScriptKind)> {
         self.made.iter().map(|(range, kind)| (&self.text[range.clone()], *kind))
+    }
+
+    /// The same, and that an AI had a part in it.
+    #[must_use]
+    pub fn by_ai(mut self) -> Name {
+        self.text.push(' ');
+        let at = self.text.len();
+        self.text.push_str(BY_AI);
+        self.ai.push(at..self.text.len());
+        self
+    }
+
+    /// The same without that, where a label says it that is drawn beside it.
+    #[must_use]
+    pub fn without_ai(mut self) -> Name {
+        while let Some(ai) = self.ai.pop() {
+            let gap = ai.start - 1..ai.end;
+            self.text.replace_range(gap.clone(), "");
+            let left = |at: usize| if at >= gap.end { at - gap.len() } else { at.min(gap.start) };
+            let moved = |r: &mut Range<usize>| *r = left(r.start)..left(r.end);
+            self.aliases.iter_mut().for_each(moved);
+            self.made.iter_mut().for_each(|(r, _)| *r = left(r.start)..left(r.end));
+        }
+        self
+    }
+
+    /// Whether it says so.
+    pub fn is_by_ai(&self) -> bool {
+        !self.ai.is_empty()
     }
 
     /// A name after its alias, if it has one.
@@ -116,6 +152,7 @@ impl Name {
         self.text.push_str(&next.text);
         self.aliases.extend(next.aliases.iter().map(|a| a.start + at..a.end + at));
         self.made.extend(next.made.iter().map(|(a, kind)| (a.start + at..a.end + at, *kind)));
+        self.ai.extend(next.ai.iter().map(|a| a.start + at..a.end + at));
         self
     }
 
@@ -178,7 +215,7 @@ impl Name {
         // Where one of them begins or ends.
         let made = || self.made.iter().filter(|_| ground.is_some());
         let mut cuts: Vec<usize> = [0, self.text.len()].into();
-        let all = self.aliases.iter().chain(marks).chain(made().map(|(r, _)| r));
+        let all = self.aliases.iter().chain(marks).chain(made().map(|(r, _)| r)).chain(&self.ai);
         cuts.extend(all.flat_map(|r| [r.start, r.end]));
         cuts.sort_unstable();
         cuts.dedup();
@@ -200,6 +237,15 @@ impl Name {
             }
             if within(marks, part[0]) {
                 mark(&mut format);
+            }
+            if within(&self.ai, part[0]) {
+                // The label as it is under the pointer: a text has no outline.
+                format.font_id = carbon::semibold(format.font_id.size * 0.75);
+                format.valign = egui::Align::Center;
+                if format.color != Color32::PLACEHOLDER {
+                    format.background = format.color;
+                    format.color = on_top_of(format.color);
+                }
             }
             job.append(&self.text[part[0]..part[1]], 0.0, format);
         }
@@ -235,6 +281,7 @@ impl Name {
                     text::moved(std::slice::from_ref(r), gap).into_iter().map(|r| (r, *kind))
                 })
                 .collect(),
+            ai: text::moved(&self.ai, gap),
         };
         let wide = |gap: Option<&Range<usize>>| match gap {
             Some(gap) => cut(gap).width(ctx, font),
@@ -342,6 +389,17 @@ impl Aliases {
         let own = own.map(|(series, a)| (Named::Series(SeriesKey { file, series }), a));
         self.given.extend(own);
         self.changes += 1;
+    }
+
+    /// Have them as they were in `was`.
+    pub(crate) fn restore(&mut self, was: &Aliases) {
+        self.given.clone_from(&was.given);
+        self.changes += 1;
+    }
+
+    /// Whether these are the same ones, however they came to be.
+    pub(crate) fn same(&self, other: &Aliases) -> bool {
+        self.given == other.given
     }
 
     pub fn retain(&mut self, stays: impl Fn(Named) -> bool) {
@@ -482,7 +540,15 @@ impl App {
 
     /// A series' name, after its alias.
     pub fn series_name(&self, key: SeriesKey) -> Name {
-        self.after_alias(key, self.own_name(key))
+        self.marked_if_ai(key, self.after_alias(key, self.own_name(key)))
+    }
+
+    /// A name of a series, and that an AI had a part in it if one did.
+    pub fn marked_if_ai(&self, key: SeriesKey, name: Name) -> Name {
+        match self.is_by_ai(key.file) {
+            true => name.by_ai(),
+            false => name,
+        }
     }
 
     /// The name a series has: of what a script made, what that is after its source.
@@ -532,7 +598,8 @@ impl App {
             Some(groups) => Name::plain(groups).with(WITHIN).and(&self.own_name(key)),
             None => self.own_name(key),
         };
-        self.after_alias(key, name).with(&units::in_brackets(info.unit.label()))
+        let name = self.marked_if_ai(key, self.after_alias(key, name));
+        name.with(&units::in_brackets(info.unit.label()))
     }
 
     /// What a plot's legend calls a series, as Options says.
@@ -549,7 +616,8 @@ impl App {
         Parts {
             file: [name, alias],
             groups: self.groups_before(key).map(str::to_owned),
-            series: [self.own_name(key), self.short_name(key)],
+            series: [self.own_name(key), self.short_name(key)]
+                .map(|name| self.marked_if_ai(key, name)),
             unit: unit.to_owned(),
         }
     }

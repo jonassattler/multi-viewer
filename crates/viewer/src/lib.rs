@@ -1,7 +1,9 @@
 //! multi-viewer as a library: the egui app, for the binary and for tests that drive it.
 //!
 //! - [`app`]: state, actions and the frame;
-//! - [`tree`]: the left panel, [`pane`]: the plots, [`inspector`]: the right panel;
+//! - [`tree`]: the left panel, [`pane`]: the plots, [`inspector`]: the details at the right,
+//!   [`rail`]: what opens those or the chat;
+//! - [`ai`]: the assistant: the chat with it, and the tools it has;
 //! - [`geo`]: where series were recorded: the map over the plots, and what asks for it;
 //! - [`slider`]: the range slider the timeline is, and those of the map;
 //! - [`layout`]: the plot stack as a model, [`search`]: wildcards;
@@ -21,6 +23,7 @@
 
 pub mod about;
 pub mod advanced;
+pub mod ai;
 pub mod analysis;
 pub mod app;
 pub mod carbon;
@@ -44,6 +47,7 @@ mod pixels;
 pub mod plot_header;
 pub mod plot_settings;
 pub mod post;
+pub mod rail;
 mod same;
 pub mod search;
 pub mod self_test;

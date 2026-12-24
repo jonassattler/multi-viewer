@@ -43,7 +43,7 @@ use crate::geo::Kind;
 use crate::layout::{Dragged, GroupMode};
 use crate::names::{FilePart, Legend, Named, SeriesPart};
 use crate::pane::rows_of;
-use crate::settings::{LineMode, Theme};
+use crate::settings::{LineMode, Side, Theme};
 use crate::style::{self, Interp, LineStyle, Marks};
 use crate::tab::Tab;
 use crate::tree::Row;
@@ -133,6 +133,7 @@ impl Walk {
     fn idle(&self) -> bool {
         self.app.jobs.busy() == 0
             && !self.app.post.busy()
+            && !self.app.ai.busy()
             && self
                 .app
                 .files
@@ -1163,6 +1164,7 @@ pub fn run(dir: &Path) -> usize {
             Some(bare) => {
                 right_panel_sets(&mut walk, key, bare);
                 right_panel_keeps(&mut walk);
+                ai_chat(&mut walk, key);
             }
             None => walk.check(false, "a test file has a series without a unit"),
         }
@@ -2446,6 +2448,10 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
 
     // --- the dialog
     let before = walk.app.settings.clone();
+    // What the AI wrote for the person at this computer is not read.
+    let mut own = before.clone();
+    own.ai.folder = folder.join("llm").display().to_string();
+    walk.app.set_settings(own);
     if let Some(options) = walk.app.chrome.options {
         walk.click(options.center(), left);
     }
@@ -4343,12 +4349,85 @@ fn right_panel_keeps(walk: &mut Walk) {
     walk.settle();
 }
 
-/// The right panel: collapsed and opened; Shift, Offset and Scale set back one by one; and
+/// The AI chat, with a server that says what it is given to: asked for the first time, a series
+/// plotted by it, and that undone.
+fn ai_chat(walk: &mut Walk, series: SeriesKey) {
+    use crate::ai::chat::Entry;
+    use crate::ai::Link;
+    use llm::fake::{Answer, Fake};
+    use serde_json::json;
+
+    let left = PointerButton::Primary;
+    let folder =
+        std::env::temp_dir().join(format!("multi-viewer self-test ai {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let before = walk.app.settings.clone();
+    let mut own = before.clone();
+    own.ai = crate::ai::AiSettings { folder: folder.display().to_string(), ..Default::default() };
+    walk.app.set_settings(own);
+    walk.settle();
+    let button = |walk: &Walk, of| walk.app.rail.buttons.iter().find(|(s, _)| *s == of).copied();
+    if let Some((_, button)) = button(walk, Side::Chat) {
+        walk.click(button.center(), left);
+    }
+    let form = walk.app.ai.last.setup.clone();
+    walk.check(
+        walk.app.settings.side == Side::Chat && form.is_some() && walk.app.ai.link == Link::Unset,
+        "the AI Chat opens, and asks for a server before it does anything",
+    );
+    let Ok(fake) = Fake::new() else {
+        walk.check(false, "a server for the chat listens on this computer");
+        return;
+    };
+    let api = llm::Api::OpenAi;
+    fake.models(Answer::whole(200, &json!({"data": [{"id": "self-test"}]})));
+    if let Some(draft) = &mut walk.app.ai.setup {
+        (draft.api, draft.address) = (api, fake.connection(api).address);
+        draft.keep = crate::ai::setup::Keep::Settings;
+    }
+    if let Some(connect) = form.and_then(|form| form.connect) {
+        walk.click(connect.center(), left);
+    }
+    let ready = walk.app.ai.link == Link::Ready;
+    walk.check(ready, "…and is connected to the one that is entered");
+
+    walk.act(Action::RemoveAll);
+    let id = format!("{}:{}", series.file, series.series.0);
+    fake.answers([
+        Answer::reply(api, "", &[("plot", json!({"series": [id]}))]),
+        Answer::reply(api, "It is **plotted**.", &[]),
+    ]);
+    if let Some(input) = walk.app.ai.last.input {
+        walk.click(input.center(), left);
+    }
+    walk.frame(vec![Event::Text("Plot it".into())]);
+    walk.frame(vec![key(egui::Key::Enter)]);
+    walk.settle();
+    let entries = walk.app.ai.chat.as_ref().map(|chat| chat.entries.clone()).unwrap_or_default();
+    walk.check(
+        matches!(&entries[..], [Entry::User { .. }, Entry::Did(_), Entry::Said(_)])
+            && walk.app.pane.model.item_of(series).is_some(),
+        &format!("what is asked for is done, and told: {} entries", entries.len()),
+    );
+    let undo = walk.app.ai.last.undo.first().copied();
+    if let Some((_, undo)) = undo {
+        walk.click(undo.center(), left);
+    }
+    walk.check(undo.is_some() && walk.app.pane.model.is_empty(), "…and Undo takes it back");
+    walk.app.ai.act(crate::ai::Act::New);
+    walk.app.set_settings(before);
+    walk.settle();
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The right panel: closed and opened; Shift, Offset and Scale set back one by one; and
 /// `bare`, which has no unit, not converted until it is given one in the Issues.
 fn right_panel_sets(walk: &mut Walk, key: SeriesKey, bare: SeriesKey) {
     let left = PointerButton::Primary;
     let stack = walk.app.pane.last.stack;
-    let button = walk.app.inspector.collapse;
+    let button =
+        |walk: &Walk| walk.app.rail.buttons.iter().find(|(s, _)| *s == Side::Info).copied();
+    let there = button(walk);
     // The first line of each panel, the plots' being its bar.
     let heads = |walk: &Walk| {
         let bar = walk.app.pane.last.bar[0];
@@ -4357,23 +4436,24 @@ fn right_panel_sets(walk: &mut Walk, key: SeriesKey, bare: SeriesKey) {
     };
     for open in [false, true] {
         let first = heads(walk);
+        let same = first.iter().flatten().all(|h| Some(*h) == first[0]);
         walk.check(
-            first[0].is_some() && first.iter().all(|h| *h == first[0]),
-            &format!("the first lines of the three panels are one line: {first:?}"),
+            same && first.iter().flatten().count() == if open { 2 } else { 3 },
+            &format!("the first lines of the panels are one line: {first:?}"),
         );
-        if let Some(button) = walk.app.inspector.collapse {
+        if let Some((_, button)) = there {
             walk.click(button.center(), left);
         }
         walk.settle();
         walk.check(
-            button.is_some() && walk.app.inspector.collapse == button,
-            "…and the button that collapses the right one stays where it is",
+            there.is_some() && button(walk) == there,
+            "…and the button of the right one stays where it is",
         );
         let now = walk.app.pane.last.stack;
         let wider = now.width() > stack.width() + 100.0;
         walk.check(
-            walk.app.settings.info_collapsed != open && wider != open,
-            &format!("its button {} the right panel", if open { "opens" } else { "collapses" }),
+            (walk.app.settings.side == Side::Info) == open && wider != open,
+            &format!("its button {} the right panel", if open { "opens" } else { "closes" }),
         );
     }
 
@@ -4712,8 +4792,11 @@ fn controls(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], many: FileId) {
             let near = |p: f64, q: f64| (p - q).abs() < 1e-6 * (want[1] - want[0]);
             near(*lo, want[0]) && near(*hi, want[1])
         });
+        // The same window, but for how the width of the plot rounds it.
+        let now = walk.view_of(a);
+        let same = (0..2).all(|i| (now[i] - x[i]).abs() < 1e-9 * (x[1] - x[0]));
         walk.check(
-            right && shown.iter().any(Option::is_some) && walk.view_of(a)[..2] == x[..2],
+            right && shown.iter().any(Option::is_some) && same,
             &format!("with an axis each, every one is fitted to its own points: {fitted:?}"),
         );
         walk.double_click(at(0.5, 0.5));

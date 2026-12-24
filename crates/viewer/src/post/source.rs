@@ -16,19 +16,12 @@ const MOST: u64 = 256 * 1024;
 /// after the folder of its kind.
 pub fn scripts_in(folder: &Path) -> std::io::Result<Vec<String>> {
     std::fs::read_dir(folder)?;
-    let mut all = Vec::new();
-    for kind in ScriptKind::ALL.map(ScriptKind::folder) {
-        // Not every one of them has to be there.
-        let there = std::fs::read_dir(folder.join(kind)).into_iter().flatten().flatten();
-        let names = there.filter_map(|e| e.file_name().into_string().ok()).filter(|name| {
-            let python = Path::new(name).extension().is_some_and(|x| x.eq_ignore_ascii_case("py"));
-            python && !name.starts_with(['_', '.'])
-        });
-        let mut names: Vec<String> = names.map(|name| format!("{kind}/{name}")).collect();
-        names.sort();
-        all.extend(names);
-    }
-    Ok(all)
+    // Not every one of these folders has to be there.
+    let kinds = ScriptKind::ALL.into_iter().map(ScriptKind::folder);
+    let files = kinds.flat_map(|kind| super::python_files(folder, kind, false));
+    let is_script =
+        |place: &String| !place.rsplit('/').next().unwrap_or("").starts_with(['_', '.']);
+    Ok(files.map(|(place, _)| place).filter(is_script).collect())
 }
 
 /// The text of one script at a time, read when another is shown and not at every frame.
@@ -55,6 +48,11 @@ impl Source {
         self.text = text_of(path).map_err(|e| format!("{} cannot be read: {e}", path.display()));
     }
 
+    /// A text that is in no file as it is.
+    pub fn of_text(text: String) -> Source {
+        Source { of: None, text: Ok(text) }
+    }
+
     /// What is shown: the script, or why it is not.
     pub fn text(&self) -> Result<&str, &str> {
         self.text.as_deref().map_err(String::as_str)
@@ -63,9 +61,26 @@ impl Source {
     /// The text in a field `height` tall, or only as tall as it is where it may `shrink`: it
     /// scrolls both ways, and what is in it can be selected and copied.
     pub fn show(&self, ui: &mut Ui, id: &str, height: f32, shrink: bool) -> egui::Response {
+        self.show_of(ui, id, height, shrink, None)
+    }
+
+    /// The same, and where it is `by_ai` as Carbon has a text area that an AI filled: it is lit from
+    /// below, and the line under it is that of the AI. Once a person has checked it that is gone.
+    /// The number is how much room the text leaves at the right, where an AI label may stand.
+    pub fn show_of(
+        &self,
+        ui: &mut Ui,
+        id: &str,
+        height: f32,
+        shrink: bool,
+        by_ai: Option<i8>,
+    ) -> egui::Response {
         let fill = ui.visuals().widgets.inactive.weak_bg_fill;
         let frame = egui::Frame::new().fill(fill).corner_radius(CornerRadius::ZERO);
+        let mut light = None;
+        let inside = Margin { right: 8 + by_ai.unwrap_or(0), ..Margin::same(8) };
         let shown = frame.show(ui, |ui| {
+            light = by_ai.map(|_| ui.painter().add(egui::Shape::Noop));
             // On the field's own ground, and so is the track of the scroll bars.
             let v = ui.visuals_mut();
             v.text_edit_bg_color = Some(fill);
@@ -82,7 +97,7 @@ impl Source {
                             .font(carbon::mono(carbon::LABEL))
                             .desired_width(f32::INFINITY)
                             .desired_rows(1)
-                            .frame(egui::Frame::new().inner_margin(Margin::same(8)));
+                            .frame(egui::Frame::new().inner_margin(inside));
                         ui.add(view);
                     }
                     Err(why) => {
@@ -95,6 +110,12 @@ impl Source {
                     }
                 });
         });
+        if let Some(light) = light {
+            let (t, rect) = (carbon::of(ui), shown.response.rect);
+            ui.painter().set(light, carbon::aura(rect, 0.0, t.ai_aura_start_sm));
+            let line = egui::Stroke::new(1.0, t.ai_border_strong);
+            ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, line);
+        }
         shown.response
     }
 }
@@ -128,6 +149,18 @@ mod tests {
             std::fs::write(folder.join(name), name).unwrap();
         }
         let found = ["timeseries/a.PY", "timeseries/b.py", "analysis/a.py"];
+        assert_eq!(scripts_in(&folder).unwrap(), found);
+
+        // Those in folders of the user's own come after those beside these.
+        for deeper in ["timeseries/a/x", "timeseries/_no", "timeseries/a/__pycache__"] {
+            std::fs::create_dir_all(folder.join(deeper)).unwrap();
+            std::fs::write(folder.join(deeper).join("c.py"), "").unwrap();
+        }
+        std::fs::write(folder.join("timeseries/a/z.py"), "").unwrap();
+        let nested = ["timeseries/a/z.py", "timeseries/a/x/c.py"];
+        let found = [&found[..2], &nested[..], &found[2..]].concat();
+        assert_eq!(scripts_in(&folder).unwrap(), found);
+        std::fs::write(folder.join("analysis/_z.py"), "").unwrap();
         assert_eq!(scripts_in(&folder).unwrap(), found);
 
         let mut source = Source::default();

@@ -169,6 +169,7 @@ impl App {
                     self.notify(why.says(Holds::Tables), false);
                 }
             }
+            Act::Order(id, to) => self.kpi.pages.reorder(id, to),
             // Tables have no axes.
             Act::Link(..) | Act::Arrange(..) | Act::Log(..) => {}
         }
@@ -208,7 +209,8 @@ impl App {
         let called = |of: Named, name: String| {
             self.aliases.of(of).map_or_else(|| Name::plain(name), Name::alias)
         };
-        let made = |d: &Derived| called(Named::Series(d.key()), d.label());
+        let made =
+            |d: &Derived| self.marked_if_ai(d.key(), called(Named::Series(d.key()), d.label()));
         let root = self.root_of(d.source);
         let mut path = vec![(
             Role::File,
@@ -254,6 +256,7 @@ impl App {
                 kpis: d.kpis().cloned(),
                 state: self.state_of(d),
                 colours: self.row_colours(d),
+                ai: self.is_by_ai(d.id),
             })
         });
         let percent = self.settings.relative_percent;

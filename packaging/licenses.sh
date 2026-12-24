@@ -52,7 +52,7 @@ section() { # <title> <file>
     echo "following fonts, icons and libraries, under the licences given with each."
     echo
     section "IBM Plex Sans, IBM Plex Sans Condensed and IBM Plex Mono (https://github.com/IBM/plex)" "$assets/fonts/OFL.txt"
-    section "Icons of @carbon/icons and colours of @carbon/charts (https://github.com/carbon-design-system), some icons mirrored, turned or in part" "$assets/icons/LICENSE"
+    section "Icons of @carbon/icons and colours of @carbon/charts and @carbon/themes (https://github.com/carbon-design-system), some icons mirrored, turned or in part" "$assets/icons/LICENSE"
     section "Hack (https://github.com/source-foundry/Hack)" "$(of epaint_default_fonts fonts/Hack-Regular.txt)"
     section "Apache Arrow and Parquet (https://github.com/apache/arrow-rs), their notice" "$(of parquet NOTICE.txt)"
     section "Parts of hdf5-pure that follow HDF5 (https://github.com/HDFGroup/hdf5)" "$(of hdf5-pure LICENSE-HDF5)"

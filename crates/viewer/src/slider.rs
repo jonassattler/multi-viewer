@@ -364,9 +364,11 @@ impl Slider {
         fill(p, ends.map(|at| Rect::from_min_size(at, across)), ink);
     }
 
-    /// The track itself, under everything on it.
+    /// The track itself, under everything on it: of the colour of a field, which is another one in a
+    /// menu.
     pub fn paint_ground(&self, ui: &Ui) {
-        fill(ui.painter(), [self.track], carbon::of(ui).field_01);
+        let ground = ui.visuals().text_edit_bg_color.unwrap_or(carbon::of(ui).field_01);
+        fill(ui.painter(), [self.track], ground);
     }
 
     /// The pieces of a bracket at `x`, opening to the end with `way` 1 and to the beginning with -1:

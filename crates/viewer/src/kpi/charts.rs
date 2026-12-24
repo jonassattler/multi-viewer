@@ -882,6 +882,7 @@ pub(super) mod tests {
                 kpis: Some(kpis.collect()),
                 state: super::super::table::State::Ready,
                 colours: [Color32::from_gray(i as u8), Color32::from_gray(100 + i as u8)],
+                ai: false,
             }
         });
         Table::of(given.collect(), view, |unit| (unit.clone(), 1.0), false)

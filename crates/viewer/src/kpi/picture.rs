@@ -214,6 +214,7 @@ mod tests {
             kpis: (!kpis.is_empty()).then(|| kpis.into()),
             state,
             colours: [Color32::WHITE; 2],
+            ai: false,
         };
         let first = [kpi("Speed", Some(1.0 / 3.0), "km/h"), kpi("a, \"b\"", None, "")];
         let given = vec![

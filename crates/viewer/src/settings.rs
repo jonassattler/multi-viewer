@@ -133,6 +133,18 @@ impl LineWidths {
     }
 }
 
+/// What the panel at the right of the window is, which its rail opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Side {
+    /// None is open.
+    None,
+    /// What is selected, and what is set of it.
+    #[default]
+    Info,
+    /// The chat with the AI.
+    Chat,
+}
+
 /// A file that was opened, and what it was.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Recent {
@@ -174,7 +186,10 @@ pub struct Settings {
     pub relative_percent: bool,
     /// The files that were opened last, the last one first.
     pub recent: Vec<Recent>,
-    /// The right panel is a bar with a button that opens it.
+    /// The panel that is open at the right.
+    pub side: Side,
+    /// What there was before that: whether it is none. Read from older settings alone.
+    #[serde(skip_serializing)]
     pub info_collapsed: bool,
     /// How much of the height the map has over the plots, of 1.
     pub map_share: f32,
@@ -190,6 +205,8 @@ pub struct Settings {
     pub controls: crate::controls::Controls,
     /// The Post Processing dialog: the Python that runs the scripts, and their folder.
     pub post: crate::post::PostSettings,
+    /// The AI: where it is, what it may do unasked, and the folder of its files.
+    pub ai: crate::ai::AiSettings,
     /// Options > Advanced: what a time and a position are called in the user's files.
     pub terms: crate::advanced::SearchTerms,
     /// Additional Options, over the list of files: whether a search finds a series by its alias
@@ -216,6 +233,7 @@ impl Default for Settings {
             legend: Legend::default(),
             relative_percent: false,
             recent: Vec::new(),
+            side: Side::default(),
             info_collapsed: false,
             map_share: crate::geo::map::SHARE,
             map: None,
@@ -224,6 +242,7 @@ impl Default for Settings {
             units: crate::units::UnitsSettings::default(),
             controls: crate::controls::Controls::default(),
             post: crate::post::PostSettings::default(),
+            ai: crate::ai::AiSettings::default(),
             terms: crate::advanced::SearchTerms::default(),
             search_aliases: true,
             export: crate::export::Choices::default(),
@@ -239,6 +258,10 @@ impl Settings {
         if self.version < 1 && self.palette == "safe" {
             self.palette = DEFAULT_PALETTE.to_owned();
         }
+        // There was one panel at the right, which was open or not.
+        if std::mem::take(&mut self.info_collapsed) && self.version < 2 {
+            self.side = Side::None;
+        }
         self.version = VERSION;
         self
     }
@@ -252,7 +275,7 @@ impl Settings {
 }
 
 /// What [`Settings::updated`] makes of older settings.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Carbon's categorical palette ([`crate::carbon::CATEGORICAL`]).
 pub const DEFAULT_PALETTE: &str = "carbon";
@@ -299,6 +322,18 @@ mod tests {
         // the name before.
         assert_eq!(old.legend, Legend { file: FilePart::None, series: SeriesPart::Alias });
         assert!(old.recent.is_empty());
+    }
+
+    #[test]
+    fn the_panel_that_was_closed_before_there_were_two_stays_closed() {
+        let of = |text: &str| ron::from_str::<Settings>(text).unwrap().updated();
+        assert_eq!(of("(version: 1, info_collapsed: true)").side, Side::None);
+        assert_eq!(of("(version: 1, info_collapsed: false)").side, Side::Info);
+        assert_eq!(of("(version: 2, side: Chat)").side, Side::Chat);
+        // It is not said twice: what was opened since stays open.
+        let text = ron::to_string(&of("(version: 1, info_collapsed: true)")).unwrap();
+        assert!(!text.contains("info_collapsed"));
+        assert_eq!(of("(version: 2, side: Info, info_collapsed: true)").side, Side::Info);
     }
 
     #[test]

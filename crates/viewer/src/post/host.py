@@ -1,7 +1,7 @@
 """The viewer's side of the Python process that runs the user's post processing scripts.
 
-The viewer starts Python with the scripts folder as its argument, hands it this file on stdin and
-keeps it running. Messages go both ways, each a line of JSON followed by arrays of float64, little
+The viewer starts Python with two folders as its arguments, that of the scripts and that of the
+drafts, which an AI wrote and nobody saved yet; hands it this file on stdin and keeps it running. Messages go both ways, each a line of JSON followed by arrays of float64, little
 endian, of the lengths its "arrays" lists: the viewer's come on stdin after this file, this one's go
 to stdout. What a script prints goes to stderr, so that it never mixes with them.
 
@@ -42,6 +42,7 @@ import json
 import keyword
 import math
 import os
+import re
 import threading
 import time
 import traceback
@@ -58,6 +59,11 @@ KINDS = {
 }
 # What a script says of itself besides what it does.
 DECLARED = ("NAME", "SETTINGS", "INPUT", "ATTACH")
+# Before the keys of the scripts that the AI wrote and nobody saved yet: they are in another folder.
+DRAFT = "draft:"
+# The line that says that a script is by an AI, and by which. The viewer looks for it as well.
+# With it goes the empty line after it, as it does there.
+AI_LINE = re.compile(rb"^AI_GENERATED[ \t]*=[ \t]*(.*?)[ \t]*(?:\r?\n(?:\r?\n)?|\Z)", re.MULTILINE)
 INPUTS = ("series", "analysis", "any")
 # What KPIs can be of.
 KPI_INPUTS = ("series", "group", "file")
@@ -249,7 +255,7 @@ class Series:
             if not inside.all():
                 values, times = values[inside], times[inside]
                 if len(values) == 0 and not self._empty:
-                    raise Mistake("the series has no samples in the time window")
+                    raise Mistake("the series has no samples in this range of time")
         self.__dict__.setdefault("values", values)
         self.__dict__.setdefault("time", times)
 
@@ -511,6 +517,8 @@ def declared(kind, given, signature, doc):
         "name": name,
         # The first paragraph of the docstring, on one line.
         "description": " ".join((doc or "").strip().split("\n\n")[0].split()),
+        # What it says after that, such as what its settings mean.
+        "notes": " ".join(" ".join((doc or "").strip().split("\n\n")[1:]).split()),
         "settings": settings,
         "input": takes,
         "attach": attach == "time",
@@ -617,12 +625,38 @@ class Plain(importlib.machinery.SourceFileLoader):
         return compile(self.get_data(path), path, "exec", dont_inherit=True)
 
 
-class Beside:
-    """Finds what a script imports out of the scripts folder: beside the script, or else in the
-    folder itself. It is asked last, for the reason the folder this starts in is not searched."""
+def bare(key):
+    """A key without what says that it is a draft's."""
+    return key[len(DRAFT) :] if key.startswith(DRAFT) else key
 
-    def __init__(self, folder):
+
+def kind_of(key):
+    """What the script of a key makes: the first folder it is in."""
+    return bare(key).split("/")[0]
+
+
+def by_ai(text):
+    """What a script says of the AI it is by; None if it is by none."""
+    said = AI_LINE.search(text)
+    if said is None:
+        return None
+    try:
+        value = ast.literal_eval(said.group(1).decode("utf-8", "replace"))
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return ""
+    if isinstance(value, str):
+        return value or None
+    return "" if value else None
+
+
+class Beside:
+    """Finds what a script imports out of the scripts folder: beside the script, or else in one of
+    the folders that is in, up to the scripts folder itself. A draft finds what it would once it is
+    saved, too. It is asked last, for the reason the folder this starts in is not searched."""
+
+    def __init__(self, folder, drafts):
         self.folder = folder
+        self.drafts = drafts
         # The folder of the script at work, and the names of the modules found.
         self.at = None
         self.found = set()
@@ -630,12 +664,29 @@ class Beside:
     def file_of(self, name):
         if self.at is None or "." in name:
             return None
-        for folder in (self.at, self.folder):
+        for folder in self.folders():
             alone, package = os.path.join(folder, name + ".py"), os.path.join(folder, name)
             for file in (alone, os.path.join(package, "__init__.py")):
                 if os.path.isfile(file):
                     return file
         return None
+
+    def folders(self):
+        """Those of the script at work, the innermost first."""
+        for root in (self.drafts, self.folder):
+            try:
+                inside = os.path.relpath(self.at, root) if root else os.pardir
+            except ValueError:
+                continue  # on another drive
+            if inside.split(os.sep)[0] == os.pardir:
+                continue
+            parts = [] if inside == os.curdir else inside.split(os.sep)
+            for n in range(len(parts), -1, -1):
+                yield os.path.join(root, *parts[:n])
+            if root == self.drafts and parts:
+                yield os.path.join(self.folder, parts[0])
+                yield self.folder
+            return
 
     def find_spec(self, name, path=None, target=None):
         file = None if path is not None else self.file_of(name)
@@ -666,7 +717,7 @@ class Script:
     """A script that was imported, and what it declares."""
 
     def __init__(self, scripts, key, version=None):
-        kind, name = key.split("/")
+        kind, name = kind_of(key), key.split("/")[-1]
         self.path = scripts.path_of(key)
         self.version = version
         # What it imported out of the scripts folder: its own, so that it is read afresh with it
@@ -716,18 +767,21 @@ class Script:
 
 
 class Scripts:
-    """The scripts folder: what is in it, and those of its scripts that were imported."""
+    """The scripts folder and that of the drafts: what is in them, and those of their scripts that
+    were imported."""
 
-    def __init__(self, folder, viewer):
+    def __init__(self, folder, drafts, viewer):
         self.folder = folder
-        self.beside = Beside(folder)
+        self.drafts = drafts
+        self.beside = Beside(folder, drafts)
         self.noticed = Noticed(viewer)
         sys.meta_path.insert(0, self.noticed)
         sys.meta_path.append(self.beside)
         self.imported = {}
 
     def path_of(self, key):
-        return os.path.join(self.folder, *key.split("/")) + ".py"
+        folder = self.drafts if key.startswith(DRAFT) else self.folder
+        return os.path.join(folder, *bare(key).split("/")) + ".py"
 
     @contextlib.contextmanager
     def at_work(self, script):
@@ -749,7 +803,7 @@ class Scripts:
 
     def look(self, key):
         """What a script declares, and its version: another one once its text is another, or that of
-        what it imports out of the folder."""
+        what it imports out of the folder. Whether it says that it is by an AI makes no other."""
         path = self.path_of(key)
         self.beside.at = os.path.dirname(path)
         try:
@@ -763,6 +817,7 @@ class Scripts:
                             files[file] = self.read(file)
                             with contextlib.suppress(SyntaxError, ValueError):
                                 trees.append(ast.parse(files[file]))
+            files[path] = AI_LINE.sub(b"", text, count=1)
             digest = hashlib.sha256()
             for file in sorted(files):
                 digest.update(b"%d\n" % len(files[file]) + files[file])
@@ -775,7 +830,7 @@ class Scripts:
         if script is not None and script.version != version:
             del self.imported[key]
         try:
-            return dict(declared_in(key.split("/")[0], tree), version=version)
+            return dict(declared_in(kind_of(key), tree), version=version)
         except Unclear:
             return dict(self.script(key, version).declared, version=version)
 
@@ -814,21 +869,34 @@ class Scripts:
                 self.noticed.names = set()
         return self.imported[key]
 
+    def keys(self, root, kind):
+        """Those of the scripts in a folder and in the folders in it: of each folder its own first."""
+        top, seen = os.path.join(root, kind), set()
+        for folder, folders, files in os.walk(top, followlinks=True):
+            real = os.path.realpath(folder)
+            # A link may lead back to where it is.
+            folders[:] = sorted(f for f in folders if real not in seen and f[:1] not in "_.")
+            if real in seen:
+                continue
+            seen.add(real)
+            inside = os.path.relpath(folder, root).replace(os.sep, "/")
+            for file in sorted(files):
+                name, suffix = os.path.splitext(file)
+                if suffix.lower() == ".py" and not name.startswith(("_", ".")):
+                    yield inside + "/" + name
+
     def describe(self):
-        """Every script of the folder. None is imported that says in plain text what it is."""
+        """Every script of the folders. None is imported that says in plain text what it is."""
         importlib.invalidate_caches()
         found = []
         for kind in KINDS:
-            try:
-                files = sorted(os.listdir(os.path.join(self.folder, kind)))
-            except (FileNotFoundError, NotADirectoryError):
-                continue
-            for file in files:
-                name, suffix = os.path.splitext(file)
-                if suffix.lower() != ".py" or name.startswith(("_", ".")):
-                    continue
-                key = kind + "/" + name
-                entry = {"key": key, "name": name, "kind": kind}
+            keys = list(self.keys(self.folder, kind))
+            if self.drafts:
+                keys += [DRAFT + key for key in self.keys(self.drafts, kind)]
+            for key in keys:
+                entry = {"key": key, "name": key.split("/")[-1], "kind": kind}
+                with contextlib.suppress(OSError):
+                    entry["ai"] = by_ai(self.read(self.path_of(key)))
                 try:
                     entry.update(self.look(key))
                 except (Exception, SystemExit) as e:
@@ -1127,7 +1195,7 @@ def built_in(viewer):
 
 
 def main():
-    folder = sys.argv[1]
+    folder, drafts = sys.argv[1:3]
     # The pipes to the viewer are kept from everything else: what a script or a library of C
     # prints goes to stderr, and a script that reads its input finds it empty.
     requests = os.fdopen(os.dup(0), "rb")
@@ -1158,7 +1226,7 @@ def main():
     )
     viewer = Viewer(np, requests, answers)
     built_in(viewer)
-    scripts = Scripts(folder, viewer)
+    scripts = Scripts(folder, drafts, viewer)
     while True:
         header, _ = read_message(requests, np)
         if header is None:

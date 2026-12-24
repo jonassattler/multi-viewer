@@ -48,6 +48,7 @@ use crate::names::Name;
 use crate::pane;
 use crate::pixels::Pixels;
 use crate::same::Same;
+use crate::settings::Side;
 use crate::slider::{Hold, Marked, Moved, Slider};
 use crate::text;
 
@@ -1130,7 +1131,7 @@ impl MapState {
                 let says = "See what it is made of, and change that, in the panel at the right";
                 if item(ui, "Position…", says) {
                     app.act(Action::Select(Selection::Series(key)));
-                    app.act(Action::CollapseInfo(false));
+                    app.act(Action::ShowSide(Side::Info));
                 }
             }
         });

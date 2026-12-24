@@ -22,6 +22,9 @@ tsmodel.workspace = true
 tsio.workspace = true
 dbc.workspace = true
 basemap.workspace = true
+# With its server for tests: the self-test has a chat with that, which says whether everything a chat
+# needs is there on a computer.
+llm = { workspace = true, features = ["fake"] }
 # The self-test writes a long series to check plots that are made on another thread.
 rpc3.workspace = true
 egui.workspace = true
@@ -49,10 +52,18 @@ flate2.workspace = true
 # The search terms of Options > Advanced.
 regex.workspace = true
 
+# What the AI says, which is Markdown: only its parser. It is drawn here, in the fonts of the rest.
+pulldown-cmark = { version = "0.13", default-features = false }
+# Where the key of the AI's provider is kept: what the system has for passwords.
+keyring = "4"
+
+# To give memory back to the system, and to end what Python started for the AI together with it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # To choose between Wayland and X11, and under Wayland to have files dropped onto the window and an
 # icon for it, neither of which winit 0.30 does.
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland"] }

@@ -31,7 +31,8 @@ pub enum Holds {
 }
 
 impl Holds {
-    const fn first(self) -> ItemId {
+    /// The number before that of its first item.
+    pub(crate) const fn first(self) -> ItemId {
         match self {
             Holds::Plots => 1 << 40,
             Holds::Tables => 1 << 41,
@@ -241,6 +242,21 @@ impl Cell {
         }
     }
 
+    /// Put items where others are: `after` where those of `before` are now.
+    fn put(&mut self, before: &mut Vec<ItemId>, after: &mut Vec<Item>) {
+        match self {
+            Cell::Plot(item) => {
+                if let Some(n) = before.iter().position(|id| *id == item.id) {
+                    before.swap_remove(n);
+                    *item = after.swap_remove(n);
+                }
+            }
+            Cell::Split(split) => {
+                split.parts.iter_mut().for_each(|(_, cell)| cell.put(before, after));
+            }
+        }
+    }
+
     fn find(&mut self, id: ItemId) -> Option<&mut Item> {
         match self {
             Cell::Plot(item) => (item.id == id).then_some(item),
@@ -400,6 +416,37 @@ impl Page {
 
     pub fn plotted(&self) -> Vec<SeriesKey> {
         self.items().into_iter().flat_map(|item| item.members.iter().copied()).collect()
+    }
+
+    /// Its plots as somebody reads the page: a row after the other, each from the left to the right.
+    pub fn read(&self) -> Vec<&Item> {
+        let (mut at, _) = self.lay(Rect::from_min_size(Pos2::ZERO, Vec2::splat(1000.0)));
+        at.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+        // Beside one another are those that begin about as far down as the first of them.
+        let mut row = (0, f32::NEG_INFINITY);
+        let mut rows: Vec<(usize, f32, ItemId)> = Vec::new();
+        for (id, rect) in at {
+            if rect.top() > row.1 + 50.0 {
+                row = (row.0 + 1, rect.top());
+            }
+            rows.push((row.0, rect.left(), id));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        rows.into_iter().filter_map(|(.., id)| self.item(id)).collect()
+    }
+
+    /// Have a plot be the one at that place, as the page is read. The places stay as they are, and
+    /// the others move up.
+    fn reorder(&mut self, id: ItemId, to: usize) {
+        let before: Vec<Item> = self.read().into_iter().cloned().collect();
+        let Some(from) = before.iter().position(|item| item.id == id) else { return };
+        let mut after = before.clone();
+        let item = after.remove(from);
+        after.insert(to.min(after.len()), item);
+        let mut places: Vec<ItemId> = before.iter().map(|item| item.id).collect();
+        if let Some(root) = &mut self.root {
+            root.put(&mut places, &mut after);
+        }
     }
 
     /// Where its plots are in `room`, each with as much of it as it needs, and what is between
@@ -654,6 +701,13 @@ impl Pages {
         self.active_mut().change(|item| item.members.retain(|k| *k != key));
     }
 
+    /// Take a series off every page.
+    pub(crate) fn take_off(&mut self, key: SeriesKey) {
+        for page in &mut self.all {
+            page.change(|item| item.members.retain(|k| *k != key));
+        }
+    }
+
     pub fn remove_item(&mut self, id: ItemId) {
         for page in &mut self.all {
             page.change(|item| {
@@ -788,6 +842,14 @@ impl Pages {
             self.detach(id, key, room)?;
         }
         Ok(())
+    }
+
+    /// Have a plot be the one at that place of its page, counted as that is read.
+    pub fn reorder(&mut self, id: ItemId, to: usize) {
+        let page = self.all.iter_mut().find(|page| page.item(id).is_some());
+        if let Some(page) = page {
+            page.reorder(id, to);
+        }
     }
 
     pub fn arrange(&mut self, id: ItemId, arrangement: Arrangement) {
@@ -1015,6 +1077,35 @@ mod tests {
         let place = Place::Beside(a, Side::Bottom);
         let why = pages.drop(Dragged::Series(key(9)), page, place, ROOM);
         assert_eq!(why, Err(Refused::TooSmall), "six of them need more than there is");
+    }
+
+    #[test]
+    fn a_plot_goes_to_a_place_and_the_places_stay() {
+        // Two beside one another over a third, and right of all that one from top to bottom.
+        let mut pages = with(1);
+        let (page, a) = (pages.active().id, at(&pages, 0));
+        let put = |pages: &mut Pages, n: u32, place: Place| {
+            pages.drop(Dragged::Series(key(n)), page, place, ROOM).unwrap()
+        };
+        put(&mut pages, 1, Place::Beside(a, Side::Bottom));
+        put(&mut pages, 2, Place::Beside(a, Side::Right));
+        put(&mut pages, 3, Place::Edge(Side::Right));
+        assert_eq!(shape(pages.active()), "[[[0|2]/1]|3]");
+        let read = |pages: &Pages| -> Vec<u32> {
+            let all = pages.active().read();
+            all.iter().map(|item| item.members[0].series.0).collect()
+        };
+        assert_eq!(read(&pages), [0, 2, 3, 1], "a row, and what is below it");
+        pages.reorder(at(&pages, 1), 1);
+        assert_eq!(
+            (read(&pages), shape(pages.active())),
+            (vec![0, 1, 2, 3], "[[[0|1]/3]|2]".into())
+        );
+        pages.reorder(at(&pages, 0), 99);
+        assert_eq!(read(&pages), [1, 2, 3, 0]);
+        let before = pages.active().clone();
+        pages.reorder(at(&pages, 1), 0);
+        assert_eq!(*pages.active(), before);
     }
 
     #[test]

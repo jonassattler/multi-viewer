@@ -1,0 +1,30 @@
+[package]
+name = "llm"
+description = "Talks to large language models over the APIs of OpenAI and Anthropic, and has them use tools."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64 = "0.22"
+# Not its usual TLS: that brings Mozilla's list of certificates, whose licence is not among those in
+# packaging/about.toml. The system's own are used instead, which know those of a company as well.
+ureq = { version = "3.6", default-features = false, features = ["gzip", "platform-verifier", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[features]
+# A server for tests and the self-test, which answers with what it was given to.
+fake = []
+
+[dev-dependencies]
+llm = { path = ".", features = ["fake"] }
+
+[lints]
+workspace = true

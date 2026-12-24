@@ -82,21 +82,41 @@ pub(super) fn index(kind: Kind) -> usize {
     usize::from(kind == Kind::Plane)
 }
 
+/// What the channels of either kind of position likely are, or those that `is` has.
+fn likely(
+    app: &App,
+    ds: &Dataset,
+    file: FileId,
+    time: TimeBaseId,
+    is: Option<&Channels>,
+) -> [Option<Channels>; 2] {
+    let unit = |s: &tsmodel::SeriesInfo| app.unit_of(SeriesKey { file, series: s.id }).into_owned();
+    Kind::ALL.map(|kind| match is {
+        Some(is) if is.kind == kind => Some(is.clone()),
+        _ => guess::guess_by(ds, time, kind, app.terms.of(kind), unit),
+    })
+}
+
+/// Of two kinds the one that the user has said what it is called in, or else the first.
+fn first<'a>(app: &App, found: &'a [Option<Channels>; 2]) -> Option<&'a Channels> {
+    let said = |c: &&Channels| app.terms.of(c.kind).iter().any(|terms| !terms.is_empty());
+    let mut likely = found.iter().flatten();
+    likely.clone().find(said).or_else(|| likely.next())
+}
+
+impl App {
+    /// The channels that likely say where a file was at one of its times, by their names and units.
+    pub(crate) fn likely_position(&self, file: FileId, time: TimeBaseId) -> Option<Channels> {
+        first(self, &likely(self, self.dataset(file)?, file, time, None)).cloned()
+    }
+}
+
 impl Edit {
     /// What there is to begin with: the position the time has, or what is likely one.
     fn new(app: &App, ds: &Dataset, file: FileId, time: TimeBaseId) -> Edit {
         let is = app.position(file, time).map(|c| (**c).clone());
-        let unit =
-            |s: &tsmodel::SeriesInfo| app.unit_of(SeriesKey { file, series: s.id }).into_owned();
-        let found = Kind::ALL.map(|kind| match &is {
-            Some(is) if is.kind == kind => Some(is.clone()),
-            _ => guess::guess_by(ds, time, kind, app.terms.of(kind), unit),
-        });
-        // Of two kinds the one that the user has said what it is called in.
-        let said = |c: &&Channels| app.terms.of(c.kind).iter().any(|terms| !terms.is_empty());
-        let mut likely = found.iter().flatten();
-        let first = likely.clone().find(said).or_else(|| likely.next());
-        let first = first.map_or(Kind::LatLon, |c| c.kind);
+        let found = likely(app, ds, file, time, is.as_ref());
+        let first = first(app, &found).map_or(Kind::LatLon, |c| c.kind);
         let picks = found.map(|found| match found {
             Some(c) => [c.x, c.y].map(|ids| ids.into_iter().map(Some).collect()),
             None => [vec![None], vec![None]],

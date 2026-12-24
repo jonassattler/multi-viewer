@@ -109,7 +109,10 @@ impl Widths {
         let font = carbon::sans(carbon::BODY);
         let heavy = carbon::semibold(carbon::BODY);
         let label = |name: &Name, font: &FontId| width(ctx, name.job(font, ink));
-        let own = |r: &table::Row| label(&written(&r.label), &font) + DOT + DOT_GAP + PAD;
+        let own = |r: &table::Row| {
+            let ai = if r.ai { carbon::AI_MINI + DOT_GAP } else { 0.0 };
+            label(&written(&r.label).without_ai(), &font) + ai + DOT + DOT_GAP + PAD
+        };
         let corner = label(&written(&table.corner), &heavy) + SORT;
         let wide = table.rows.iter().map(own).fold(corner, f32::max) + PAD;
         // Digits are all as wide as one another: only the longest text there is has to be measured.
@@ -287,15 +290,32 @@ pub fn paint(
         mark.is_some_and(|m| m.row == row && m.column == column)
     };
 
+    // Where an AI had a part in all of it, the whole table is lit as Carbon has it, and else the rows.
+    let all_ai = !table.rows.is_empty() && table.rows.iter().all(|row| row.ai);
+    let ground_of = |r: usize| match (hot.selected == Some(r), hot.row == Some(r)) {
+        (true, true) => t.layer_selected_hover_01,
+        (true, false) => t.layer_selected_01,
+        (false, true) if table.rows[r].ai => t.ai_aura_hover_background,
+        (false, true) => t.layer_hover_01,
+        (false, false) => t.layer_01,
+    };
+    let across = |r: usize| Rect::from_x_y_ranges(at.x_range(), frame.label(r).y_range());
+    for r in frame.rows(table.rows.len()) {
+        below.rect_filled(across(r), CornerRadius::ZERO, ground_of(r));
+        let hovered = hot.row == Some(r) && hot.selected != Some(r);
+        match table.rows[r].ai {
+            true if hovered => carbon::ai_row(&below, t, across(r), t.ai_aura_hover_start),
+            true if !all_ai => carbon::ai_row(&below, t, across(r), t.ai_aura_start_sm),
+            _ => {}
+        }
+    }
+    if all_ai {
+        below.add(carbon::aura(at, 0.0, t.ai_aura_start));
+    }
     for r in frame.rows(table.rows.len()) {
         let row = &table.rows[r];
         let label = frame.label(r);
-        let ground = match (hot.selected == Some(r), hot.row == Some(r)) {
-            (true, true) => t.layer_selected_hover_01,
-            (true, false) => t.layer_selected_01,
-            (false, true) => t.layer_hover_01,
-            (false, false) => t.layer_01,
-        };
+        let ground = ground_of(r);
         // What stands out has no line under it, but one that parts it from others that do.
         let line = match (hot.selected == Some(r), hot.row == Some(r)) {
             (true, false) if r + 1 < table.rows.len() => t.layer_active_01,
@@ -308,10 +328,11 @@ pub fn paint(
             false => t.layer_selected_01,
             true => t.layer_selected_hover_01,
         };
-        let across = Rect::from_x_y_ranges(at.x_range(), label.y_range());
         // A whole row in one piece: between two of them there can be a gap.
         let picked = is_mark(Some(r), None);
-        below.rect_filled(across, CornerRadius::ZERO, if picked { marked } else { ground });
+        if picked {
+            below.rect_filled(across(r), CornerRadius::ZERO, marked);
+        }
         for c in frame.columns() {
             let cell = frame.cell(r, c);
             let covered = mark.is_some_and(|m| m.covers(r, c));
@@ -374,8 +395,13 @@ pub fn paint(
             (_, true) => [t.text_primary, t.text_helper],
             _ => [t.text_secondary, t.text_helper],
         };
-        let left = dot.right() + DOT_GAP;
-        let name = written(&row.label);
+        let mut left = dot.right() + DOT_GAP;
+        let mut name = written(&row.label);
+        if row.ai {
+            carbon::paint_ai_label(&labels, t, ai_label_of(label), false);
+            left = ai_label_of(label).right() + DOT_GAP;
+            name = name.without_ai();
+        }
         let galley = lay(label_job(ctx, &name, &font, label.right() - PAD - left, inks));
         labels.galley(Pos2::new(left, middle(label, &galley)), galley, inks[0]);
         below.hline(at.x_range(), label.bottom() - 0.5, Stroke::new(1.0, line));
@@ -418,6 +444,15 @@ pub fn paint(
     if frame.scroll.x > 0.0 {
         p.vline(corner.right() - 0.5, at.y_range(), Stroke::new(1.0, t.border_strong_01));
     }
+    if all_ai {
+        p.add(carbon::ai_edge(at, 0.0, t));
+    }
+}
+
+/// Where the AI label of a row is, if it has one: between its colour and its name.
+pub fn ai_label_of(label: Rect) -> Rect {
+    let at = Pos2::new(dot_of(label).right() + DOT_GAP, label.center().y - carbon::AI_MINI / 2.0);
+    Rect::from_min_size(at, Vec2::splat(carbon::AI_MINI))
 }
 
 /// Where the colour of a row is, or what is there instead.

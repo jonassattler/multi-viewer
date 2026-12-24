@@ -311,6 +311,8 @@ pub struct Config {
     /// the platform's usual name.
     pub python: String,
     pub folder: PathBuf,
+    /// Those that the AI wrote and nobody saved yet; empty for none.
+    pub drafts: PathBuf,
 }
 
 /// What Python is called where the settings name none.
@@ -371,6 +373,34 @@ pub fn interpreter(setting: &str, windows: bool) -> Result<Interpreter, String> 
     Ok(Interpreter { exe, path })
 }
 
+/// No console window for a program started from a windowed one.
+#[cfg(windows)]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// What starts the Python that a setting names, whatever it is to do.
+pub(crate) fn command(setting: &str) -> Result<Command, Failure> {
+    let Interpreter { exe, path } = interpreter(setting, cfg!(windows)).map_err(Failure::new)?;
+    let mut command = Command::new(&exe);
+    command
+        // What is imported is compiled once and kept, or a script that needs scipy would take
+        // seconds more after every start; and kept by the viewer, not in folders of the user's,
+        // which may not even be written to.
+        .env("PYTHONPYCACHEPREFIX", crate::files::cache_folder().join("bytecode"))
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .env("PYTHONIOENCODING", "utf-8");
+    if !path.is_empty() {
+        let before = std::env::var_os("PATH").unwrap_or_default();
+        let all = path.into_iter().chain(std::env::split_paths(&before));
+        command.env("PATH", std::env::join_paths(all).unwrap_or_else(|_| OsString::new()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    Ok(command)
+}
+
 /// What a Python that started says of itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
@@ -382,9 +412,10 @@ pub struct Hello {
 
 // --- the process ---------------------------------------------------------------------------
 
-/// What Python is started with, for the scripts in `folder`.
-fn arguments(folder: &Path) -> [OsString; 4] {
-    ["-c".into(), STARTER.into(), folder.into(), HOST.len().to_string().into()]
+/// What Python is started with, for the scripts in the folders of `config`.
+fn arguments(config: &Config) -> [OsString; 5] {
+    let (folder, drafts) = (config.folder.clone().into(), config.drafts.clone().into());
+    ["-c".into(), STARTER.into(), folder, drafts, HOST.len().to_string().into()]
 }
 
 /// Stops what Python does, from another thread: kills the process, which the next request
@@ -493,36 +524,16 @@ impl Python {
     fn start(&mut self, stops: u64) -> Result<(), Failure> {
         self.end();
         lock(&self.stderr).clear();
-        let Interpreter { exe, path } =
-            interpreter(&self.config.python, cfg!(windows)).map_err(Failure::new)?;
-        let mut command = Command::new(&exe);
+        let mut command = command(&self.config.python)?;
         command
-            .args(arguments(&self.config.folder))
-            // What is imported is compiled once and kept, or a script that needs scipy would take
-            // seconds more after every start; and kept by the viewer, not in folders of the
-            // user's, which may not even be written to.
-            .env("PYTHONPYCACHEPREFIX", crate::files::cache_folder().join("bytecode"))
-            .env_remove("PYTHONDONTWRITEBYTECODE")
-            .env("PYTHONIOENCODING", "utf-8")
+            .args(arguments(&self.config))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if !path.is_empty() {
-            let before = std::env::var_os("PATH").unwrap_or_default();
-            let all = path.into_iter().chain(std::env::split_paths(&before));
-            command.env("PATH", std::env::join_paths(all).unwrap_or_else(|_| OsString::new()));
-        }
         if self.config.folder.is_dir() {
             command.current_dir(&self.config.folder);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // No console window for a program started from a windowed one.
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let shown = exe.display();
+        let shown = command.get_program().to_string_lossy().into_owned();
         let mut child = command.spawn().map_err(|e| {
             Failure::new(match e.kind() {
                 io::ErrorKind::NotFound => format!("there is no Python called {shown}"),
@@ -603,9 +614,16 @@ pub struct Host {
     python: Mutex<Option<Python>>,
     stopper: Stopper,
     heard: Heard,
+    /// What the one that answered last said of itself.
+    hello: Mutex<Option<Hello>>,
 }
 
 impl Host {
+    /// Which Python runs the scripts, once one did.
+    pub fn is(&self) -> Option<Hello> {
+        lock(&self.hello).clone()
+    }
+
     /// Stop the script that runs and those waiting to.
     pub fn stop(&self) {
         self.stopper.stop();
@@ -647,7 +665,9 @@ impl Host {
             new.heard = self.heard.clone();
             *python = Some(new);
         }
-        let answer = python.as_mut().expect("made above").call(stops, header, viewer);
+        let python = python.as_mut().expect("made above");
+        let answer = python.call(stops, header, viewer);
+        *lock(&self.hello) = python.running.as_ref().map(|r| r.hello.clone());
         *lock(&self.heard.doing) = None;
         answer
     }
@@ -696,7 +716,7 @@ mod tests {
     fn a_python_that_is_not_there_says_so() {
         let path = std::env::temp_dir().join("no such folder").join("python");
         for python in ["no-python-is-called-this", path.to_str().unwrap()] {
-            let config = Config { python: python.into(), folder: ".".into() };
+            let config = Config { python: python.into(), ..Config::default() };
             let host = Host::default();
             let failed = host.call(&config, 0, &Map::new(), &mut Nobody).unwrap_err();
             assert!(failed.text.starts_with("there is no "), "{failed:?}");
@@ -706,8 +726,10 @@ mod tests {
 
     #[test]
     fn python_is_started_with_a_line_that_windows_has_room_for() {
-        // Of the 32 767 characters most are left to the folder and to the path of Python.
-        let long: usize = arguments(Path::new("scripts")).iter().map(|a| a.len() + 3).sum();
+        // Of the 32 767 characters most are left to the folders and to the path of Python.
+        let config =
+            Config { folder: "scripts".into(), drafts: "drafts".into(), ..Config::default() };
+        let long: usize = arguments(&config).iter().map(|a| a.len() + 3).sum();
         assert!(long < 1000, "{long} characters");
     }
 
@@ -730,7 +752,7 @@ mod tests {
         let host = Host::default();
         let before = host.stops();
         host.stop();
-        let config = Config { python: "/no/such/python".into(), folder: ".".into() };
+        let config = Config { python: "/no/such/python".into(), ..Config::default() };
         let failed = host.call(&config, before, &Map::new(), &mut Nobody).unwrap_err();
         assert_eq!(failed, Failure::stopped());
     }

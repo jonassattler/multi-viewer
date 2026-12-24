@@ -23,6 +23,7 @@ use crate::files::{Jobs, Msg, SeriesKey};
 use crate::geo::picture as geo;
 use crate::layout::ItemId;
 use crate::names::Name;
+use crate::tab::Tab;
 
 pub mod pdf;
 pub mod picture;
@@ -415,6 +416,9 @@ impl Order {
     }
 }
 
+/// Draws a PNG.
+pub(crate) type Drawing = Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>;
+
 fn copy_job(jobs: &Jobs, order: Order, board: Arc<Mutex<Board>>) {
     jobs.spawn(move |send| {
         let copied = order.with(|studio| {
@@ -643,6 +647,47 @@ impl App {
         let high = map.y + below.y;
         let size = egui::vec2(alone.x.max(below.x), alone.y + picture::UNDER_MAP + below.y);
         (size, (map.y / high * 100.0).round() as u8)
+    }
+
+    /// What is on the tab that is open, or one plot of it, as the AI is to see it: what draws a PNG
+    /// of it on another thread. None while it is still being read.
+    pub(crate) fn seen_by_ai(&self, item: Option<ItemId>) -> Result<Option<Drawing>, String> {
+        /// So many pixels of the longer side a model looks at.
+        const MOST: f32 = 1500.0;
+        let now = |ppp: f32| match item {
+            Some(item) => Some(self.shown_now(item, ppp)),
+            None if self.tab == Tab::Geospatial => self.map_now(ppp),
+            None if self.on_a_page() || self.on_kpis() => self.page_now(ppp),
+            None => {
+                let shown = self.pane.model.items.iter().filter(|i| !i.collapsed);
+                let items: Vec<ItemId> = shown.map(|i| i.id).collect();
+                let subject = self.subject_of(&items);
+                let look = as_shown(self, self.drawn_size(&subject), ppp);
+                (!items.is_empty()).then(|| self.one_page(subject, look, String::new()))
+            }
+        };
+        let longest = |pages: &[Page]| pages.iter().flat_map(|p| p.look.pixels).max().unwrap_or(1);
+        let none = || "There is nothing to see there: nothing is plotted".to_owned();
+        let (subject, pages) = now(1.0).ok_or_else(none)?;
+        if subject.loading {
+            return Ok(None);
+        }
+        // It is laid out as on the screen, and has as many pixels as are of use.
+        let ppp = (MOST / longest(&pages) as f32).min(1.5);
+        let (subject, mut pages) = match (ppp - 1.0).abs() < 0.01 {
+            true => (subject, pages),
+            false => now(ppp).ok_or_else(none)?,
+        };
+        for page in &mut pages {
+            page.look.watermark = None;
+        }
+        let order = self.order(subject, pages, false);
+        Ok(Some(Box::new(move || {
+            order.with(|studio| {
+                let page = order.pages.first().ok_or("there is nothing to see")?;
+                Format::Png.write(&page.draw(studio, &order.subject)?)
+            })
+        })))
     }
 
     fn order(&self, subject: Arc<Subject>, pages: Vec<Page>, keep: bool) -> Order {

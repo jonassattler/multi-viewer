@@ -16,6 +16,7 @@ pub mod adds;
 pub mod asked;
 pub mod derive;
 pub mod derived;
+mod extent;
 pub mod made;
 pub mod place;
 pub mod python;
@@ -23,7 +24,7 @@ pub mod source;
 pub mod ui;
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -225,11 +226,20 @@ pub fn said(value: &Value) -> String {
 /// A script, as its file declares it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Script {
-    /// Its file in the folder of the scripts, without the `.py`: `analysis/spectrum`.
+    /// Its file in the folder of the scripts, without the `.py`: `analysis/spectrum`, or
+    /// `analysis/engine/orders` in a folder of the user's own. That of a draft begins with
+    /// [`DRAFT`].
     pub key: String,
     pub kind: ScriptKind,
+    /// What it is called wherever it is not listed in its folder: its title, after the folders it
+    /// is in where another one has the same.
     pub name: String,
+    /// What it calls itself.
+    pub title: String,
+    /// The first paragraph of what it says of itself.
     pub description: String,
+    /// The rest of that, which says what its settings mean, if anything does.
+    pub notes: String,
     /// In the order the script has them.
     pub settings: Vec<Setting>,
     pub input: Input,
@@ -237,8 +247,11 @@ pub struct Script {
     pub attach: bool,
     /// Whether it wants the whole file, to look for what it needs in it.
     pub dataset: bool,
-    /// Another one whenever its text is another, or that of what it imports out of the folder.
+    /// Another one whenever its text is another, or that of what it imports out of the folder; but
+    /// not where only [`Script::ai`] is.
     pub version: String,
+    /// What it says of the AI it was written by, if it was.
+    pub ai: Option<String>,
     /// Why it cannot be used.
     pub error: Option<Failure>,
 }
@@ -251,7 +264,7 @@ impl Script {
         let settings = value.get("settings").and_then(Value::as_array);
         let is = |k: &str| value.get(k).and_then(Value::as_bool).unwrap_or_default();
         Some(Script {
-            kind: ScriptKind::of_folder(key.split('/').next()?)?,
+            kind: ScriptKind::of_folder(bare(&key).split('/').next()?)?,
             input: match value.get("input").and_then(Value::as_str) {
                 Some("analysis") => Input::Analysis,
                 Some("any") => Input::Any,
@@ -262,8 +275,11 @@ impl Script {
             attach: is("attach"),
             dataset: is("dataset"),
             version: text("version").unwrap_or_default(),
+            ai: text("ai").map(quoted),
             name: text("name").unwrap_or_else(|| key.clone()),
+            title: text("name").unwrap_or_else(|| key.clone()),
             description: text("description").map(quoted).unwrap_or_default(),
+            notes: text("notes").unwrap_or_default(),
             settings: settings
                 .map(|s| s.iter().filter_map(Setting::from_json).collect())
                 .unwrap_or_default(),
@@ -279,6 +295,54 @@ impl Script {
     pub fn takes(&self, given: Input) -> bool {
         let either = matches!(given, Input::Series | Input::Analysis);
         self.input == given || (self.input == Input::Any && either)
+    }
+
+    /// Whether it is one that the AI wrote and nobody saved yet.
+    pub fn is_draft(&self) -> bool {
+        self.key.starts_with(DRAFT)
+    }
+
+    /// The folders it is listed in below its kind, the outermost first. All drafts are in one: that
+    /// theirs are named after chats is of no use to anybody.
+    pub fn folders(&self) -> Vec<&str> {
+        if self.is_draft() {
+            return vec![DRAFTS];
+        }
+        let mut parts: Vec<&str> = self.key.split('/').skip(1).collect();
+        parts.pop();
+        parts
+    }
+}
+
+/// Before the keys of the scripts that the AI wrote and nobody saved yet, which are in a folder of
+/// their own. `host.py` has the same.
+pub const DRAFT: &str = "draft:";
+/// What these are listed under.
+pub const DRAFTS: &str = "AI Drafts";
+
+/// A key without what says that it is a draft's.
+pub fn bare(key: &str) -> &str {
+    key.strip_prefix(DRAFT).unwrap_or(key)
+}
+
+/// What the file of a script is called in its folder.
+pub fn file_of(key: &str) -> String {
+    format!("{}.py", bare(key))
+}
+
+/// Call scripts of a kind that have the same name by the folders they are in as well.
+fn tell_apart(scripts: &mut [Script]) {
+    let mut called: HashMap<(ScriptKind, &str), usize> = HashMap::new();
+    for s in scripts.iter() {
+        *called.entry((s.kind, &s.title)).or_default() += 1;
+    }
+    let of = |s: &Script| match (called[&(s.kind, s.title.as_str())], s.folders()) {
+        (2.., folders) if !folders.is_empty() => format!("{}/{}", folders.join("/"), s.title),
+        _ => s.title.clone(),
+    };
+    let names: Vec<String> = scripts.iter().map(of).collect();
+    for (s, name) in scripts.iter_mut().zip(names) {
+        s.name = name;
     }
 }
 
@@ -318,6 +382,8 @@ pub struct Post {
     /// The times the plots show, since when, and how long until what is made of them is.
     window: (Option<[f64; 2]>, Option<Instant>),
     pub(crate) waits: Option<Duration>,
+    /// When there is something of what the times are picked of.
+    extents: extent::Extents,
     /// The result whose settings are open in a menu.
     pub open: Option<FileId>,
     /// Whether KPIs are made of all that is like what they are asked of.
@@ -349,6 +415,11 @@ impl Post {
     /// Whether Python is at something.
     fn busy_now(&self) -> bool {
         self.registry == Registry::Loading || self.results.iter().any(Derived::runs)
+    }
+
+    /// Which Python runs the scripts, once one did.
+    pub fn python(&self) -> Option<Hello> {
+        self.host.is()
     }
 
     /// How often Python was started, scripts were run and samples sent.
@@ -401,8 +472,9 @@ impl PostSettings {
         }
     }
 
-    pub fn config(&self) -> Config {
-        Config { python: self.python.trim().to_owned(), folder: self.folder() }
+    /// What Python is started with; `drafts` is the folder of the scripts that nobody saved yet.
+    pub fn config(&self, drafts: PathBuf) -> Config {
+        Config { python: self.python.trim().to_owned(), folder: self.folder(), drafts }
     }
 }
 
@@ -414,27 +486,66 @@ pub fn default_folder() -> PathBuf {
 
 // --- the folder ----------------------------------------------------------------------------
 
-/// The Python files of the scripts, and of what they import from beside them or from the folder
-/// itself: their places in the folder.
-fn python_files(folder: &Path) -> Vec<(PathBuf, std::fs::Metadata)> {
-    let kinds = ScriptKind::ALL.map(|kind| Path::new(kind.folder()).to_owned());
-    let mut files = Vec::new();
-    for part in kinds.into_iter().chain([PathBuf::new()]) {
-        let there = std::fs::read_dir(folder.join(&part)).into_iter().flatten().flatten();
-        let python = |p: &Path| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("py"));
-        let found = there.map(|e| (part.join(e.file_name()), e.metadata()));
-        files.extend(found.filter_map(|(p, m)| Some((p, m.ok()?))).filter(|(p, _)| python(p)));
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    files
+/// How deep folders in the folders of the scripts are looked into: a link may lead back to one it
+/// is in.
+const DEEPEST: usize = 12;
+
+/// Whether a file is Python's.
+fn is_python(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|x| x.eq_ignore_ascii_case("py"))
 }
 
-/// What the folder holds, as far as a change to a script shows in it: its Python files, how
-/// large they are and when they were written.
-pub fn look(folder: &Path) -> u64 {
+/// The Python files in a folder and in those in it, by their places in `root`, each with what the
+/// system says of it: of every folder its own first, by their names. Those whose name begins with
+/// `_` or `.` too, but for the folders called so where `all` is not set.
+fn python_files(root: &Path, part: &str, all: bool) -> Vec<(String, std::fs::Metadata)> {
+    fn walk(at: &Path, part: &str, all: bool, deep: usize, out: &mut Vec<(String, Metadata)>) {
+        let there = std::fs::read_dir(at).into_iter().flatten().flatten();
+        let named = there.filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())));
+        // A link is what it leads to.
+        let known = named.filter_map(|(name, path)| Some((name, std::fs::metadata(path).ok()?)));
+        let (mut folders, mut files): (Vec<_>, Vec<_>) = known.partition(|(_, m)| m.is_dir());
+        files.retain(|(name, _)| is_python(name));
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        folders.sort_by(|a, b| a.0.cmp(&b.0));
+        let place = |name: &str| match part {
+            "" => name.to_owned(),
+            part => format!("{part}/{name}"),
+        };
+        out.extend(files.into_iter().map(|(name, m)| (place(&name), m)));
+        let hidden = |name: &str| name == "__pycache__" || (!all && name.starts_with(['_', '.']));
+        for (name, _) in folders.iter().filter(|(name, _)| deep > 0 && !hidden(name)) {
+            walk(&at.join(name), &place(name), all, deep - 1, out);
+        }
+    }
+    use std::fs::Metadata;
+    let mut out = Vec::new();
+    walk(&root.join(part), part, all, DEEPEST, &mut out);
+    out
+}
+
+/// What the folders hold, as far as a change to a script shows in it: the Python files of the
+/// scripts and of what they import from there, how large they are and when they were written.
+pub fn look(config: &Config) -> u64 {
     let mut h = DefaultHasher::new();
-    for (path, m) in python_files(folder) {
-        (path, m.len(), m.modified().ok()).hash(&mut h);
+    for root in [&config.folder, &config.drafts] {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        // What is beside the folders of the scripts is not looked into any deeper: it may be
+        // anything.
+        let kinds = ScriptKind::ALL.map(ScriptKind::folder);
+        let beside = std::fs::read_dir(root).into_iter().flatten().flatten();
+        let beside = beside.filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata())));
+        let mut files: Vec<_> = beside
+            .filter_map(|(name, m)| Some((name, m.ok().filter(|m| m.is_file())?)))
+            .filter(|(name, _)| is_python(name))
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files.extend(kinds.iter().flat_map(|kind| python_files(root, kind, true)));
+        for (path, m) in files {
+            (path, m.len(), m.modified().ok()).hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -567,13 +678,16 @@ mod tests {
     fn the_examples_are_added_and_never_written_over() {
         let name = format!("multi-viewer examples {}", std::process::id());
         let folder = std::env::temp_dir().join(name).join("scripts");
-        let empty = look(&folder);
+        let drafts = folder.with_file_name("drafts");
+        let config = Config { python: String::new(), folder: folder.clone(), drafts };
+        let look = || look(&config);
+        let empty = look();
         // One from before there were folders is the user's, and nothing that is read.
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("notes.txt"), "mine").unwrap();
-        assert_eq!(look(&folder), empty);
+        assert_eq!(look(), empty);
         add_examples(&folder).unwrap();
-        let added = look(&folder);
+        let added = look();
         assert_ne!(empty, added);
         for kind in ScriptKind::ALL {
             let there = std::fs::read_dir(folder.join(kind.folder())).unwrap().count();
@@ -583,7 +697,7 @@ mod tests {
         }
         let clip = folder.join("timeseries/clip.py");
         std::fs::write(&clip, "mine").unwrap();
-        assert_ne!(look(&folder), added);
+        assert_ne!(look(), added);
         add_examples(&folder).unwrap();
         assert_eq!(std::fs::read_to_string(&clip).unwrap(), "mine");
         assert_eq!(std::fs::read_to_string(folder.join("notes.txt")).unwrap(), "mine");

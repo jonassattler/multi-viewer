@@ -135,6 +135,26 @@ pub fn data_folder(only_here: bool) -> PathBuf {
     data.join("multi-viewer")
 }
 
+/// Write a file anew, all of it or nothing: another program never finds half of it, and it is as it
+/// was if there is no room for it.
+pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Where a link leads, or that would be a file of its own then.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.part", std::process::id()));
+    let part = path.with_file_name(name);
+    let written = std::fs::write(&part, bytes).and_then(|()| {
+        if let Ok(was) = std::fs::metadata(&path) {
+            std::fs::set_permissions(&part, was.permissions())?;
+        }
+        std::fs::rename(&part, &path)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
+}
+
 /// The folder the platform has for what a program keeps only to be faster the next time, and in
 /// it the viewer's.
 pub fn cache_folder() -> PathBuf {
@@ -443,6 +463,8 @@ pub enum Msg {
     Export(crate::export::Done),
     /// The maps there are, after something was done to them.
     Maps(crate::geo::maps::Done),
+    /// What a job for the AI came to.
+    Ai(crate::ai::Done),
     /// Files chosen in a dialog, and what for.
     Picked {
         paths: Vec<PathBuf>,

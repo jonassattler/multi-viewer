@@ -2,6 +2,7 @@
 //! function icon of a series opens, the menu of a result's settings, and the dialog of
 //! Options ▸ Post Processing.
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -16,15 +17,18 @@ use super::python::Stopper;
 use super::source::{scripts_in, Source};
 use super::{
     channel, channel_of, default_folder, default_python, said, Config, Failure, Hello, Kind,
-    MadeOf, Order, PostSettings, Range, Registry, ScriptKind, Setting,
+    MadeOf, Order, PostSettings, Range, Registry, Script, ScriptKind, Setting,
 };
+use crate::ai::label;
 use crate::app::{Action, App};
 use crate::carbon::{self, Button, Hint, Icon, Severity, Size};
 use crate::chrome;
 use crate::files::{FileId, Pick, SeriesKey};
 use crate::names::Name;
+use crate::pixels::Pixels;
 use crate::search::Pattern;
 use crate::settings::Settings;
+use crate::slider::{Hold, Moved, Slider};
 
 /// Where things were drawn last frame: the self-test drives them through egui headless, and can
 /// only click where something is.
@@ -62,6 +66,8 @@ pub struct Geom {
     /// The scripts in the folder, and the text of the one that is picked.
     pub script: Rect,
     pub source: Rect,
+    /// The toggle that says whether that is AI-generated.
+    pub ai: Rect,
     pub discard: Rect,
     pub apply: Rect,
 }
@@ -255,36 +261,10 @@ pub fn script_menu(
         }
         Registry::Loaded(_) => {
             egui::ScrollArea::vertical().max_height(LIST_H).show(ui, |ui| {
-                let mut above = None;
-                for s in scripts {
-                    if above.replace(s.kind) != Some(s.kind) {
-                        kind_heading(ui, s.kind);
-                    }
-                    // Two can have one name, as a copy that is being changed.
-                    ui.push_id(&s.key, |ui| match &s.error {
-                        Some(e) => {
-                            ui.add_enabled_ui(false, |ui| item(ui, &s.name))
-                                .inner
-                                .hint_disabled(format!("{}.py cannot be used: {}", s.key, e.text));
-                        }
-                        None => {
-                            let response = item(ui, &s.name);
-                            let response = match s.description.as_str() {
-                                "" => response,
-                                text => response.hint(text),
-                            };
-                            if response.clicked() {
-                                acts.push(match (s.kind, all) {
-                                    (ScriptKind::Kpi, true) => {
-                                        let order = Order::new(source, &s.key);
-                                        Action::AddOrders(app.orders_for_all(&order))
-                                    }
-                                    _ => Action::AddResult(source, s.key.clone()),
-                                });
-                                ui.close();
-                            }
-                        }
-                    });
+                let mut listed = Scripts { app, source, all, items: &mut items, acts };
+                for of_kind in scripts.chunk_by(|a, b| a.kind == b.kind) {
+                    kind_heading(ui, of_kind[0].kind);
+                    listed.show(ui, of_kind, 0);
                 }
             });
         }
@@ -343,6 +323,73 @@ pub fn script_menu(
     ScriptMenu { items, says }
 }
 
+/// The scripts of a menu, each of which makes something of `source`.
+struct Scripts<'a> {
+    app: &'a App,
+    source: MadeOf,
+    /// Whether KPIs are made of all that is like it.
+    all: bool,
+    items: &'a mut Vec<(String, Rect)>,
+    acts: &'a mut Vec<Action>,
+}
+
+impl Scripts<'_> {
+    /// Some of a kind, which are in the same folder down to `deep`: those in folders in that are in
+    /// menus of these.
+    fn show(&mut self, ui: &mut Ui, scripts: &[&Script], deep: usize) {
+        for some in scripts.chunk_by(|a, b| a.folders().get(deep) == b.folders().get(deep)) {
+            let Some(folder) = some[0].folders().get(deep).map(|f| (*f).to_owned()) else {
+                some.iter().for_each(|s| self.script(ui, s));
+                continue;
+            };
+            // Another kind may have a folder of that name.
+            ui.push_id((some[0].kind, deep, folder.clone()), |ui| {
+                let row = carbon::submenu(ui, folder.as_str(), None, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    egui::ScrollArea::vertical()
+                        .max_height(LIST_H)
+                        .show(ui, |ui| self.show(ui, some, deep + 1));
+                });
+                self.items.push((folder, row.rect));
+            });
+        }
+    }
+
+    fn script(&mut self, ui: &mut Ui, s: &Script) {
+        let item = |ui: &mut Ui| match &s.ai {
+            Some(_) => carbon::menu_icon_item(ui, s.title.as_str(), |ui, at| {
+                carbon::paint_ai_label(ui.painter(), carbon::of(ui), at, false);
+            }),
+            None => carbon::menu_item(ui, &s.title),
+        };
+        // Two can have one name, as a copy that is being changed.
+        ui.push_id(&s.key, |ui| {
+            let response = ui.add_enabled_ui(s.error.is_none(), item).inner;
+            self.items.push((s.title.clone(), response.rect));
+            if let Some(e) = &s.error {
+                let file = super::file_of(&s.key);
+                response.hint_disabled(format!("{file} cannot be used: {}", e.text));
+                return;
+            }
+            let response = match (s.description.as_str(), &s.ai) {
+                ("", None) => response,
+                (text, None) => response.hint(text),
+                (text, Some(_)) => response.hint(format!("{text}\nAn AI wrote this script").trim()),
+            };
+            if response.clicked() {
+                self.acts.push(match (s.kind, self.all) {
+                    (ScriptKind::Kpi, true) => {
+                        let order = Order::new(self.source, &s.key);
+                        Action::AddOrders(self.app.orders_for_all(&order))
+                    }
+                    _ => Action::AddResult(self.source, s.key.clone()),
+                });
+                ui.close();
+            }
+        });
+    }
+}
+
 /// The settings icon of a result, and the menu of its script's settings it opens.
 pub fn settings_button(ui: &mut Ui, app: &mut App, rect: Rect, id: FileId) {
     let response = ui.interact(rect, ui.scope_id().with(("post settings", id)), Sense::click());
@@ -375,22 +422,170 @@ pub(super) const FIELD_W: f32 = 160.0;
 /// How wide a list of series is at least: their names are longer than most fields.
 const CHANNELS_W: f32 = 280.0;
 
-/// What is to be made of `now` and what may be, where it can be limited.
-pub fn range_field(ui: &mut Ui, salt: impl Hash + Debug, now: Range) -> (Rect, Option<Range>) {
+/// The times that a script on `source` is given, and what they were set to, if they were: all there
+/// are, or some, for which there is a slider under the list and a field for either end. Where all of
+/// that is goes into `fields`.
+pub fn range_field(
+    ui: &mut Ui,
+    app: &App,
+    salt: impl Hash + Debug + Copy,
+    source: MadeOf,
+    now: Range,
+    fields: &mut Vec<(String, Rect)>,
+) -> Option<Range> {
+    let whole = app.extent_of(source);
+    let shown = whole.map(|whole| seen_of(whole, app.window_of(source)));
+    let mut picked = now;
     ui.horizontal(|ui| {
         field_name(ui, "Range");
-        let mut picked = now;
         let field = carbon::Dropdown::new(("post range", salt), now.label()).width(FIELD_W);
         let response = field.show(ui, |ui| {
-            for range in Range::ALL {
+            // It begins with what the plots show, from where it is set.
+            let own = match now {
+                Range::Times(_) => Some(now),
+                _ => shown.map(Range::Times),
+            };
+            for range in [Some(Range::Whole), Some(Range::Window), own].into_iter().flatten() {
                 carbon::option(ui, &mut picked, range, range.label());
             }
         });
-        let hint = "All of the series, or only the times the plots of the Time Series tab show: \
-                    then it is made again whenever those are others";
-        (response.hint(hint).rect, (picked != now).then_some(picked))
-    })
-    .inner
+        let hint =
+            "All of the series; only the times the plots of the Time Series tab show, and it \
+                    is made again whenever those are others; or the times that you set here";
+        fields.push(("range".to_owned(), response.hint(hint).rect));
+    });
+    if picked != now {
+        return Some(picked);
+    }
+    let times = match now {
+        Range::Whole => None,
+        Range::Window => shown,
+        Range::Times(times) => Some(times),
+    };
+    let set = times_field(ui, app, ("post times", salt), whole?, times?, fields);
+    carbon::helper(
+        ui,
+        match now {
+            Range::Window => "Follows the plots. Move an end to keep a range.",
+            _ => "Stays as it is, whatever the plots show.",
+        },
+    );
+    set.map(Range::Times)
+}
+
+/// What of `whole` is seen, which is all of it if nothing is.
+fn seen_of([e0, e1]: [f64; 2], shown: Option<[f64; 2]>) -> [f64; 2] {
+    let [a, b] = shown.map_or([e0, e1], |[a, b]| [a.max(e0), b.min(e1)]);
+    if a < b {
+        [a, b]
+    } else {
+        [e0, e1]
+    }
+}
+
+/// What is being set of some times, from frame to frame: they are only taken once the button is let
+/// go, as something is made of them then.
+#[derive(Clone, Copy, Default)]
+struct Picking {
+    hold: Option<Hold>,
+    times: Option<[f64; 2]>,
+}
+
+/// Some times out of all there are, on a slider and in a field for either end; what they were set to.
+fn times_field(
+    ui: &mut Ui,
+    app: &App,
+    salt: impl Hash + Debug,
+    whole: [f64; 2],
+    now: [f64; 2],
+    fields: &mut Vec<(String, Rect)>,
+) -> Option<[f64; 2]> {
+    const TO: f32 = 32.0;
+    let id = Id::unique(salt);
+    let mut set = ui.data(|d| d.get_temp::<Picking>(id)).unwrap_or_default();
+    let width = NAME_W + 8.0 + FIELD_W;
+    let step = step_of(whole, width);
+
+    let (track, _) = ui.allocate_exact_size(vec2(width, crate::pane::TRACK_H), Sense::hover());
+    let slider = Slider::new(Pixels::of(ui), track, false, whole);
+    let is = set.times.unwrap_or(now);
+    let (slid, moved) = slider.interact(ui, id, is, &mut set.hold, &app.settings.controls);
+    if let Some((moved, to)) = moved {
+        set.times = Some(on_steps(moved, to, whole, step));
+    }
+    let is = set.times.unwrap_or(now);
+    let t = carbon::of(ui);
+    slider.paint_ground(ui);
+    slider.paint(ui, is, [], t.highlight, t.interactive);
+    fields.push(("range slider".to_owned(), slider.track));
+    let mut held = slid.dragged();
+    slid.hint(
+        "Drag the edges, or what is between them; the wheel makes it longer or shorter; double \
+         click: all of it",
+    );
+
+    let only_seconds = app.settings.only_seconds;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let size = vec2((width - TO) / 2.0, 24.0);
+        for (n, name) in ["range from", "range to"].into_iter().enumerate() {
+            if n == 1 {
+                let (rect, _) = ui.allocate_exact_size(vec2(TO, size.y), Sense::hover());
+                let (at, font) = (egui::Align2::CENTER_CENTER, carbon::sans(carbon::BODY));
+                ui.painter().text(rect.center(), at, "to", font, t.text_secondary);
+            }
+            let mut value = is[n];
+            let field = egui::DragValue::new(&mut value)
+                .speed(step)
+                .update_while_editing(false)
+                .custom_formatter(|v, _| crate::text::time(v, only_seconds))
+                .custom_parser(crate::text::seconds);
+            let field = carbon::number_field(ui, size, field);
+            held |= field.dragged();
+            if value != is[n] {
+                // One cannot go past the other.
+                let least = step.min(whole[1] - whole[0]);
+                set.times = Some(match n {
+                    0 => [value.clamp(whole[0], (is[1] - least).max(whole[0])), is[1]],
+                    _ => [is[0], value.clamp((is[0] + least).min(whole[1]), whole[1])],
+                });
+            }
+            fields.push((name.to_owned(), field.rect));
+        }
+    });
+
+    let done = set.times.filter(|_| !held);
+    if done.is_some() {
+        set.times = None;
+    }
+    ui.data_mut(|d| d.insert_temp(id, set));
+    done.filter(|times| *times != now)
+}
+
+/// What the times that are set with a slider `width` wide are multiples of: a round number that is no
+/// more than a point of it.
+fn step_of([e0, e1]: [f64; 2], width: f32) -> f64 {
+    10f64.powf(((e1 - e0) / f64::from(width)).log10().floor())
+}
+
+/// Times that a slider has them at, on the next steps, but for the ends of all there is.
+fn on_steps(moved: Moved, [a, b]: [f64; 2], [e0, e1]: [f64; 2], step: f64) -> [f64; 2] {
+    let near = |t: f64| {
+        // Written with its decimals, or there would be some that nobody set.
+        let decimals = (-step.log10()).round().max(0.0) as usize;
+        let on = (t / step).round() * step;
+        format!("{on:.decimals$}").parse::<f64>().unwrap_or(on).clamp(e0, e1)
+    };
+    let least = step.min(e1 - e0);
+    let at_end = |t: f64, end: f64| (t - end).abs() < step / 2.0;
+    let start = if at_end(a, e0) { e0 } else { near(a) };
+    let end = if at_end(b, e1) { e1 } else { near(b) };
+    match moved {
+        Moved::Start => [start.min(b - least).max(e0), b],
+        Moved::End => [a, end.max(a + least).min(e1)],
+        Moved::Both if end - start < least => [a, b],
+        Moved::Both => [start, end],
+    }
 }
 
 fn settings_menu(ui: &mut Ui, app: &mut App, id: FileId) {
@@ -440,9 +635,7 @@ pub fn settings_fields(
             }
         }
         if limited {
-            let (rect, new) = range_field(ui, id, range);
-            fields.push(("range".to_owned(), rect));
-            if let Some(range) = new {
+            if let Some(range) = range_field(ui, app, id, source, range, &mut fields) {
                 acts.push(Action::SetRange(id, range));
             }
         }
@@ -676,6 +869,9 @@ pub struct Draft {
     scripts: Result<Vec<String>, String>,
     pub script: String,
     pub source: Source,
+    /// The scripts that are to say of themselves that they are AI-generated, or not any more, and
+    /// how they are then.
+    relabelled: BTreeMap<String, (bool, Source)>,
 }
 
 impl Drop for Draft {
@@ -697,7 +893,45 @@ impl Draft {
             scripts: Ok(Vec::new()),
             script: String::new(),
             source: Source::default(),
+            relabelled: BTreeMap::new(),
         }
+    }
+
+    /// Whether the script that is shown is AI-generated: what it is to say of itself, or does.
+    pub fn is_ai(&self) -> bool {
+        match self.relabelled.get(&self.script) {
+            Some((ai, _)) => *ai,
+            None => self.source.text().is_ok_and(|text| label::written_by(text).is_some()),
+        }
+    }
+
+    /// Have it say so once this is applied, or not say so.
+    pub fn set_ai(&mut self, ai: bool) {
+        let Ok(text) = self.source.text() else { return };
+        if label::written_by(text).is_some() == ai {
+            self.relabelled.remove(&self.script);
+        } else {
+            let text = Source::of_text(relabelled(text, ai));
+            self.relabelled.insert(self.script.clone(), (ai, text));
+        }
+    }
+
+    /// Write that into the scripts. What could not be written is said.
+    fn relabel(&self) -> Result<(), String> {
+        let folder = self.settings().folder();
+        for (script, (ai, _)) in &self.relabelled {
+            let path = folder.join(script);
+            // As it is now: it may have been written to since it was shown.
+            let done = std::fs::read(&path).and_then(|bytes| {
+                let text = String::from_utf8(bytes).map_err(std::io::Error::other)?;
+                if label::written_by(&text).is_some() == *ai {
+                    return Ok(());
+                }
+                crate::files::replace(&path, relabelled(&text, *ai).as_bytes())
+            });
+            done.map_err(|e| format!("{} cannot be labelled: {e}", path.display()))?;
+        }
+        Ok(())
     }
 
     /// List the scripts of the folder that is named, if it is another than the one listed, and
@@ -757,13 +991,21 @@ impl Draft {
     }
 }
 
+/// A script that says it is AI-generated, or does not.
+fn relabelled(text: &str, ai: bool) -> String {
+    match ai {
+        true => label::marked(text, &format!("an AI, {}", crate::ai::today())),
+        false => label::checked(text),
+    }
+}
+
 const MODAL_W: f32 = 640.0;
 /// The two buttons beside each field.
 const BUTTON_W: f32 = 120.0;
 /// The text of a script: how tall at the most and at the least, and how much of the window's
 /// height the rest of the dialog needs.
 const SOURCE_H: std::ops::RangeInclusive<f32> = 72.0..=240.0;
-const REST_H: f32 = 472.0;
+const REST_H: f32 = 558.0;
 
 /// Options ▸ Post Processing, if it is open: a dialog over everything else.
 pub fn dialog(ctx: &egui::Context, app: &mut App) {
@@ -776,6 +1018,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
         folder: Rect::NOTHING,
         script: Rect::NOTHING,
         source: Rect::NOTHING,
+        ai: Rect::NOTHING,
         discard: Rect::NOTHING,
         apply: Rect::NOTHING,
     };
@@ -827,8 +1070,8 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             }
             carbon::helper(
                 ui,
-                "Every Python file in its folders timeseries, analysis, highlights and kpi is a \
-                 script, except those whose name begins with _.",
+                "Every Python file in its folders timeseries, analysis, highlights and kpi, and in \
+                 the folders in those, is a script, except those whose name begins with _.",
             );
 
             // Once a folder is written: what is in it.
@@ -854,7 +1097,51 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             let height = height.clamp(*SOURCE_H.start(), *SOURCE_H.end());
             match &draft.scripts {
                 Ok(_) => {
-                    geom.source = draft.source.show(ui, "post source", height, false).rect;
+                    let new = draft.relabelled.get(&draft.script).map(|(_, text)| text);
+                    let source = new.unwrap_or(&draft.source);
+                    let mut ai = draft.is_ai();
+                    let before = ai;
+                    // At the upper right, where Carbon has the label of a field, beside the scroll bar.
+                    const LABEL: f32 = carbon::AI_XS;
+                    let room = ai.then_some(LABEL as i8 + 8);
+                    let shown = source.show_of(ui, "post source", height, false, room);
+                    geom.source = shown.rect;
+                    if ai {
+                        let by = source.text().ok().and_then(label::written_by);
+                        let corner = shown.rect.right_top() + Vec2::new(-16.0 - LABEL, 8.0);
+                        let at = egui::Rect::from_min_size(corner, Vec2::splat(LABEL));
+                        carbon::ai_label_at(
+                            ui,
+                            at,
+                            ui.scope_id().with("post source label"),
+                            |ui| {
+                                let what = format!("\"{}\" was written by an AI.", draft.script);
+                                label::explain(ui, &what, &by.unwrap_or_default());
+                            },
+                        );
+                    }
+                    let readable = draft.source.text().is_ok();
+                    ui.add_space(8.0);
+                    let toggle = |ui: &mut Ui| {
+                        carbon::toggle_field(ui, &mut ai, "AI-Generated", ["No", "Yes"])
+                    };
+                    geom.ai = ui.add_enabled_ui(readable, toggle).inner.rect;
+                    carbon::helper(
+                        ui,
+                        match before {
+                            true => {
+                                "Switch this off once you have checked the script: what it makes \
+                                 loses its AI label then."
+                            }
+                            false => {
+                                "Switch this on if an AI wrote the script: what it makes gets an AI \
+                                 label then."
+                            }
+                        },
+                    );
+                    if ai != before {
+                        draft.set_ai(ai);
+                    }
                 }
                 Err(why) => {
                     carbon::helper(ui, why);
@@ -877,12 +1164,15 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     app.post.last.dialog = Some(geom);
     match answer {
         Some(true) => {
+            if let Err(e) = draft.relabel() {
+                app.notify(e, true);
+            }
             app.set_settings(Settings { post: draft.settings(), ..app.settings.clone() });
         }
         Some(false) => {}
         None => {
             // Once a name is written: which Python is it?
-            let config: Config = draft.settings().config();
+            let config: Config = draft.settings().config(PathBuf::new());
             if !writing && draft.asked.as_ref() != Some(&config.python) {
                 draft.stopper.stop();
                 draft.stopper = Stopper::default();

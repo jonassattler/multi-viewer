@@ -74,8 +74,6 @@ pub struct Drawn {
     pub position: Option<(egui::Rect, bool)>,
     /// How far what is in it reaches past its width, where it is cut off.
     pub over: f32,
-    /// The button that collapses the panel, or opens it again.
-    pub collapse: Option<egui::Rect>,
     /// What sets Shift, Offset and Scale back, and whether there is something to set back.
     pub resets: [Option<(egui::Rect, bool)>; 3],
     /// The tick of "Convert to", and whether it can be set.
@@ -86,6 +84,8 @@ pub struct Drawn {
     pub source: Option<egui::Rect>,
     /// The field with the alias of the file or the series.
     pub alias: Option<egui::Rect>,
+    /// The AI label of what is selected, where that has one.
+    pub ai: Option<egui::Rect>,
 }
 
 /// What is counted over every series of a file for what is selected. Kept until something else
@@ -129,62 +129,61 @@ fn count(app: &mut App) {
     app.counted = counted;
 }
 
-/// The panel's margins at the left and the right, while it is open.
+/// The panel's margins at the left and the right, while it is open, and at its foot.
 pub const MARGIN: f32 = 12.0;
-/// The panel while it is collapsed: as wide as the button on it.
-pub const COLLAPSED_W: f32 = carbon::HEAD_H;
-
-/// The panel collapsed: a bar with the button that opens it.
-pub fn collapsed(ui: &mut Ui, app: &mut App) {
-    app.inspector = Drawn::default();
-    let bar = ui.available_rect_before_wrap();
-    let head = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width(), carbon::HEAD_H));
-    app.inspector.head = Some(head);
-    carbon::head_line(ui, head);
-    collapse_button(ui, app, head, false);
-}
-
-/// The button at the end of `head`, the first line, that collapses the panel while it is `open`,
-/// and opens it while not. The line ends in the corner of the window either way, so the button
-/// stays under the pointer that clicked it. Where it is.
-fn collapse_button(ui: &mut Ui, app: &mut App, head: egui::Rect, open: bool) -> egui::Rect {
-    let rect = head.with_min_x(head.right() - head.height());
-    let (icon, hint) = match open {
-        true => (Icon::RightPanelClose, "Collapse this panel"),
-        false => (Icon::RightPanelOpen, "Show the details of what is selected"),
-    };
-    let button = carbon::icon_button_at(ui, rect, egui::Id::unique("collapse the panel"), icon);
-    app.inspector.collapse = Some(rect);
-    if button.hint(hint).clicked() {
-        app.act(Action::CollapseInfo(open));
-    }
-    rect
-}
-
-/// The panel's first line: what is selected, cut in the middle if it is too long, and at its
-/// right the button that collapses the panel.
+pub const FOOT: f32 = 8.0;
+/// The panel's first line: what is selected, cut in the middle if it is too long, and at its right
+/// the AI label where an AI had a part in it.
 fn title(ui: &mut Ui, app: &mut App, name: &Name) -> egui::Response {
     let row = ui.available_rect_before_wrap();
     let row = egui::Rect::from_min_size(row.min, egui::vec2(row.width(), carbon::HEAD_H));
     let head = row.expand2(egui::vec2(MARGIN, 0.0));
     carbon::head_line(ui, head);
-    let button = collapse_button(ui, app, head, true);
+
+    let by_ai = selected_by_ai(app);
+    let label = egui::Rect::from_center_size(
+        egui::pos2(row.right() - carbon::AI_XS / 2.0, row.center().y),
+        egui::Vec2::splat(carbon::AI_XS),
+    );
+    if let Some(key) = by_ai {
+        let mut acts = Vec::new();
+        crate::ai::label::label_of(ui, app, key, label, &mut acts);
+        acts.into_iter().for_each(|act| app.act(act));
+        app.inspector.ai = Some(label);
+    }
 
     // Carbon's `heading-02`.
     let font = carbon::semibold(16.0);
-    let room = row.with_max_x((button.left() - 8.0).max(row.left() + 40.0));
-    let shown = name.fitted(ui.ctx(), &font, room.width());
+    let bare = by_ai.map(|_| name.clone().without_ai());
+    let name = bare.as_ref().unwrap_or(name);
+    let room = if by_ai.is_some() { label.left() - 8.0 - row.left() } else { row.width() };
+    let shown = name.fitted(ui.ctx(), &font, room);
     let cut = shown != *name;
     let ground = carbon::of(ui).background;
     let shown = shown.job_on(&font, egui::Color32::PLACEHOLDER, ground);
     let middle = egui::Layout::left_to_right(egui::Align::Center);
-    let mut at = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(middle));
+    let mut at = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(middle));
     let label = at.add(egui::Label::new(shown).extend());
     let label = if cut { label.hint(name.clone()) } else { label };
     ui.advance_cursor_after_rect(row);
     ui.add_space(4.0);
     (app.inspector.head, app.inspector.title) = (Some(row), Some(label.rect));
     label
+}
+
+/// The result that is selected, or that what is selected belongs to, if an AI had a part in it.
+fn selected_by_ai(app: &App) -> Option<SeriesKey> {
+    let file = match app.selection {
+        Selection::Series(key) => key.file,
+        Selection::File(file) | Selection::Group(file, _) => file,
+        Selection::None => return None,
+    };
+    app.result(file).filter(|d| app.is_by_ai(d.id)).map(|d| d.key())
+}
+
+/// Whether the panel is about what an AI had a part in, and looks as Carbon has that.
+pub fn is_about_ai(app: &App) -> bool {
+    selected_by_ai(app).is_some()
 }
 
 /// The panel. It is as wide as the user made it, whatever is in it: what is in it is laid out in
@@ -194,6 +193,12 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     app.geo.last.panel = None;
     count(app);
     let full = ui.available_rect_before_wrap();
+    if is_about_ai(app) {
+        // Over the margins of the panel, too.
+        let t = carbon::of(ui);
+        let ground = full.expand2(egui::vec2(MARGIN, 0.0)).with_max_y(full.bottom() + FOOT);
+        carbon::ai_panel(ui.painter(), t, ground, t.background);
+    }
     let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(full).id_salt("details"));
     details(&mut inside, app);
     app.inspector.over = inside.min_rect().right() - full.right();
@@ -817,9 +822,27 @@ fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
         .iter()
         .map(|s| (s.title(), post::said(d.settings.get(&s.name).unwrap_or(&s.default))))
         .collect();
-    let file = app.settings.post.folder().join(format!("{}.py", d.script));
+    let file = app.script_file(&d.script);
     let from = named(&app.source_name(source));
     row(ui, "Script", script);
+    if let Some(mark) = app.ai_mark(id) {
+        let mut acts = Vec::new();
+        cells(ui, carbon::key(ui, "Written by"), 1.0, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                carbon::ai_label(ui, carbon::AI_MINI, |ui| {
+                    crate::ai::label::about(ui, app, id, &mut acts);
+                });
+                let by = match (&mark.through, mark.by.as_str()) {
+                    (Some(_), _) => "An AI had a part in what it is made from".to_owned(),
+                    (None, "") => "An AI".to_owned(),
+                    (None, by) => by.to_owned(),
+                };
+                ui.add(egui::Label::new(by).wrap());
+            });
+        });
+        acts.into_iter().for_each(|act| app.act(act));
+    }
     if let Some(text) = description.filter(|d| !d.is_empty()) {
         row(ui, "Description", text);
     }
@@ -841,7 +864,8 @@ fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
     row(ui, "File", file.display().to_string());
     ui.add_space(4.0);
     app.post.read_source(&file);
-    let shown = app.post.source.show(ui, "made by source", SOURCE_H, true);
+    let by_ai = app.ai_mark(id).is_some_and(|mark| mark.through.is_none());
+    let shown = app.post.source.show_of(ui, "made by source", SOURCE_H, true, by_ai.then_some(0));
     app.inspector.source = Some(shown.rect);
 }
 

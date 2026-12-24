@@ -13,6 +13,11 @@ returns is shown under that series in the list. The folder says what it makes:
 Files beside these folders are no scripts, and neither are files whose name starts with `_`: put
 there what several scripts of a folder import, as `from _evenly import evenly`.
 
+Folders in these folders are yours to make, as deep as you like: `timeseries/vehicle/axles/lift.py`
+is in the menus under *vehicle ▸ axles*. Two scripts of a kind with the same `NAME` are called by
+their folders as well, as *axles/Lift*. What a script imports is looked for beside it, then in each
+folder above it, up to this one. Folders whose name starts with `_` or `.` are left out.
+
 *Add Example Scripts*, in the menu of the function icon beside a series, makes the folders and puts
 the examples into them. It never writes over a file that is there.
 
@@ -52,7 +57,12 @@ before anything is made.
 | `SETTINGS` | A dict of the settings and their defaults. |
 | `INPUT` | What it takes: `"series"`, a time series, unless it says otherwise; `"analysis"`, what an analysis made; or `"any"`. For analyses and highlights. [KPI scripts](kpi/README.md) take a `"series"`, a `"group"` or a `"file"`. |
 | `ATTACH` | `"time"`: its highlights are shown on every plot over time. For [highlights](highlights/README.md). |
+| `AI_GENERATED` | That an AI wrote it, and which: `"<model>, <date>"`. The viewer writes this line itself. |
 | The docstring | Its first paragraph says in the menus what the script does. |
+
+What a script with `AI_GENERATED` makes has an AI label wherever it is shown, and so has what is made
+of that. Once you have checked the script, switch *AI-Generated* off under *Options ▸ Post
+Processing*, or delete the line. Its results stay as they are.
 
 Write `NAME`, `INPUT`, `ATTACH` and `SETTINGS` as plain values. Where they are calculated the script has
 to be imported before it can be listed, and with it everything that it imports.
@@ -114,9 +124,11 @@ def process(series, times):
 The values are the file's. What *Transform Data* does to the plot of a series -- shift, offset,
 scale, another unit -- a script does not see. A result has a *Transform Data* of its own.
 
-An analysis or the KPIs of a time series can be limited to the times that the plots of the *Time Series* tab show:
-set *Range* to *Time Window*. The script is then given those samples only, and runs again whenever
-other times are shown. Other series that it reads, through a `Channel` or the `dataset`, it has whole.
+An analysis or the KPIs of a time series can be limited to some of its times. With *Range* set to
+*Time Window* those are the times that the plots of the *Time Series* tab show, and the script runs
+again whenever other times are shown. With *Fixed Range* they are those that are set there. The
+script is given these samples only. Other series that it reads, through a `Channel` or the
+`dataset`, it has whole.
 
 ### What an analysis made
 

@@ -33,6 +33,8 @@ pub enum Act {
     /// Whether plots over the same x move together.
     Link(PageId, bool),
     Put(Dragged, PageId, Place),
+    /// Have a plot be the one at that place of its page, counted a row after the other.
+    Order(ItemId, usize),
     Arrange(ItemId, Arrangement),
     /// Whether an axis, x or y, is logarithmic.
     Log(ItemId, usize, bool),
@@ -190,6 +192,7 @@ impl App {
                     Err(why) => self.notify(why.says(Holds::Plots), false),
                 }
             }
+            Act::Order(id, to) => pages.reorder(id, to),
             Act::Arrange(id, arrangement) => pages.arrange(id, arrangement),
             Act::Log(id, axis, yes) => {
                 if let Some(item) = pages.item_mut(id) {

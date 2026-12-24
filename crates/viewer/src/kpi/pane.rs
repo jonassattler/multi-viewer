@@ -16,6 +16,7 @@ use super::charts::{self, Chart, Over};
 use super::paint::{self, Frame, Hot, Widths};
 use super::picture::{self, Drawn};
 use super::table::{whole, By, Key, Mark, Reference, Shown, State, Table, View};
+use crate::ai::pane::{ASK_AI, ASK_AI_HINT};
 use crate::analysis::carry::{self, Hand, Room};
 use crate::analysis::layout::{Divider, Holds, Page, PageId, Pages, Place, Refused};
 use crate::analysis::tabs::{self, Bar, Menu};
@@ -419,6 +420,9 @@ impl KpiState {
         let line = |n: usize| bar.translate(Vec2::new(0.0, n as f32 * TOP_H));
         let all = bar.union(line(usize::from(fits.lists_below) + usize::from(fits.below)));
         ui.painter().rect_filled(all, CornerRadius::ZERO, t.layer_01);
+        if !item.members.is_empty() && item.members.iter().all(|key| app.is_by_ai(key.file)) {
+            carbon::ai_row(ui.painter(), t, bar, t.ai_aura_start_sm);
+        }
         if plot_header::grip(ui, bar, Id::unique(("table header", item.id))).drag_started() {
             let (what, label) = (Dragged::Item(item.id), called.clone());
             self.hand.take(Drag { what, label, colour: None });
@@ -673,6 +677,13 @@ impl KpiState {
                 super::table::written(&table.rows[r].label).to_string(),
                 response.rect,
             ));
+            if table.rows[r].ai {
+                let mut over = ui.new_child(UiBuilder::new().max_rect(response.rect));
+                over.set_clip_rect(response.rect.intersect(ui.clip_rect()));
+                let at = paint::ai_label_of(response.rect);
+                let key = key_of(table.rows[r].id);
+                crate::ai::label::label_of(&over, app, key, at, acts);
+            }
             self.row(app, item, (table, r), view, response, acts);
         }
         for (c, response) in heads {
@@ -903,7 +914,7 @@ impl KpiState {
         acts: &mut Vec<Action>,
     ) {
         let row = &table.rows[r];
-        let key = SeriesKey { file: row.id, series: tsmodel::SeriesId(0) };
+        let key = key_of(row.id);
         if response.clicked() {
             acts.push(Action::Select(selection(row.id)));
         }
@@ -924,6 +935,12 @@ impl KpiState {
             menu.push(("Settings".to_owned(), settings.rect));
             if settings.hint("The settings of the script that made it").clicked() {
                 open_settings = true;
+                ui.close();
+            }
+            let ask = carbon::menu_item(ui, ASK_AI);
+            menu.push((ASK_AI.to_owned(), ask.rect));
+            if ask.hint(ASK_AI_HINT).clicked() {
+                acts.push(Action::AskAi(vec![key.into()]));
                 ui.close();
             }
             carbon::menu_divider(ui);
@@ -1016,15 +1033,21 @@ pub(super) fn value_unit(unit: &Unit) -> String {
 }
 
 fn selection(id: FileId) -> Selection {
-    Selection::Series(SeriesKey { file: id, series: tsmodel::SeriesId(0) })
+    Selection::Series(key_of(id))
+}
+
+/// The one series of a result.
+fn key_of(id: FileId) -> SeriesKey {
+    SeriesKey { file: id, series: tsmodel::SeriesId(0) }
 }
 
 /// What a table is called: by the scripts that made what is in it.
 pub(super) fn name_of(app: &App, item: &Item) -> Name {
     let mut names: Vec<Name> = Vec::new();
     for d in item.members.iter().filter_map(|key| app.result(key.file)) {
-        if names.iter().all(|name| name.text() != d.name) {
-            names.push(Name::plain(d.name.clone()));
+        let name = app.marked_if_ai(d.key(), Name::plain(d.name.clone()));
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
     Name::list(&names, 3)

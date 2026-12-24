@@ -41,6 +41,10 @@ of them was sampled at.
   and drawn as bars or donuts.
 - **Highlights:** points, lines and stretches that a script finds, marked on the plots, the
   timeline and the map.
+- **An AI beside the data,** if you connect one: ask in the *AI Chat* where values are large,
+  or have it plot, derive, mark and compare for you. It works with models on your own computer
+  and with those of a provider. What it made is labelled as AI wherever it is shown. See [AI
+  Chat](#ai-chat).
 - **Aliases.** A file or a series can be given another name, which is shown in italics
   before its own. An HDF5 dataset with an attribute such as `Alias` comes with one. Legends say the
   names or the aliases, as *Options ▸ Plot Settings* has it.
@@ -54,7 +58,7 @@ of them was sampled at.
 - **Plots, maps and tables as pictures:** copied to the clipboard, or saved as PNG, JPG, SVG or
   PDF. Tables of KPIs are copied as text or saved as CSV, too.
 
-Files are opened read-only.
+Files are opened read-only. Nothing is sent anywhere, unless you connect an AI.
 
 ## Installing
 
@@ -77,7 +81,7 @@ window bring its own, as KDE Plasma does.
 SmartScreen warns the first time: *More info*, then *Run anyway*.
 
 Post processing, and with it analyses and highlights, needs a Python with numpy, chosen under
-*Options ▸ Post Processing*.
+*Options ▸ Post Processing*. So does the AI, for scripts and calculations of its own.
 
 ## Using it
 
@@ -179,7 +183,7 @@ Under the paths there can be a map of yours: [where to get one](#getting-a-map) 
 *Options ▸ Maps* adds one from an MBTiles file, and the list at the top right of the map picks
 which one is shown. *Add a Copy* puts it into the viewer's own folder, *Use in Place* leaves a
 large one where it is. *Clear All* deletes the copies, and never the files they came from. Nothing
-is loaded from the network, and who made a map is named on it, as most of them ask for.
+of a map is loaded from the network, and who made one is named on it, as most of them ask for.
 
 The tiles of a map are PNG, JPEG or WebP pictures, or vector tiles in the
 [Shortbread](https://shortbread-tiles.org/) schema, as Geofabrik and VersaTiles have them. Vector
@@ -211,8 +215,10 @@ to Its Source*, with a right click, undoes it.
 In the *Analysis* tab, rest the pointer on a series and a line opens under it with what can be
 added: a time series, an analysis or highlights. What is below moves down for it. *Open Derived
 Menu*, with a right click, has all scripts that take the series, with their settings and an alias
-set before anything is made. An analysis can be made of the whole series or, with *Range* set to
-*Time Window*, of the times the *Time Series* tab shows, and it is made again when those change.
+set before anything is made. *Range* says what times an analysis is made of: the *Whole Series*;
+the *Time Window*, which are the times the *Time Series* tab shows, and it is made again when those
+change; or a *Fixed Range*, which stays as it is. A slider under it, and two fields, set the times.
+To move the slider of a *Time Window* makes a *Fixed Range* of it.
 
 - **Tabs.** *+* adds one, a double click on its name renames it, and dragging it moves it.
 - **Dragging a plot,** by its header or out of the list, onto the edge of another puts it at that side.
@@ -255,8 +261,53 @@ name in purple in the list, with an × that removes them.
   shows parts of a sum, and is not drawn where values are negative.
 - **Export.** The menu over a table copies its values for a spreadsheet, as Ctrl+C does over it, saves
   them as CSV, or makes a picture of it.
-- **The time window.** Like an analysis, KPIs of the time that the *Time Series* tab shows are made
-  with *Range* set to *Time Window*.
+- **Some of the time.** Like an analysis, KPIs can be of the times that the *Time Series* tab shows
+  or of a fixed range: *Range*, among their settings, has both.
+
+### AI Chat
+
+At the right edge of the window is a rail with two buttons: *Info*, the details of what is
+selected, and *AI Chat*. A click opens a panel, and a click on the one that is open closes it.
+
+The first time the chat asks for a server: one with an **OpenAI-compatible** API, as local
+programs such as llama.cpp, Ollama, vLLM or LM Studio have it, or with an **Anthropic** one. It
+takes an address and, where one is needed, a key, which is kept in the keyring of the system, in
+the settings, or only as the name of an environment variable. *Connect* tries it, and says what is
+wrong if it does not work. The list under what you write then has the models of that server.
+
+Ask in your own words: "Where are large values in VehicleSpeed?" It looks for the series, runs a
+script that marks them or writes one if none fits, opens the tab that shows it best, and answers
+with times, values and, where a position is known, places. *Ask AI About This*, with a right click
+on a file, a series, a plot or a KPI, points at that.
+
+- **What it does is in the chat,** a line for each step, which opens to show what exactly was
+  asked for and what came back. *Undo Changes* under an answer takes back what it changed in the
+  viewer.
+- **You decide what it may.** With *Ask before running code* and *Ask before changing the UI* it
+  waits for you before it does either. Both are in the menu beside the model, which says what you
+  chose while it is closed too. For opening and closing files and for writing to its knowledge base
+  it always asks.
+- **Scripts it writes** are drafts at first. *Save to Scripts…* puts one into your scripts folder.
+- **What an AI made has the AI label:** scripts, what they made, and what was derived from that,
+  in the list, on plots, in tables and in pictures. A click on it says which model it was and
+  when. Where nearly all of something is by an AI, it is lit in blue from below as well: the chat,
+  the source of a script, the row of a table. The label is a line in the script. Once you have
+  checked a script, *AI-Generated* under *Options ▸ Post Processing* takes it out, and the light
+  goes with it.
+- **Its folder,** beside that of the scripts, has a knowledge base of Markdown files, yours and
+  those it writes when you tell it to remember something; which of its tools it may use; and tools
+  of your own in Python. [What is in it](crates/viewer/assets/llm/README.md) is said there as
+  well.
+- **Chats** are kept in that folder, to be read and gone on with, unless you switch that off.
+
+What you should know before you use it:
+
+- What you write, and whatever of your files it needs for an answer, goes to the server you
+  entered: names, metadata, values, pictures of plots. With a model on your own computer it stays
+  there.
+- Code that it runs has your rights. It is not in a sandbox. Read it before you allow it.
+- It can be wrong. The numbers its tools return are those of the viewer, but what it says of them
+  is its own.
 
 ### Getting a map
 
@@ -316,6 +367,7 @@ that needs is said in `packaging/windows/build-cross.sh`. The test data is descr
 | `basemap` | The map of the Earth that paths are drawn on, and the library of maps under them |
 | `tsmodel` | The model every format is read into: series, shared time bases, units |
 | `tsio` | Opens files of every format as that model |
+| `llm` | Talks to language models over the OpenAI and the Anthropic API, and has them call tools |
 | `viewer` | The application |
 
 ## License

@@ -18,7 +18,7 @@ use multi_viewer::geo::guess::guess;
 use multi_viewer::geo::maps::Colours;
 use multi_viewer::geo::{Channels, Kind, PathKey, PathState};
 use multi_viewer::layout::GroupMode;
-use multi_viewer::settings::{Settings, Theme};
+use multi_viewer::settings::{Settings, Side, Theme};
 use multi_viewer::tab::Tab;
 use serde_json::Value;
 use tsmodel::{SeriesId, TimeBaseId};
@@ -2101,12 +2101,12 @@ fn the_button_of_a_path_opens_its_menu() {
     run.click(item(&run, "Fit").center());
     assert!(larger(&run) > large && run.app.map.last.menu.is_empty());
     // What its position is made of is set from there, in the panel at the right.
-    run.act(Action::CollapseInfo(true));
+    run.act(Action::ShowSide(Side::None));
     run.click(run.app.map.last.legend[1].1.center());
     run.click(item(&run, "Position…").center());
     let Selection::Series(key) = run.app.selection else { panic!("nothing is selected") };
     assert_eq!(run.app.path_of(key), Some(other));
-    assert!(!run.app.settings.info_collapsed && key.file == file);
+    assert!(run.app.settings.side == Side::Info && key.file == file);
 }
 
 #[test]

@@ -281,6 +281,8 @@ pub struct Given {
     pub state: State,
     /// Its colour, on a light ground and on a dark one.
     pub colours: [Color32; 2],
+    /// Whether an AI had a part in it.
+    pub ai: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -314,6 +316,8 @@ pub struct Row {
     pub units: Vec<Unit>,
     pub state: State,
     pub colours: [Color32; 2],
+    /// Whether an AI had a part in it.
+    pub ai: bool,
     /// Whether there is a result, though all of it may be empty.
     pub there: bool,
 }
@@ -400,6 +404,7 @@ impl Table {
                 units: own,
                 state: row.state.clone(),
                 colours: row.colours,
+                ai: row.ai,
                 there: row.kpis.is_some(),
             }
         });
@@ -569,7 +574,7 @@ mod tests {
         };
         let path = parts.iter().enumerate().map(|(i, p)| (role(i), Name::from(*p))).collect();
         let colours = [Color32::BLACK, Color32::WHITE];
-        Given { id, path, kpis: Some(kpis.into()), state: State::Ready, colours }
+        Given { id, path, kpis: Some(kpis.into()), state: State::Ready, colours, ai: false }
     }
 
     fn table(rows: &[Given], view: &View) -> Table {

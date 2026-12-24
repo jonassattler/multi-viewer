@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+use multi_viewer::ai::AiSettings;
 use multi_viewer::analysis::layout::{PageId, Place, Side};
 use multi_viewer::analysis::pane::rows_of;
 use multi_viewer::analysis::Act;
@@ -77,7 +78,12 @@ impl Rig {
         }
         let mut app = App::new();
         let post = PostSettings { python, folder: folder.display().to_string() };
-        app.set_settings(Settings { post, ..Settings::default() });
+        // Nor is anything read that the AI wrote for the person at this computer.
+        let ai = AiSettings {
+            folder: folder.join("llm").display().to_string(),
+            ..AiSettings::default()
+        };
+        app.set_settings(Settings { post, ai, ..Settings::default() });
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/generated");
         let file = app.open(data.join("rpc3/int16_sine_ramp.rsp"));
         let mut rig = Rig { ctx: egui::Context::default(), app, folder, file, time: 1.0 };
@@ -486,6 +492,85 @@ fn a_result_is_dragged_anywhere_in_the_list() {
 fn post_row(rig: &Rig, key: SeriesKey) -> Rect {
     let mut rows = rig.app.tree.drawn.rows.iter();
     rows.find(|(of, _)| *of == key.into()).expect("a row of the tree").1
+}
+
+/// Whatever is not of all the series has its times under that, to be moved or written.
+#[test]
+fn the_times_of_an_analysis_are_set_with_a_slider() {
+    let Some(mut rig) = Rig::new("slider") else { return };
+    let a = rig.series(0);
+    let id = rig.run(a, "analysis/count").file;
+    let time = rig.app.handle_of(a.file).unwrap().time_of(a.series).unwrap();
+    let whole = [time.first().unwrap(), time.last().unwrap()];
+    let long = whole[1] - whole[0];
+    let fields = |rig: &Rig| -> Vec<(String, Rect)> {
+        let all = rig.app.post.last.fields.iter();
+        all.filter(|(name, _)| name.starts_with("range")).cloned().collect()
+    };
+    let field = |rig: &Rig, name: &str| {
+        let all = fields(rig);
+        all.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name} in {all:?}")).1
+    };
+    let range = |rig: &Rig| rig.app.result(id).unwrap().range;
+    let counted = |rig: &Rig| -> f64 {
+        let made = rig.app.result(id).unwrap().handle.clone().expect("it is made");
+        made.series(SeriesId(0)).unwrap().to_f64().unwrap().iter().sum()
+    };
+    rig.app.post.open = Some(id);
+    rig.settle();
+    assert_eq!(fields(&rig).len(), 1, "nothing to set of all of it: {:?}", fields(&rig));
+
+    // One of the times that the plots show has them there. Moved, they are its own.
+    rig.act(Action::SetRange(id, Range::Window));
+    let track = field(&rig, "range slider");
+    assert!(field(&rig, "range").bottom() <= track.top(), "it is under the list");
+    assert_eq!(fields(&rig).len(), 4);
+    let to = track.left_center() + Vec2::new(track.width() / 4.0, 0.0);
+    rig.drag_to(track.left_center() + Vec2::new(1.0, 0.0), to);
+    assert_eq!(range(&rig), Range::Window, "nothing is made while it is held");
+    rig.button(to, PointerButton::Primary, false);
+    rig.settle();
+    let Range::Times([from, end]) = range(&rig) else { panic!("{:?}", range(&rig)) };
+    assert!((from - whole[0] - long / 4.0).abs() < long / 50.0, "{from} of {whole:?}");
+    assert_eq!(end, whole[1]);
+    assert!(from.to_string().len() < 8, "{from} is a round number");
+    let share = counted(&rig) / time.len() as f64;
+    assert!((share - 0.75).abs() < 0.03, "{share} of the samples are counted");
+
+    // Written, as a clock too, and never past the other or what there is.
+    let write = |rig: &mut Rig, name: &str, text: &str| {
+        rig.click(field(rig, name).center());
+        rig.frame_with(vec![Event::Text(text.to_owned())], Modifiers::NONE);
+        rig.key(egui::Key::Enter);
+        rig.settle();
+        let Range::Times(times) = range(rig) else { panic!("{:?}", range(rig)) };
+        times
+    };
+    let near = |[a, b]: [f64; 2], [c, d]: [f64; 2]| (a - c).abs() + (b - d).abs() < 1e-9;
+    let half = ((whole[0] + long / 2.0) * 10.0).round() / 10.0;
+    let is = write(&mut rig, "range to", &multi_viewer::text::time(half, false));
+    assert!(near(is, [from, half]), "{is:?}");
+    let is = write(&mut rig, "range from", "-1000");
+    assert!(near(is, [whole[0], half]), "{is:?}");
+    let is = write(&mut rig, "range from", "1000000");
+    assert!(is[0] < half && half - is[0] < long / 100.0, "{is:?}");
+    assert!(rig.made_by(rig.app.result(id).unwrap().key()).contains(" – "));
+
+    // Chosen from the list it begins with what the plots show; and all of it has no slider.
+    rig.act(Action::SetRange(id, Range::Whole));
+    assert_eq!(fields(&rig).len(), 1);
+    // Of a file it is all that its series are over, as they were moved.
+    let file = post::MadeOf::File(a.file);
+    assert_eq!(rig.app.extent_of(file), None, "it is read first");
+    rig.settle();
+    let was = rig.app.extent_of(file).unwrap();
+    assert!(was[0] <= whole[0] && was[1] >= whole[1], "{was:?}");
+    let moved = multi_viewer::app::Transform { shift: 2.0 * long, ..Default::default() };
+    rig.act(Action::SetTransform(a, moved));
+    rig.app.extent_of(file);
+    rig.settle();
+    assert_eq!(rig.app.extent_of(file).unwrap()[1], whole[1] + 2.0 * long);
+    assert_eq!(rig.app.extent_of(a.into()), Some(whole), "its own times are what they were");
 }
 
 #[test]

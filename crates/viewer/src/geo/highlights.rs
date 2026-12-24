@@ -5,6 +5,7 @@
 //! Each has its label beside it, away from the way the path goes there, and off every other. One
 //! that finds no room for it has none, and says what it is under the pointer.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use egui::{Painter, Pos2, Rect, Shape, Stroke, Vec2};
@@ -104,13 +105,14 @@ pub(super) fn paint(
     let t = carbon::tokens(dark);
     let mut out: Vec<Drawn> = Vec::new();
     // Which way the path goes at each, and what its label says.
-    let mut says: Vec<(Vec2, &str)> = Vec::new();
+    let mut says: Vec<(Vec2, Cow<str>)> = Vec::new();
     // Of those that are at one place only the first can be seen.
     let mut had = HashSet::new();
     let ink = t.post_highlight;
     for s in shown {
         let place = |time: f64| at(&s.key, s.track.at(time)?, time);
-        for (of, h, span) in s.groups.iter().flat_map(|group| group.each()) {
+        let all = s.groups.iter().flat_map(|group| group.each().map(move |each| (group, each)));
+        for (group, (of, h, span)) in all {
             let time = match span {
                 Span::At(time) => Some(time),
                 Span::From(a, b) => middle(&s.track, [a, b]),
@@ -136,7 +138,7 @@ pub(super) fn paint(
                 }
             }
             out.push(Drawn { path: s.key.clone(), of, at, label: None });
-            says.push((way, highlights::short(h)));
+            says.push((way, group.label(highlights::short(h))));
         }
     }
     let mut taken: Vec<Rect> = Vec::new();
@@ -148,7 +150,7 @@ pub(super) fn paint(
         if says.is_empty() {
             continue;
         }
-        let (says, size) = highlights::tag(p, says);
+        let (says, size) = highlights::tag(p, &says);
         let free = |rect: &Rect| {
             let clear = rect.expand(2.0);
             pane.contains_rect(*rect)

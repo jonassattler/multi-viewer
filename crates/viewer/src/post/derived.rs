@@ -15,7 +15,7 @@ use super::made::{
 };
 use super::place::Placed;
 use super::python::{Config, Nobody, Python, Stopper};
-use super::{said, spoken, Changed, Failure, Input, Kind, Registry, Script, ScriptKind};
+use super::{file_of, said, spoken, Changed, Failure, Input, Kind, Registry, Script, ScriptKind};
 use crate::app::{App, SeriesData};
 use crate::files::{FileId, Jobs, Msg, SeriesKey};
 use crate::names::Named;
@@ -60,23 +60,30 @@ impl MadeOf {
 }
 
 /// Of which times an analysis is made, or KPIs are.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Range {
     #[default]
     Whole,
-    /// Those the plots of the Time Series tab show.
+    /// Those the plots of the Time Series tab show: it is made again when those change.
     Window,
+    /// From one time of the source to another, whatever the plots show.
+    Times([f64; 2]),
 }
 
 impl Range {
-    pub const ALL: [Range; 2] = [Range::Whole, Range::Window];
-
     pub fn label(self) -> &'static str {
         match self {
             Range::Whole => "Whole Series",
             Range::Window => "Time Window",
+            Range::Times(_) => "Fixed Range",
         }
     }
+}
+
+/// Two times as they are written, with what is between them.
+pub fn span([a, b]: [f64; 2], only_seconds: bool) -> String {
+    let time = |t| crate::text::time(t, only_seconds);
+    format!("{} – {}", time(a), time(b))
 }
 
 /// What a script is to make: what is asked for when a result is added.
@@ -102,6 +109,7 @@ impl Order {
 }
 
 /// What a script makes of a series or of an analysis, or of a group or a file.
+#[derive(Clone)]
 pub struct Derived {
     /// Its id, out of the same numbers as the files'.
     pub id: FileId,
@@ -110,6 +118,8 @@ pub struct Derived {
     pub script: String,
     pub name: String,
     pub kind: ScriptKind,
+    /// What the script says of the AI it was written by, if it was.
+    pub ai: Option<String>,
     pub settings: Changed,
     pub range: Range,
     /// The result, once there is one; gone while the script fails.
@@ -152,9 +162,21 @@ impl Derived {
         (self.stale && self.wanted) || self.running.is_some()
     }
 
+    /// Its script has another key now, and is the same.
+    pub(crate) fn renamed(&mut self, from: &str, to: &str) {
+        if self.script == from {
+            self.script = to.to_owned();
+        }
+    }
+
     /// Whether its row is to say that it is being made.
     pub fn keeps_waiting(&self) -> bool {
         self.busy() && (self.handle.is_none() || self.since.elapsed() > PATIENCE)
+    }
+
+    /// Another number whenever what it is was made again.
+    pub(super) fn made(&self) -> u64 {
+        self.stamp
     }
 
     /// Whether Python is at it now, and not at another it waits for.
@@ -164,22 +186,24 @@ impl Derived {
 
     /// Its name below its source: the script's, and the settings that are not the default.
     pub fn label(&self) -> String {
-        self.told("time window".to_owned())
+        self.told(match self.range {
+            Range::Times(times) => span(times, false),
+            _ => "time window".to_owned(),
+        })
     }
 
     /// The same under its plot, with the times it is of, if those are not all.
     pub fn caption(&self, only_seconds: bool) -> String {
-        let time = |t| crate::text::time(t, only_seconds);
-        self.told(match self.window {
-            Some([a, b]) => format!("{} – {}", time(a), time(b)),
-            None => "time window".to_owned(),
+        self.told(match (self.range, self.window) {
+            (Range::Times(times), _) | (_, Some(times)) => span(times, only_seconds),
+            _ => "time window".to_owned(),
         })
     }
 
     fn told(&self, window: String) -> String {
         let mut set: Vec<String> =
             self.settings.iter().map(|(k, v)| format!("{} = {}", spoken(k), said(v))).collect();
-        if self.range == Range::Window {
+        if self.range != Range::Whole {
             set.push(window);
         }
         if set.is_empty() {
@@ -243,6 +267,13 @@ impl Derived {
         self.failure = Some(failure);
     }
 
+    /// Whether both are the same result, asked for in the same way and shown so.
+    pub(crate) fn same(&self, other: &Derived) -> bool {
+        (self.id, self.range, self.shown, self.attach, self.placed)
+            == (other.id, other.range, other.shown, other.attach, other.placed)
+            && self.settings == other.settings
+    }
+
     /// The series of the file that settings name.
     fn channels(&self) -> impl Iterator<Item = SeriesId> + '_ {
         self.settings.values().filter_map(super::channel_of)
@@ -287,7 +318,10 @@ fn describe_job(jobs: &Jobs, host: &Arc<super::python::Host>, config: Config, st
         let header = [("op".to_owned(), json!("describe"))].into_iter().collect();
         let result = host.call(&config, stops, &header, &mut Nobody).map(|m| {
             let scripts = m.header.get("scripts").and_then(Value::as_array);
-            scripts.map(|s| s.iter().filter_map(Script::from_json).collect()).unwrap_or_default()
+            let scripts = scripts.map(|s| s.iter().filter_map(Script::from_json).collect());
+            let mut scripts: Vec<Script> = scripts.unwrap_or_default();
+            super::tell_apart(&mut scripts);
+            scripts
         });
         send(Msg::Scripts { stamp, result });
     });
@@ -320,7 +354,7 @@ impl App {
     }
 
     /// What there is to run a script on; None where nothing can be made of it.
-    fn input_of(&self, source: MadeOf) -> Option<Input> {
+    pub(crate) fn input_of(&self, source: MadeOf) -> Option<Input> {
         match source {
             MadeOf::Series(key) => match self.kind_of(key) {
                 ScriptKind::TimeSeries => Some(Input::Series),
@@ -389,13 +423,27 @@ impl App {
         ids
     }
 
+    /// What the scripts are run by, and where they are.
+    pub(crate) fn scripts_config(&self) -> Config {
+        self.settings.post.config(self.settings.ai.drafts())
+    }
+
+    /// The file of a script.
+    pub fn script_file(&self, key: &str) -> std::path::PathBuf {
+        let folder = match key.starts_with(super::DRAFT) {
+            true => self.settings.ai.drafts(),
+            false => self.settings.post.folder(),
+        };
+        folder.join(file_of(key))
+    }
+
     /// Read the scripts unless they are read, or being read; and again if the folder changed.
     pub fn want_scripts(&mut self) {
         let read = match self.post.registry {
             Registry::Unknown => true,
             Registry::Loading => false,
             Registry::Loaded(_) | Registry::Failed(_) => {
-                super::look(&self.settings.post.folder()) != self.post.seen
+                super::look(&self.scripts_config()) != self.post.seen
             }
         };
         if read {
@@ -414,11 +462,60 @@ impl App {
                 d.stale = true;
             }
         }
-        let config = self.settings.post.config();
-        self.post.seen = super::look(&config.folder);
+        let config = self.scripts_config();
+        self.post.seen = super::look(&config);
         self.post.registry = Registry::Loading;
         self.post.stamp += 1;
         describe_job(&self.jobs, &self.post.host, config, self.post.stamp);
+    }
+
+    /// Save a draft of the AI's among the scripts of its kind, in a folder there or in none. Its
+    /// results are of the script that it is then; its key. Nothing that is there is written over.
+    pub fn save_draft(&mut self, draft: &str, folder: &str, name: &str) -> Result<String, String> {
+        let odd =
+            |c: char| c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+        let part = |text: &str| {
+            let text = text.trim();
+            match text {
+                "" => Err("The script needs a name.".to_owned()),
+                // Those are left out when the scripts are read.
+                _ if text.starts_with(['_', '.']) => {
+                    Err(format!("{text} cannot begin with {}.", &text[..1]))
+                }
+                _ if text.contains(odd) || text.contains('/') || text.ends_with('.') => {
+                    Err(format!("{text} cannot be the name of a file."))
+                }
+                _ => Ok(text.to_owned()),
+            }
+        };
+        let name = part(name.trim().strip_suffix(".py").unwrap_or(name))?;
+        let kind = super::bare(draft).split('/').next().unwrap_or_default().to_owned();
+        let mut key = vec![kind];
+        for folder in folder.split(['/', '\\']).filter(|part| !part.trim().is_empty()) {
+            key.push(part(folder)?);
+        }
+        key.push(name);
+        let key = key.join("/");
+        let (from, to) = (self.script_file(draft), self.script_file(&key));
+        let failed = |path: &std::path::Path, e: std::io::Error| format!("{}: {e}", path.display());
+        let text = std::fs::read(&from).map_err(|e| failed(&from, e))?;
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| failed(parent, e))?;
+        }
+        let written = std::fs::File::create_new(&to)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &text));
+        written.map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                format!("There is a script {key} already. Choose another name.")
+            }
+            _ => failed(&to, e),
+        })?;
+        // It is there: that the draft is left is no reason to say that it is not.
+        let _ = std::fs::remove_file(&from);
+        self.post.results.iter_mut().for_each(|d| d.renamed(draft, &key));
+        self.ai.saved.insert(draft.to_owned(), key.clone());
+        self.read_scripts();
+        Ok(key)
     }
 
     /// Start Python afresh, for what was installed or changed outside the scripts folder, and
@@ -444,12 +541,14 @@ impl App {
             Ok(scripts) => {
                 for d in &mut self.post.results {
                     let failure = match scripts.iter().find(|s| s.key == d.script) {
-                        None => {
-                            Failure::new(format!("there is no script {}.py any more", d.script))
-                        }
+                        None => Failure::new(format!(
+                            "there is no script {} any more",
+                            file_of(&d.script)
+                        )),
                         Some(Script { error: Some(e), .. }) => e.clone(),
                         Some(script) => {
                             d.name = script.name.clone();
+                            d.ai = script.ai.clone();
                             let before = d.settings.len();
                             d.settings.retain(|k, v| {
                                 let setting = script.settings.iter().find(|s| s.name == *k);
@@ -560,23 +659,30 @@ impl App {
         named.collect()
     }
 
+    /// What the settings of a result are once it is made in this way: those that are not the
+    /// default, and the series that are searched for.
+    pub(crate) fn settled(&self, order: &Order, script: &Script) -> Changed {
+        let mut settings = self.channels_for(order.source, script);
+        for (name, value) in &order.settings {
+            let setting = script.settings.iter().find(|s| s.name == *name);
+            if setting.is_some_and(|s| s.takes(value) && s.default != *value) {
+                settings.insert(name.clone(), value.clone());
+            }
+        }
+        settings
+    }
+
     /// Have a script make something; the key of its series.
     pub fn add_result(&mut self, order: Order) -> Option<SeriesKey> {
-        let Order { source, script, settings: set, range, alias } = order;
+        let script = self.post.script(&order.script).filter(|s| s.error.is_none())?.clone();
+        let settings = self.settled(&order, &script);
+        let Order { source, range, alias, .. } = order;
         let input = self.input_of(source)?;
-        let script = self.post.script(&script).filter(|s| s.error.is_none())?.clone();
         if !script.takes(input) || !self.can_process(source) {
             return None;
         }
         let ds = self.dataset(source.file())?;
         let blank = blank(ds.origin.clone(), ds.start_time_ns, "");
-        let mut settings = self.channels_for(source, &script);
-        for (name, value) in set {
-            let setting = script.settings.iter().find(|s| s.name == name);
-            if setting.is_some_and(|s| s.takes(&value) && s.default != value) {
-                settings.insert(name, value);
-            }
-        }
         let limited = self.can_be_limited(script.kind, source);
         let id = self.new_id();
         self.post.results.push(Derived {
@@ -584,6 +690,7 @@ impl App {
             source,
             script: script.key,
             name: script.name,
+            ai: script.ai,
             kind: script.kind,
             settings,
             range: if limited { range } else { Range::Whole },
@@ -704,6 +811,38 @@ impl App {
         }
     }
 
+    /// Have the results that were there once, each as it was then, and no others.
+    pub(crate) fn restore_results(&mut self, then: &[Derived]) {
+        let was = |id: FileId| then.iter().any(|d| d.id == id);
+        let new = self.post.results.iter().map(|d| d.id).filter(|&id| !was(id));
+        let new: HashSet<FileId> = new.collect();
+        if !new.is_empty() {
+            self.forget(&new);
+        }
+        let mut now = std::mem::take(&mut self.post.results);
+        let mut there: HashSet<FileId> = self.files.iter().map(|f| f.id).collect();
+        // Each comes after what it was made from, and is gone if that is.
+        for was in then {
+            if !there.contains(&was.source.file()) {
+                continue;
+            }
+            there.insert(was.id);
+            let is = now.iter().position(|d| d.id == was.id).map(|at| now.swap_remove(at));
+            let asked = |d: &Derived| d.settings == was.settings && d.range == was.range;
+            self.post.results.push(match is.filter(asked) {
+                Some(d) => {
+                    Derived { shown: was.shown, attach: was.attach, placed: was.placed, ..d }
+                }
+                // What it depends on may have changed since, and what it was at then is over.
+                None => {
+                    let since = Instant::now();
+                    Derived { running: None, stale: true, since, ..was.clone() }
+                }
+            });
+        }
+        self.generation += 1;
+    }
+
     /// Stop the script that runs; what waits for it has to be asked for again.
     pub(crate) fn stop_scripts(&mut self) {
         self.post.host.stop();
@@ -776,7 +915,7 @@ impl App {
 
     /// The times the plots show, in those of a series, or of a file as if none of its series was
     /// moved; None where all of them are to be taken.
-    fn window_of(&self, source: MadeOf) -> Option<[f64; 2]> {
+    pub(super) fn window_of(&self, source: MadeOf) -> Option<[f64; 2]> {
         let [a, b] = self.pane.window()?;
         let offsets = self.file_offsets(self.pane.align_starts);
         let own = source.series().map_or(0.0, |key| self.transform(key).shift);
@@ -790,17 +929,22 @@ impl App {
         moved.map(|(k, t)| (k.series.0.to_string(), json!(t.shift))).collect()
     }
 
-    /// A series was moved: what was made of the times shown of all of its file is made again.
+    /// A series was moved: what was made of some of the times of all of its file is made again.
     pub(crate) fn series_moved(&mut self, file: FileId) {
         let of_all = |d: &&mut Derived| {
-            d.range == Range::Window && d.source.series().is_none() && d.source.file() == file
+            d.range != Range::Whole && d.source.series().is_none() && d.source.file() == file
         };
         self.post.results.iter_mut().filter(of_all).for_each(Derived::spoil);
+        self.post.extents.forget(file);
     }
 
     /// The times a result is to be made of now.
     fn times_for(&self, d: &Derived) -> Option<[f64; 2]> {
-        (d.range == Range::Window).then(|| self.window_of(d.source)).flatten()
+        match d.range {
+            Range::Whole => None,
+            Range::Window => self.window_of(d.source),
+            Range::Times(times) => Some(times),
+        }
     }
 
     /// What is asked of Python for a result, or why nothing can be.
@@ -976,7 +1120,8 @@ impl App {
                     let d = self.result_mut(id).expect("asked for above");
                     (d.stale, d.running, d.window) = (false, Some(stamp), window);
                     d.version = version.unwrap_or_default();
-                    process_job(&self.jobs, &self.post.host, self.settings.post.config(), request);
+                    let config = self.scripts_config();
+                    process_job(&self.jobs, &self.post.host, config, request);
                 }
                 Err(failure) => self.made(id, None, Err(failure)),
             }

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui::{Pos2, RawInput, Rect, Vec2};
+use multi_viewer::ai::{label, AiSettings};
 use multi_viewer::app::{Action, App, Selection, SeriesData, Transform};
 use multi_viewer::export::{Look, Studio};
 use multi_viewer::files::{FileId, SeriesKey, Status};
@@ -68,7 +69,12 @@ impl Rig {
         }
         let mut app = App::new();
         let post = PostSettings { python, folder: folder.display().to_string() };
-        app.set_settings(Settings { post, ..Settings::default() });
+        // Nor is anything read that the AI wrote for the person at this computer.
+        let ai = AiSettings {
+            folder: folder.join("llm").display().to_string(),
+            ..AiSettings::default()
+        };
+        app.set_settings(Settings { post, ai, ..Settings::default() });
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/generated");
         let file = app.open(data.join("rpc3/int16_sine_ramp.rsp"));
         let mut rig = Rig { ctx: egui::Context::default(), app, folder, file };
@@ -1220,6 +1226,20 @@ def process(series):
     rig.act(Action::SetTransform(key, shift));
     let y = rig.samples(id).unwrap().0;
     assert!(y[0] < first + 0.1 * quarter + 1e-9 && y[1] <= last - 2.5 * quarter, "{y:?}");
+    // Times of its own stay what they are, whatever the plots show.
+    rig.act(Action::SetTransform(key, Default::default()));
+    let own = [first + 0.5 * quarter, first + 1.5 * quarter];
+    rig.act(Action::SetRange(id, Range::Times(own)));
+    let of_own = |y: &[f64]| y[0] >= own[0] && y[1] <= own[1] && y[1] - y[0] > 0.9 * quarter;
+    let y = rig.samples(id).unwrap().0;
+    assert!(of_own(&y), "{y:?} in {own:?}");
+    let label = rig.result(id).label();
+    assert!(label.starts_with("Ends (") && label.contains(" – "), "{label}");
+    let _ = rig.since(&mut counted);
+    rig.app.pane.x_view = Some([first + 2.0 * quarter, last]);
+    rig.settle();
+    assert_eq!(rig.since(&mut counted), [0, 0, 0], "nothing is made again");
+    assert_eq!(rig.samples(id).unwrap().0, y);
     // Only analyses are limited.
     let double = rig.run(key, "double");
     rig.act(Action::SetRange(double, Range::Window));
@@ -1450,6 +1470,23 @@ fn what_is_highlighted_is_said_under_the_pointer() {
     assert_eq!(rig.app.pane.last.highlight, None);
 }
 
+#[test]
+fn the_marks_of_a_script_that_an_ai_wrote_say_so() {
+    let by_ai = format!("AI_GENERATED = \"model, 2026-12-23\"\n{MARKS}");
+    let scripts = [("sine.py", SINE), ("highlights/marks.py", by_ai.as_str())];
+    let Some(mut rig) = Rig::new("marks by ai", &scripts) else { return };
+    let sine = rig.run(rig.series(0), "sine");
+    let key = rig.result(sine).key();
+    let marks = rig.run(key, "highlights/marks");
+    let note = "The first of them";
+    assert_eq!(rig.label_names(key), ["AI: Limit", "AI: Moment", "AI: Stretch", "AI: Top", note]);
+    // Once somebody checked it, they do not any more; nothing is run again for that.
+    std::fs::write(rig.app.settings.post.folder().join("highlights/marks.py"), MARKS).unwrap();
+    rig.act(Action::ReloadScripts);
+    assert!(!rig.app.is_by_ai(marks));
+    assert_eq!(rig.label_names(key), ["Limit", "Moment", "Stretch", note, "Top"]);
+}
+
 const ON_THE_WAY: &str = r#"
 NAME = "On the way"
 
@@ -1536,4 +1573,218 @@ fn a_picture_has_the_highlights_if_it_is_to_have_them() {
     let with = grounds(&look(true));
     assert!(with > 1000, "the grounds of their labels: {with}");
     assert_eq!(grounds(&look(false)), 0);
+}
+
+// --- folders of scripts, and those of an AI -----------------------------------------------------
+
+/// Doubles, and says so with `by`, which it gets from the module `_by`.
+const WITH_HELPER: &str = "import _by\nNAME = 'Double'\ndef process(series):\n    \
+                           return series.values * _by.BY\n";
+
+#[test]
+fn scripts_in_folders_are_run_and_told_apart() {
+    let scripts = [
+        ("timeseries/double.py", DOUBLE),
+        ("timeseries/axles/double.py", WITH_HELPER),
+        (
+            "timeseries/axles/front/triple.py",
+            "NAME = 'Triple'\nimport _by, _here\n\
+          def process(series):\n    return series.values * (_by.BY + _here.MORE)\n",
+        ),
+        ("timeseries/axles/_old/no.py", "1 / 0"),
+        ("analysis/axles/double.py", "import _by\n1 / 0"),
+    ];
+    let folders = ["timeseries/axles/front", "timeseries/axles/_old", "analysis/axles"];
+    let Some(mut rig) = Rig::new("folders", &[]) else { return };
+    let write = |rig: &Rig, name: &str, text: &str| {
+        std::fs::write(rig.folder.join(name), text).unwrap();
+    };
+    for folder in folders {
+        std::fs::create_dir_all(rig.folder.join(folder)).unwrap();
+    }
+    for (name, text) in scripts {
+        write(&rig, name, text);
+    }
+    // One for all of them, and one that only those in a folder of a folder find.
+    write(&rig, "_by.py", "BY = 2.0\n");
+    write(&rig, "timeseries/axles/front/_here.py", "MORE = 1.0\n");
+    rig.act(Action::ReloadScripts);
+
+    let of = |rig: &Rig| {
+        let all = rig.app.post.scripts().iter();
+        all.map(|s| (s.key.clone(), s.name.clone())).collect::<Vec<_>>()
+    };
+    let found = of(&rig);
+    let keys: Vec<&str> = found.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "timeseries/double",
+            "timeseries/axles/double",
+            "timeseries/axles/front/triple",
+            "analysis/axles/double"
+        ]
+    );
+    // Two of a kind have one name: they are told apart by their folders. The third has its own.
+    let names: Vec<&str> = found.iter().map(|(_, name)| name.as_str()).collect();
+    assert_eq!(names[..3], ["Double", "axles/Double", "Triple"]);
+
+    let key = rig.series(0);
+    let values = rig.given(key).0;
+    let times = |by: f64| values.iter().map(|v| v * by).collect::<Vec<_>>();
+    for (script, by) in [
+        ("timeseries/double", 2.0),
+        ("timeseries/axles/double", 2.0),
+        ("timeseries/axles/front/triple", 3.0),
+    ] {
+        let id = rig.run(key, script);
+        assert!(close(&rig.samples(id).unwrap().0, &times(by)), "{script}");
+    }
+    let ids: Vec<FileId> = rig.app.post.results.iter().map(|d| d.id).collect();
+    let says = rig.app.series_name(rig.result(ids[1]).key()).to_string();
+    assert!(says.ends_with(" › axles/Double"), "{says}");
+    // The nearest of a name is taken, once there is one, and what used the other is made again.
+    let mut counted = rig.app.post.counted();
+    write(&rig, "timeseries/axles/_by.py", "BY = 5.0\n");
+    rig.act(Action::ReloadScripts);
+    assert_eq!(rig.since(&mut counted)[1], 2);
+    assert!(close(&rig.samples(ids[1]).unwrap().0, &times(5.0)));
+    assert!(close(&rig.samples(ids[2]).unwrap().0, &times(6.0)));
+    assert!(close(&rig.samples(ids[0]).unwrap().0, &times(2.0)));
+}
+
+#[test]
+fn the_menu_of_scripts_has_their_folders() {
+    let Some(mut rig) = Rig::new("menus", &[("double.py", DOUBLE)]) else { return };
+    let deep = rig.folder.join("timeseries/axles/front");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("triple.py"), DOUBLE.replace("Double", "Triple")).unwrap();
+    std::fs::write(deep.join("../rear.py"), DOUBLE.replace("Double", "Rear")).unwrap();
+    rig.act(Action::ReloadScripts);
+    let key = rig.series(0);
+    rig.act(Action::Select(Selection::Series(key)));
+    let click = |rig: &mut Rig, at: Pos2| {
+        rig.hover(at);
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            let modifiers = egui::Modifiers::NONE;
+            let event = egui::Event::PointerButton { pos: at, button, pressed, modifiers };
+            rig.frame_with(vec![event]);
+        }
+        rig.settle();
+    };
+    let function = |rig: &Rig| {
+        let all = &rig.app.post.last.functions;
+        all.iter().find(|(of, _)| *of == key).map(|(_, r)| r.center()).expect("its icon")
+    };
+    let items = |rig: &Rig| -> Vec<String> {
+        rig.app.post.last.items.iter().map(|(name, _)| name.clone()).collect()
+    };
+    let at = |rig: &Rig, name: &str| {
+        let all = &rig.app.post.last.items;
+        all.iter().find(|(n, _)| n == name).map(|(_, r)| r.center()).expect("an item")
+    };
+    let function = function(&rig);
+    click(&mut rig, function);
+    let shown = items(&rig);
+    assert!(shown.starts_with(&["Double".into(), "axles".into()]), "{shown:?}");
+    let folder = at(&rig, "axles");
+    rig.hover(folder);
+    let shown = items(&rig);
+    assert!(shown.contains(&"Rear".into()) && shown.contains(&"front".into()), "{shown:?}");
+    assert!(!shown.contains(&"Triple".into()), "{shown:?}");
+    // Into the menu beside it, and from there into the next.
+    let rear = at(&rig, "Rear");
+    rig.hover(rear);
+    let folder = at(&rig, "front");
+    rig.hover(folder);
+    let triple = at(&rig, "Triple");
+    click(&mut rig, triple);
+    let made = rig.app.post.results.last().expect("a result");
+    assert_eq!(made.script, "timeseries/axles/front/triple");
+    assert!(!egui::Popup::is_any_open(&rig.ctx), "all of the menus are closed");
+}
+
+#[test]
+fn what_an_ai_wrote_is_marked_and_so_is_what_is_made_of_it() {
+    let Some(mut rig) = Rig::new("by ai", &[("double.py", DOUBLE)]) else { return };
+    let marked = label::marked(&DOUBLE.replace("Double", "Twice"), "a model, 2026-12-23");
+    let file = rig.folder.join("timeseries/twice.py");
+    std::fs::write(&file, &marked).unwrap();
+    // One that nobody saved, which has a helper among the scripts.
+    std::fs::write(rig.folder.join("_by.py"), "BY = 3.0\n").unwrap();
+    let drafts = rig.folder.join("llm/drafts/timeseries/a chat");
+    std::fs::create_dir_all(&drafts).unwrap();
+    let draft = label::marked(&WITH_HELPER.replace("Double", "Drafted"), "a model, 2026-12-23");
+    std::fs::write(drafts.join("drafted.py"), draft).unwrap();
+    rig.act(Action::ReloadScripts);
+
+    let key = rig.series(0);
+    let plain = rig.run(key, "double");
+    let twice = rig.run(key, "twice");
+    let of_plain = rig.run(rig.result(plain).key(), "double");
+    let of_twice = rig.run(rig.result(twice).key(), "double");
+    let drafted = "draft:timeseries/a chat/drafted";
+    rig.act(Action::AddResult(key.into(), drafted.to_owned()));
+    let drafted = rig.app.post.results.last().unwrap().id;
+    let values: Vec<f64> = rig.given(key).0.iter().map(|v| v * 3.0).collect();
+    assert!(close(&rig.samples(drafted).unwrap().0, &values));
+    let by_ai =
+        |rig: &Rig| [plain, twice, of_plain, of_twice, drafted].map(|id| rig.app.is_by_ai(id));
+    assert_eq!(by_ai(&rig), [false, true, false, true, true]);
+    let mark = rig.app.ai_mark(of_twice).unwrap();
+    assert_eq!((mark.through, mark.by.as_str()), (Some(twice), "a model, 2026-12-23"));
+    assert!(!rig.app.is_by_ai(rig.file));
+    // Wherever it is named: in lists and menus, in legends, and in the tree by the label itself.
+    for id in [twice, of_twice, drafted] {
+        let key = rig.result(id).key();
+        let (name, legend) = (rig.app.series_name(key), rig.app.legend(key));
+        assert!(name.is_by_ai() && name.text().ends_with(" AI"), "{name}");
+        assert!(legend.is_by_ai() && legend.text().contains(" AI"), "{legend}");
+        assert!(!name.clone().without_ai().text().contains(" AI"));
+    }
+    assert!(!rig.app.series_name(rig.result(of_plain).key()).is_by_ai());
+    rig.app.tree.search = rig.app.info(key).unwrap().name.clone();
+    rig.settle();
+    let labelled: Vec<FileId> = rig.app.tree.drawn.ai.iter().map(|(key, _)| key.file).collect();
+    for id in [twice, of_twice, drafted] {
+        assert!(labelled.contains(&id), "{id} of {labelled:?}");
+    }
+    assert_eq!(labelled.len(), 3);
+
+    // A person has checked it: it has no label then, and nothing is run for that.
+    let mut counted = rig.app.post.counted();
+    rig.act(Action::ReviewScript("timeseries/twice".to_owned()));
+    let draft = rig.app.post.draft.as_mut().expect("the dialog");
+    assert_eq!(draft.script, "timeseries/twice.py");
+    assert!(draft.is_ai());
+    draft.set_ai(false);
+    assert!(!draft.is_ai());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), marked, "not before it is applied");
+    apply(&mut rig);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), DOUBLE.replace("Double", "Twice"));
+    rig.act(Action::ReloadScripts);
+    assert_eq!(by_ai(&rig), [false, false, false, false, true]);
+    assert_eq!(rig.since(&mut counted), [0, 0, 0], "what it makes stays as it is");
+    // And back again.
+    rig.act(Action::ReviewScript("timeseries/twice".to_owned()));
+    rig.app.post.draft.as_mut().unwrap().set_ai(true);
+    apply(&mut rig);
+    rig.act(Action::ReloadScripts);
+    assert_eq!(by_ai(&rig), [false, true, false, true, true]);
+    assert!(rig.app.ai_mark(twice).unwrap().by.starts_with("an AI, 20"));
+    assert_eq!(rig.since(&mut counted), [0, 0, 0]);
+}
+
+/// Click Apply in the dialog of the scripts.
+fn apply(rig: &mut Rig) {
+    rig.settle();
+    let at = rig.app.post.last.dialog.expect("the dialog").apply.center();
+    rig.hover(at);
+    for pressed in [true, false] {
+        let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+        rig.frame_with(vec![egui::Event::PointerButton { pos: at, button, pressed, modifiers }]);
+    }
+    rig.settle();
+    assert!(rig.app.post.draft.is_none(), "it is applied");
 }

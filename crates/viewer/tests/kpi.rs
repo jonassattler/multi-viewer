@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+use multi_viewer::ai::AiSettings;
 use multi_viewer::analysis::layout::Refused;
 use multi_viewer::analysis::Act;
 use multi_viewer::app::{Action, App, Selection};
@@ -113,7 +114,12 @@ impl Rig {
         }
         let mut app = App::new();
         let post = PostSettings { python, folder: folder.display().to_string() };
-        app.set_settings(Settings { post, ..Settings::default() });
+        // Nor is anything read that the AI wrote for the person at this computer.
+        let ai = AiSettings {
+            folder: folder.join("llm").display().to_string(),
+            ..AiSettings::default()
+        };
+        app.set_settings(Settings { post, ai, ..Settings::default() });
         let file = app.open(data("hdf5/runs.h5"));
         let ctx = egui::Context::default();
         let mut rig = Rig {
