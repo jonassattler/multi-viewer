@@ -494,7 +494,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "basemap"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "egui",
  "flate2",
@@ -1033,7 +1033,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "dbc"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "encoding_rs",
  "proptest",
@@ -2428,7 +2428,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "llm"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64 0.22.1",
  "llm",
@@ -2474,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "mdf"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "multi-viewer"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "arboard",
  "basemap",
@@ -3703,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "rpc3"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "memmap2",
  "proptest",
@@ -4494,7 +4494,7 @@ dependencies = [
 
 [[package]]
 name = "tsio"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4517,7 +4517,7 @@ dependencies = [
 
 [[package]]
 name = "tsmodel"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
