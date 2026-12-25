@@ -48,7 +48,8 @@ def drive():
     dt = np.diff(t, prepend=t[0])
     east, north = np.cumsum(speed * np.sin(heading) * dt), np.cumsum(speed * np.cos(heading) * dt)
     metres = math.radians(1.0) * 6_371_008.8
-    return 11.5755 + east / (metres * math.cos(math.radians(48.1374))), 48.1374 + north / metres
+    lat = 48.1374 + north / metres
+    return 11.5755 + np.cumsum(np.diff(east, prepend=0.0) / (metres * np.cos(np.radians(lat)))), lat
 
 
 def on_tiles(lon, lat, zoom):

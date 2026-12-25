@@ -273,6 +273,70 @@ fn paths_are_where_they_were_made_to_be() {
     }
 }
 
+/// Whoever looks at one of the drives counts on it: so long at that speed is so far on the map.
+#[test]
+fn a_drive_gets_as_far_as_its_speed_takes_it() {
+    /// How long the parts of a drive are that are looked at, in seconds, and how far apart.
+    const PART: f64 = 20.0;
+    const APART: f64 = 5.0;
+    let mut speeds = 0;
+    for track in tracks().iter().filter(|track| track["kind"] == "lat_lon") {
+        let mut run = Run::new();
+        let file = run.open(track["file"].as_str().unwrap());
+        let of = &track["channels"];
+        let group = of.get("group").and_then(Value::as_str);
+        let key = run.series(file, group, of["y"][0].as_str().unwrap());
+        run.map_of(key);
+        let path = run.place(key, Kind::LatLon);
+        let Some(PathState::Ready(is)) = run.app.geo.state(&path) else { panic!("{track}") };
+        let span = |s: &Value| [0, 1].map(|i| s[i].as_f64().unwrap());
+        let unknown: Vec<[f64; 2]> =
+            track["unknown"].as_array().into_iter().flatten().map(span).collect();
+        let handle = run.app.file(file).unwrap().handle.as_ref().unwrap();
+        let ds = run.app.dataset(file).unwrap();
+        for s in &ds.series {
+            // Every speed there is beside a position, so that none that is new is left out.
+            let within = s.group.and_then(|g| ds.group(g)).map(|g| &*g.name);
+            if !s.name.to_lowercase().contains("speed") || (group.is_some() && within != group) {
+                continue;
+            }
+            let name = format!("{} of {}", s.name, track["file"]);
+            assert_eq!(s.unit.raw.as_deref(), Some("km/h"), "{name}");
+            speeds += 1;
+            let time = handle.time_of(s.id).unwrap().to_vec();
+            let speed = handle.series(s.id).unwrap().to_f64().unwrap();
+            // How far it had come at each sample if it was as fast as that.
+            let mut far = vec![0.0];
+            for i in 1..time.len() {
+                let mean = (speed[i] + speed[i - 1]) / 2.0 / 3.6;
+                far.push(far[i - 1] + mean * (time[i] - time[i - 1]));
+            }
+            let far = |t: f64| {
+                let i = time.partition_point(|&at| at < t).clamp(1, time.len() - 1);
+                let part = (t - time[i - 1]) / (time[i] - time[i - 1]);
+                far[i - 1] + (far[i] - far[i - 1]) * part
+            };
+            let [first, last] = is.times();
+            let (first, last) = (first.max(time[0]), last.min(time[time.len() - 1]));
+            let mut parts = 0;
+            for a in (0..).map(|k| first + f64::from(k) * APART).take_while(|a| a + PART <= last) {
+                let b = a + PART;
+                if unknown.iter().any(|[from, to]| a < to + 0.2 && b > from - 0.2) {
+                    continue;
+                }
+                let (way, by_speed) = (is.distance_at(b) - is.distance_at(a), far(b) - far(a));
+                assert!(
+                    near(way, by_speed, 1.0 + 0.005 * by_speed),
+                    "{name}, {a} s to {b} s: {way} m on the map, and {by_speed} m at that speed"
+                );
+                parts += 1;
+            }
+            assert!(parts >= 8, "{name}: {parts}");
+        }
+    }
+    assert!(speeds >= 7, "{speeds}");
+}
+
 #[test]
 fn one_position_does_for_a_whole_file() {
     let mut run = Run::new();

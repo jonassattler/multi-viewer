@@ -25,7 +25,8 @@ channel and the rest of them, between -1 and 1, in another (`split_degrees*`, th
 meridian of Greenwich), and as an x and a y in metres and in millimetres (`displacement.rsp`).
 `two_drives.h5` has two drives, `stops_and_gaps.mf4` one that stands for a while and one whose
 GPS is lost, and `no_position.parquet` none. `bremen.h5` is a way through Bremen, to be looked at
-over a map of it; it is a curve through a few points and follows no street.
+over a map of it; it is a curve through a few points and follows no street. Where one of them has a
+position and a speed, the drive gets as far on the map as that speed takes it, and a test checks it.
 
 `geo/made_up.mbtiles` is a map of a town that does not exist, whose main road is where the drive in
 `decimal_degrees.mf4` was: a path over it is on that road. `geo/made_up_vector.mbtiles` is the same

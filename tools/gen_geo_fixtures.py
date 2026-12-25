@@ -1,5 +1,6 @@
 """Drives with a position, for the Geospatial tab, in every format the viewer opens. The routes
-are made up, and the same ones every time; only the time of writing in the files differs.
+are made up, and the same ones every time; only the time of writing in the files differs. Where a
+file has a speed, the position is what that speed makes of it: tests/geospatial.rs checks that.
 
 Run from the repository root:  tools/.venv/bin/python -I tools/gen_geo_fixtures.py
 
@@ -56,8 +57,11 @@ def drive(t, speed, heading):
 
 
 def on_earth(east, north, lat, lon):
-    """Decimal degrees of a route that starts at (lat, lon)."""
-    return lat + north / METRES_PER_DEGREE, lon + east / (METRES_PER_DEGREE * math.cos(math.radians(lat)))
+    """Decimal degrees of a route that starts at (lat, lon). A degree of longitude is as wide as it
+    is where the route has got to: over 250 km to the north that makes a difference."""
+    lat = lat + north / METRES_PER_DEGREE
+    east = np.diff(east, prepend=0.0) / (METRES_PER_DEGREE * np.cos(np.radians(lat)))
+    return lat, lon + np.cumsum(east)
 
 
 def split(degrees, reach):
@@ -77,9 +81,10 @@ def length_of(x, y, scale_x, scale):
 
 
 def haversine(lat, lon):
+    """Metres over the globe from each place to the next."""
     a, b = np.radians(lat), np.radians(lon)
     h = np.sin(np.diff(a) / 2) ** 2 + np.cos(a[:-1]) * np.cos(a[1:]) * np.sin(np.diff(b) / 2) ** 2
-    return float(np.sum(2 * RADIUS * np.arcsin(np.sqrt(h))))
+    return 2 * RADIUS * np.arcsin(np.sqrt(h))
 
 
 def track(name, file, kind, channels, t, x, y, **more):
@@ -88,7 +93,7 @@ def track(name, file, kind, channels, t, x, y, **more):
     if kind == "lat_lon":
         middle = (y.min() + y.max()) / 2
         length = length_of(x, y, METRES_PER_DEGREE * math.cos(math.radians(middle)), METRES_PER_DEGREE)
-        more["haversine"] = haversine(y, x)
+        more["haversine"] = float(np.sum(haversine(y, x)))
     else:
         length = length_of(x, y, 1.0, 1.0)
     at = np.linspace(t[0], t[-1], 23)[1:-1]
@@ -289,14 +294,21 @@ def bremen():
     and keeps to no street: nothing in it comes from a map."""
     way = np.array([(8.778, 53.0665), (8.790, 53.0725), (8.7985, 53.0745), (8.8065, 53.0775),
                     (8.8125, 53.0832), (8.822, 53.0812), (8.8345, 53.0835)])
-    i = np.arange(1501)
-    u = i / i[-1] * (len(way) - 1)
+    # Places on it, a few centimetres from one another, and how far along it each of them is.
+    u = np.linspace(0, len(way) - 1, 100_001)
     k = np.minimum(u.astype(int), len(way) - 2)
     u = (u - k)[:, None]
     # Catmull and Rom's curve, which goes through every one of them.
     a, b, c, d = (way[np.clip(k + by, 0, len(way) - 1)] for by in (-1, 0, 1, 2))
     at = b + 0.5 * u * (c - a + u * (2 * a - 5 * b + 4 * c - d + u * (3 * (b - c) + d - a)))
-    t, lon, lat = i / 4, at[:, 0], at[:, 1]
+    far = np.concatenate([[0.0], np.cumsum(haversine(at[:, 1], at[:, 0]))])
+    # Now faster and now slower, and on the whole as fast as it takes to get to the end in time.
+    i = np.arange(1501)
+    t, swing = i / 4, 11 / 3.6 * np.sin(i / 90)
+    gone = np.concatenate([[0.0], np.cumsum((swing[1:] + swing[:-1]) / 2 * np.diff(t))])
+    mean = (far[-1] - gone[-1]) / t[-1]
+    # Where it is comes from how fast it was until then, as in the other drives.
+    lon, lat = (np.interp(mean * t + gone, far, v) for v in at.T)
     path = OUT / "bremen.h5"
     with h5py.File(path, "w") as f:
         g = f.create_group("drive")
@@ -304,7 +316,7 @@ def bremen():
             ("Time", t, "s"),
             ("latitude", lat, "deg"),
             ("longitude", lon, "deg"),
-            ("speed", 42 + 11 * np.sin(i / 90), "km/h"),
+            ("speed", (mean + swing) * 3.6, "km/h"),
         ):
             g[channel] = values
             g[channel].attrs["unit"] = unit
