@@ -28,6 +28,8 @@ use crate::units;
 const FROM: &str = "Only from this time on, in the time of the series";
 const TO: &str = "Only up to this time";
 
+pub const LIST_SCRIPTS: &str = "list_scripts";
+
 pub static TOOLS: &[Tool] = &[
     Tool {
         name: "get_state",
@@ -182,13 +184,14 @@ pub static TOOLS: &[Tool] = &[
         run: values_at,
     },
     Tool {
-        name: "list_scripts",
+        name: LIST_SCRIPTS,
         kind: Kind::Read,
         always: false,
         about: "The scripts there are, with their settings. They make something of a series: \
                 \"highlights\" mark the times and values worth looking at, \"timeseries\" make \
                 another series, \"analysis\" a spectrum, a histogram or the like, \"kpi\" key \
-                figures. Run one with run_script.",
+                figures. With a \"kind\" it says what each setting does, too. Run one with \
+                run_script.",
         input: || {
             let kinds = ScriptKind::ALL.map(ScriptKind::folder);
             Fields::none().may("kind", one_of("Only those of this kind", &kinds))
@@ -963,22 +966,94 @@ const NO_POSITION: &str =
 
 // --- scripts -----------------------------------------------------------------------------------
 
-/// The scripts there are, once they are read.
+/// The scripts there are, once they are read. What each setting does is told only of those of a
+/// kind: of all of them it is more than anybody wants to read.
 fn scripts(app: &App, kind: Option<ScriptKind>) -> Option<Result<Value, String>> {
     match &app.post.registry {
         Registry::Loading => None,
         Registry::Failed(why) => Some(Err(format!("The scripts cannot be read: {}", why.text))),
         Registry::Unknown | Registry::Loaded(_) => {
             let all = app.post.scripts().iter().filter(|s| kind.is_none_or(|kind| s.kind == kind));
-            let all: Vec<Value> = all.map(|s| script_told(app, s)).collect();
+            let all: Vec<Value> = all.map(|s| script_told(app, s, kind.is_some())).collect();
             let mut out = json!({"scripts": all});
             if all.is_empty() {
                 out["note"] = json!("There are none of these: write one with write_script");
+            } else if kind.is_none() {
+                out["note"] = json!("With a \"kind\" this says what the settings do, too");
             }
             Some(Ok(out))
         }
     }
 }
+
+/// So many scripts of the user's own are named in the prompt at the most.
+const NAMED: usize = 60;
+
+/// The scripts in short, for the prompt: what each is for, and what can be set of it.
+pub fn scripts_in_short(app: &App) -> String {
+    match &app.post.registry {
+        Registry::Failed(why) => return format!("None can be used: {}", why.text),
+        Registry::Loaded(_) => {}
+        Registry::Loading | Registry::Unknown => {
+            return "They are being read: list_scripts has them.".to_owned()
+        }
+    }
+    let usable = |s: &&Script| s.error.is_none() && !s.is_draft();
+    let all: Vec<&Script> = app.post.scripts().iter().filter(usable).collect();
+    let (standard, own): (Vec<&Script>, Vec<&Script>) = all.iter().partition(|s| s.is_standard());
+    let line = |s: &&Script| {
+        let settings = s.settings.iter().map(|setting| match &setting.kind {
+            post::Kind::Choice(all) => {
+                let all: Vec<&str> = all.iter().map(Spoken::original).collect();
+                format!("{} ({})", setting.name, all.join(" | "))
+            }
+            _ => setting.name.clone(),
+        });
+        let settings: Vec<String> = settings.collect();
+        let settings = match settings.is_empty() {
+            true => String::new(),
+            false => format!(" Settings: {}.", settings.join(", ")),
+        };
+        let about = s.description.split_whitespace().collect::<Vec<_>>().join(" ");
+        let on = match s.input {
+            post::Input::Series => String::new(),
+            other => format!(" Runs on {}.", runs_on(other)),
+        };
+        format!("- {}: {about}{on}{settings}", s.key)
+    };
+    let mut out: Vec<String> = standard.iter().map(line).collect();
+    if !own.is_empty() {
+        out.push("\nAnd these are the user's own:\n".to_owned());
+        out.extend(own.iter().take(NAMED).map(line));
+    }
+    if own.len() > NAMED {
+        out.push(format!("- and {} more, which list_scripts has", own.len() - NAMED));
+    }
+    match out.is_empty() {
+        true => "There are none yet.".to_owned(),
+        false => out.join("\n"),
+    }
+}
+
+/// What the model is told that wants to write a script of a kind without having looked which there
+/// are; None if there are none.
+pub fn look_first(app: &App, kind: ScriptKind) -> Option<String> {
+    let there = app.post.scripts().iter().filter(|s| s.kind == kind && !s.is_draft());
+    let there: Vec<Value> = there.map(|s| script_told(app, s, true)).collect();
+    if there.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{LOOK_FIRST} whether one of these does it. Another label, another place for it, a limit, a \
+         least duration, a unit or a stretch of time is a setting for run_script and no new script; \
+         and one can go on with what another made. If none does it, or the user asked you to \
+         write a script, call write_script again as you did: it is not sent back twice.\n{}",
+        json!({"scripts": there})
+    ))
+}
+
+/// How [`look_first`] begins.
+pub const LOOK_FIRST: &str = "Nothing is written yet. Look first";
 
 /// What a script takes, in words.
 pub fn runs_on(input: post::Input) -> &'static str {
@@ -991,8 +1066,8 @@ pub fn runs_on(input: post::Input) -> &'static str {
     }
 }
 
-/// What a script is, and what can be set of it.
-pub fn script_told(app: &App, s: &Script) -> Value {
+/// What a script is, and what can be set of it: `explained`, with what each setting does.
+pub fn script_told(app: &App, s: &Script, explained: bool) -> Value {
     let mut out = Map::from_iter([
         ("script".to_owned(), json!(s.key)),
         ("name".to_owned(), json!(s.title.as_str())),
@@ -1023,6 +1098,9 @@ pub fn script_told(app: &App, s: &Script) -> Value {
             }
             kind => _ = out.insert("is".into(), json!(format!("{kind:?}").to_lowercase())),
         }
+        if explained && !setting.description.is_empty() {
+            out.insert("does".into(), json!(setting.description.as_str()));
+        }
         Value::Object(out)
     });
     let settings: Vec<Value> = settings.collect();
@@ -1038,22 +1116,35 @@ pub fn script_told(app: &App, s: &Script) -> Value {
     Value::Object(out)
 }
 
-/// A script by its key, or by its name.
+/// A script by its key, or by its name; or by its kind and what its file is called, without the
+/// folders between them. Of several it is the one that comes with the viewer.
 pub fn script_of<'a>(app: &'a App, key: &str) -> Result<&'a Script, String> {
     let key = key.trim().trim_end_matches(".py");
     // A draft that the user saved goes on under the name that it has now.
     let key = app.ai.saved.get(key).map_or(key, String::as_str);
     let all = app.post.scripts();
-    let by_name = || {
-        let mut named = all
-            .iter()
-            .filter(|s| s.name.eq_ignore_ascii_case(key) || s.key.rsplit('/').next() == Some(key));
-        named.next().filter(|_| named.next().is_none())
+    if let Some(exact) = all.iter().find(|s| s.key == key) {
+        return Ok(exact);
+    }
+    let file = |s: &Script| s.key.rsplit('/').next().unwrap_or_default().to_owned();
+    let (kind, name) = match (key.split_once('/'), key.rsplit('/').next()) {
+        (Some((kind, _)), Some(name)) => (ScriptKind::of_folder(kind), name),
+        _ => (None, key),
     };
-    all.iter()
-        .find(|s| s.key == key)
-        .or_else(by_name)
-        .ok_or_else(|| format!("There is no script {key}: list_scripts has those there are"))
+    let is = |s: &&Script| match key.contains('/') {
+        true => kind == Some(s.kind) && !s.is_draft() && file(s).eq_ignore_ascii_case(name),
+        false => s.name.eq_ignore_ascii_case(key) || file(s).eq_ignore_ascii_case(key),
+    };
+    let named: Vec<&Script> = all.iter().filter(is).collect();
+    let standard: Vec<&Script> = named.iter().copied().filter(|s| s.is_standard()).collect();
+    match (&named[..], &standard[..]) {
+        ([one], _) | (_, [one]) => Ok(one),
+        ([], _) => Err(format!("There is no script {key}: list_scripts has those there are")),
+        (some, _) => {
+            let some: Vec<&str> = some.iter().map(|s| s.key.as_str()).collect();
+            Err(format!("{key} can be {}: say which", some.join(" or ")))
+        }
+    }
 }
 
 // --- results -----------------------------------------------------------------------------------

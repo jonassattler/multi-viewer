@@ -94,6 +94,10 @@ fn main() -> eframe::Result {
         if let Some(s) = cc.storage.and_then(|s| eframe::get_value(s, settings::KEY)) {
             app.set_settings(settings::Settings::updated(s));
         }
+        let scripts = app.settings.post.folder();
+        if let Err(e) = multi_viewer::post::first_start(&scripts) {
+            eprintln!("multi-viewer: {}: {e}", scripts.display());
+        }
         app.jobs.set_repaint(cc.egui_ctx.clone());
         app.keep_maps_in(multi_viewer::geo::maps::default_folder());
         for p in paths {

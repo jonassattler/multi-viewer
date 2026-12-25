@@ -4,7 +4,7 @@
 use llm::{Api, History, ToolSpec};
 
 use super::store;
-use super::tools::{self, Rule};
+use super::tools::{self, read, Rule};
 use crate::app::App;
 use crate::i18n::{self, Lang};
 use crate::post::Registry;
@@ -50,6 +50,7 @@ fn text(app: &App) -> String {
         .replace("{undo}", tr!("ai-undo"))
         .replace("{options}", tr!("chrome-options"))
         .replace("{python}", &python(app))
+        .replace("{scripts}", &i18n::in_english(|| read::scripts_in_short(app)))
         .replace("{knowledge}", &known)
         .trim()
         .to_owned()

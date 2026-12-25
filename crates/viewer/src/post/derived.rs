@@ -612,9 +612,11 @@ impl App {
     /// Whether what a script of this kind makes of something can be of the time window alone.
     pub fn can_be_limited(&self, kind: ScriptKind, source: MadeOf) -> bool {
         match kind {
-            ScriptKind::Analysis => self.input_of(source) == Some(Input::Series),
+            ScriptKind::Analysis | ScriptKind::Highlight => {
+                self.input_of(source) == Some(Input::Series)
+            }
             ScriptKind::Kpi => true,
-            ScriptKind::TimeSeries | ScriptKind::Highlight => false,
+            ScriptKind::TimeSeries => false,
         }
     }
 
@@ -789,7 +791,7 @@ impl App {
         self.generation += 1;
     }
 
-    /// Make an analysis or KPIs of other times.
+    /// Make an analysis, highlights or KPIs of other times.
     pub(crate) fn set_range(&mut self, id: FileId, range: Range) {
         let limited = self.result(id).is_some_and(|d| self.can_be_limited(d.kind, d.source));
         let Some(d) = self.result_mut(id).filter(|d| limited && d.range != range) else { return };

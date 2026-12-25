@@ -2,7 +2,7 @@
 //! such as a spectrum, highlights on their plots, and KPIs, which are numbers with names.
 //!
 //! A script is a Python file in a folder of the user's, and in which of the folders in that says
-//! what it makes ([`ScriptKind`]); `assets/scripts/README.md` says what it holds. The scripts run
+//! what it makes ([`ScriptKind`]); `scripts/README.md` says what it holds. The scripts run
 //! in the user's own Python, a process of its own ([`python`]): the viewer links no Python, and a
 //! script has whatever the user installed for it. What a script is told, and can ask while it
 //! runs, is in [`asked`]. What it makes of a series is a [`Derived`] ([`derived`]): a dataset of
@@ -361,15 +361,23 @@ impl Script {
         self.key.starts_with(DRAFT)
     }
 
-    /// The folders it is listed in below its kind, the outermost first. All drafts are in one: that
-    /// theirs are named after chats is of no use to anybody.
+    /// The folders it is listed in below its kind, the outermost first, as they are called in the
+    /// viewer. All drafts are in one: that theirs are named after chats is of no use to anybody.
     pub fn folders(&self) -> Vec<&str> {
         if self.is_draft() {
             return vec![tr!("post-drafts")];
         }
         let mut parts: Vec<&str> = self.key.split('/').skip(1).collect();
         parts.pop();
+        if self.is_standard() {
+            parts[0] = tr!("post-standard");
+        }
         parts
+    }
+
+    /// Whether it is where those are that come with the viewer.
+    pub fn is_standard(&self) -> bool {
+        !self.is_draft() && self.key.split('/').nth(1) == Some(STANDARD_TOOLS)
     }
 }
 
@@ -508,6 +516,13 @@ impl Post {
         }
     }
 
+    /// Whether some of the Standard Tools are not in the folder.
+    pub fn lacks_standard(&self) -> bool {
+        let there = |key: &str| self.scripts().iter().any(|s| s.key == key);
+        let mut keys = STANDARD.iter().filter_map(|(name, _)| name.strip_suffix(".py"));
+        keys.any(|key| !key.contains("/_") && !there(key))
+    }
+
     /// Have the text of a script to show: as it was when the scripts were last read.
     pub fn read_source(&mut self, path: &Path) {
         self.source.read(path, self.seen);
@@ -619,48 +634,60 @@ pub fn look(config: &Config) -> u64 {
     h.finish()
 }
 
-macro_rules! example {
+macro_rules! standard {
     ($name:literal) => {
-        ($name, include_str!(concat!("../../assets/scripts/", $name)))
+        ($name, include_str!(concat!("../../../../scripts/", $name)))
     };
 }
 
-/// The scripts that come with the viewer, and what is said of writing one.
-pub const EXAMPLES: [(&str, &str); 24] = [
-    example!("README.md"),
-    example!("timeseries/README.md"),
-    example!("timeseries/clip.py"),
-    example!("timeseries/derivative.py"),
-    example!("timeseries/integral.py"),
-    example!("timeseries/moving_average.py"),
-    example!("timeseries/resample.py"),
-    example!("analysis/README.md"),
-    example!("analysis/_evenly.py"),
-    example!("analysis/histogram.py"),
-    example!("analysis/octave_smoothing.py"),
-    example!("analysis/over_channel.py"),
-    example!("analysis/spectrogram.py"),
-    example!("analysis/spectrum.py"),
-    example!("highlights/README.md"),
-    example!("highlights/beyond_limit.py"),
-    example!("highlights/extremes.py"),
-    example!("highlights/gaps.py"),
-    example!("highlights/peaks.py"),
-    example!("kpi/README.md"),
-    example!("kpi/most.py"),
-    example!("kpi/overview.py"),
-    example!("kpi/statistics.py"),
-    example!("kpi/time_in_zones.py"),
+/// The folder in that of each kind in which the scripts are that come with the viewer.
+pub const STANDARD_TOOLS: &str = "Standard Tools";
+
+/// The scripts that come with the viewer, and what is said of writing one: what is in the folder
+/// `scripts` of the repository.
+pub const STANDARD: [(&str, &str); 32] = [
+    standard!("README.md"),
+    standard!("timeseries/README.md"),
+    standard!("timeseries/Standard Tools/_shared.py"),
+    standard!("timeseries/Standard Tools/clean.py"),
+    standard!("timeseries/Standard Tools/derivative.py"),
+    standard!("timeseries/Standard Tools/formula.py"),
+    standard!("timeseries/Standard Tools/frequency_filter.py"),
+    standard!("timeseries/Standard Tools/integral.py"),
+    standard!("timeseries/Standard Tools/moving_window.py"),
+    standard!("timeseries/Standard Tools/resample.py"),
+    standard!("analysis/README.md"),
+    standard!("analysis/Standard Tools/_shared.py"),
+    standard!("analysis/Standard Tools/correlation.py"),
+    standard!("analysis/Standard Tools/histogram.py"),
+    standard!("analysis/Standard Tools/over_another.py"),
+    standard!("analysis/Standard Tools/spectrogram.py"),
+    standard!("analysis/Standard Tools/spectrum.py"),
+    standard!("highlights/README.md"),
+    standard!("highlights/Standard Tools/_shared.py"),
+    standard!("highlights/Standard Tools/beyond_limit.py"),
+    standard!("highlights/Standard Tools/events.py"),
+    standard!("highlights/Standard Tools/extremes.py"),
+    standard!("highlights/Standard Tools/gaps.py"),
+    standard!("highlights/Standard Tools/peaks.py"),
+    standard!("kpi/README.md"),
+    standard!("kpi/Standard Tools/_shared.py"),
+    standard!("kpi/Standard Tools/beyond_limit.py"),
+    standard!("kpi/Standard Tools/comparison.py"),
+    standard!("kpi/Standard Tools/file_overview.py"),
+    standard!("kpi/Standard Tools/group_overview.py"),
+    standard!("kpi/Standard Tools/statistics.py"),
+    standard!("kpi/Standard Tools/time_in_zones.py"),
 ];
 
-/// Make the folders of the scripts and write the examples into them. A file that is there already
-/// stays as it is.
-pub fn add_examples(folder: &Path) -> std::io::Result<()> {
+/// Make the folders of the scripts and write the Standard Tools into them. A file that is there
+/// already stays as it is.
+pub fn add_standard(folder: &Path) -> std::io::Result<()> {
     use std::io::Write;
     for kind in ScriptKind::ALL {
-        std::fs::create_dir_all(folder.join(kind.folder()))?;
+        std::fs::create_dir_all(folder.join(kind.folder()).join(STANDARD_TOOLS))?;
     }
-    for (name, text) in EXAMPLES {
+    for (name, text) in STANDARD {
         match std::fs::File::create_new(folder.join(name)) {
             Ok(mut file) => file.write_all(text.as_bytes())?,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -668,6 +695,38 @@ pub fn add_examples(folder: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// When the viewer starts: where the folder of the scripts is not there, make it with the Standard
+/// Tools in it, and say whether that was so. In one that is there nothing is touched, whatever is
+/// in it or is not.
+///
+/// It is there as a whole or not at all: what is written half is not taken for the user's own the
+/// next time. A folder in one that is not there either may be on a drive that is not connected, and
+/// is not made, unless it is the usual one.
+pub fn first_start(folder: &Path) -> std::io::Result<bool> {
+    // A link that leads nowhere is the user's, too.
+    if folder.symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    let Some(parent) = folder.parent() else { return Ok(false) };
+    if folder == default_folder() {
+        std::fs::create_dir_all(parent)?;
+    } else if !parent.is_dir() {
+        return Ok(false);
+    }
+    let beside = parent.join(format!(".multi-viewer-scripts-{}", std::process::id()));
+    let made = add_standard(&beside).and_then(|()| {
+        // Another viewer that was started at the same time may have been quicker.
+        if folder.exists() {
+            return Ok(false);
+        }
+        std::fs::rename(&beside, folder).map(|()| true)
+    });
+    if !matches!(made, Ok(true)) {
+        let _ = std::fs::remove_dir_all(&beside);
+    }
+    made
 }
 
 /// Show the folder in the platform's file manager, making it first if it is not there.
@@ -744,8 +803,8 @@ mod tests {
     }
 
     #[test]
-    fn the_examples_are_added_and_never_written_over() {
-        let name = format!("multi-viewer examples {}", std::process::id());
+    fn the_standard_tools_are_added_and_never_written_over() {
+        let name = format!("multi-viewer standard {}", std::process::id());
         let folder = std::env::temp_dir().join(name).join("scripts");
         let drafts = folder.with_file_name("drafts");
         let config = Config { python: String::new(), folder: folder.clone(), drafts };
@@ -755,30 +814,73 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("notes.txt"), "mine").unwrap();
         assert_eq!(look(), empty);
-        add_examples(&folder).unwrap();
+        add_standard(&folder).unwrap();
         let added = look();
         assert_ne!(empty, added);
         for kind in ScriptKind::ALL {
-            let there = std::fs::read_dir(folder.join(kind.folder())).unwrap().count();
-            let of_kind = |(name, _): &&(&str, &str)| name.starts_with(kind.folder());
-            assert_eq!(there, EXAMPLES.iter().filter(of_kind).count(), "{kind:?}");
+            let tools = folder.join(kind.folder()).join(STANDARD_TOOLS);
+            let there = std::fs::read_dir(tools).unwrap().count();
+            let of_kind = |(name, _): &&(&str, &str)| {
+                name.starts_with(kind.folder()) && name.contains(STANDARD_TOOLS)
+            };
+            assert_eq!(there, STANDARD.iter().filter(of_kind).count(), "{kind:?}");
             assert!(folder.join(kind.folder()).join("README.md").is_file(), "{kind:?}");
         }
-        let clip = folder.join("timeseries/clip.py");
-        std::fs::write(&clip, "mine").unwrap();
+        let clean = folder.join("timeseries/Standard Tools/clean.py");
+        std::fs::write(&clean, "mine").unwrap();
         assert_ne!(look(), added);
-        add_examples(&folder).unwrap();
-        assert_eq!(std::fs::read_to_string(&clip).unwrap(), "mine");
+        add_standard(&folder).unwrap();
+        assert_eq!(std::fs::read_to_string(&clean).unwrap(), "mine");
         assert_eq!(std::fs::read_to_string(folder.join("notes.txt")).unwrap(), "mine");
         std::fs::remove_dir_all(folder.parent().unwrap()).unwrap();
     }
 
+    /// What is on the disk in the folder of the repository, and what of it is in the viewer.
     #[test]
-    fn every_example_is_in_the_folder_of_its_kind() {
-        for (name, _) in EXAMPLES {
-            let there = name.split_once('/').map(|(folder, _)| ScriptKind::of_folder(folder));
-            assert!(there.is_none_or(|kind| kind.is_some()), "{name}");
+    fn every_standard_tool_comes_with_the_viewer() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let mut there = vec!["README.md".to_owned()];
+        for kind in ScriptKind::ALL.map(ScriptKind::folder) {
+            there.push(format!("{kind}/README.md"));
+            for entry in std::fs::read_dir(root.join(kind).join(STANDARD_TOOLS)).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                if name != "__pycache__" {
+                    there.push(format!("{kind}/{STANDARD_TOOLS}/{name}"));
+                }
+            }
         }
+        let mut with = STANDARD.map(|(name, _)| name).to_vec();
+        with.sort_unstable();
+        there.sort_unstable();
+        assert_eq!(with, there);
+    }
+
+    #[test]
+    fn the_first_start_makes_the_folder_and_no_other_one_touches_it() {
+        let name = format!("multi-viewer first start {}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let count = |of: &Path| std::fs::read_dir(of).unwrap().count();
+        // Not there: all of it is made, and nothing is left beside it.
+        let folder = root.join("scripts");
+        assert!(first_start(&folder).unwrap());
+        for (name, text) in STANDARD {
+            assert_eq!(std::fs::read_to_string(folder.join(name)).unwrap(), text, "{name}");
+        }
+        assert_eq!(count(&root), 1);
+        // There: nothing is, whether something is missing or all of it.
+        std::fs::remove_dir_all(folder.join("kpi")).unwrap();
+        assert!(!first_start(&folder).unwrap());
+        assert!(!folder.join("kpi").exists());
+        let empty = root.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert!(!first_start(&empty).unwrap());
+        assert_eq!(count(&empty), 0);
+        // One on a drive that is not there is not made.
+        assert!(!first_start(&root.join("drive/scripts")).unwrap());
+        assert!(!root.join("drive").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

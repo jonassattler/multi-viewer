@@ -16,7 +16,7 @@ use multi_viewer::geo::{guess::guess, Kind};
 use multi_viewer::i18n::{Decimal, Lang, Pick};
 use multi_viewer::layout::GroupMode;
 use multi_viewer::names::Named;
-use multi_viewer::post::{self, MadeOf, PostSettings};
+use multi_viewer::post::{self, MadeOf, PostSettings, Span};
 use multi_viewer::settings::{Settings, Side};
 use multi_viewer::tab::Tab;
 use serde_json::{json, Value};
@@ -555,7 +555,7 @@ fn python() -> bool {
 fn with_examples(name: &str, api: Api) -> Option<Rig> {
     python().then(|| {
         let mut rig = Rig::new(name, api);
-        post::add_examples(&rig.app.settings.post.folder()).unwrap();
+        post::add_standard(&rig.app.settings.post.folder()).unwrap();
         rig.app.act(Action::ReloadScripts);
         rig.settle();
         rig
@@ -584,10 +584,10 @@ fn where_values_are_large_is_marked_and_shown_on_the_map() {
     let speed = rig.find(file, "VehicleSpeed");
     let most = rig.call("statistics", json!({"series": [id(speed)]})).unwrap()[0].clone();
     let limit = most["max"].as_f64().unwrap() * 0.9;
-    let run = json!({"script": "highlights/beyond_limit", "on": id(speed),
+    let run = json!({"script": "highlights/Standard Tools/beyond_limit", "on": id(speed),
         "settings": {"limit": limit}});
     let scripts = rig.call("list_scripts", json!({"kind": "highlights"})).unwrap();
-    assert!(scripts.to_string().contains("highlights/beyond_limit"), "{scripts}");
+    assert!(scripts.to_string().contains("highlights/Standard Tools/beyond_limit"), "{scripts}");
     let found = rig.call("run_script", run.clone()).unwrap();
     assert_eq!(found["kind"], "highlights");
     // The first is the limit, which is at no time.
@@ -635,7 +635,8 @@ fn what_is_marked_is_shown_on_the_map_at_once() {
     let speed = rig.find(file, "VehicleSpeed");
     let on_map =
         |script: &str, on: SeriesKey| json!({"script": script, "on": [id(on)], "on_map": true});
-    let found = rig.call("run_script", on_map("highlights/extremes", speed)).unwrap();
+    let found =
+        rig.call("run_script", on_map("highlights/Standard Tools/extremes", speed)).unwrap();
     assert_eq!((rig.app.tab, rig.app.geo.on_map()), (Tab::Geospatial, &[speed][..]));
     // Which channels were taken is told, and the places with what was found: it takes no more calls.
     assert!(found["map"]["note"].as_str().unwrap().contains("Tell the user"), "{found}");
@@ -646,14 +647,15 @@ fn what_is_marked_is_shown_on_the_map_at_once() {
     let marked = rig.call("mark", marks).unwrap();
     assert!(marked["found"][0]["place"]["lat"].is_number(), "{marked}");
 
-    let why = rig.call("run_script", on_map("analysis/histogram", speed)).unwrap_err();
+    let why =
+        rig.call("run_script", on_map("analysis/Standard Tools/histogram", speed)).unwrap_err();
     assert!(why.contains("is for highlights"), "{why}");
     // What was nowhere is marked all the same, and why it is on no map is said.
     let path = rig.folder.join("nowhere.csv");
     std::fs::write(&path, "Time,Load\ns,N\n0,1\n1,5\n2,3\n3,4\n").unwrap();
     let file = rig.open(path.to_str().unwrap());
     let load = rig.find(file, "Load");
-    let found = rig.call("run_script", on_map("highlights/extremes", load)).unwrap();
+    let found = rig.call("run_script", on_map("highlights/Standard Tools/extremes", load)).unwrap();
     assert!(!found["found"].as_array().unwrap().is_empty(), "{found}");
     assert!(found["map"].as_str().unwrap().contains("no channels look like a position"));
     assert!(!rig.app.geo.on_map().contains(&load));
@@ -664,9 +666,9 @@ fn what_is_found_in_what_a_script_made_is_told_in_its_unit() {
     let Some(mut rig) = with_examples("of-derived", Api::OpenAi) else { return };
     let file = rig.open("geo/decimal_degrees.mf4");
     let speed = id(rig.find(file, "VehicleSpeed"));
-    let run = json!({"script": "timeseries/derivative", "on": speed});
+    let run = json!({"script": "timeseries/Standard Tools/derivative", "on": speed});
     let slope = rig.call("run_script", run).unwrap();
-    let run = json!({"script": "highlights/beyond_limit", "on": slope["id"],
+    let run = json!({"script": "highlights/Standard Tools/beyond_limit", "on": slope["id"],
         "settings": {"limit": 5}});
     let found = rig.call("run_script", run).unwrap();
     // Not in that of the speed, which it is made from in the end.
@@ -687,7 +689,9 @@ fn an_analysis_is_told_over_what_it_is() {
     let speed = rig.find(file, "VehicleSpeed");
     let run = |script: &str, settings: Value| json!({"script": script, "on": [id(speed)], "settings": settings});
     // Counts are not taken for speeds, nor speeds for times.
-    let bins = rig.call("run_script", run("analysis/histogram", json!({"bins": 10}))).unwrap();
+    let bins = rig
+        .call("run_script", run("analysis/Standard Tools/histogram", json!({"bins": 10})))
+        .unwrap();
     assert_eq!(bins["columns"], json!(["VehicleSpeed [km/h]", "Samples"]), "{bins}");
     let (figures, len) = (&bins["figures"], rig.app.info(speed).unwrap().len);
     assert_eq!((&figures["bins"], &figures["all_of_them"]), (&json!(10), &json!(len)), "{bins}");
@@ -697,20 +701,78 @@ fn an_analysis_is_told_over_what_it_is() {
     let counts = bins["rows"].as_array().unwrap().iter().map(|row| row[1].as_f64().unwrap());
     assert_eq!(fullest["has"].as_f64(), counts.reduce(f64::max), "{bins}");
 
-    let line = rig.call("run_script", run("analysis/spectrum", json!({}))).unwrap();
+    let line = rig.call("run_script", run("analysis/Standard Tools/spectrum", json!({}))).unwrap();
     assert!(line["over"].as_str().unwrap().ends_with("[Hz]"), "{line}");
     assert!(line["figures"]["max_at_x"].is_number() && line["figures"]["max_at"].is_null());
     assert!(line["columns"][0].as_str().unwrap().contains("[Hz] from"), "{line}");
 
     // Where nothing is found, it is said how to go on, and what a setting means can be read.
-    let none = run("highlights/peaks", json!({"least_height": 3000}));
+    let none = run("highlights/Standard Tools/peaks", json!({"least_height": 3000}));
     let none = rig.call("run_script", none).unwrap();
     assert_eq!(none["found"], json!([]));
     assert!(none["next"].as_str().unwrap().contains("change_result"), "{none}");
     let all = rig.call("list_scripts", json!({"kind": "highlights"})).unwrap();
     let mut all = all["scripts"].as_array().unwrap().iter();
-    let peaks = all.find(|s| s["script"] == "highlights/peaks").unwrap();
+    let peaks = all.find(|s| s["script"] == "highlights/Standard Tools/peaks").unwrap();
     assert!(peaks["about"].as_str().unwrap().contains("in % from"), "{peaks}");
+    // What a setting does is told with a kind, and of all of them it is too much.
+    let label = |told: &Value| {
+        let mut settings = told["settings"].as_array().unwrap().iter();
+        settings.find(|s| s["name"] == "label").unwrap()["does"].clone()
+    };
+    assert!(label(peaks).as_str().is_some_and(|does| does.contains("{value}")), "{peaks}");
+    let all = rig.call("list_scripts", json!({})).unwrap();
+    let mut all = all["scripts"].as_array().unwrap().iter();
+    let peaks = all.find(|s| s["script"] == "highlights/Standard Tools/peaks").unwrap();
+    assert_eq!(label(peaks), Value::Null);
+
+    // A line is marked as a series is.
+    let mark = json!({"series": line["id"], "name": "Known", "marks": [{"at": 2, "value": 1, "label": "2 Hz"}]});
+    let marked = rig.call("mark", mark).unwrap();
+    assert_eq!((&marked["found"][0]["at"], &marked["found"][0]["value"]), (&json!(2), &json!(1)));
+}
+
+/// It knows the scripts from the first message on, and can call them by less than their keys.
+#[test]
+fn the_scripts_there_are_are_told_at_the_beginning() {
+    let Some(mut rig) = with_examples("told", Api::OpenAi) else { return };
+    let own = "\"\"\"Mine.\"\"\"\nNAME = \"Own\"\ndef process(series):\n    return []\n";
+    for name in ["own", "extremes"] {
+        std::fs::write(rig.folder.join(format!("scripts/highlights/{name}.py")), own).unwrap();
+    }
+    rig.app.act(Action::ReloadScripts);
+    rig.settle();
+    let file = rig.open("geo/decimal_degrees.mf4");
+    let speed = id(rig.find(file, "VehicleSpeed"));
+    let run = |script: &str| json!({"script": script, "on": [speed]});
+    rig.call("get_state", json!({})).unwrap();
+    let asked = rig.fake.asked().last().expect("a request").body["messages"][0].clone();
+    let told = asked["content"].as_str().expect("what it is told").to_owned();
+    for (name, _) in post::STANDARD {
+        let key = name.trim_end_matches(".py");
+        let listed = told.contains(&format!("- {key}: "));
+        assert_eq!(listed, name.ends_with(".py") && !name.contains("/_"), "{name}");
+    }
+    let (standard, own) = told.split_once("the user's own").expect("two lists");
+    assert!(own.contains("- highlights/own: Mine.") && !standard.contains("highlights/own"));
+    assert!(standard.contains("look (above | below | outside the band | inside the band)"));
+    // With all of its tools and what it is told, that is not too much for a small model.
+    assert!(told.len() < 24_000, "{}", told.len());
+
+    let ran = |rig: &mut Rig, script: &str| {
+        rig.call("run_script", run(script))?;
+        Ok::<_, String>(rig.app.post.results.last().unwrap().script.clone())
+    };
+    assert_eq!(ran(&mut rig, "highlights/peaks").unwrap(), "highlights/Standard Tools/peaks");
+    assert_eq!(ran(&mut rig, "kpi/beyond_limit").unwrap(), "kpi/Standard Tools/beyond_limit");
+    assert_eq!(ran(&mut rig, "Moving window").unwrap(), "timeseries/Standard Tools/moving_window");
+    assert_eq!(ran(&mut rig, "highlights/extremes").unwrap(), "highlights/extremes");
+    assert_eq!(ran(&mut rig, "extremes").unwrap(), "highlights/Standard Tools/extremes");
+    let why = ran(&mut rig, "Beyond limit").unwrap_err();
+    assert!(
+        why.contains("highlights/") && why.contains("kpi/") && why.contains("say which"),
+        "{why}"
+    );
 }
 
 #[test]
@@ -722,12 +784,21 @@ fn a_script_is_told_apart_from_what_it_cannot_do() {
     let whole = file.to_string();
     for (input, says) in [
         (run("highlights/none", &speed, json!({})), "There is no script"),
-        (run("highlights/beyond_limit", &whole, json!({})), "runs on a series"),
-        (run("highlights/beyond_limit", &speed, json!({"over": 3})), "has no over: it has"),
-        (run("highlights/beyond_limit", &speed, json!({"limit": "much"})), "has to be a number"),
-        (run("highlights/beyond_limit", &speed, json!({"look": "around"})), "one of above, below"),
+        (run("highlights/Standard Tools/beyond_limit", &whole, json!({})), "runs on a series"),
         (
-            json!({"script": "highlights/beyond_limit", "on": [speed], "range": "time_window"}),
+            run("highlights/Standard Tools/beyond_limit", &speed, json!({"over": 3})),
+            "has no over: it has",
+        ),
+        (
+            run("highlights/Standard Tools/beyond_limit", &speed, json!({"limit": "much"})),
+            "has to be a number",
+        ),
+        (
+            run("highlights/Standard Tools/beyond_limit", &speed, json!({"look": "around"})),
+            "one of above, below",
+        ),
+        (
+            json!({"script": "timeseries/Standard Tools/clean", "on": [speed], "range": "time_window"}),
             "is always of the whole",
         ),
     ] {
@@ -744,13 +815,13 @@ fn results_are_changed_and_removed() {
     let speed = rig.find(file, "VehicleSpeed");
     let run = |script: &str| json!({"script": script, "on": [id(speed)]});
     // A derived series is plotted below what it is of, and other things in their tabs.
-    let smooth = rig.call("run_script", run("timeseries/moving_average")).unwrap();
+    let smooth = rig.call("run_script", run("timeseries/Standard Tools/moving_window")).unwrap();
     let smooth = result_key(&smooth["id"]);
     assert_eq!((rig.app.tab, rig.plots()), (Tab::TimeSeries, vec![vec![smooth]]));
-    let histogram = rig.call("run_script", run("analysis/histogram")).unwrap();
+    let histogram = rig.call("run_script", run("analysis/Standard Tools/histogram")).unwrap();
     assert_eq!(rig.app.tab, Tab::Analysis);
     assert!(histogram["rows"].is_array(), "{histogram}");
-    let kpis = rig.call("run_script", run("kpi/statistics")).unwrap();
+    let kpis = rig.call("run_script", run("kpi/Standard Tools/statistics")).unwrap();
     assert_eq!(rig.app.tab, Tab::Kpi);
     assert!(kpis["rows"].as_array().is_some_and(|rows| !rows.is_empty()), "{kpis}");
 
@@ -765,7 +836,7 @@ fn results_are_changed_and_removed() {
     rig.call("arrange_plot", json!({"plot": "a1", "log_y": true})).unwrap();
     assert_eq!(rig.app.analysis.pages.active().items()[0].log, [None, Some(true)]);
     // On a page they are counted as it is read, and told in that order.
-    let octaves = rig.call("run_script", run("analysis/spectrum")).unwrap();
+    let octaves = rig.call("run_script", run("analysis/Standard Tools/spectrum")).unwrap();
     let on_page = |rig: &mut Rig| -> Vec<Value> {
         let state = rig.call("get_state", json!({})).unwrap();
         let plots = state["analysis_pages"][0]["plots"].as_array().unwrap().clone();
@@ -777,7 +848,8 @@ fn results_are_changed_and_removed() {
     rig.call("remove_results", json!({"results": [octaves["id"]]})).unwrap();
 
     // Changed, it is made again, and seen.
-    let settings = rig.app.post.script("timeseries/moving_average").unwrap().settings.clone();
+    let settings =
+        rig.app.post.script("timeseries/Standard Tools/moving_window").unwrap().settings.clone();
     let set = settings.iter().find(|s| s.default.is_number()).expect("a number to set");
     let twice = json!(set.default.as_f64().unwrap() * 2.0);
     let change =
@@ -805,12 +877,21 @@ fn the_tools_say_the_same_whatever_the_user_reads() {
         let mut all = Vec::new();
         for (tool, input) in [
             ("list_scripts", json!({})),
-            ("run_script", run("timeseries/moving_average", json!({"window": 5, "ends": "cut"}))),
-            ("run_script", run("analysis/spectrum", json!({"show": "power density"}))),
-            ("run_script", run("analysis/spectrogram", json!({}))),
-            ("run_script", run("highlights/beyond_limit", json!({"limit": 60.5}))),
-            ("run_script", run("highlights/beyond_limit", json!({"look": "around"}))),
-            ("run_script", run("kpi/time_in_zones", json!({"limits": "10.5, 20"}))),
+            (
+                "run_script",
+                run("timeseries/Standard Tools/moving_window", json!({"window": 5, "ends": "cut"})),
+            ),
+            (
+                "run_script",
+                run("analysis/Standard Tools/spectrum", json!({"show": "power density"})),
+            ),
+            ("run_script", run("analysis/Standard Tools/spectrogram", json!({}))),
+            ("run_script", run("highlights/Standard Tools/beyond_limit", json!({"limit": 60.5}))),
+            (
+                "run_script",
+                run("highlights/Standard Tools/beyond_limit", json!({"look": "around"})),
+            ),
+            ("run_script", run("kpi/Standard Tools/time_in_zones", json!({"limits": "10.5, 20"}))),
             ("table_view", json!({"table": "k1", "sort_by": "From 20", "largest_first": true})),
             ("table_view", json!({"table": "k1", "sort_by": "Nothing"})),
             ("show_on_map", json!({"series": [speed]})),
@@ -841,7 +922,7 @@ fn the_tools_say_the_same_whatever_the_user_reads() {
     assert!(!begins.contains("German") && beginnt.contains("The viewer is in German"));
     assert_eq!((made.len(), gemacht.len()), (5, 5));
     let set = gemacht.join("\n");
-    assert!(set.contains("Gleitender Mittelwert (Ränder = abschneiden; Fenster = 5)"), "{set}");
+    assert!(set.contains("Gleitendes Fenster (Ränder = abschneiden; Fenster = 5,0)"), "{set}");
 }
 
 #[test]
@@ -1074,7 +1155,7 @@ fn what_the_ai_changed_is_taken_back() {
     };
     // The user has something of their own, among it what a script made.
     rig.app.act(Action::Plot(other));
-    rig.app.act(Action::AddResult(other.into(), "timeseries/moving_average".into()));
+    rig.app.act(Action::AddResult(other.into(), "timeseries/Standard Tools/moving_window".into()));
     rig.settle();
     let own = rig.app.post.results[0].key();
     let before = rig.plots();
@@ -1084,8 +1165,14 @@ fn what_the_ai_changed_is_taken_back() {
             "",
             &[
                 ("set_series", json!({"series": [id(speed)], "alias": "v", "scale": 2})),
-                ("run_script", json!({"script": "highlights/extremes", "on": [id(speed)]})),
-                ("run_script", json!({"script": "kpi/statistics", "on": [id(speed)]})),
+                (
+                    "run_script",
+                    json!({"script": "highlights/Standard Tools/extremes", "on": [id(speed)]}),
+                ),
+                (
+                    "run_script",
+                    json!({"script": "kpi/Standard Tools/statistics", "on": [id(speed)]}),
+                ),
                 ("show_on_map", json!({"series": [id(speed)]})),
                 ("remove_results", json!({"results": [id(own)]})),
             ],
@@ -1207,7 +1294,7 @@ fn a_script_is_run_on_a_stretch_of_time() {
     let Some(mut rig) = with_examples("stretch", Api::OpenAi) else { return };
     let file = rig.open("geo/decimal_degrees.mf4");
     let speed = rig.find(file, "VehicleSpeed");
-    let run = |from: f64, to: f64| json!({"script": "analysis/histogram", "on": [id(speed)], "from": from, "to": to});
+    let run = |from: f64, to: f64| json!({"script": "analysis/Standard Tools/histogram", "on": [id(speed)], "from": from, "to": to});
     let early = rig.call("run_script", run(0.0, 8.0)).unwrap();
     assert_eq!(early["range"], json!({"from": 0, "to": 8}), "{early}");
     let late = rig.call("run_script", run(20.0, 30.0)).unwrap();
@@ -1222,7 +1309,7 @@ fn a_script_is_run_on_a_stretch_of_time() {
     for (input, says) in [
         (json!({"from": 3.0}), "both"),
         (json!({"from": 3.0, "to": 1.0}), "before"),
-        (json!({"from": 1, "to": 2, "script": "highlights/peaks"}), "leave out"),
+        (json!({"from": 1, "to": 2, "script": "timeseries/Standard Tools/clean"}), "leave out"),
     ] {
         let mut all = run(0.0, 1.0);
         all.as_object_mut().unwrap().remove("to");
@@ -1364,10 +1451,14 @@ fn a_draft_is_written_run_and_saved() {
     let Some(mut rig) = with_examples("draft", Api::OpenAi) else { return };
     let file = rig.open("geo/decimal_degrees.mf4");
     let speed = rig.find(file, "VehicleSpeed");
-    let write = |code: &str| json!({"kind": "highlights", "name": "slow", "code": code});
+    let write = |code: &str| json!({"kind": "highlights", "name": "slow", "why_none_fits": "None finds it", "code": code});
     // What cannot be a script is told before the user is asked anything.
     let why = rig.call("write_script", write("print(1)")).unwrap_err();
     assert!(why.contains("process(series"), "{why}");
+    // Which there are the model is told once, if it did not look; and then it is not held back.
+    let why = rig.call("write_script", write(STOPS)).unwrap_err();
+    assert!(why.contains("Look first") && why.contains("highlights/Standard Tools/peaks"), "{why}");
+    assert!(why.contains("What stands beside each") && !why.contains("kpi/"), "{why}");
     let why = rig
         .allowed("write_script", write("NAME = \"A\"\ndef process(series):\nreturn 1\n"))
         .unwrap_err();
@@ -1401,7 +1492,7 @@ fn a_draft_is_written_run_and_saved() {
     // Nothing is written over, and nothing goes anywhere else.
     let scripts = rig.folder.join("scripts/highlights");
     for (name, folder, says) in [
-        ("peaks", "", "There is a script highlights/peaks already"),
+        ("peaks", "Standard Tools", "There is a script highlights/Standard Tools/peaks already"),
         ("../slow", "", "cannot"),
         ("slow", "../..", "cannot begin with"),
         ("slow", "_mine", "cannot begin with"),
@@ -1464,6 +1555,13 @@ fn times_that_are_known_are_marked() {
     assert_eq!((&first["at"], &first["label"]), (&json!([2, 4.5]), &json!("Fast \"\\")));
     assert_eq!(first["note"], "Up to\n12 m/s – ü");
     assert_eq!(found["found"][1]["at"], 6.25);
+    // At a value it is a point, which has its label beside it.
+    let high = json!([{"at": 3, "value": 7.5, "label": "Here"}]);
+    let point = rig.call("mark", mark("Point", high)).unwrap();
+    let key = result_key(&point["id"]);
+    let marks = rig.app.result(key.file).unwrap().highlights().to_vec();
+    assert_eq!((marks[0].x, marks[0].y), (Some(Span::At(3.0)), Some(Span::At(7.5))));
+    rig.call("remove_results", json!({"results": [point["id"]]})).unwrap();
     assert_eq!(rig.plots(), [[speed]], "it is shown where the marks are");
     // They are no plot of their own, but are understood as that of what they mark.
     rig.call("unplot", json!({"all": true})).unwrap();
@@ -1482,6 +1580,7 @@ fn times_that_are_known_are_marked() {
         (json!([{"from": 3, "to": 1}]), "ends before it begins"),
         (json!([{"label": "Where?"}]), "needs"),
         (json!([{"from": 3}]), "needs"),
+        (json!([{"from": 3, "to": 4, "value": 1}]), "goes with \"at\""),
     ] {
         let why = rig.call("mark", mark("Wrong", marks)).unwrap_err();
         assert!(why.contains(says), "{says}: {why}");
@@ -1491,7 +1590,8 @@ fn times_that_are_known_are_marked() {
 #[test]
 fn drafts_go_with_their_chat() {
     let Some(mut rig) = with_examples("drafts", Api::OpenAi) else { return };
-    let write = json!({"kind": "kpi", "name": "one", "code": "NAME = \"One\"\ndef process(series):\n    return {\"One\": 1}\n"});
+    rig.call("list_scripts", json!({"kind": "kpi"})).unwrap();
+    let write = json!({"kind": "kpi", "name": "one", "why_none_fits": "It is one", "code": "NAME = \"One\"\ndef process(series):\n    return {\"One\": 1}\n"});
     let draft = rig.allowed("write_script", write).unwrap()["script"].as_str().unwrap().to_owned();
     let (path, id) =
         (rig.app.script_file(&draft), rig.app.ai.chat.as_ref().unwrap().head.id.clone());
@@ -1610,7 +1710,10 @@ fn the_ai_looks_at_what_is_shown() {
     let speed = rig.find(file, "VehicleSpeed");
     // What it plotted itself in the same breath is on it.
     let run = |script: &str| ("run_script", json!({"script": script, "on": [id(speed)]}));
-    rig.model(&[("", &[run("highlights/extremes"), ("look", json!({}))]), ("Seen.", &[])]);
+    rig.model(&[
+        ("", &[run("highlights/Standard Tools/extremes"), ("look", json!({}))]),
+        ("Seen.", &[]),
+    ]);
     rig.say("Look at it");
     let of = |rig: &Rig| {
         let pictures = rig.pictures();
@@ -1629,10 +1732,15 @@ fn the_ai_looks_at_what_is_shown() {
     rig.call("look", json!({})).unwrap();
     let map = of(&rig);
     assert_ne!(map.dimensions(), plots.dimensions());
-    rig.call(run("analysis/histogram").0, run("analysis/histogram").1).unwrap();
+    rig.call(
+        run("analysis/Standard Tools/histogram").0,
+        run("analysis/Standard Tools/histogram").1,
+    )
+    .unwrap();
     rig.call("look", json!({"plot": "a1"})).unwrap();
     of(&rig);
-    rig.call(run("kpi/statistics").0, run("kpi/statistics").1).unwrap();
+    rig.call(run("kpi/Standard Tools/statistics").0, run("kpi/Standard Tools/statistics").1)
+        .unwrap();
     rig.call("look", json!({})).unwrap();
     of(&rig);
     assert!(rig.call("look", json!({"plot": "p99"})).unwrap_err().contains("no plot p99"));

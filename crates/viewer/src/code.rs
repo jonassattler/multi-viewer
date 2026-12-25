@@ -342,7 +342,7 @@ def process(series, window=21, ends=None):
 
     #[test]
     fn nothing_of_a_text_is_lost() {
-        let examples = crate::post::EXAMPLES.iter().filter(|(name, _)| name.ends_with(".py"));
+        let examples = crate::post::STANDARD.iter().filter(|(name, _)| name.ends_with(".py"));
         let host = ("host.py", include_str!("post/host.py"));
         let odd = ("odd", "a = \"\u{b5}\n)]} \\ x\r\n\tif");
         for (name, text) in examples.copied().chain([host, odd, ("empty", "")]) {

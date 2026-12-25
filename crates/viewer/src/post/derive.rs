@@ -232,10 +232,10 @@ fn scripts(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom, acts: &m
     if all.is_empty() {
         ui.label(none_of(app, None));
         ui.add_space(8.0);
-        let add = ui.add(Button::secondary(tr!("post-add-examples")));
-        geom.list.scripts.push((tr!("post-add-examples").to_owned(), add.rect));
+        let add = ui.add(Button::secondary(tr!("post-add-standard")));
+        geom.list.scripts.push((tr!("post-add-standard").to_owned(), add.rect));
         if add.clicked() {
-            acts.push(Action::AddExamples);
+            acts.push(Action::AddStandard);
         }
         return;
     }

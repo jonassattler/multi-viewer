@@ -64,7 +64,7 @@ impl Rig {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         for kind in ScriptKind::ALL {
-            std::fs::create_dir_all(folder.join(kind.folder())).unwrap();
+            std::fs::create_dir_all(folder.join(kind.folder()).join(post::STANDARD_TOOLS)).unwrap();
         }
         for (name, text) in scripts {
             std::fs::write(folder.join(placed(name)), text).unwrap();
@@ -217,32 +217,46 @@ def process(series, by):
 "#;
 
 #[test]
-fn every_example_of_a_time_series_makes_one() {
-    let Some(mut rig) = Rig::new("examples", &post::EXAMPLES) else { return };
+fn every_standard_tool_of_a_time_series_makes_one() {
+    let Some(mut rig) = Rig::new("examples", &post::STANDARD) else { return };
     let scripts = rig.app.post.scripts().to_vec();
     let of = |kind: ScriptKind| scripts.iter().filter(move |s| s.kind == kind);
     let names: Vec<&str> = of(ScriptKind::TimeSeries).map(|s| s.name.as_str()).collect();
-    assert_eq!(names, ["Clip", "Derivative", "Integral", "Moving average", "Resample"]);
+    assert_eq!(
+        names,
+        [
+            "Clean",
+            "Derivative",
+            "Formula",
+            "Frequency filter",
+            "Integral",
+            "Moving window",
+            "Resample"
+        ]
+    );
     assert!(scripts.iter().all(|s| s.error.is_none() && !s.description.is_empty()));
     let key = rig.series(0);
     let (values, time) = rig.given(key);
     let unit = rig.app.unit_of(key).into_owned();
 
-    let clip = rig.run(key, "clip");
+    let clip = rig.run(key, "timeseries/Standard Tools/clean");
+    rig.set(clip, "take_out", json!("beyond the limits"));
+    rig.set(clip, "instead", json!("the limit"));
     rig.set(clip, "upper", json!(0.5));
     let (clipped, t) = rig.samples(clip).unwrap();
     assert!(close(&clipped, &values.iter().map(|v| v.clamp(-1.0, 0.5)).collect::<Vec<_>>()));
     assert_eq!(t, time);
-    assert_eq!(rig.result(clip).label(), "Clip (upper = 0.5)");
-    rig.set(clip, "beyond", json!("leave a gap"));
+    let label = rig.result(clip).label();
+    assert!(label.starts_with("Clean (") && label.contains("Upper = 0.5"), "{label}");
+    rig.set(clip, "instead", json!("a gap"));
     let (gaps, _) = rig.samples(clip).unwrap();
     let inside = |v: f64| (-1.0..=0.5).contains(&v);
     assert!(values.iter().zip(&gaps).all(|(v, g)| if inside(*v) { v == g } else { g.is_nan() }));
 
     // Integrated and derived again it is nearly what it was, in the unit it had.
-    let integral = rig.run(key, "integral");
+    let integral = rig.run(key, "timeseries/Standard Tools/integral");
     assert!(rig.samples(integral).unwrap().0[0] == 0.0);
-    let derivative = rig.run(rig.result(integral).key(), "derivative");
+    let derivative = rig.run(rig.result(integral).key(), "timeseries/Standard Tools/derivative");
     let (back, _) = rig.samples(derivative).unwrap();
     let middle = values.len() / 2;
     let smooth = (values[middle - 1] + 2.0 * values[middle] + values[middle + 1]) / 4.0;
@@ -250,7 +264,7 @@ fn every_example_of_a_time_series_makes_one() {
     let back = rig.app.unit_of(rig.result(derivative).key()).into_owned();
     assert_eq!(units::classify(&back), units::classify(&unit), "{back:?} of {unit:?}");
 
-    let mean = rig.run(key, "moving_average");
+    let mean = rig.run(key, "timeseries/Standard Tools/moving_window");
     rig.set(mean, "window", json!(3));
     rig.set(mean, "ends", json!("cut"));
     let (mean, _) = rig.samples(mean).unwrap();
@@ -259,9 +273,9 @@ fn every_example_of_a_time_series_makes_one() {
     assert!((mean[middle] - want).abs() < 1e-9 * want.abs().max(1.0));
 
     // A time of its own.
-    let resampled = rig.run(key, "resample");
+    let resampled = rig.run(key, "timeseries/Standard Tools/resample");
     for between in ["linear", "previous", "nearest"] {
-        rig.set(resampled, "between", json!(between));
+        rig.set(resampled, "take", json!(between));
         rig.set(resampled, "rate", json!(10.0));
         let (_, t) = rig.samples(resampled).unwrap();
         let expected = ((time[time.len() - 1] - time[0]) * 10.0 + 1e-9).floor() as usize + 1;
@@ -274,15 +288,30 @@ fn every_example_of_a_time_series_makes_one() {
     assert!(detail.contains("resample.py\", line ") && !detail.contains("<string>"), "{detail}");
     rig.act(Action::SetResult(resampled, None));
     assert!(rig.samples(resampled).is_ok() && rig.result(resampled).settings.is_empty());
+
+    // A formula finds the others by their names, and says which it does not find.
+    let other = rig.series(1);
+    let name = rig.app.info(other).unwrap().name.clone();
+    let formula = rig.run(key, "timeseries/Standard Tools/formula");
+    rig.set(formula, "formula", json!(format!("2 * x + [{name}]")));
+    rig.set(formula, "unit", json!("kW"));
+    let sum: Vec<f64> = values.iter().zip(rig.given(other).0).map(|(a, b)| 2.0 * a + b).collect();
+    assert!(close(&rig.samples(formula).unwrap().0, &sum));
+    assert_eq!(rig.app.unit_of(rig.result(formula).key()).label(), "kW");
+    rig.set(formula, "formula", json!("x * [Nothing]"));
+    let none = "ValueError: no series is called Nothing";
+    assert_eq!(rig.samples(formula), Err(none.into()));
+    let filter = rig.run(key, "timeseries/Standard Tools/frequency_filter");
+    assert_eq!(rig.samples(filter).unwrap().1, time);
 }
 
 #[test]
 fn what_is_made_of_values_in_no_unit_is_in_none() {
-    let Some(mut rig) = Rig::new("no unit", &post::EXAMPLES) else { return };
+    let Some(mut rig) = Rig::new("no unit", &post::STANDARD) else { return };
     let key = rig.series(0);
     rig.act(Action::SetUnit(key, Some(Unit::none())));
     for script in ["derivative", "integral"] {
-        let id = rig.run(key, script);
+        let id = rig.run(key, &format!("timeseries/Standard Tools/{script}"));
         rig.samples(id).unwrap();
         let unit = rig.app.unit_of(rig.result(id).key()).into_owned();
         assert!(unit.is_none(), "{script}: {unit:?}");
@@ -415,7 +444,7 @@ def process(series):
 
 #[test]
 fn a_result_is_made_again_when_what_it_depends_on_changes() {
-    let Some(mut rig) = Rig::new("again", &post::EXAMPLES) else { return };
+    let Some(mut rig) = Rig::new("again", &post::STANDARD) else { return };
     std::fs::write(rig.folder.join("timeseries/double.py"), DOUBLE).unwrap();
     rig.app.want_scripts();
     rig.settle();
@@ -429,7 +458,7 @@ fn a_result_is_made_again_when_what_it_depends_on_changes() {
 
     let double = rig.run(key, "double");
     let four = rig.run(rig.result(double).key(), "double");
-    let derivative = rig.run(key, "derivative");
+    let derivative = rig.run(key, "timeseries/Standard Tools/derivative");
     assert!(close(&rig.samples(four).unwrap().0, &times(4.0)));
     let slope = rig.samples(derivative).unwrap().0;
 
@@ -710,8 +739,8 @@ impl Rig {
 }
 
 #[test]
-fn every_example_of_an_analysis_and_of_highlights_says_what_is_there() {
-    let mut scripts = post::EXAMPLES.to_vec();
+fn every_standard_tool_of_an_analysis_and_of_highlights_says_what_is_there() {
+    let mut scripts = post::STANDARD.to_vec();
     scripts.push(("sine.py", SINE));
     let Some(mut rig) = Rig::new("analyses", &scripts) else { return };
     let source = rig.series(0);
@@ -723,7 +752,7 @@ fn every_example_of_an_analysis_and_of_highlights_says_what_is_there() {
     };
 
     // The amplitude of a sine is its own, whatever the window and the segment.
-    let spectrum = rig.run(sine_key, "analysis/spectrum");
+    let spectrum = rig.run(sine_key, "analysis/Standard Tools/spectrum");
     for (window, segment) in [("Hann", 0.0), ("flat top", 0.0), ("none", 0.0), ("Hann", 1.0)] {
         rig.set(spectrum, "window", json!(window));
         rig.set(spectrum, "segment", json!(segment));
@@ -743,17 +772,16 @@ fn every_example_of_an_analysis_and_of_highlights_says_what_is_there() {
     assert_eq!(says.log, [false, true]);
     assert!(rig.result(spectrum).dataset.series[0].unit.is_known());
 
-    // One analysis of another, and highlights on it.
-    let smooth = rig.run(rig.result(spectrum).key(), "analysis/octave_smoothing");
-    let (_, x, says) = rig.analysis(smooth);
-    assert!(x[0] > 0.0 && says.log[0]);
-    let peaks = rig.run(rig.result(spectrum).key(), "highlights/peaks");
+    // Highlights on an analysis, with what one wants to have beside them.
+    let peaks = rig.run(rig.result(spectrum).key(), "highlights/Standard Tools/peaks");
     rig.set(peaks, "count", json!(1));
     let marks = rig.result(peaks).highlights();
     assert_eq!((marks.len(), marks[0].label.as_str()), (1, "5 Hz"));
+    rig.set(peaks, "label", json!("{at:.1f} {x_unit}, no. {n}"));
+    assert_eq!(rig.result(peaks).highlights()[0].label.as_str(), "5.0 Hz, no. 1");
 
     // A histogram has every sample in one of its bins.
-    let histogram = rig.run(sine_key, "analysis/histogram");
+    let histogram = rig.run(sine_key, "analysis/Standard Tools/histogram");
     let (counts, middles, says) = rig.analysis(histogram);
     assert_eq!((counts.len(), counts.iter().sum::<f64>()), (50, 4000.0));
     let Shape::Bins { edges } = &says.shape else { panic!("{says:?}") };
@@ -765,7 +793,7 @@ fn every_example_of_an_analysis_and_of_highlights_says_what_is_there() {
     }
 
     // A heat map is strongest where the sine is.
-    let spectrogram = rig.run(sine_key, "analysis/spectrogram");
+    let spectrogram = rig.run(sine_key, "analysis/Standard Tools/spectrogram");
     rig.set(spectrogram, "segment", json!(1.0));
     let (z, _, says) = rig.analysis(spectrogram);
     let Shape::Grid { x, y, y_unit, .. } = &says.shape else { panic!("{says:?}") };
@@ -774,7 +802,7 @@ fn every_example_of_an_analysis_and_of_highlights_says_what_is_there() {
     assert!(close(&[y[row], x[0]], &[5.0, 0.5]), "{} at {}", y[row], x[0]);
 
     // Over another series of the file.
-    let over = rig.run(source, "analysis/over_channel");
+    let over = rig.run(source, "analysis/Standard Tools/over_another");
     let error = rig.samples(over).unwrap_err();
     assert_eq!(error, "choose a series for over; no series is called 'speed'");
     let other = rig.series(1);
@@ -784,20 +812,22 @@ fn every_example_of_an_analysis_and_of_highlights_says_what_is_there() {
     assert_eq!((y, x), (rig.given(source).0, rig.given(other).0));
     assert_eq!((&says.x_label, &says.shape), (&name.as_str().into(), &Shape::Line));
 
-    let extremes = rig.run(sine_key, "highlights/extremes");
+    let extremes = rig.run(sine_key, "highlights/Standard Tools/extremes");
     let marks = rig.result(extremes).highlights();
     let high = (marks[0].x, marks[0].y);
-    assert_eq!((marks.len(), high), (3, (Some(Span::At(0.05)), Some(Span::At(2.0)))));
-    assert_eq!((marks[0].label.as_str(), marks[2].x), ("Max 2 m/s2", None));
-    let beyond = rig.run(sine_key, "highlights/beyond_limit");
+    assert_eq!((marks.len(), high), (2, (Some(Span::At(0.05)), Some(Span::At(2.0)))));
+    assert_eq!(marks[0].label.as_str(), "Max 2 m/s²");
+    rig.set(extremes, "mean", json!(true));
+    assert_eq!(rig.result(extremes).highlights()[2].x, None);
+    let beyond = rig.run(sine_key, "highlights/Standard Tools/beyond_limit");
     let marks = rig.result(beyond).highlights();
     let regions = marks.iter().filter(|m| matches!(m.x, Some(Span::From(a, b)) if a < b)).count();
     assert_eq!((marks[0].y, regions), (Some(Span::At(1.0)), 20), "one for each turn");
     rig.set(beyond, "pause", json!(0.2));
     assert_eq!(rig.result(beyond).highlights().len(), 2, "all of them are one");
-    let gaps = rig.run(sine_key, "highlights/gaps");
+    let gaps = rig.run(sine_key, "highlights/Standard Tools/gaps");
     assert!(rig.result(gaps).failure.is_none() && rig.result(gaps).highlights().is_empty());
-    assert!(rig.app.post.script("highlights/gaps").is_some_and(|s| s.attach));
+    assert!(rig.app.post.script("highlights/Standard Tools/gaps").is_some_and(|s| s.attach));
 }
 
 #[test]
@@ -902,16 +932,18 @@ fn speak(rig: &mut Rig, lang: Lang) {
 }
 
 #[test]
-fn every_example_says_in_german_all_that_it_says() {
-    let Some(mut rig) = Rig::new("german examples", &post::EXAMPLES) else { return };
+fn every_standard_tool_says_in_german_all_that_it_says() {
+    let Some(mut rig) = Rig::new("german examples", &post::STANDARD) else { return };
     speak(&mut rig, Lang::GERMAN);
     let scripts = rig.app.post.scripts().to_vec();
-    assert_eq!(scripts.len(), 18);
+    assert_eq!(scripts.len(), 23);
     for s in &scripts {
         let mut all = vec![&s.title, &s.description];
         all.extend((!s.notes.is_empty()).then_some(&s.notes));
         for setting in s.settings.iter() {
-            all.push(&setting.title);
+            // What it is for is what somebody goes by who sets it, and the AI as well.
+            assert!(!setting.description.is_empty(), "{}: {}", s.key, setting.name);
+            all.extend([&setting.title, &setting.description]);
             if let post::Kind::Choice(choices) = &setting.kind {
                 all.extend(choices);
             }
@@ -921,8 +953,8 @@ fn every_example_says_in_german_all_that_it_says() {
         }
     }
     // Under both names it is found, and it is what it is called in the menus.
-    let mean = rig.app.post.script("timeseries/moving_average").unwrap();
-    assert_eq!((&*mean.name, mean.name.original()), ("Gleitender Mittelwert", "Moving average"));
+    let mean = rig.app.post.script("timeseries/Standard Tools/moving_window").unwrap();
+    assert_eq!((&*mean.name, mean.name.original()), ("Gleitendes Fenster", "Moving window"));
 }
 
 #[test]
@@ -941,12 +973,17 @@ TRANSLATIONS = {
     },
 }
 "#;
-    let mut all = post::EXAMPLES.to_vec();
+    let mut all = post::STANDARD.to_vec();
     all.push(("timeseries/named.py", named));
     let Some(mut rig) = Rig::new("german results", &all) else { return };
     let key = rig.series(0);
-    let ids = ["named", "analysis/spectrum", "highlights/extremes", "kpi/statistics"]
-        .map(|script| rig.run(key, script));
+    let ids = [
+        "named",
+        "analysis/Standard Tools/spectrum",
+        "highlights/Standard Tools/extremes",
+        "kpi/Standard Tools/statistics",
+    ]
+    .map(|script| rig.run(key, script));
     let [line, spectrum, marks, kpis] = ids;
     let of = Named::Series(rig.result(line).key());
     let stamps = |rig: &Rig| ids.map(|id| rig.result(id).handle.clone().map(|h| Arc::as_ptr(&h)));
@@ -1146,7 +1183,7 @@ fn written_in(page: &str) -> Vec<(String, String)> {
 
 #[test]
 fn every_script_in_the_guide_runs() {
-    let pages = post::EXAMPLES.iter().filter(|(name, _)| name.ends_with(".md"));
+    let pages = post::STANDARD.iter().filter(|(name, _)| name.ends_with(".md"));
     let written: Vec<(String, String)> = pages.flat_map(|(_, page)| written_in(page)).collect();
     assert_eq!(written.len(), 13);
     let all: Vec<(&str, &str)> = written.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
@@ -1324,10 +1361,14 @@ NAME = "Ends"
 def process(series):
     return {"x": [0, 1], "y": [series.time[0], series.time[-1]]}
 "#;
-    let Some(mut rig) = Rig::new("window", &[("analysis/ends.py", ends), ("double.py", DOUBLE)])
-    else {
-        return;
-    };
+    let marks = r#"
+NAME = "Marks"
+def process(series):
+    return [{"x": t, "label": "here"} for t in series.time[::100]]
+"#;
+    let scripts =
+        [("analysis/ends.py", ends), ("double.py", DOUBLE), ("highlights/marks.py", marks)];
+    let Some(mut rig) = Rig::new("window", &scripts) else { return };
     let key = rig.series(0);
     let time = rig.given(key).1;
     let (first, last) = (time[0], time[time.len() - 1]);
@@ -1375,7 +1416,12 @@ def process(series):
     rig.settle();
     assert_eq!(rig.since(&mut counted), [0, 0, 0], "nothing is made again");
     assert_eq!(rig.samples(id).unwrap().0, y);
-    // Only analyses are limited.
+    // So are highlights, and time series are not.
+    let marks = rig.run(key, "highlights/marks");
+    let count = |rig: &Rig| rig.result(marks).highlights().len();
+    let whole = count(&rig);
+    rig.act(Action::SetRange(marks, Range::Times(own)));
+    assert!(rig.result(marks).failure.is_none() && (1..whole).contains(&count(&rig)));
     let double = rig.run(key, "double");
     rig.act(Action::SetRange(double, Range::Window));
     assert_eq!(rig.result(double).range, Range::Whole);

@@ -2644,7 +2644,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.settle();
         let _ = std::fs::remove_dir_all(&folder);
     };
-    let added = pick(walk, source, tr!("post-add-examples"));
+    let added = pick(walk, source, tr!("post-add-standard"));
     if !matches!(answer, Some(Ok(_))) {
         let says = walk.app.post.last.says.clone().unwrap_or_default();
         walk.check(
@@ -2656,21 +2656,21 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     }
     let names: Vec<String> = walk.app.post.scripts().iter().map(|s| s.name.to_string()).collect();
     let is_script = |(name, _): &&(&str, &str)| name.ends_with(".py") && !name.contains("/_");
-    let scripts = crate::post::EXAMPLES.iter().filter(is_script).count();
-    // One takes what an analysis made, one a group, and one a file.
+    let scripts = crate::post::STANDARD.iter().filter(is_script).count();
+    // One takes a group, and one a file.
     let of_it = walk.app.scripts_for(source);
-    let all = of_it.len() == names.len() - 3;
+    let all = of_it.len() == names.len() - 2;
     let mut series = of_it.iter().filter(|s| s.kind == crate::post::ScriptKind::TimeSeries);
     let listed = series.all(|s| walk.app.post.last.items.iter().any(|(i, _)| i == &*s.name));
     walk.check(
         added && names.len() == scripts && all && listed,
         &format!(
-            "the examples are added from the menu under a series, which lists them: {names:?}"
+            "the Standard Tools are added from the menu under a series, which lists them: {names:?}"
         ),
     );
 
     // --- a result
-    pick(walk, source, &called(walk, "timeseries/moving_average"));
+    pick(walk, source, &called(walk, "timeseries/Standard Tools/moving_window"));
     let Some(id) = walk.app.post.results.first().map(|d| d.id) else {
         walk.check(false, "a script picked from the menu makes a result");
         return finish(walk);
@@ -2730,14 +2730,15 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.settle();
     }
     let label = walk.app.result(id).map(|d| d.label()).unwrap_or_default();
-    let mean = walk.app.post.script("timeseries/moving_average").cloned();
+    let mean = walk.app.post.script("timeseries/Standard Tools/moving_window").cloned();
     let told = |name: &str, value: serde_json::Value| {
         let setting = mean.iter().flat_map(|s| s.settings.iter()).find(|s| s.name == name);
         setting.map(|s| s.told(&value)).unwrap_or_default()
     };
-    let name = called(walk, "timeseries/moving_average");
+    let name = called(walk, "timeseries/Standard Tools/moving_window");
     walk.check(
-        label == format!("{name} ({})", told("window", 5.into())) && samples(walk, result) != first,
+        label == format!("{name} ({})", told("window", 5.0.into()))
+            && samples(walk, result) != first,
         &format!("a setting written there makes it anew: {label}"),
     );
     if let Some(ends) = field(walk, "ends") {
@@ -2762,7 +2763,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     walk.check(field(walk, "window").is_none(), "a click beside the menu closes it");
 
     // --- a result of it, and the end of both
-    pick(walk, result, &called(walk, "timeseries/derivative"));
+    pick(walk, result, &called(walk, "timeseries/Standard Tools/derivative"));
     let second = walk.app.post.results.get(1).map(|d| d.key());
     let deeper = match (at(walk, result), second.and_then(|k| at(walk, k))) {
         (Some((_, a, _)), Some((_, b, _))) => b.x > a.x && b.y > a.y,
@@ -2813,7 +2814,11 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.app.pane.model.items.iter().map(|i| i.members.clone()).collect()
     };
     let name = walk.app.label(source).to_string();
-    let ran = from_chip(walk, source, &[tr!("chrome-post"), &called(walk, "timeseries/clip")]);
+    let ran = from_chip(
+        walk,
+        source,
+        &[tr!("chrome-post"), &called(walk, "timeseries/Standard Tools/clean")],
+    );
     let made = walk.app.post.results.last().map(|d| d.key()).unwrap_or(source);
     walk.check(
         ran && members(walk) == [vec![source], vec![made], vec![other]] && made != source,
@@ -2822,7 +2827,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     walk.act(Action::RemoveAll);
     walk.act(Action::PlotGroup(vec![source, other], GroupMode::Shared));
     walk.act(Action::Plot(made));
-    walk.act(Action::AddResult(other.into(), "timeseries/derivative".into()));
+    walk.act(Action::AddResult(other.into(), "timeseries/Standard Tools/derivative".into()));
     let second = walk.app.post.results.last().map(|d| d.key()).unwrap_or(source);
     walk.check(
         members(walk) == [vec![source, other], vec![second], vec![made]],
@@ -2873,7 +2878,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     };
     let options = walk.app.post.last.dialog.clone().map(|g| g.options).unwrap_or_default();
     walk.check(
-        options.iter().map(|(name, _)| name.as_str()).eq(["lower", "upper", "beyond", "alias"]),
+        options.iter().map(|(name, _)| name.as_str()).take(3).eq(["take_out", "lower", "upper"]),
         &format!("the dialog shows what there is to set of the first script: {options:?}"),
     );
     if let Some(g) = walk.app.post.last.dialog.clone() {
@@ -2881,9 +2886,9 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     }
     let first = of(walk);
     walk.check(
-        first
-            .as_ref()
-            .is_some_and(|(name, text)| name == "timeseries/clip.py" && text.contains("upper")),
+        first.as_ref().is_some_and(|(name, text)| {
+            name == "timeseries/Standard Tools/clean.py" && text.contains("upper")
+        }),
         &format!("…and its text: {:?}", first.map(|f| f.0)),
     );
     if let Some(g) = walk.app.post.last.dialog.clone() {
@@ -2891,9 +2896,9 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     }
     let second = of(walk);
     walk.check(
-        second
-            .as_ref()
-            .is_some_and(|(name, text)| name == "timeseries/derivative.py" && !text.is_empty()),
+        second.as_ref().is_some_and(|(name, text)| {
+            name == "timeseries/Standard Tools/derivative.py" && !text.is_empty()
+        }),
         &format!("…and another once it is picked: {:?}", second.map(|s| s.0)),
     );
     walk.frame(vec![key(egui::Key::Escape)]);
@@ -2908,7 +2913,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     finish(walk);
 }
 
-/// The Analysis tab, with the example scripts: what is made of a series there, how plots are put
+/// The Analysis tab, with the Standard Tools: what is made of a series there, how plots are put
 /// beside one another, and a picture of them.
 fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let left = PointerButton::Primary;
@@ -2937,7 +2942,7 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     }
     let items = walk.app.post.last.items.clone();
     if let Some((_, rect)) =
-        items.iter().find(|(name, _)| *name == called(walk, "analysis/spectrum"))
+        items.iter().find(|(name, _)| *name == called(walk, "analysis/Standard Tools/spectrum"))
     {
         walk.click(rect.center(), left);
     }
@@ -2955,7 +2960,11 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let says: Vec<_> = name.of_scripts().collect();
     walk.check(
         plotted
-            && says == [(&*called(walk, "analysis/spectrum"), crate::post::ScriptKind::Analysis)],
+            && says
+                == [(
+                    &*called(walk, "analysis/Standard Tools/spectrum"),
+                    crate::post::ScriptKind::Analysis,
+                )],
         &format!("…and a spectrum picked there is plotted, with its name in its color: {says:?}"),
     );
 
@@ -2965,7 +2974,7 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         let geom = walk.app.post.last.derive.as_ref()?;
         geom.list.scripts.iter().find(|(of, _)| of == key).map(|(_, rect)| rect.center())
     };
-    if let Some(at) = script(walk, "analysis/histogram") {
+    if let Some(at) = script(walk, "analysis/Standard Tools/histogram") {
         walk.click(at, left);
     }
     let before = walk.app.post.results.len();
@@ -3026,7 +3035,7 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     walk.check(walk.app.tab == Tab::TimeSeries, "…and the Time Series tab is back");
 }
 
-/// The KPIs tab, with the example scripts: a table of two rows, made relative to one of them and
+/// The KPIs tab, with the Standard Tools: a table of two rows, made relative to one of them and
 /// drawn as bars and as donuts in both themes, and what is copied of it.
 fn kpis(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     use crate::kpi::table::{By, Shown};
@@ -3049,19 +3058,20 @@ fn kpis(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.click(rect.center(), left);
     }
     let items = walk.app.post.last.items.clone();
-    if let Some((_, rect)) = items.iter().find(|(name, _)| *name == called(walk, "kpi/statistics"))
+    if let Some((_, rect)) =
+        items.iter().find(|(name, _)| *name == called(walk, "kpi/Standard Tools/statistics"))
     {
         walk.click(rect.center(), left);
     }
     // The other one is in a unit that does not convert into that of the first.
-    walk.act(Action::AddResult(other.into(), "kpi/statistics".into()));
+    walk.act(Action::AddResult(other.into(), "kpi/Standard Tools/statistics".into()));
     let tables = walk.app.kpi.last.tables.clone();
     let one = tables.len() == 1 && tables[0].heads[0].0 == "Minimum";
     walk.check(one, "KPIs in a unit that does not convert are in the same table, with their units");
     if let Some(id) = walk.app.post.results.last().map(|d| d.id) {
         walk.act(Action::RemoveResult(id));
     }
-    walk.act(Action::AddResult(source.into(), "kpi/statistics".into()));
+    walk.act(Action::AddResult(source.into(), "kpi/Standard Tools/statistics".into()));
     let ids: Vec<FileId> = walk.app.post.results.iter().map(|d| d.id).collect();
     let table = walk.app.kpi.last.tables.first().cloned();
     let Some(table) = table.filter(|table| ids.len() == 2 && table.labels.len() == 2) else {

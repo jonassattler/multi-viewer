@@ -72,9 +72,9 @@ impl Rig {
         let folder = std::env::temp_dir().join(folder);
         let _ = std::fs::remove_dir_all(&folder);
         for kind in ScriptKind::ALL {
-            std::fs::create_dir_all(folder.join(kind.folder())).unwrap();
+            std::fs::create_dir_all(folder.join(kind.folder()).join(post::STANDARD_TOOLS)).unwrap();
         }
-        for (name, text) in post::EXAMPLES.iter().chain(&[("analysis/count.py", COUNT)]) {
+        for (name, text) in post::STANDARD.iter().chain(&[("analysis/count.py", COUNT)]) {
             std::fs::write(folder.join(name), text).unwrap();
         }
         let mut app = App::new();
@@ -356,11 +356,13 @@ fn what_can_be_made_of_a_series_is_in_a_line_under_its_row() {
     let tip = rig.tip(key).expect("a tooltip");
     assert!(tip.bottom() <= row.top() && tip.height() > 40.0, "{tip:?} of {row:?}");
 
-    // A click on one lists the scripts of its category alone.
+    // A click on one lists the scripts of its category alone, those in a folder below that.
     rig.click(adds[1].1.center());
+    let folder = rig.app.post.last.items.iter().find(|(name, _)| name == "Standard Tools");
+    rig.click(folder.expect("a folder").1.center());
     let items: Vec<String> = rig.app.post.last.items.iter().map(|(name, _)| name.clone()).collect();
     assert!(items.contains(&"Count".to_owned()) && items.contains(&"Spectrum".to_owned()));
-    assert!(!items.contains(&"Clip".to_owned()) && !items.contains(&"Peaks".to_owned()));
+    assert!(!items.contains(&"Clean".to_owned()) && !items.contains(&"Peaks".to_owned()));
     let count = rig.app.post.last.items.iter().find(|(name, _)| name == "Count").unwrap().1;
     rig.click(count.center());
     let result = rig.app.post.results.last().expect("a result").key();
@@ -430,7 +432,8 @@ fn a_result_is_dragged_anywhere_in_the_list() {
     let Some(mut rig) = Rig::new("place") else { return };
     let (a, b) = (rig.series(0), rig.series(1));
     let [one, two, three] =
-        ["analysis/count", "analysis/spectrum", "timeseries/clip"].map(|s| rig.run(a, s));
+        ["analysis/count", "analysis/Standard Tools/spectrum", "timeseries/Standard Tools/clean"]
+            .map(|s| rig.run(a, s));
     // The rows from the first series on: what is in them, and what is written there.
     let list = |rig: &Rig| {
         let rows = rig.app.tree.drawn.series.iter();
@@ -594,8 +597,13 @@ fn start_postprocessing_sets_everything_before_anything_is_made() {
     let geom = rig.app.post.last.derive.clone().expect("the dialog");
     let script =
         |name: &str| geom.list.scripts.iter().find(|(key, _)| key == name).map(|(_, r)| *r);
-    assert!(script("timeseries/clip").is_some() && script("analysis/count").is_some());
-    assert!(script("analysis/octave_smoothing").is_none(), "it takes analyses, and this is none");
+    assert!(
+        script("timeseries/Standard Tools/clean").is_some() && script("analysis/count").is_some()
+    );
+    assert!(
+        script("kpi/Standard Tools/group_overview").is_none(),
+        "it takes groups, and this is none"
+    );
     rig.click(script("analysis/count").unwrap().center());
     let geom = rig.app.post.last.derive.clone().unwrap();
     let names: Vec<&str> = geom.fields.iter().map(|(name, _)| name.as_str()).collect();
@@ -607,7 +615,7 @@ fn start_postprocessing_sets_everything_before_anything_is_made() {
     rig.frame_with(vec![Event::Text("spectrum".to_owned())], Modifiers::NONE);
     rig.frames(3);
     let picked = rig.app.post.derive.as_ref().unwrap().browse.picked.clone();
-    assert_eq!(picked.as_deref(), Some("analysis/spectrum"));
+    assert_eq!(picked.as_deref(), Some("analysis/Standard Tools/spectrum"));
     let geom = rig.app.post.last.derive.clone().unwrap();
     rig.click(geom.alias.center());
     rig.frame_with(vec![Event::Text("Order 2".to_owned())], Modifiers::NONE);
@@ -660,7 +668,7 @@ fn scripts_are_filtered_by_kind_and_picked_with_the_keys() {
     rig.frames(3);
     assert!(list(&rig).scripts.is_empty());
     rig.click(list(&rig).all.center());
-    assert_eq!(list(&rig).scripts[0].0, "analysis/spectrum");
+    assert_eq!(list(&rig).scripts[0].0, "analysis/Standard Tools/spectrum");
     // Up and down go through the list from the search, and Enter takes what is picked.
     rig.click(tag(&rig, TimeSeries));
     rig.app.post.derive.as_mut().unwrap().browse.search.clear();
@@ -703,11 +711,11 @@ fn the_scripts_and_what_there_is_to_set_of_them_are_seen_in_the_options() {
         let at = list.iter().find(|(of, _)| of == key).unwrap_or_else(|| panic!("{list:?}")).1;
         rig.click(at.center());
     };
-    pick(&mut rig, "timeseries/clip");
+    pick(&mut rig, "timeseries/Standard Tools/clean");
     let names = |rig: &Rig| -> Vec<String> {
         dialog(rig).options.iter().map(|(name, _)| name.clone()).collect()
     };
-    assert_eq!(names(&rig), ["lower", "upper", "beyond", "alias"]);
+    assert_eq!(names(&rig)[..3], ["take_out", "lower", "upper"]);
     // None of it can be set: a click into a field is one beside it.
     let field = dialog(&rig).options[0].1;
     rig.click(field.center());
@@ -718,7 +726,10 @@ fn the_scripts_and_what_there_is_to_set_of_them_are_seen_in_the_options() {
     rig.click(dialog(&rig).list.search.center());
     rig.frame_with(vec![Event::Text("spectrum window".to_owned())], Modifiers::NONE);
     rig.frames(3);
-    assert_eq!(rig.app.post.draft.as_ref().unwrap().script(), "analysis/spectrum.py");
+    assert_eq!(
+        rig.app.post.draft.as_ref().unwrap().script(),
+        "analysis/Standard Tools/spectrum.py"
+    );
     assert!(names(&rig).ends_with(&["range".to_owned(), "alias".to_owned()]));
     rig.click(dialog(&rig).pages[1].center());
     let text = rig.app.post.draft.as_ref().unwrap().source.text().map(str::to_owned);
@@ -1039,9 +1050,9 @@ fn plots_over_the_same_are_zoomed_together_while_they_are_linked() {
 fn a_group_has_its_axes_as_they_are_asked_for() {
     let Some(mut rig) = Rig::new("group") else { return };
     let (a, b) = (rig.series(0), rig.series(1));
-    let (p, q) = (rig.run(a, "analysis/count"), rig.run(a, "analysis/histogram"));
+    let (p, q) = (rig.run(a, "analysis/count"), rig.run(a, "analysis/Standard Tools/histogram"));
     let other = rig.run(b, "analysis/count");
-    let grid = rig.run(a, "analysis/spectrogram");
+    let grid = rig.run(a, "analysis/Standard Tools/spectrogram");
     rig.act(Action::RemoveAll);
     rig.act(Action::PlotGroup(vec![p, q], GroupMode::Same));
     let id = rig.item_of(p);
@@ -1070,7 +1081,7 @@ fn a_group_has_its_axes_as_they_are_asked_for() {
     rig.act(Action::Ungroup(id));
     assert_eq!(rig.items().len(), 3);
     // A logarithmic axis is one of the plot's own.
-    let spectrum = rig.run(a, "analysis/spectrum");
+    let spectrum = rig.run(a, "analysis/Standard Tools/spectrum");
     let log = |rig: &Rig, key, axis| {
         let f = rig.app.analysis.figure(rig.row_of(key)).unwrap();
         f.get_bool(axis).unwrap_or_default()
@@ -1088,8 +1099,9 @@ fn a_group_has_its_axes_as_they_are_asked_for() {
 fn plots_over_different_things_can_be_in_one_window() {
     let Some(mut rig) = Rig::new("shared x") else { return };
     let a = rig.series(0);
-    let (count, spectrum) = (rig.run(a, "analysis/count"), rig.run(a, "analysis/spectrum"));
-    let peaks = rig.run(a, "highlights/extremes");
+    let (count, spectrum) =
+        (rig.run(a, "analysis/count"), rig.run(a, "analysis/Standard Tools/spectrum"));
+    let peaks = rig.run(a, "highlights/Standard Tools/extremes");
     rig.act(Action::RemoveAll);
     rig.act(Action::PlotGroup(vec![a, count, spectrum], GroupMode::Shared));
     let id = rig.item_of(a);
@@ -1126,7 +1138,7 @@ fn plots_over_different_things_can_be_in_one_window() {
         assert!(marked(x), "{h:?} is not at its time");
     }
     // Moved together: the same share of each is seen, and nothing else goes along.
-    let alone = rig.run(a, "analysis/histogram");
+    let alone = rig.run(a, "analysis/Standard Tools/histogram");
     let (before, whole) = (rig.view(alone), lines(&rig));
     rig.zoom(rig.pane(a).center());
     let zoomed = lines(&rig);
@@ -1166,7 +1178,10 @@ fn plots_over_different_things_can_be_in_one_window() {
 fn plots_side_by_side_have_the_same_y_and_an_x_each() {
     let Some(mut rig) = Rig::new("beside") else { return };
     let (a, b) = (rig.series(0), rig.series(1));
-    let (p, q) = (rig.run(a, "analysis/histogram"), rig.run(b, "analysis/histogram"));
+    let (p, q) = (
+        rig.run(a, "analysis/Standard Tools/histogram"),
+        rig.run(b, "analysis/Standard Tools/histogram"),
+    );
     rig.act(Action::RemoveAll);
     rig.act(Action::PlotGroup(vec![p, q], GroupMode::Separate));
     let id = rig.item_of(p);
@@ -1226,8 +1241,11 @@ fn plots_side_by_side_have_the_same_y_and_an_x_each() {
 fn how_a_group_is_arranged_is_picked_from_one_list() {
     let Some(mut rig) = Rig::new("arrange") else { return };
     let (a, b) = (rig.series(0), rig.series(1));
-    let (p, q) = (rig.run(a, "analysis/histogram"), rig.run(b, "analysis/histogram"));
-    let grids = [a, b].map(|key| rig.run(key, "analysis/spectrogram"));
+    let (p, q) = (
+        rig.run(a, "analysis/Standard Tools/histogram"),
+        rig.run(b, "analysis/Standard Tools/histogram"),
+    );
+    let grids = [a, b].map(|key| rig.run(key, "analysis/Standard Tools/spectrogram"));
     rig.act(Action::RemoveAll);
     rig.act(Action::PlotGroup(vec![p, q], GroupMode::Separate));
     let field = |rig: &Rig, key| {
@@ -1295,7 +1313,7 @@ fn a_page_is_a_picture_with_its_plots_where_they_are() {
     let a = rig.series(0);
     rig.act(Action::Plot(a));
     let count = rig.run(a, "analysis/count");
-    let grid = rig.run(a, "analysis/spectrogram");
+    let grid = rig.run(a, "analysis/Standard Tools/spectrogram");
     // The heat map at the right of the two others, one below the other.
     let page = rig.active();
     let id = rig.item_of(a);
@@ -1375,7 +1393,7 @@ fn a_histogram_says_its_bin_and_a_heat_map_its_cell() {
     assert_eq!(said.len(), 1);
     assert!(said[0].time.lines[0].text.contains(" – "), "{:?}", said[0]);
     rig.act(Action::RemoveAll);
-    let grid = rig.run(a, "analysis/spectrogram");
+    let grid = rig.run(a, "analysis/Standard Tools/spectrogram");
     rig.hover(rig.pane(grid).center());
     let said = rig.app.analysis.last.cursors.clone();
     assert_eq!(said.len(), 1);
@@ -1383,7 +1401,7 @@ fn a_histogram_says_its_bin_and_a_heat_map_its_cell() {
     // One over the same time and frequency says what it is at the same place, beside it as well as in
     // a group with it; none does that is over something else.
     let b = rig.series(1);
-    let second = rig.run(b, "analysis/spectrogram");
+    let second = rig.run(b, "analysis/Standard Tools/spectrogram");
     let count = rig.run(a, "analysis/count");
     rig.act(Action::MultiCursor(true));
     for grouped in [false, true] {

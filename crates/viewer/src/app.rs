@@ -212,7 +212,7 @@ pub enum Action {
     /// Stop the script that runs.
     StopScripts,
     /// Write the scripts that come with the viewer into the scripts folder.
-    AddExamples,
+    AddStandard,
     /// Show the scripts folder in the file manager.
     OpenScripts,
     /// Options ▸ Post Processing.
@@ -1500,9 +1500,9 @@ impl App {
             Action::ReloadScripts => self.read_scripts(),
             Action::RestartPython => self.restart_python(),
             Action::StopScripts => self.stop_scripts(),
-            Action::AddExamples => {
+            Action::AddStandard => {
                 let folder = self.settings.post.folder();
-                match post::add_examples(&folder) {
+                match post::add_standard(&folder) {
                     Ok(()) => self.read_scripts(),
                     Err(e) => self.notify(format!("{}: {e}", folder.display()), true),
                 }

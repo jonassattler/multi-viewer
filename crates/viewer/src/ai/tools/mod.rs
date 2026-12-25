@@ -8,7 +8,7 @@
 
 pub mod code;
 pub mod data;
-mod read;
+pub mod read;
 mod ui;
 
 pub use read::{state, LOOK};

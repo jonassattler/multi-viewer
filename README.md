@@ -31,8 +31,9 @@ of them was sampled at.
   ones you choose, for each quantity or for a single series.
 - **Shift, offset and scale** of a series, typed or by dragging its plot.
 - **Post processing in Python.** A script in a folder of yours makes something of a series:
-  another series, an analysis, KPIs or highlights, with settings the viewer shows. See
-  [how a script is written](crates/viewer/assets/scripts/README.md).
+  another series, an analysis, KPIs or highlights, with settings the viewer shows. 23 [Standard
+  Tools](scripts/README.md#the-standard-tools) for the usual things come with it, from limits and
+  peaks to filters, spectra and statistics. See [how a script is written](scripts/README.md).
 - **Analyses:** spectra, histograms, heat maps, one series over another, and whatever else a
   script makes that is not over time. They have a tab of their own, in which plots are put beside
   and below one another by dragging them.
@@ -199,8 +200,10 @@ where the viewer has no letters for that.
 
 Click a series in the list and a line opens under it with what scripts can make of it: a time series
 or highlights in the *Time Series* and *Geospatial* tabs, an analysis as well in the *Analysis* tab.
-Each opens the menu of its scripts, and *Add Example Scripts* there puts some to begin with into the
-scripts folder. What a script makes is listed below the series, in a colour and with an icon that say
+Each opens the menu of its scripts. The [Standard Tools](scripts/README.md#the-standard-tools) are
+there from the start: where there is no scripts folder, the viewer makes one with them in it. It never
+touches one that is there, and *Add Standard Tools* in the same menu puts those into it that are
+missing. What a script makes is listed below the series, in a colour and with an icon that say
 what it is:
 
 | | |
@@ -224,7 +227,7 @@ best first; the arrow keys go through what it found and Enter takes it. Under it
 scripts: pick one or several to see only these. *Options ▸ Post Processing* has the same list of all
 scripts, with what there is to set of each.
 
-*Range* says what times an analysis is made of: the *Whole Series*; the *Time Window*, which are the
+*Range* says what times an analysis or highlights are made of: the *Whole Series*; the *Time Window*, which are the
 times the *Time Series* tab shows, and it is made again when those change; or a *Fixed Range*, which
 stays as it is. A slider under it, and two fields, set the times. To move the slider of a *Time
 Window* makes a *Fixed Range* of it.
@@ -284,8 +287,9 @@ the settings, or only as the name of an environment variable. The connection can
 own, which is said wherever it is spoken of. *Connect* tries it, and says what is wrong if it does not
 work. The list under what you write then has the models of that server.
 
-Ask in your own words: "Where are large values in VehicleSpeed?" It looks for the series, runs a
-script that marks them or writes one if none fits, opens the tab that shows it best, and answers
+Ask in your own words: "Where are large values in VehicleSpeed? Write the highest one beside each
+stretch." It looks for the series, runs the script that marks them, with the settings for what you
+asked, or writes one if none fits, opens the tab that shows it best, and answers
 with times, values and, where a position is known, places. *Ask AI About This*, with a right click
 on a file, a series, a plot or a KPI, points at that.
 
@@ -296,7 +300,8 @@ on a file, a series, a plot or a KPI, points at that.
   waits for you before it does either. Both are in the menu beside the model, which says what you
   chose while it is closed too. For opening and closing files and for writing to its knowledge base
   it always asks.
-- **Scripts it writes** are drafts at first. *Save to Scripts…* puts one into your scripts folder.
+- **Scripts it writes** are drafts at first, and above the code is why none of those that are there
+  would do. *Save to Scripts…* puts one into your scripts folder.
 - **What an AI made has the AI label:** scripts, what they made, and what was derived from that,
   in the list, on plots, in tables and in pictures. A click on it says which model it was and
   when. Where nearly all of something is by an AI, it is lit in blue from below as well: the chat,
@@ -332,9 +337,8 @@ What you should know before you use it:
 
 It is there at once, without a new start. What you named stays as it is, and so do the texts of
 chats, which are in the language they were held in. Scripts are in the language they are written in,
-unless they [say themselves in others](crates/viewer/assets/scripts/README.md#in-other-languages): the
-examples do so in German. Copies of them that are in your folder from an older version do not, and
-*Add Example Scripts* does not write over them. What a file's reader says is wrong with a file is
+unless they [say themselves in others](scripts/README.md#in-other-languages): the Standard Tools do so
+in German. What a file's reader says is wrong with a file is
 in English.
 
 How a language is added is said in [crates/viewer/i18n/README.md](crates/viewer/i18n/README.md).

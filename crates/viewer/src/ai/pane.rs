@@ -791,7 +791,9 @@ fn save(
             size,
         );
         // Those there are, to be picked.
-        let of = |s: &&crate::post::Script| s.kind.folder() == kind && !s.is_draft();
+        // The Standard Tools are the viewer's: what is saved among them is lost with them.
+        let of =
+            |s: &&crate::post::Script| s.kind.folder() == kind && !s.is_draft() && !s.is_standard();
         let folders = app.post.scripts().iter().filter(of).map(|s| s.folders().join("/"));
         let folders: std::collections::BTreeSet<String> =
             folders.filter(|f| !f.is_empty()).collect();

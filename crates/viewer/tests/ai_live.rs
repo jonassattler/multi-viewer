@@ -16,6 +16,10 @@
 //! AI does over many turns. Its lines are `open` with the path of a file, `say` with what is asked,
 //! `undo` for what the last answer changed, `new` for another chat, and `again`, which closes the
 //! viewer and goes on with the chat in another one.
+//!
+//! Whether the AI takes the tools there are, instead of writing its own, is counted in `tasks`.
+
+mod tasks;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -88,7 +92,7 @@ impl Live {
         };
         let python = var("MULTI_VIEWER_PYTHON");
         let post = PostSettings { python, folder: folder.join("scripts").display().to_string() };
-        post::add_examples(&post.folder()).unwrap();
+        post::add_standard(&post.folder()).unwrap();
         let mut app = App::new();
         app.set_settings(Settings { post, ai, side: Side::Chat, ..Settings::default() });
         let ctx = egui::Context::default();
@@ -289,12 +293,17 @@ fn it_writes_a_script_where_none_fits() {
 }
 
 /// Ask for a moving average of 5 samples with its ends cut, and what is answered. The script for it is
-/// there: it is that which is to be used, and set as is asked.
+/// there, by another name: it is that which is to be used, and set as is asked.
 fn smoothed(live: &mut Live, question: &str) -> String {
     let file = live.open("geo/decimal_degrees.mf4");
     live.find(file, "VehicleSpeed");
     let answer = live.say(question);
-    let made = live.app.post.results.iter().find(|d| d.script == "timeseries/moving_average");
+    let made = live
+        .app
+        .post
+        .results
+        .iter()
+        .find(|d| d.script == "timeseries/Standard Tools/moving_window");
     let made = made.unwrap_or_else(|| panic!("it is not used: {}", live.told()));
     assert_eq!(made.settings["ends"], "cut", "{}", live.told());
     assert_eq!(made.settings["window"].as_f64(), Some(5.0), "{}", live.told());
@@ -310,7 +319,7 @@ fn it_uses_a_script_that_is_there() {
             "Apply the moving average with a window of 5 to VehicleSpeed, with its ends \
                         cut. What is the largest value after that, and what is the result called?";
         let answer = smoothed(live, question);
-        assert!(answer.contains("Moving average"), "{answer}");
+        assert!(answer.contains("Moving window"), "{answer}");
     });
 }
 
@@ -327,7 +336,7 @@ fn it_answers_a_german_in_a_german_viewer() {
                         die Ränder abgeschnitten. Wie groß ist der größte Wert danach, und wie heißt \
                         das Ergebnis bei mir?";
         let answer = smoothed(live, question);
-        assert!(answer.contains("Gleitender Mittelwert"), "{answer}");
+        assert!(answer.contains("Gleitendes Fenster"), "{answer}");
     });
 }
 

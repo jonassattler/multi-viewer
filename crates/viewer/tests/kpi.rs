@@ -98,7 +98,7 @@ impl Rig {
         let folder = std::env::temp_dir().join(folder);
         let _ = std::fs::remove_dir_all(&folder);
         for kind in ScriptKind::ALL {
-            std::fs::create_dir_all(folder.join(kind.folder())).unwrap();
+            std::fs::create_dir_all(folder.join(kind.folder()).join(post::STANDARD_TOOLS)).unwrap();
         }
         let whole = ["group", "file"].map(|of| WHOLE.replace('%', of));
         let scripts = [
@@ -110,7 +110,7 @@ impl Rig {
             ("kpi/group.py", &whole[0]),
             ("kpi/file.py", &whole[1]),
         ];
-        for (name, text) in post::EXAMPLES.iter().chain(&scripts) {
+        for (name, text) in post::STANDARD.iter().chain(&scripts) {
             std::fs::write(folder.join(name), text).unwrap();
         }
         let mut app = App::new();

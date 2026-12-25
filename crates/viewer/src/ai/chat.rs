@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::store::{self, Head, Kept};
-use super::tools::{self, code, Called, Input, Kind, Later, Returned, Rule, Step};
+use super::tools::{self, code, read, Called, Input, Kind, Later, Returned, Rule, Step};
 use super::undo::Turns;
 use crate::app::App;
 use crate::{i18n, tr};
@@ -506,7 +506,7 @@ impl Chat {
         match self.at(i).stage {
             Stage::Waits => {
                 let did = self.at(i);
-                match asks(app, did) {
+                match asks(app, did).and_then(|ask| self.looked(app, i).map(|()| ask)) {
                     Err(why) => self.returned(app, i, Err(why)),
                     Ok(true) => self.at(i).stage = Stage::Asks,
                     Ok(false) => self.start(i, app),
@@ -590,6 +590,31 @@ impl Chat {
                 parts.extend(done.pictures.into_iter().map(Part::Image));
             }
             agent.answer(ToolResult { id, parts, failed: stage != Stage::Done });
+        }
+    }
+}
+
+impl Chat {
+    /// Before the first script of a kind is written in a chat, the model has to have seen which there
+    /// are: once it is told, and then it is its own to say that none of them fits.
+    fn looked(&self, app: &App, i: usize) -> Result<(), String> {
+        let of = |did: &Did| code::kind_of(&Input(&did.input)).ok();
+        let Entry::Did(now) = &self.entries[i] else { return Ok(()) };
+        let Some(kind) = of(now).filter(|_| now.tool == code::WRITE_SCRIPT) else { return Ok(()) };
+        let mut before = self.entries[..i].iter().filter_map(|e| match e {
+            Entry::Did(did) => Some(did),
+            _ => None,
+        });
+        let knows = before.any(|did| match did.tool.as_str() {
+            read::LIST_SCRIPTS => did.stage == Stage::Done && of(did) == Some(kind),
+            code::WRITE_SCRIPT if of(did) == Some(kind) => {
+                did.stage == Stage::Done || did.returned.contains(read::LOOK_FIRST)
+            }
+            _ => false,
+        });
+        match i18n::in_english(|| read::look_first(app, kind)) {
+            Some(why) if !knows => Err(why),
+            _ => Ok(()),
         }
     }
 }

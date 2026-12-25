@@ -209,11 +209,13 @@ pub static TOOLS: &[Tool] = &[
         about: "Runs a script on a series, or on what its description says it runs on, shows what it \
                 made in the right tab, and returns what it found: highlights with their times, values \
                 and places, key figures, or the values of an analysis. A highlights script also plots \
-                the series it marks. list_scripts says which there are and what can be set. What was \
-                made in the same way before is shown again and not made twice.",
+                the series it marks. What stands beside a mark is a setting of it, \"label\", with what \
+                is known of each filled in, as {\"label\": \"{highest} {unit}\"}. list_scripts with \
+                a kind says what can be set. What was made in the same way before is shown again and \
+                not made twice.",
         input: || {
             Fields::none()
-                .need("script", text("Its key as list_scripts has it, as highlights/peaks"))
+                .need("script", text("Its key, as highlights/Standard Tools/peaks"))
                 .need("on", texts("Id of what it runs on, as [\"1:12\"]; or several, and it runs on each"))
                 .may("settings", object(
                     "What is set of it by name, as {\"limit\": 20}; the rest is as usual. A setting \

@@ -26,7 +26,5 @@ Embedded in the binary with `include_bytes!` (see `src/carbon.rs`), the scripts 
   Packages](https://github.com/sublimehq/Packages), with changes that are listed at its top. See
   `syntax/LICENSE`. Its colours are in `src/carbon.rs`, of the families that Carbon's own `syntax-*`
   tokens are of, and dark or light enough to be read on every ground that code is on.
-- `scripts/`: the example scripts for post processing, and the README that says how one is
-  written. "Add Example Scripts" writes them into the user's scripts folder.
 - `llm/`: the README of the folder of the AI, which is written into that. What the AI is told is in
   `src/ai/prompt.md`.

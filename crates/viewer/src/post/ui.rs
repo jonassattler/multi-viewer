@@ -216,11 +216,11 @@ pub fn script_menu(
                 ui.set_max_width(MENU_W);
                 say(ui, &none_of(app, only));
             });
-            if item(ui, tr!("post-add-examples"))
+            if item(ui, tr!("post-add-standard"))
                 .hint(tr!("post-into", folder = app.settings.post.folder().display()))
                 .clicked()
             {
-                acts.push(Action::AddExamples);
+                acts.push(Action::AddStandard);
             }
         }
         Registry::Loaded(_) => {
@@ -228,7 +228,9 @@ pub fn script_menu(
                 let mut listed = Scripts { app, source, all, items: &mut items, acts };
                 for of_kind in scripts.chunk_by(|a, b| a.kind == b.kind) {
                     kind_heading(ui, of_kind[0].kind);
-                    listed.show(ui, of_kind, 0);
+                    // Where there is nothing but the Standard Tools, their folder says nothing.
+                    let deep = usize::from(of_kind.iter().all(|s| s.is_standard()));
+                    listed.show(ui, of_kind, deep);
                 }
             });
         }
@@ -264,6 +266,13 @@ pub fn script_menu(
     if item(ui, tr!("post-restart")).hint(tr!("post-restart.hint")).clicked() {
         acts.push(Action::RestartPython);
         ui.close();
+    }
+    // Where the folder was there before they were, or some of them were deleted.
+    if !scripts.is_empty() && app.post.lacks_standard() {
+        let into = tr!("post-into", folder = app.settings.post.folder().display());
+        if item(ui, tr!("post-add-standard")).hint(into).clicked() {
+            acts.push(Action::AddStandard);
+        }
     }
     if item(ui, tr!("post-open-folder"))
         .hint(app.settings.post.folder().display().to_string())

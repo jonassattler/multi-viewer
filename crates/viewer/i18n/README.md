@@ -29,7 +29,7 @@ chrome-status-kpis =
 4. Run `cargo run -p multi-viewer -- --self-test`. It walks through all of the app in each language, and
    fails where a text is cut off or runs into another one.
 5. Scripts have it once they have it in their `TRANSLATIONS`, see
-   [their README](../assets/scripts/README.md#in-other-languages).
+   [their README](../../../scripts/README.md#in-other-languages).
 
 These are in English for everybody: what the AI is told and what its tools return, `--help`,
 `--self-test` and `--licenses`, and what the readers of files say is wrong with one.

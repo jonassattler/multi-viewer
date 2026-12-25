@@ -22,7 +22,7 @@ script did not touch:
   {"ask": "file"}, {"ask": "find", "pattern": "eng*"}
   {"ask": "about", "series": 12} or {"ask": "about", "group": 3}
 
-What a script is, assets/scripts/README.md says.
+What a script is, scripts/README.md says.
 """
 
 import sys
@@ -219,7 +219,7 @@ class Viewer:
 
 
 class Series:
-    """A time series, as assets/scripts/README.md describes it. Its samples, and what else the file
+    """A time series, as scripts/README.md describes it. Its samples, and what else the file
     says of it, are asked for once the script wants them."""
 
     kind = "series"

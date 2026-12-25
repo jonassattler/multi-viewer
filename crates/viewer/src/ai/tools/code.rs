@@ -52,7 +52,7 @@ pub static TOOLS: &[Tool] = &[
         },
         run: |_, input| {
             let kind = kind_of(input)?.folder();
-            let of = |name: &str| post::EXAMPLES.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
+            let of = |name: &str| post::STANDARD.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
             let own = of(&format!("{kind}/README.md")).unwrap_or_default();
             Ok(Step::Done(format!("{own}\n\n{}", of("README.md").unwrap_or_default()).into()))
         },
@@ -61,8 +61,11 @@ pub static TOOLS: &[Tool] = &[
         name: WRITE_SCRIPT,
         kind: Kind::Code,
         always: false,
-        about: "Writes a script of your own, where none of those in list_scripts fits, as a draft that \
-                is used like any other script: run_script runs it by the key this returns. The user is shown the code and allows it. To keep \
+        about: "Writes a script of your own, for what none of the scripts there are can do with its \
+                settings, alone or one after another, and whenever the user asks you to write a script. Look with \
+                list_scripts for the kind first: a label of your own, a place for it, a limit or a \
+                least duration is a setting. It is a draft that is used like any other script: \
+                run_script runs it by the key this returns. The user is shown the code and allows it. To keep \
                 it, they click {save_script} under it in the chat, which you cannot do for them. Write \
                 the same name again to change it.\n\
                 A script has a docstring that says what it does, NAME = \"...\", SETTINGS = {\"limit\": \
@@ -83,6 +86,10 @@ pub static TOOLS: &[Tool] = &[
         input: || {
             Fields::none()
                 .need("kind", one_of("What it makes", &KINDS))
+                .need("why_none_fits", text(
+                    "Which script comes closest, and what it cannot do, in a sentence for the user; or \
+                     that they asked for one of their own",
+                ))
                 .need("name", text("Its file, as long_stops: small letters, digits and _"))
                 .need("code", text("All of its Python source"))
         },
@@ -96,9 +103,9 @@ pub static TOOLS: &[Tool] = &[
         name: RUN_PYTHON,
         kind: Kind::Code,
         always: false,
-        about: "Runs Python with the user's interpreter, to reckon something that no other tool does \
-                or to try something out. Nothing of it is shown in the viewer: use write_script for \
-                what the user is to see there. The samples come from the viewer: name what you need in \
+        about: "Runs Python with the user's interpreter, to reckon something that no other tool and \
+                no script does, or to try something out. Nothing of it is shown in the viewer: what \
+                the user is to see there is made with run_script. The samples come from the viewer: name what you need in \
                 \"series\", as [\"1:12\"] or all of a file, [\"1\"], and in the code \
                 series[\"1:12\"] or series[\"1\"][\"Its name\"] has .values and .time (numpy arrays, \
                 NaN where there is no value), .unit, .time_unit and .name; np is numpy. Do not read a \
@@ -132,20 +139,25 @@ pub static TOOLS: &[Tool] = &[
         always: false,
         about: "Marks times of a series that you know already, in its plots and on the map, as \
                 highlights with an AI label: what you found with run_python, or by comparing two \
-                files. Where a script can find them run that instead: the user can change its \
-                settings then. Returns what is marked, with where it was.",
+                files. It marks an analysis, too, such as a frequency in a spectrum. Where a script can \
+                find them run that instead: the user can change its settings then. Returns what is \
+                marked, with where it was.",
         input: || {
             Fields::none()
                 .need("series", text("Id of the series that is marked, as 1:12"))
                 .need("marks", json!({
                     "type": "array",
-                    "description": "One for each: \"at\" a time, or \"from\" one \"to\" another",
+                    "description": "One for each: \"at\" a time (of an analysis, a place on its x \
+                                    axis), or \"from\" one \"to\" another",
                     "items": {
                         "type": "object",
                         "properties": {
                             "at": {"type": "number"},
                             "from": {"type": "number"},
                             "to": {"type": "number"},
+                            "value": {"type": "number", "description": "With \"at\": how high the \
+                                      point is, in the unit of the series, and its label beside it. \
+                                      Without it is a line over the whole height"},
                             "label": {"type": "string", "description": "In a word or two"},
                             "note": {"type": "string", "description": "What else there is to say"},
                         },
@@ -227,7 +239,8 @@ pub fn wrong(tool: &str, app: &App, input: &Input) -> Result<(), String> {
 
 // --- scripts -------------------------------------------------------------------------------------
 
-fn kind_of(input: &Input) -> Result<ScriptKind, String> {
+/// The kind of script that a call names.
+pub fn kind_of(input: &Input) -> Result<ScriptKind, String> {
     let kind = input.need("kind")?;
     let kind = kind.trim().to_ascii_lowercase();
     // What a small model takes for the same.
@@ -288,7 +301,7 @@ fn write_script(app: &mut App, input: &Input) -> Result<Step, String> {
         })?;
         match &script.error {
             Some(e) => Err(format!("It cannot be used as it is: {}", why(e))),
-            None => Ok(super::read::script_told(app, script).into()),
+            None => Ok(super::read::script_told(app, script, false).into()),
         }
     })
 }
@@ -308,7 +321,7 @@ fn mark(app: &mut App, input: &Input) -> Result<Step, String> {
     // Text in JSON is text in Python too.
     let quoted = |text: &str| json!(text).to_string();
     let code = format!(
-        "{}\n\nNAME = {}\n\nMARKS = [\n{}]\n\n\ndef process(series):\n    return MARKS\n",
+        "{}\n\nNAME = {}\nINPUT = \"any\"\n\nMARKS = [\n{}]\n\n\ndef process(series):\n    return MARKS\n",
         quoted("Times that an AI marked: they are in the script as they are."),
         quoted(&name),
         marks.concat()
@@ -338,6 +351,12 @@ fn mark_of(mark: &Value) -> Result<String, String> {
         _ => return Err("A mark needs \"at\", or \"from\" and \"to\"".to_owned()),
     };
     let mut out = format!("    {{\"x\": {x}");
+    if let Some(value) = mark.number("value")? {
+        if x.starts_with('(') {
+            return Err("A \"value\" goes with \"at\", and not with \"from\" and \"to\"".to_owned());
+        }
+        out.push_str(&format!(", \"y\": {value:?}"));
+    }
     for what in ["label", "note"] {
         if let Some(text) = mark.text(what).filter(|text| !text.is_empty()) {
             out.push_str(&format!(", \"{what}\": {}", json!(text)));
