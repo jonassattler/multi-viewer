@@ -302,7 +302,13 @@ impl App {
     /// What is ordered of `source`, for all that is like it too: with the same settings, but where
     /// one names a series, that beside each of them.
     pub fn orders_for_all(&self, order: &Order) -> Vec<Order> {
-        let others = self.others_like(order.source).into_iter().map(|other| {
+        self.orders_beside(order, self.others_like(order.source))
+    }
+
+    /// The same for some others.
+    pub fn orders_beside(&self, order: &Order, others: Vec<MadeOf>) -> Vec<Order> {
+        let others = others.into_iter().filter(|other| self.can_process(*other));
+        let others = others.map(|other| {
             let settings = order.settings.iter().filter_map(|(name, value)| {
                 let value = match channel_of(value) {
                     Some(series) => {

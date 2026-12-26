@@ -1,13 +1,15 @@
 //! What the plot pane holds, apart from how it is drawn: a vertical stack of items, each a
 //! plot of one series or a group of plots, and the moves a drag can make on it.
 
+use serde::{Deserialize, Serialize};
+
 use crate::files::{FileId, SeriesKey};
 use crate::tr;
 
 pub type ItemId = u64;
 
 /// How a group draws its plots.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GroupMode {
     /// Every plot in a band of its own, one below the other.
     #[default]
@@ -36,11 +38,16 @@ impl GroupMode {
             GroupMode::Shared => tr!("plots-mode-shared.hint"),
         }
     }
+
+    /// The one that an arrangement is like, if there is one: [`Arrangement::like`] the other way.
+    pub fn like(of: Arrangement) -> Option<GroupMode> {
+        GroupMode::ALL.into_iter().find(|&mode| Arrangement::like(mode) == of)
+    }
 }
 
 /// How the plots of a group in the Analysis tab are to one another, and which of their axes they
 /// have in common. An axis that is not common is each plot's own.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Arrangement {
     /// One below the other, with a y each: along x they are moved and zoomed together,
     #[default]
@@ -107,6 +114,33 @@ impl Arrangement {
             _ if self.common_x() => Arrangement::StackedOwnX,
             _ => self,
         }
+    }
+
+    /// The nearest to it for plots that cannot be on top of one another: with a window each.
+    #[must_use]
+    pub fn in_bands(self) -> Arrangement {
+        match self.in_one() {
+            true if self.common_x() => Arrangement::Stacked,
+            true => Arrangement::StackedOwnX,
+            false => self,
+        }
+    }
+}
+
+/// How plots are drawn once they are put together, until something else is picked for the group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Grouped {
+    /// Those over time.
+    pub over_time: GroupMode,
+    /// Those in the Analysis tab.
+    pub analysis: Arrangement,
+}
+
+impl Default for Grouped {
+    /// In one window over time, where they are seen beside one another whatever they measure.
+    fn default() -> Grouped {
+        Grouped { over_time: GroupMode::Shared, analysis: Arrangement::Stacked }
     }
 }
 
@@ -286,14 +320,41 @@ impl Pane {
     pub fn detach(&mut self, id: ItemId, key: SeriesKey) -> bool {
         match self.index_of(id) {
             Some(at) if self.items[at].is_group() => {
-                self.drop(Dragged::Member(id, key), Target::Insert(at + 1))
+                self.put(Dragged::Member(id, key), Target::Insert(at + 1))
             }
             _ => false,
         }
     }
 
-    /// Apply a drop; whether anything changed.
-    pub fn drop(&mut self, dragged: Dragged, target: Target) -> bool {
+    /// What a group is drawn as that dropping this there makes; None where it makes none. A group
+    /// keeps what it is drawn as, dropped onto a plot as well as where a plot is dropped onto it,
+    /// and only two single plots are drawn as `usual`.
+    fn mode_joined(&self, dragged: Dragged, onto: ItemId, usual: GroupMode) -> Option<GroupMode> {
+        let onto = self.item(onto).filter(|item| !item.is_group())?;
+        let moved = match dragged {
+            Dragged::Item(id) => self.item(id).filter(|item| item.is_group()),
+            Dragged::Member(..) | Dragged::Series(_) => None,
+        };
+        moved.filter(|item| item.id != onto.id).map(|item| item.mode).or(Some(usual))
+    }
+
+    /// Apply a drop, with the group it may make of two plots drawn as `usual`; whether anything
+    /// changed.
+    pub fn drop(&mut self, dragged: Dragged, target: Target, usual: GroupMode) -> bool {
+        let made = match target {
+            Target::Join(onto) => self.mode_joined(dragged, onto, usual).map(|mode| (onto, mode)),
+            Target::Insert(_) => None,
+        };
+        let done = self.put(dragged, target);
+        if let Some((onto, mode)) = made.filter(|_| done) {
+            if let Some(item) = self.item_mut(onto) {
+                item.mode = mode;
+            }
+        }
+        done
+    }
+
+    fn put(&mut self, dragged: Dragged, target: Target) -> bool {
         // A series already plotted moves as its plot does.
         let dragged = match dragged {
             Dragged::Series(key) => match self.item_of(key) {
@@ -374,6 +435,8 @@ mod tests {
     use super::*;
     use tsmodel::SeriesId;
 
+    const USUAL: GroupMode = GroupMode::Shared;
+
     fn key(n: u32) -> SeriesKey {
         SeriesKey { file: 1, series: SeriesId(n) }
     }
@@ -399,6 +462,9 @@ mod tests {
             assert_eq!(apart.apart(), apart);
             assert_eq!(apart == of, !of.common_x());
             assert!(!(of.in_one() && of.side_by_side()));
+            let bands = of.in_bands();
+            assert!(!bands.in_one() && bands.common_x() == of.common_x(), "{of:?}");
+            assert_eq!(bands == of, !of.in_one());
         }
         assert_eq!(Stacked.apart(), StackedOwnX);
         assert_eq!(Together.apart(), StackedOwnX, "not on top of one another unless one says so");
@@ -422,7 +488,7 @@ mod tests {
         assert_eq!(p.add_below(key(7), key(2)), id, "it is plotted already, and stays");
         let last = p.item_of(key(2)).unwrap();
         let first = p.item_of(key(0)).unwrap();
-        assert!(p.drop(Dragged::Item(last), Target::Join(first)));
+        assert!(p.drop(Dragged::Item(last), Target::Join(first), USUAL));
         p.add_below(key(8), key(2));
         assert_eq!(shape(&p), [vec![0, 2], vec![8], vec![7], vec![1]]);
         p.add_below(key(9), key(5));
@@ -433,14 +499,14 @@ mod tests {
     fn items_move_between_others() {
         let mut p = pane(4);
         let id = p.items[0].id;
-        assert!(p.drop(Dragged::Item(id), Target::Insert(3)));
+        assert!(p.drop(Dragged::Item(id), Target::Insert(3), USUAL));
         assert_eq!(shape(&p), [vec![1], vec![2], vec![0], vec![3]]);
         // Dropped next to itself: nothing to do.
-        assert!(!p.drop(Dragged::Item(id), Target::Insert(2)));
-        assert!(!p.drop(Dragged::Item(id), Target::Insert(3)));
-        assert!(p.drop(Dragged::Item(id), Target::Insert(0)));
+        assert!(!p.drop(Dragged::Item(id), Target::Insert(2), USUAL));
+        assert!(!p.drop(Dragged::Item(id), Target::Insert(3), USUAL));
+        assert!(p.drop(Dragged::Item(id), Target::Insert(0), USUAL));
         assert_eq!(shape(&p), [vec![0], vec![1], vec![2], vec![3]]);
-        assert!(p.drop(Dragged::Item(id), Target::Insert(99)));
+        assert!(p.drop(Dragged::Item(id), Target::Insert(99), USUAL));
         assert_eq!(shape(&p), [vec![1], vec![2], vec![3], vec![0]]);
     }
 
@@ -448,23 +514,63 @@ mod tests {
     fn dropping_onto_a_plot_makes_a_group() {
         let mut p = pane(3);
         let (a, c) = (p.items[0].id, p.items[2].id);
-        assert!(p.drop(Dragged::Item(c), Target::Join(a)));
+        assert!(p.drop(Dragged::Item(c), Target::Join(a), USUAL));
         assert_eq!(shape(&p), [vec![0, 2], vec![1]]);
         assert!(p.items[0].is_group());
-        assert!(!p.drop(Dragged::Item(a), Target::Join(a)));
+        assert!(!p.drop(Dragged::Item(a), Target::Join(a), USUAL));
         // A group dropped onto a plot brings all its plots.
         let b = p.items[1].id;
-        assert!(p.drop(Dragged::Item(a), Target::Join(b)));
+        assert!(p.drop(Dragged::Item(a), Target::Join(b), USUAL));
         assert_eq!(shape(&p), [vec![1, 0, 2]]);
+    }
+
+    #[test]
+    fn two_plots_are_grouped_as_usual_and_a_group_keeps_how_it_is_drawn() {
+        for usual in GroupMode::ALL {
+            // By a plot, by a series from the tree, and by one out of a group.
+            let mut p = pane(5);
+            let ids: Vec<_> = p.items.iter().map(|i| i.id).collect();
+            let mode = |p: &Pane, id| p.item(id).unwrap().mode;
+            assert!(p.drop(Dragged::Item(ids[1]), Target::Join(ids[0]), usual));
+            assert_eq!(mode(&p, ids[0]), usual);
+            assert!(p.drop(Dragged::Series(key(9)), Target::Join(ids[2]), usual));
+            assert_eq!(mode(&p, ids[2]), usual);
+            assert!(p.drop(Dragged::Member(ids[0], key(1)), Target::Join(ids[3]), usual));
+            assert_eq!(mode(&p, ids[3]), usual);
+            // What was picked for a group stays, whatever is put into it,
+            let other = GroupMode::ALL.into_iter().find(|&mode| mode != usual).unwrap();
+            p.item_mut(ids[3]).unwrap().mode = other;
+            assert!(p.drop(Dragged::Item(ids[0]), Target::Join(ids[3]), usual));
+            assert_eq!(mode(&p, ids[3]), other);
+            assert!(p.drop(Dragged::Item(ids[2]), Target::Join(ids[3]), usual));
+            assert_eq!(mode(&p, ids[3]), other);
+            // and it goes with the group onto a plot.
+            assert!(p.drop(Dragged::Item(ids[3]), Target::Join(ids[4]), usual));
+            assert_eq!(mode(&p, ids[4]), other);
+            // One that was down to a plot is made anew.
+            for n in [0, 1, 2, 3, 9] {
+                p.remove(key(n));
+            }
+            assert!(p.drop(Dragged::Series(key(0)), Target::Join(ids[4]), usual));
+            assert_eq!(mode(&p, ids[4]), usual);
+        }
+    }
+
+    #[test]
+    fn a_way_over_time_is_like_one_in_the_analysis_tab() {
+        for mode in GroupMode::ALL {
+            assert_eq!(GroupMode::like(Arrangement::like(mode)), Some(mode));
+        }
+        assert_eq!(GroupMode::like(Arrangement::Beside), None);
     }
 
     #[test]
     fn a_plot_dragged_out_of_a_group_stands_alone() {
         let mut p = pane(3);
         let (a, b) = (p.items[0].id, p.items[1].id);
-        p.drop(Dragged::Item(b), Target::Join(a));
+        p.drop(Dragged::Item(b), Target::Join(a), USUAL);
         assert_eq!(shape(&p), [vec![0, 1], vec![2]]);
-        assert!(p.drop(Dragged::Member(a, key(0)), Target::Insert(2)));
+        assert!(p.drop(Dragged::Member(a, key(0)), Target::Insert(2), USUAL));
         assert_eq!(shape(&p), [vec![1], vec![2], vec![0]]);
         // The group of one left behind is a plot again, with the group's id.
         assert_eq!(p.items[0].id, a);
@@ -475,8 +581,8 @@ mod tests {
     fn a_detached_plot_stands_right_below_its_group() {
         let mut p = pane(4);
         let ids: Vec<_> = p.items.iter().map(|i| i.id).collect();
-        p.drop(Dragged::Item(ids[1]), Target::Join(ids[0]));
-        p.drop(Dragged::Item(ids[2]), Target::Join(ids[0]));
+        p.drop(Dragged::Item(ids[1]), Target::Join(ids[0]), USUAL);
+        p.drop(Dragged::Item(ids[2]), Target::Join(ids[0]), USUAL);
         assert_eq!(shape(&p), [vec![0, 1, 2], vec![3]]);
         assert!(p.detach(ids[0], key(1)));
         assert_eq!(shape(&p), [vec![0, 2], vec![1], vec![3]]);
@@ -491,24 +597,24 @@ mod tests {
     fn a_plot_moves_from_one_group_to_another() {
         let mut p = pane(4);
         let ids: Vec<_> = p.items.iter().map(|i| i.id).collect();
-        p.drop(Dragged::Item(ids[1]), Target::Join(ids[0]));
-        p.drop(Dragged::Item(ids[3]), Target::Join(ids[2]));
+        p.drop(Dragged::Item(ids[1]), Target::Join(ids[0]), USUAL);
+        p.drop(Dragged::Item(ids[3]), Target::Join(ids[2]), USUAL);
         assert_eq!(shape(&p), [vec![0, 1], vec![2, 3]]);
-        assert!(p.drop(Dragged::Member(ids[0], key(1)), Target::Join(ids[2])));
+        assert!(p.drop(Dragged::Member(ids[0], key(1)), Target::Join(ids[2]), USUAL));
         assert_eq!(shape(&p), [vec![0], vec![2, 3, 1]]);
-        assert!(!p.drop(Dragged::Member(ids[2], key(1)), Target::Join(ids[2])));
+        assert!(!p.drop(Dragged::Member(ids[2], key(1)), Target::Join(ids[2]), USUAL));
     }
 
     #[test]
     fn series_from_the_tree() {
         let mut p = pane(2);
         let a = p.items[0].id;
-        assert!(p.drop(Dragged::Series(key(7)), Target::Insert(1)));
+        assert!(p.drop(Dragged::Series(key(7)), Target::Insert(1), USUAL));
         assert_eq!(shape(&p), [vec![0], vec![7], vec![1]]);
-        assert!(p.drop(Dragged::Series(key(8)), Target::Join(a)));
+        assert!(p.drop(Dragged::Series(key(8)), Target::Join(a), USUAL));
         assert_eq!(shape(&p), [vec![0, 8], vec![7], vec![1]]);
         // One already plotted moves rather than doubling.
-        assert!(p.drop(Dragged::Series(key(1)), Target::Join(a)));
+        assert!(p.drop(Dragged::Series(key(1)), Target::Join(a), USUAL));
         assert_eq!(shape(&p), [vec![0, 8, 1], vec![7]]);
         assert_eq!(p.count(), 4);
     }
@@ -517,7 +623,7 @@ mod tests {
     fn removing_and_ungrouping() {
         let mut p = pane(3);
         let (a, b) = (p.items[0].id, p.items[1].id);
-        p.drop(Dragged::Item(b), Target::Join(a));
+        p.drop(Dragged::Item(b), Target::Join(a), USUAL);
         p.ungroup(a);
         assert_eq!(shape(&p), [vec![0], vec![1], vec![2]]);
         assert_eq!(p.items[0].id, a);

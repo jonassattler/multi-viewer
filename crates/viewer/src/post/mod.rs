@@ -136,6 +136,8 @@ pub enum Input {
     /// A group of a file, or all of it, which only KPIs and highlights can be of.
     Group,
     File,
+    /// Either of these.
+    GroupOrFile,
 }
 
 /// What a setting of a script can be set to.
@@ -320,6 +322,7 @@ impl Script {
                 Some("any") => Input::Any,
                 Some("group") => Input::Group,
                 Some("file") => Input::File,
+                Some("group or file") => Input::GroupOrFile,
                 _ => Input::Series,
             },
             attach: is("attach"),
@@ -352,8 +355,11 @@ impl Script {
 
     /// Whether it can be run on this.
     pub fn takes(&self, given: Input) -> bool {
-        let either = matches!(given, Input::Series | Input::Analysis);
-        self.input == given || (self.input == Input::Any && either)
+        match self.input {
+            Input::Any => matches!(given, Input::Series | Input::Analysis),
+            Input::GroupOrFile => matches!(given, Input::Group | Input::File),
+            one => one == given,
+        }
     }
 
     /// Whether it is one that the AI wrote and nobody saved yet.
@@ -645,7 +651,7 @@ pub const STANDARD_TOOLS: &str = "Standard Tools";
 
 /// The scripts that come with the viewer, and what is said of writing one: what is in the folder
 /// `scripts` of the repository.
-pub const STANDARD: [(&str, &str); 32] = [
+pub const STANDARD: [(&str, &str); 33] = [
     standard!("README.md"),
     standard!("timeseries/README.md"),
     standard!("timeseries/Standard Tools/_shared.py"),
@@ -669,6 +675,7 @@ pub const STANDARD: [(&str, &str); 32] = [
     standard!("highlights/Standard Tools/events.py"),
     standard!("highlights/Standard Tools/extremes.py"),
     standard!("highlights/Standard Tools/gaps.py"),
+    standard!("highlights/Standard Tools/gaps_in_all.py"),
     standard!("highlights/Standard Tools/peaks.py"),
     standard!("kpi/README.md"),
     standard!("kpi/Standard Tools/_shared.py"),
@@ -800,6 +807,7 @@ mod tests {
         assert_eq!(takes("any"), [true, true, false, false]);
         assert_eq!(takes("group"), [false, false, true, false]);
         assert_eq!(takes("file"), [false, false, false, true]);
+        assert_eq!(takes("group or file"), [false, false, true, true]);
     }
 
     #[test]

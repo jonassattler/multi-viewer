@@ -132,6 +132,10 @@ plots-mode-same = Gemeinsame Y-Achse
     .hint = Alle Diagramme in einem Fenster, mit einer gemeinsamen Y-Achse
 plots-mode-shared = Mehrere Y-Achsen
     .hint = Alle Diagramme in einem Fenster, jedes mit eigener Y-Achse
+plots-mode =
+    .hint =
+        Darstellung der Diagramme dieser Gruppe.
+        {$name}: {$what}
 plots-no-values = Werte vom Typ {$dtype} können nicht dargestellt werden
 plots-log-nothing-y = Hier liegt kein Wert über null, und eine logarithmische Y-Achse kann nur solche Werte darstellen.
 plots-log-nothing-x = Hier liegt kein x-Wert über null, und eine logarithmische X-Achse kann nur solche Werte darstellen.

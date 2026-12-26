@@ -1207,6 +1207,20 @@ fn plots_are_put_and_arranged() {
     assert_eq!(rig.app.pane.model.items[0].mode, GroupMode::Same);
     rig.call("arrange_plot", json!({"plot": id(c), "join": plot})).unwrap();
     assert_eq!(rig.plots(), [vec![a, b, c]]);
+    // Two single plots are a group as Plot Settings have it, unless it is said how.
+    for (lines, mode) in [(None, GroupMode::Shared), (Some("same_axis"), GroupMode::Same)] {
+        rig.call("unplot", json!({"all": true})).unwrap();
+        rig.call("plot", json!({"series": ids})).unwrap();
+        let mut ask = json!({"plot": id(b), "join": id(a)});
+        if let Some(lines) = lines {
+            ask["lines"] = json!(lines);
+        }
+        rig.call("arrange_plot", ask).unwrap();
+        assert_eq!(rig.plots(), [vec![a, b], vec![c]]);
+        assert_eq!(rig.app.pane.model.items[0].mode, mode);
+    }
+    let plot = json!(id(a));
+    rig.call("arrange_plot", json!({"plot": id(c), "join": plot})).unwrap();
     rig.call("arrange_plot", json!({"plot": plot, "take_out": id(a)})).unwrap();
     assert_eq!(rig.plots(), [vec![b, c], vec![a]]);
     let why = rig.call("arrange_plot", json!({"plot": plot, "lines": "beside"})).unwrap_err();

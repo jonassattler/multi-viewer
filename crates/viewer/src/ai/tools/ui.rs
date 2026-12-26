@@ -915,6 +915,17 @@ fn page_of(pages: &Pages, is: &str) -> Result<PageId, String> {
     })
 }
 
+/// Draw the lines of a group as an AI calls that, over time or on a page.
+fn draw_lines(app: &mut App, id: ItemId, lines: &str) -> Result<(), String> {
+    match crate::analysis::layout::is_here(id) {
+        true => act(app, Action::Page(Act::Arrange(id, listed(lines, &LINES)?))),
+        false => {
+            app.apply(Action::SetMode(id, listed(lines, &MODES)?));
+            Ok(())
+        }
+    }
+}
+
 fn arrange(app: &mut App, input: &Input) -> Result<Step, String> {
     use crate::analysis::layout::{is_here, is_table};
     let id = plot_of(app, &input.need("plot")?)?;
@@ -940,10 +951,7 @@ fn arrange(app: &mut App, input: &Input) -> Result<Step, String> {
         if is_table(id) {
             return Err("A table has no lines: table_view changes how it is shown".to_owned());
         }
-        match over {
-            true => app.apply(Action::SetMode(id, listed(&lines, &MODES)?)),
-            false => act(app, Action::Page(Act::Arrange(id, listed(&lines, &LINES)?)))?,
-        }
+        draw_lines(app, id, &lines)?;
         did = true;
     }
     if let Some(other) = input.text("join") {
@@ -958,6 +966,10 @@ fn arrange(app: &mut App, input: &Input) -> Result<Step, String> {
                     pages(app).page_of(other).map(|page| page.id).ok_or("It is on no page")?;
                 act(app, Action::Page(Act::Put(Dragged::Item(id), page, Place::Join(other))))?;
             }
+        }
+        // What was said of the lines is of the group that it is in now.
+        if let Some(lines) = input.text("lines") {
+            draw_lines(app, other, &lines)?;
         }
         did = true;
     }

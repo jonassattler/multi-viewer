@@ -3,13 +3,14 @@
 
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
-    Ui, UiBuilder, Vec2,
+    Ui, Vec2,
 };
 
+use crate::analysis::arrange::{self, Ways};
 use crate::analysis::layout::is_here;
-use crate::analysis::{arrange, Act};
+use crate::analysis::Act;
 use crate::app::{Action, App, LineColour, Selection};
-use crate::carbon::{self, Dropdown, Hint, Icon};
+use crate::carbon::{self, Hint, Icon};
 use crate::chrome;
 use crate::colourmap::{self, Swatch};
 use crate::figure::{Pin, RowRects, SELECTS};
@@ -570,18 +571,10 @@ pub(crate) fn header(
     if group {
         // The way the group is drawn, at the right of its chips: Carbon's inline dropdown, as wide as
         // the longest of what it can be at.
-        const PAD: f32 = 8.0;
-        let words = right - header.left() - arrange::width(ui, true)
+        let ways = if here { Ways::OnAPage } else { Ways::OverTime };
+        let words = right - header.left() - arrange::width(ui, ways, true)
             >= 60.0 + 90.0 * item.members.len().min(2) as f32;
-        let width = match here {
-            true => arrange::width(ui, words),
-            false => {
-                let widths = GroupMode::ALL.iter();
-                let widths =
-                    widths.map(|m| Dropdown::inline_width(ui, m.label(), PAD, carbon::LABEL));
-                widths.fold(0.0, f32::max)
-            }
-        };
+        let width = arrange::width(ui, ways, words);
         let least = header.left() + 60.0;
         let end = chips(held, ui, app, item, it, (right - width - 8.0).max(least), acts);
         let combo = Rect::from_center_size(
@@ -590,30 +583,11 @@ pub(crate) fn header(
         );
         not_dragged(ui, combo, Id::unique(("mode of", item.id)));
         it.mode = Some(combo);
-        if here {
-            let picked = arrange::field(ui, app, item, combo, words, held.menu);
-            acts.extend(picked.map(|of| Action::Page(Act::Arrange(item.id, of))));
-            return;
-        }
-        let mut cui = ui.new_child(UiBuilder::new().max_rect(combo).id_salt(("mode", item.id)));
-        let mut mode = item.mode;
-        let shown = Dropdown::new(("mode", item.id), mode.label())
-            .inline()
-            .width(width)
-            .height(BUTTON_W)
-            .pad(PAD)
-            .font(carbon::LABEL)
-            .show(&mut cui, |ui| {
-                for m in GroupMode::ALL {
-                    let option = carbon::option(ui, &mut mode, m, m.label());
-                    held.menu.push((m.label().to_owned(), option.rect));
-                    option.hint(m.hint());
-                }
-            });
-        shown.hint(item.mode.hint());
-        if mode != item.mode {
-            acts.push(Action::SetMode(item.id, mode));
-        }
+        let picked = arrange::field(ui, app, item, ways, combo, words, held.menu);
+        acts.extend(picked.and_then(|of| match here {
+            true => Some(Action::Page(Act::Arrange(item.id, of))),
+            false => GroupMode::like(of).map(|mode| Action::SetMode(item.id, mode)),
+        }));
     } else {
         let end = chips(held, ui, app, item, it, right, acts);
         // After the chip: where the series comes from, if the chip does not say it.

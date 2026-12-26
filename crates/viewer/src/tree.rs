@@ -4,7 +4,8 @@
 //! scripts made of it ([`crate::post`]) is listed under it, or wherever it was dragged
 //! ([`crate::post::place`]). Under the row that is selected there is a line for what can be made of
 //! that in the tab that is open ([`crate::post::adds`]). A right click on a file or a series gives
-//! it an alias. Drawn as Carbon's tree view, extra small.
+//! it an alias. The other way round, what the files have in common is together ([`inverted`]). Drawn
+//! as Carbon's tree view, extra small.
 //!
 //! The tree is flattened into rows, rebuilt only when what they depend on changes, and drawn
 //! with `show_rows`, so a file of tens of thousands of channels scrolls as fast as one of
@@ -36,6 +37,10 @@ use crate::tab::Tab;
 use crate::text;
 use crate::tr;
 use crate::units::{self, QuantityFilter};
+
+pub mod inverted;
+
+use inverted::{Called, Picked};
 
 /// What of a result's name to highlight; None for one that did not match and is listed for what
 /// was made from it, which did.
@@ -86,6 +91,8 @@ pub struct Filters {
     pub hide_empty: bool,
     /// Every series straight under its file, without groups.
     pub flat: bool,
+    /// From what the series are called over their groups to the files: see [`inverted`].
+    pub inverted: bool,
     pub sort_by_name: bool,
 }
 
@@ -106,7 +113,7 @@ impl Filters {
 pub enum Confirm {
     /// The series Select All plots.
     Plot(Vec<SeriesKey>),
-    /// The KPIs that are made of all that is called the same.
+    /// What a script makes of all that is called the same.
     Add(Vec<Order>),
 }
 
@@ -114,6 +121,22 @@ pub enum Confirm {
 pub enum Node {
     File(FileId),
     Group(FileId, GroupId),
+    /// Of the inverted tree.
+    Named(u64),
+}
+
+/// What a row is of, by which it is found wherever in the list it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RowOf {
+    Source(MadeOf),
+    /// The series of several files that are called the same, by the [`Node::Named`] they are under.
+    Named(u64),
+}
+
+impl From<MadeOf> for RowOf {
+    fn from(of: MadeOf) -> RowOf {
+        RowOf::Source(of)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +159,17 @@ pub enum Row {
         key: SeriesKey,
         depth: usize,
         hits: Vec<Range<usize>>,
+        /// Whether it is called by its file, as it is in the inverted tree.
+        by_file: bool,
+    },
+    /// In the inverted tree: what the series under it are called, or a group they are in.
+    Named {
+        called: Called,
+        node: u64,
+        depth: usize,
+        /// Which of [`TreeState::leaves`] these are.
+        below: Range<usize>,
+        open: bool,
     },
     /// Under an open file that shows no series: why not.
     Empty {
@@ -151,7 +185,15 @@ impl Row {
             Row::File { file, .. } => Some(MadeOf::File(*file)),
             Row::Group { file, group, .. } => Some(MadeOf::Group(*file, *group)),
             Row::Series { key, .. } => Some((*key).into()),
-            Row::Empty { .. } => None,
+            Row::Named { .. } | Row::Empty { .. } => None,
+        }
+    }
+
+    /// What it is known by.
+    pub fn is(&self) -> Option<RowOf> {
+        match self {
+            Row::Named { node, .. } => Some(RowOf::Named(*node)),
+            _ => self.of().map(RowOf::Source),
         }
     }
 
@@ -159,7 +201,9 @@ impl Row {
     fn depth_of_results(&self) -> usize {
         match self {
             Row::File { .. } | Row::Empty { .. } => 1,
-            Row::Group { depth, .. } | Row::Series { depth, .. } => depth + 1,
+            Row::Group { depth, .. } | Row::Series { depth, .. } | Row::Named { depth, .. } => {
+                depth + 1
+            }
         }
     }
 
@@ -190,6 +234,10 @@ pub struct TreeState {
     built_for: Option<u64>,
     last_query: Option<(String, Filters)>,
     pub rows: Vec<Row>,
+    /// The series of the inverted tree, those under one row after the other.
+    pub leaves: Vec<SeriesKey>,
+    /// The row of these that is selected, while nothing else is.
+    pub picked: Option<Picked>,
     /// Series matching the search and filters.
     pub matches: usize,
     /// Those of them Select All plots: every one that can be plotted and is not a time.
@@ -206,11 +254,11 @@ pub struct TreeState {
     /// was scrolled.
     scroll_to: Option<f32>,
     /// What was clicked twice, where the first click has moved it: see [`Adds::twice`].
-    twice: Option<MadeOf>,
+    twice: Option<RowOf>,
     drawn_wide: Option<f32>,
     seen: Seen,
     /// What the pointer is on, or on what can be added to it.
-    lit: Option<MadeOf>,
+    lit: Option<RowOf>,
     pub units: Vec<(String, usize)>,
     /// What `units` were counted for: the files' state and the units set by hand.
     units_for: Option<u64>,
@@ -227,6 +275,8 @@ pub struct Drawn {
     /// The row that opens what else it goes by, and in that whether aliases are searched.
     pub options: Option<Rect>,
     pub by_alias: Option<Rect>,
+    /// And whether the tree is inverted.
+    pub inverted: Option<Rect>,
     pub files: Vec<(FileId, Rect)>,
     pub groups: Vec<(FileId, GroupId, Rect)>,
     pub series: Vec<(SeriesKey, Rect, String)>,
@@ -234,6 +284,9 @@ pub struct Drawn {
     pub ai: Vec<(SeriesKey, Rect)>,
     /// All of the row of each file, group and series.
     pub rows: Vec<(MadeOf, Rect)>,
+    /// Of the inverted tree what each row is called that is no series, how many groups there are on
+    /// the way to it, and all of it.
+    pub named: Vec<(String, usize, Rect)>,
     /// In the KPIs tab the × that removes the KPIs of a series or a group.
     pub kpis: Vec<(MadeOf, Rect)>,
     /// What is in the menu a right click opened.
@@ -274,7 +327,9 @@ impl TreeState {
         assigned: &HashMap<SeriesKey, Unit>,
         (aliases, by_alias): (&Aliases, bool),
     ) {
-        let query = (self.search.clone(), self.filters.clone());
+        // Of the tree the other way round all is opened on its own.
+        let filters = Filters { inverted: false, ..self.filters.clone() };
+        let query = (self.search.clone(), filters);
         if self.last_query.as_ref() != Some(&query) {
             self.expanded.clear();
             self.last_query = Some(query);
@@ -306,6 +361,16 @@ impl TreeState {
             self.units = count_units(app_files, results, assigned);
         }
         self.build(app_files, results, plotted, assigned, aliases, by_alias);
+        // What is under the row that is selected may be something else now.
+        self.picked = self.picked.take().and_then(|was| {
+            self.rows.iter().find_map(|row| match row {
+                Row::Named { called, node, depth, below, .. } if *node == was.node => {
+                    let below = self.leaves[below.clone()].to_vec();
+                    Some(Picked { called: *called, node: *node, depth: *depth, below })
+                }
+                _ => None,
+            })
+        });
     }
 
     fn build(
@@ -401,9 +466,17 @@ impl TreeState {
         let auto_open = self.matches < AUTO_OPEN_BELOW;
 
         let mut rows = Vec::new();
+        self.leaves = Vec::new();
+        let mut inverted: Vec<(Listing<'_>, Hits)> = Vec::new();
         for (id, hits) in found {
             let file = files.iter().find(|x| x.id == id).expect("listed above");
             let total = file.dataset.as_ref().map_or(0, |d| d.series.len());
+            if let Some(ds) = file.dataset.as_ref().filter(|_| f.inverted && total > 0) {
+                let made = &made;
+                let list = Listing { ds, file: id, made, pattern: &pattern, aliases, by_alias };
+                inverted.push((list, hits));
+                continue;
+            }
             // A file stays listed when nothing in it matches; it opens by itself only when
             // there is something in it to show, and not so much that it is all one sees.
             let default =
@@ -444,6 +517,19 @@ impl TreeState {
                 continue;
             }
             self.group_rows(&mut rows, &list, hits, &kept, [searching, auto_open]);
+        }
+        // A file there is nothing of to be found by is still listed itself, over the others.
+        if let Some((first, _)) = inverted.first() {
+            let (state, leaves, file) = (&*self, Vec::new(), first.file);
+            // An option that leaves some out is not a search: the names stay an overview then.
+            let searching = !pattern.is_empty();
+            let mut all =
+                inverted::Inverting { state, results, searching, auto_open, rows, leaves };
+            all.list(&inverted);
+            if all.leaves.is_empty() {
+                all.rows.push(Row::Empty { file, searching: true });
+            }
+            (rows, self.leaves) = (all.rows, all.leaves);
         }
         self.rows = rows;
     }
@@ -649,7 +735,7 @@ impl Listing<'_> {
                 false => Vec::new(),
             };
             let key = SeriesKey { file: self.file, series };
-            rows.push(Row::Series { key, depth, hits });
+            rows.push(Row::Series { key, depth, hits, by_file: false });
             self.results(rows, depth + 1, key.into());
         }
     }
@@ -657,7 +743,8 @@ impl Listing<'_> {
     /// The rows of what was made from something, each with what was made from that below it.
     fn results(&self, rows: &mut Vec<Row>, depth: usize, of: MadeOf) {
         for (key, marks) in self.made.get(&of).map(Vec::as_slice).unwrap_or_default() {
-            rows.push(Row::Series { key: *key, depth, hits: marks.clone().unwrap_or_default() });
+            let hits = marks.clone().unwrap_or_default();
+            rows.push(Row::Series { key: *key, depth, hits, by_file: false });
             self.results(rows, depth + 1, (*key).into());
         }
     }
@@ -820,6 +907,9 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         });
     confirm_many(ui, app);
 
+    if app.selection != Selection::None {
+        app.tree.picked = None;
+    }
     if app.files.is_empty() {
         empty(ui, app);
         return;
@@ -855,7 +945,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 At::Row(row) => {
                     // What is said of a row is above it: right under it is what can be added.
                     carbon::say_above(ui.ctx(), true);
-                    let of = rows[row].of();
+                    let of = rows[row].is();
                     let again = of.is_some() && twice.take_if(|twice| Some(*twice) == of).is_some();
                     draw_row(ui, app, &rows[row], rect, again);
                     carbon::say_above(ui.ctx(), false);
@@ -993,25 +1083,73 @@ pub fn select_all(app: &App) -> Vec<SeriesKey> {
 /// Select All: tick every series listed -- with a search, every one found.
 fn select_all_button(ui: &mut Ui, app: &mut App, plotted: &[SeriesKey], width: f32) {
     let any = app.tree.selectable.iter().any(|k| !plotted.contains(k));
-    let (hint, disabled) = match app.tree.searching() {
-        true => (tr!("tree-select-all.hint-found"), tr!("tree-select-all.disabled-found")),
-        false => (tr!("tree-select-all.hint"), tr!("tree-select-all.disabled")),
-    };
+    let (hint, disabled) = select_all_hints(app);
     let response = ui
         .add_enabled(any, Button::primary(tr!("tree-select-all")).width(width))
         .hint(hint)
         .hint_disabled(disabled);
     if response.clicked() {
         let keys = select_all(app);
-        if keys.len() > SELECT_ALL_ASK {
-            app.tree.confirm = Some(Confirm::Plot(keys));
-        } else {
-            app.act(Action::PlotAll(keys));
-        }
+        plot_all(app, keys);
     }
 }
 
-/// Before Select All plots many series, or a script makes the KPIs of as many: whether it should.
+/// What it says of itself, and what where there is nothing left for it.
+fn select_all_hints(app: &App) -> (&'static str, &'static str) {
+    match app.tree.searching() {
+        true => (tr!("tree-select-all.hint-found"), tr!("tree-select-all.disabled-found")),
+        false => (tr!("tree-select-all.hint"), tr!("tree-select-all.disabled")),
+    }
+}
+
+/// Plot each of these, once it is asked where they are many.
+fn plot_all(app: &mut App, keys: Vec<SeriesKey>) {
+    if keys.len() > SELECT_ALL_ASK {
+        app.tree.confirm = Some(Confirm::Plot(keys));
+    } else {
+        app.act(Action::PlotAll(keys));
+    }
+}
+
+/// The same in the menu of a row, for what is under that: of `below` all that the button would tick.
+/// In the KPIs tab there is nothing to tick.
+fn select_item(ui: &mut Ui, app: &mut App, below: impl Iterator<Item = SeriesKey>) {
+    if app.on_kpis() {
+        return;
+    }
+    let mut left: HashSet<SeriesKey> = app.tree.selectable.iter().copied().collect();
+    app.plotted_here().iter().for_each(|key| _ = left.remove(key));
+    let keys: Vec<SeriesKey> =
+        below.filter(|key| left.contains(key) && app.fits_tab(*key)).collect();
+    let (hint, disabled) = select_all_hints(app);
+    let item = |ui: &mut Ui| carbon::menu_item(ui, tr!("tree-select-all"));
+    let response = ui.add_enabled_ui(!keys.is_empty(), item).inner;
+    app.tree.drawn.menu.push((tr!("tree-select-all").to_owned(), response.rect));
+    if response.hint(hint).hint_disabled(disabled).clicked() {
+        plot_all(app, keys);
+        ui.close();
+    }
+}
+
+/// The series that are under a file or a group in the list, however far down, with what was made of
+/// them.
+fn listed_in(app: &App, of: MadeOf) -> Vec<SeriesKey> {
+    let inside = |key: &SeriesKey| {
+        let Some(root) = app.root_series(*key).filter(|root| root.file == of.file()) else {
+            return false;
+        };
+        match (of, app.dataset(root.file)) {
+            (MadeOf::File(_), _) => true,
+            (MadeOf::Group(_, group), Some(ds)) => {
+                ds.series(root.series).is_some_and(|s| post::asked::is_in(ds, s, group))
+            }
+            _ => false,
+        }
+    };
+    app.tree.selectable.iter().copied().filter(inside).collect()
+}
+
+/// Before Select All plots many series, or a script is run on as many: whether it should.
 /// Carbon's modal: its title and text, the buttons across its foot.
 fn confirm_many(ui: &mut Ui, app: &mut App) {
     let (title, text, go) = match &app.tree.confirm {
@@ -1022,9 +1160,9 @@ fn confirm_many(ui: &mut Ui, app: &mut App) {
             tr!("tree-confirm-plot.go", n = keys.len()),
         ),
         Some(Confirm::Add(orders)) => (
-            tr!("tree-confirm-kpis", n = orders.len()),
-            tr!("tree-confirm-kpis.text"),
-            tr!("tree-confirm-kpis.go", n = orders.len()),
+            tr!("tree-confirm-add", n = orders.len()),
+            tr!("tree-confirm-add.text"),
+            tr!("tree-confirm-add.go", n = orders.len()),
         ),
     };
     let mut answer = None;
@@ -1136,6 +1274,9 @@ fn options(ui: &mut Ui, app: &mut App) {
     let mut groups = !f.flat;
     carbon::checkbox(ui, &mut groups, tr!("tree-show-groups"));
     f.flat = !groups;
+    let inverted = carbon::checkbox(ui, &mut f.inverted, tr!("tree-invert"));
+    app.tree.drawn.inverted = Some(inverted.rect);
+    inverted.hint(tr!("tree-invert.hint"));
     carbon::checkbox(ui, &mut f.sort_by_name, tr!("tree-sort"));
     ui.add_space(4.0);
     let reset = Button::ghost(tr!("tree-reset")).size(Size::Xs);
@@ -1209,7 +1350,11 @@ pub fn row_id(of: MadeOf) -> egui::Id {
 /// Draw one of the rows. It may have been clicked `twice` though it was not under the pointer any
 /// more: see [`Adds::twice`].
 fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, rect: Rect, twice: bool) {
-    let id = row.of().map_or_else(|| ui.next_auto_id(), row_id);
+    let id = match row.is() {
+        Some(RowOf::Source(of)) => row_id(of),
+        Some(RowOf::Named(node)) => egui::Id::unique(("tree row", node)),
+        None => ui.next_auto_id(),
+    };
     let response = ui.interact(rect, id, Sense::click_and_drag());
     let twice = twice || response.double_clicked();
     match row {
@@ -1219,8 +1364,12 @@ fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, rect: Rect, twice: bool) {
         Row::Group { file, group, depth, shown, open } => {
             group_row(ui, app, rect, (&response, twice), *file, *group, *depth, *shown, *open)
         }
-        Row::Series { key, depth, hits } => {
-            series_row(ui, app, rect, (&response, twice), *key, *depth, hits)
+        Row::Series { key, depth, hits, by_file } => {
+            series_row(ui, app, rect, (&response, twice), *key, *depth, hits, *by_file)
+        }
+        Row::Named { called, node, depth, below, open } => {
+            let clicks = (&response, twice);
+            inverted::named_row(ui, app, rect, clicks, *called, *node, *depth, below, *open)
         }
         Row::Empty { searching, .. } => {
             let text = if *searching { tr!("tree-nothing-found") } else { tr!("tree-file-empty") };
@@ -1251,7 +1400,7 @@ fn file_row(
     let Some(file) = app.file(id) else { return };
     let t = carbon::of(ui);
     let selected = app.selection == Selection::File(id);
-    let lit = response.hovered() || app.tree.lit == Some(MadeOf::File(id));
+    let lit = response.hovered() || app.tree.lit == Some(MadeOf::File(id).into());
     row_background(ui, rect, selected, lit);
     let h = rect.height();
     let arrow_rect = arrow_rect(badge_rect, rect);
@@ -1366,7 +1515,7 @@ fn file_row(
     } else if response.clicked() {
         app.act(Action::Select(Selection::File(id)));
     }
-    row_menu(app, response, MadeOf::File(id));
+    row_menu(app, response, MadeOf::File(id), false);
     response.clone().hint(tooltip);
 }
 
@@ -1423,31 +1572,18 @@ fn group_row(
     let Some(g) = ds.group(group) else { return };
     let t = carbon::of(ui);
     let selected = app.selection == Selection::Group(file, group);
-    let lit = response.hovered() || app.tree.lit == Some(MadeOf::Group(file, group));
+    let lit = response.hovered() || app.tree.lit == Some(MadeOf::Group(file, group).into());
     row_background(ui, rect, selected, lit);
     // Without an icon, its name begins where that would be.
     let icon_rect = icon_rect(rect, depth);
     let arrow_rect = arrow_rect(icon_rect, rect);
     let mut x = icon_rect.left();
-    let icon = match g.kind {
-        GroupKind::Bus => Some(Icon::ArrowsHorizontal),
-        GroupKind::Message => Some(Icon::Email),
-        _ => None,
-    };
-    if let Some(icon) = icon {
+    if let Some(icon) = group_icon(g.kind) {
         carbon::paint_icon(ui.painter(), icon_rect, icon, t.icon_secondary);
         app.tree.drawn.groups.push((file, group, icon_rect));
         x = after(icon_rect);
     }
-    let count = shown.to_string();
-    let count_galley =
-        ui.painter().layout_no_wrap(count, carbon::mono(carbon::LABEL), t.text_secondary);
-    let right = rect.right() - 28.0 - count_galley.size().x;
-    ui.painter().galley(
-        egui::pos2(right, rect.center().y - count_galley.size().y / 2.0),
-        count_galley,
-        t.text_secondary,
-    );
+    let right = count_of(ui, rect, shown);
     let room = (right - x - 8.0).max(10.0);
     // One with KPIs in the tables stands out where those are.
     let of = MadeOf::Group(file, group);
@@ -1469,10 +1605,28 @@ fn group_row(
     } else if response.clicked() {
         app.act(Action::Select(Selection::Group(file, group)));
     }
-    row_menu(app, response, of);
+    row_menu(app, response, of, false);
     if let Some(c) = &g.comment {
         response.clone().hint(c);
     }
+}
+
+fn group_icon(kind: GroupKind) -> Option<Icon> {
+    match kind {
+        GroupKind::Bus => Some(Icon::ArrowsHorizontal),
+        GroupKind::Message => Some(Icon::Email),
+        GroupKind::Channels | GroupKind::Folder => None,
+    }
+}
+
+/// How many series there are under a row, at the right of it; where that begins.
+fn count_of(ui: &Ui, rect: Rect, n: usize) -> f32 {
+    let (font, ink) = (carbon::mono(carbon::LABEL), carbon::of(ui).text_secondary);
+    let count = ui.painter().layout_no_wrap(n.to_string(), font, ink);
+    let right = rect.right() - 28.0 - count.size().x;
+    let at = egui::pos2(right, rect.center().y - count.size().y / 2.0);
+    ui.painter().galley(at, count, ink);
+    right
 }
 
 /// How the name of a series or a group is set: in the KPIs tab one that has some is in their colour,
@@ -1497,6 +1651,7 @@ fn remove_kpis_button(ui: &mut Ui, app: &mut App, rect: Rect, of: MadeOf) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn series_row(
     ui: &mut Ui,
     app: &mut App,
@@ -1505,6 +1660,7 @@ fn series_row(
     key: SeriesKey,
     depth: usize,
     hits: &[Range<usize>],
+    by_file: bool,
 ) {
     let Some(ds) = app.dataset(key.file).cloned() else { return };
     let Some(s) = ds.series(key.series) else { return };
@@ -1521,7 +1677,7 @@ fn series_row(
     let numbers = s.dtype.is_plottable();
     let plottable = app.fits_tab(key) || (marks && !kpis);
     let selected = app.selection == Selection::Series(key);
-    let lit = response.hovered() || app.tree.lit == Some(key.into());
+    let lit = response.hovered() || app.tree.lit == Some(MadeOf::Series(key).into());
     row_background(ui, rect, selected, lit);
     let toggle = || match marks {
         true => Action::ShowHighlights(key.file, !plotted),
@@ -1651,8 +1807,9 @@ fn series_row(
     };
     let (font, ink) = name_look(t, has_kpis, ink);
     // There it is called after that as well, and what made it is in its colour.
-    let elsewhere = made.is_some() && app.tree.elsewhere.contains(&key.file);
+    let elsewhere = made.is_some() && !by_file && app.tree.elsewhere.contains(&key.file);
     let name = match elsewhere {
+        _ if by_file => app.named_by_file(key),
         true => app.series_name(key).without_ai(),
         false => Name::after(app.aliases.of(Named::Series(key)), name),
     };
@@ -1721,7 +1878,7 @@ fn series_row(
             app.start_drag(what, label, colour);
         }
     }
-    row_menu(app, response, key.into());
+    row_menu(app, response, key.into(), by_file);
     if !response.dragged() {
         let unit = units::shown(app.unit_of(key).label());
         let failure = made.and_then(|(_, _, _, failure)| failure);
@@ -1733,8 +1890,10 @@ fn series_row(
 }
 
 /// The menu a right click on a row opens: the alias of a file or a series, what scripts can make of
-/// it, and what puts a series on the map, or takes it off that, where there is one to see.
-fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf) {
+/// it, and what puts a series on the map, or takes it off that, where there is one to see. Of a file or
+/// a group first what ticks all that is in it; and of a series that is called `by_file` what leads to
+/// that, which has no row of its own then.
+fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf, by_file: bool) {
     let named = match source {
         MadeOf::Series(key) => Some(Named::Series(key)),
         MadeOf::File(file) => Some(Named::File(file)),
@@ -1743,6 +1902,10 @@ fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf) {
     let (derives, has_kpis) = (app.can_process(source), app.has_kpis(source));
     let menu = carbon::context_menu(response);
     menu.id(egui::Id::unique(("alias menu", source))).show(|ui| {
+        if named.is_none_or(|of| matches!(of, Named::File(_))) {
+            let below = listed_in(app, source);
+            select_item(ui, app, below.into_iter());
+        }
         if let Some(of) = named {
             alias_items(ui, app, of);
         }
@@ -1774,6 +1937,15 @@ fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf) {
             app.tree.drawn.menu.push((tr!("tree-remove-kpis").to_owned(), item.rect));
             if item.hint(tr!("tree-remove-kpis.hint")).clicked() {
                 app.act(Action::RemoveKpis(source));
+                ui.close();
+            }
+        }
+        if by_file {
+            let item = carbon::menu_item(ui, tr!("tree-show-file"));
+            app.tree.drawn.menu.push((tr!("tree-show-file").to_owned(), item.rect));
+            if item.hint(tr!("tree-show-file.hint")).clicked() {
+                let file = app.root(source.file());
+                app.act(Action::Select(Selection::File(file)));
                 ui.close();
             }
         }

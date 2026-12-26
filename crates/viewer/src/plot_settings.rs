@@ -3,12 +3,15 @@
 
 use egui::{Color32, Context, CornerRadius, Rect, Sense, Stroke, Ui, Vec2};
 
+use crate::analysis::arrange::{field_of_dialog, Ways};
 use crate::carbon::{self, Hint};
 use crate::colourmap::{self, Scheme};
 use crate::export::ui::legend_fields;
 use crate::files::DISTINCT_MOST;
+use crate::layout::{Arrangement, GroupMode, Grouped};
 use crate::names::Legend;
 use crate::settings::{LineMode, LineWidths, Settings};
+use crate::tab::Tab;
 use crate::tr;
 
 /// What is picked in the dialog, not applied yet.
@@ -21,6 +24,7 @@ pub struct Draft {
     pub auto_fit_other: bool,
     pub units_in_readout: bool,
     pub legend: Legend,
+    pub grouped: Grouped,
     pub palette: String,
 }
 
@@ -34,6 +38,7 @@ impl Draft {
             auto_fit_other: s.auto_fit_other,
             units_in_readout: s.units_in_readout,
             legend: s.legend,
+            grouped: s.grouped,
             palette: s.palette.clone(),
         }
     }
@@ -48,6 +53,7 @@ impl Draft {
             auto_fit_other,
             units_in_readout,
             legend,
+            grouped,
             palette,
         } = self;
         Settings {
@@ -58,6 +64,7 @@ impl Draft {
             auto_fit_other,
             units_in_readout,
             legend,
+            grouped,
             palette,
             ..s.clone()
         }
@@ -79,6 +86,9 @@ pub struct Geom {
     /// What legends say, of the file and of the series, and the entries of the list that is open.
     pub legend: [Rect; 2],
     pub legend_list: Vec<(String, Rect)>,
+    /// How groups are drawn, over time and in the Analysis tab, and the entries of that list.
+    pub grouped: [Rect; 2],
+    pub grouped_list: Vec<(String, Rect)>,
     pub palettes: Vec<(String, Rect)>,
     pub discard: Rect,
     pub apply: Rect,
@@ -97,6 +107,8 @@ impl Default for Geom {
             units_in_readout: none,
             legend: [none; 2],
             legend_list: Vec::new(),
+            grouped: [none; 2],
+            grouped_list: Vec::new(),
             palettes: Vec::new(),
             discard: none,
             apply: none,
@@ -105,7 +117,7 @@ impl Default for Geom {
 }
 
 const MODAL_W: f32 = 752.0;
-/// Its two columns, the second one the palettes', and what is between them.
+/// Its two columns, the second one the palettes' and the groups', and what is between them.
 const LEFT_W: f32 = 312.0;
 const COLUMN_GAP: f32 = 32.0;
 /// What of the dialog is not these: in a window too short for them, they scroll.
@@ -134,7 +146,11 @@ pub fn window(ctx: &Context, draft: &mut Draft, dark: bool, geom: &mut Geom) -> 
                         ui.add_space(PART_GAP);
                         of_values(ui, draft, geom);
                     });
-                    ui.vertical(|ui| palettes(ui, draft, dark, geom));
+                    ui.vertical(|ui| {
+                        palettes(ui, draft, dark, geom);
+                        ui.add_space(PART_GAP);
+                        of_groups(ui, draft, dark, geom);
+                    });
                 });
             });
         });
@@ -235,6 +251,25 @@ fn of_values(ui: &mut Ui, draft: &mut Draft, geom: &mut Geom) {
     geom.legend = legend_fields(ui, &mut draft.legend, width, false, &mut geom.legend_list);
 }
 
+/// How plots are drawn once they are put together, in each of the tabs that have groups.
+fn of_groups(ui: &mut Ui, draft: &mut Draft, dark: bool, geom: &mut Geom) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let palette: Vec<Color32> =
+        crate::app::palette(&draft.palette, dark).into_iter().map(plotcore_egui::colour).collect();
+    let Grouped { over_time, analysis } = &mut draft.grouped;
+    let mut like = Arrangement::like(*over_time);
+    let rows =
+        [(Tab::TimeSeries, Ways::OverTime, &mut like), (Tab::Analysis, Ways::OnAPage, analysis)];
+    for (n, (tab, ways, of)) in rows.into_iter().enumerate() {
+        ui.label(carbon::key(ui, tr!("options-grouped", tab = tab.label())))
+            .hint(tr!("options-grouped.hint"));
+        let size = Vec2::new(ui.available_width(), FIELD_H);
+        geom.grouped[n] = field_of_dialog(ui, ways, of, &palette, size, &mut geom.grouped_list);
+        ui.add_space(PART_GAP - 8.0);
+    }
+    *over_time = GroupMode::like(like).unwrap_or(*over_time);
+}
+
 /// The palettes that plots take their colours from, one under the other.
 fn palettes(ui: &mut Ui, draft: &mut Draft, dark: bool, geom: &mut Geom) {
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -282,6 +317,7 @@ mod tests {
         let draft = Draft {
             lines: LineWidths { one: 3.0, mapped: 4.0 },
             few_values: 16,
+            grouped: Grouped { over_time: GroupMode::Same, analysis: Arrangement::Beside },
             palette: "tol muted".into(),
             ..Draft::new(&was)
         };
@@ -290,6 +326,7 @@ mod tests {
         let back = Settings {
             lines: was.lines,
             few_values: was.few_values,
+            grouped: was.grouped,
             palette: was.palette.clone(),
             ..now
         };

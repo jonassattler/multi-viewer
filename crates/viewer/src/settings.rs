@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::files::FileKind;
+use crate::layout::Grouped;
 use crate::names::Legend;
 use crate::tr;
 
@@ -182,6 +183,8 @@ pub struct Settings {
     pub units_in_readout: bool,
     /// What the legends of plots say, over them and in their pictures.
     pub legend: Legend,
+    /// How plots are drawn once they are put together.
+    pub grouped: Grouped,
     /// Options > Table Settings: what KPIs are relative to is 100 %, and not 1.
     pub relative_percent: bool,
     /// The files that were opened last, the last one first.
@@ -240,6 +243,7 @@ impl Default for Settings {
             multi_cursor: false,
             units_in_readout: true,
             legend: Legend::default(),
+            grouped: Grouped::default(),
             relative_percent: false,
             recent: Vec::new(),
             info_collapsed: false,
@@ -301,6 +305,7 @@ pub const KEY: &str = "multi-viewer settings";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{Arrangement, GroupMode};
     use crate::names::{FilePart, SeriesPart};
 
     #[test]
@@ -312,6 +317,7 @@ mod tests {
             selected_on_top: false,
             palette: "tol muted".into(),
             lines: LineWidths { one: 2.25, mapped: 4.0 },
+            grouped: Grouped { over_time: GroupMode::Same, analysis: Arrangement::BesideCommonX },
             post: crate::post::PostSettings { python, folder: "/home/me/my scripts".into() },
             ..Settings::default()
         };
@@ -340,6 +346,10 @@ mod tests {
         // ...and one from before aliases legends that say one where there is one, as they said
         // the name before.
         assert_eq!(old.legend, Legend { file: FilePart::None, series: SeriesPart::Alias });
+        // ...and one from before that could be set groups with a y axis each, below one another where
+        // they are not over time.
+        let usual = Grouped { over_time: GroupMode::Shared, analysis: Arrangement::Stacked };
+        assert_eq!(old.grouped, usual);
         assert!(old.recent.is_empty());
     }
 

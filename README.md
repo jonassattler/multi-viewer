@@ -25,13 +25,16 @@ of them was sampled at.
   and file.
 - **No spike is thinned away.** Plots are drawn by
   [plotcore](https://github.com/jonassattler/plotcore), which keeps every extreme at any zoom.
+- **Files compared.** The list of series can be turned round: by name first and by file last, so that
+  what several files have in common is together, and is ticked at once.
 - **Plots in groups:** below one another, on one y axis, or with a y axis each in one plot.
-  Plots are ordered and grouped by dragging them.
+  Plots are ordered and grouped by dragging them. How a new group is drawn is set under *Options ▸
+  Plot Settings*.
 - **Units.** They are read as [UCUM](https://ucum.org) where possible and converted to the
   ones you choose, for each quantity or for a single series.
 - **Shift, offset and scale** of a series, typed or by dragging its plot.
 - **Post processing in Python.** A script in a folder of yours makes something of a series:
-  another series, an analysis, KPIs or highlights, with settings the viewer shows. 23 [Standard
+  another series, an analysis, KPIs or highlights, with settings the viewer shows. 24 [Standard
   Tools](scripts/README.md#the-standard-tools) for the usual things come with it, from limits and
   peaks to filters, spectra and statistics. See [how a script is written](scripts/README.md).
 - **Analyses:** spectra, histograms, heat maps, one series over another, and whatever else a
@@ -100,6 +103,17 @@ list on the left sets its alias, as does the field under its name on the right. 
 not kept when the file is closed. A search finds a file and a series by either, unless *Additional
 Options*, below the search, says otherwise.
 
+*Select All*, with a right click on a file or a group, ticks every series in it, or with a search those
+that were found.
+
+*Invert Tree*, under *Additional Options*, lists the same series the other way round: at the top the
+names that there are in any of the files, below a name the groups it is in, the innermost first, and at
+the bottom the files, which have the checkboxes there. What two files have under the same name in the
+same groups is side by side then, and *Select All* on the name ticks it in all of them. The right panel
+can plot all of a name that is selected as one group. At the bottom a script is added to that one
+series, as ever. Under a name it is added to the file, and to each of them if several have that name;
+under a group to that group. What it makes of these is a name of its own, at the top.
+
 | Mouse | |
 |---|---|
 | Drag | Move the view |
@@ -113,6 +127,11 @@ Ctrl confines a drag or a zoom to the vertical, Shift to the horizontal; with th
 Shift zooms both. The keys can be changed, and are all listed, under *Options ▸ Controls*, where
 a flat or a narrow region can be had as it is drawn, too. Brackets on the edges of such a region say
 how far the pointer can go before it becomes a box, and a box has its corners marked.
+
+Drag a plot onto another one to have both in a group. The picker in its header has a drawing of each way
+the plots of a group can be arranged, over time as in the *Analysis* tab. *Options ▸ Plot Settings* says
+for either tab how a new group is drawn: over time with a *Shared Y Axis* at first, which is one plot
+with a y axis for each.
 
 *Color Map*, in the settings of a plot, draws it in the colours of its values. They go from the
 least to the most of the whole series, or between two values that are typed there. Below the maps is

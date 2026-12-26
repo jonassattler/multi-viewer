@@ -41,7 +41,7 @@ use crate::files::{DbcSource, FileId, SeriesKey, Status};
 use crate::geo::maps::Colours;
 use crate::geo::Kind;
 use crate::i18n::{self, Decimal, Lang, Locale, Pick};
-use crate::layout::{Dragged, GroupMode};
+use crate::layout::{Arrangement, Dragged, GroupMode};
 use crate::names::{FilePart, Legend, Named, SeriesPart};
 use crate::pane::rows_of;
 use crate::settings::{LineMode, Theme};
@@ -808,6 +808,12 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
         items.len() == 2 && items[0].members == vec![a, b],
         "dropping a plot onto another groups them",
     );
+    let usual = walk.app.settings.grouped.over_time;
+    walk.check(
+        usual == GroupMode::Shared && items_mode(&walk) == Some(usual),
+        "…in one window with a y axis each, as Plot Settings have it",
+    );
+    picked_over_time(&mut walk);
     let group = walk.app.pane.model.items[0].id;
     let g = walk.app.pane.last.items.first().cloned();
     walk.check(
@@ -1234,6 +1240,7 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
 
     // --- the left panel's rows ----------------------------------------------------------------
     tree_rows(&mut walk, [rpc, mdf, can, many]);
+    inverted_tree(&mut walk, hdf5);
 
     // --- aliases, and what legends say ---------------------------------------------------------
     if let (Some(a), Some(b)) = (walk.series(rpc, 0), walk.series(mdf, 0)) {
@@ -2443,6 +2450,62 @@ fn plot_settings_at(walk: &Walk) -> crate::plot_settings::Geom {
     walk.app.chrome.plot_settings.clone().unwrap_or_default()
 }
 
+/// How the first group over time is drawn.
+fn items_mode(walk: &Walk) -> Option<GroupMode> {
+    walk.app.pane.model.items.iter().find(|item| item.is_group()).map(|item| item.mode)
+}
+
+/// How a group over time is drawn is picked from the list in its header, in which each way has a
+/// drawing; and Plot Settings have the same list for the groups to come.
+fn picked_over_time(walk: &mut Walk) {
+    let left = PointerButton::Primary;
+    let was = items_mode(walk);
+    let whole = Rect::from_min_size(Pos2::ZERO, walk.size);
+    for mode in GroupMode::ALL {
+        let Some(field) = walk.app.pane.last.items.first().and_then(|item| item.mode) else {
+            return walk.check(false, "a group has the list in its header");
+        };
+        walk.click(field.center(), left);
+        let menu = walk.app.pane.last.menu.clone();
+        let names = menu.iter().map(|(name, _)| name.as_str());
+        let apart = menu.windows(2).all(|two| two[0].1.bottom() <= two[1].1.top());
+        walk.check(
+            names.eq(GroupMode::ALL.map(GroupMode::label))
+                && menu.iter().all(|(_, rect)| rect.height() > 40.0 && whole.contains_rect(*rect))
+                && apart,
+            "the list in its header has the three ways there are over time, a drawing with each",
+        );
+        let at = menu.iter().find(|(name, _)| name == mode.label()).map(|(_, rect)| *rect);
+        walk.click(at.unwrap_or(Rect::NOTHING).center(), left);
+        walk.check(items_mode(walk) == Some(mode), &format!("…and {} is picked", mode.label()));
+    }
+
+    // The same lists in Plot Settings, for those to come: the group that is there stays as it is.
+    let grouped = walk.app.settings.grouped;
+    plot_settings(walk, |walk| {
+        for (n, name) in [GroupMode::Same.label(), tr!("analysis-beside")].into_iter().enumerate() {
+            walk.click(plot_settings_at(walk).grouped[n].center(), left);
+            let list = plot_settings_at(walk).grouped_list;
+            let at = list.iter().find(|(entry, _)| entry == name).map(|(_, rect)| *rect);
+            walk.check(
+                at.is_some_and(|at| whole.contains_rect(at)),
+                &format!("Plot Settings have {name} for groups: {list:?}"),
+            );
+            walk.click(at.unwrap_or(Rect::NOTHING).center(), left);
+        }
+    });
+    let now = walk.app.settings.grouped;
+    walk.check(
+        now.over_time == GroupMode::Same && now.analysis == Arrangement::Beside,
+        &format!("…and with Apply groups are drawn like that from now on: {now:?}"),
+    );
+    walk.check(items_mode(walk) == Some(GroupMode::Shared), "…but not the one there is");
+    walk.app.settings.grouped = grouped;
+    if let (Some(was), Some(item)) = (was, walk.app.pane.model.items.first().map(|item| item.id)) {
+        walk.act(Action::SetMode(item, was));
+    }
+}
+
 /// Open Options ▸ Plot Settings, do something in it, and apply that.
 fn plot_settings(walk: &mut Walk, does: impl FnOnce(&mut Walk)) {
     if let Some(options) = walk.app.chrome.options {
@@ -2696,9 +2759,9 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let names: Vec<String> = walk.app.post.scripts().iter().map(|s| s.name.to_string()).collect();
     let is_script = |(name, _): &&(&str, &str)| name.ends_with(".py") && !name.contains("/_");
     let scripts = crate::post::STANDARD.iter().filter(is_script).count();
-    // One takes a group, and one a file.
+    // One takes a group, one a file, and one either.
     let of_it = walk.app.scripts_for(source);
-    let all = of_it.len() == names.len() - 2;
+    let all = of_it.len() == names.len() - 3;
     let mut series = of_it.iter().filter(|s| s.kind == crate::post::ScriptKind::TimeSeries);
     let listed = series.all(|s| walk.app.post.last.items.iter().any(|(i, _)| i == &*s.name));
     walk.check(
@@ -4205,6 +4268,82 @@ fn tree_rows(walk: &mut Walk, [rpc, mdf, can, many]: [FileId; 4]) {
     walk.size = size;
     walk.app.tree.filters.file = None;
     walk.settle();
+}
+
+/// The tree the other way round, from the names over the groups down to the files: ticked among the
+/// options, looked through with the pointer, and all of one name plotted from its menu.
+fn inverted_tree(walk: &mut Walk, hdf5: FileId) {
+    let left = PointerButton::Primary;
+    let selection = walk.app.selection;
+    walk.act(Action::RemoveAll);
+    walk.app.tree.filters.file = Some(hdf5);
+    walk.settle();
+    let usual = walk.app.tree.rows.clone();
+    let tick = |walk: &mut Walk| {
+        let more = walk.app.tree.drawn.options.map_or(Pos2::ZERO, |r| r.center());
+        walk.click(more, left);
+        walk.settle();
+        let at = walk.app.tree.drawn.inverted.map_or(Pos2::ZERO, |r| r.center());
+        walk.click(at, left);
+        walk.click(more, left);
+        walk.settle();
+        walk.app.tree.filters.inverted
+    };
+    let on = tick(walk);
+    let names = walk.app.tree.drawn.named.clone();
+    let speed = names.iter().find(|(name, deep, _)| name == "speed_1" && *deep == 0);
+    walk.check(
+        on && speed.is_some() && walk.app.tree.drawn.files.is_empty(),
+        &format!("inverted, the tree begins with the names instead of the files: {}", names.len()),
+    );
+    let Some((.., speed)) = speed else { return };
+    let at = speed.left_center() + vec2(60.0, 0.0);
+    walk.double_click(at);
+    // The groups are under it, and in these there is the file, with a box of its own.
+    let rows = &walk.app.tree.rows;
+    let first = rows.iter().position(|row| matches!(row, Row::Named { open: true, .. }));
+    let below: Vec<&Row> = rows.iter().skip(first.unwrap_or(rows.len())).take(3).collect();
+    let way = matches!(
+        below[..],
+        [
+            Row::Named { depth: 0, .. },
+            Row::Named { depth: 1, .. },
+            Row::Series { depth: 2, by_file: true, .. }
+        ]
+    );
+    let key = match below.last() {
+        Some(Row::Series { key, .. }) => Some(*key),
+        _ => None,
+    };
+    let file = walk.app.file(hdf5).map_or_else(String::new, |f| f.name());
+    let drawn = walk.app.tree.drawn.series.iter().find(|(is, ..)| Some(*is) == key);
+    let called = drawn.map(|(.., called)| called.clone()).unwrap_or_default();
+    walk.check(
+        way && called.starts_with(&file),
+        &format!("a double click opens one: its groups, and in these the file: {called}"),
+    );
+    let picked = walk.app.tree.picked.as_ref().map_or(0, |picked| picked.below.len());
+    let adds = walk.app.post.last.adds.len();
+    walk.check(
+        picked == 3 && adds == 1 && walk.app.selection == Selection::None,
+        &format!("it is selected, with what can be added to its file under it: {picked}, {adds}"),
+    );
+    walk.click(at, PointerButton::Secondary);
+    let menu = walk.app.tree.drawn.menu.clone();
+    if let Some((_, item)) = menu.iter().find(|(name, _)| name == tr!("tree-select-all")) {
+        walk.click(item.center(), left);
+    }
+    let plotted: Vec<String> =
+        walk.app.pane.model.plotted().map(|key| walk.app.plain_name(key.into())).collect();
+    walk.check(
+        plotted == ["speed_1"; 3],
+        &format!("Select All in its menu plots all that are called that: {plotted:?}"),
+    );
+    walk.act(Action::RemoveAll);
+    let off = !tick(walk);
+    walk.check(off && walk.app.tree.rows == usual, "…and back again the tree is what it was");
+    walk.app.tree.filters.file = None;
+    walk.act(Action::Select(selection));
 }
 
 /// A series and its file get another name, from the menu of their rows and from the right panel:

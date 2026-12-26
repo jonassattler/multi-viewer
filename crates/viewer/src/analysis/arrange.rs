@@ -1,6 +1,7 @@
 //! The list in the header of a group that says how its plots are to one another, and which axes they
 //! have in common: a small drawing of each way, in the colours of the plots, with what it is called
-//! and what it is good for.
+//! and what it is good for. A group over time has the same list, with those ways that there are
+//! while all plots are over one time; and Plot Settings have both, for the groups to come.
 
 use egui::epaint::Mesh;
 use egui::text::LayoutJob;
@@ -8,7 +9,8 @@ use egui::{vec2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui,
 
 use crate::app::App;
 use crate::carbon::{self, Dropdown, Hint};
-use crate::layout::{Arrangement, Item};
+use crate::files::SeriesKey;
+use crate::layout::{Arrangement, GroupMode, Item};
 use crate::plot_header::seen_on;
 use crate::tr;
 
@@ -26,11 +28,13 @@ const PAD: f32 = 16.0;
 const FIELD_PAD: f32 = 8.0;
 
 /// The parts of the list, each with what is in it.
-const PARTS: [(Part, &[Arrangement]); 3] = [
-    (Part::Stacked, &[Arrangement::Stacked, Arrangement::StackedOwnX]),
-    (Part::Beside, &[Arrangement::Beside, Arrangement::BesideCommonX]),
+type Parts = &'static [(Option<Part>, &'static [Arrangement])];
+
+const ON_A_PAGE: Parts = &[
+    (Some(Part::Stacked), &[Arrangement::Stacked, Arrangement::StackedOwnX]),
+    (Some(Part::Beside), &[Arrangement::Beside, Arrangement::BesideCommonX]),
     (
-        Part::Together,
+        Some(Part::Together),
         &[
             Arrangement::Together,
             Arrangement::TogetherOwnY,
@@ -39,6 +43,58 @@ const PARTS: [(Part, &[Arrangement]); 3] = [
         ],
     ),
 ];
+/// So few that they need no headings.
+const OVER_TIME: Parts =
+    &[(None, &[Arrangement::Stacked, Arrangement::Together, Arrangement::TogetherOwnY])];
+
+/// Which ways there are to pick from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ways {
+    /// In the Analysis tab all of them.
+    OnAPage,
+    /// Over time those that differ in y, as x is the same time for all: the [`GroupMode`]s.
+    OverTime,
+}
+
+impl Ways {
+    fn parts(self) -> Parts {
+        match self {
+            Ways::OnAPage => ON_A_PAGE,
+            Ways::OverTime => OVER_TIME,
+        }
+    }
+
+    fn all(self) -> impl Iterator<Item = Arrangement> {
+        self.parts().iter().flat_map(|(_, all)| all.iter().copied())
+    }
+
+    fn mode(self, of: Arrangement) -> Option<GroupMode> {
+        GroupMode::like(of).filter(|_| self == Ways::OverTime)
+    }
+
+    /// What the field says of it.
+    pub fn label(self, of: Arrangement) -> &'static str {
+        self.mode(of).map_or_else(|| label(of), GroupMode::label)
+    }
+
+    /// What it is called in the list, and what one gets.
+    fn says(self, of: Arrangement) -> [&'static str; 2] {
+        self.mode(of).map_or_else(|| says(of), |mode| [mode.label(), mode.hint()])
+    }
+
+    fn part_of(self, of: Arrangement) -> Option<Part> {
+        self.parts().iter().find(|(_, all)| all.contains(&of)).and_then(|(part, _)| *part)
+    }
+}
+
+/// Which plots are arranged like that.
+#[derive(Clone, Copy)]
+pub enum Plots<'a> {
+    /// Those of a group.
+    Of(&'a App, &'a Item),
+    /// Any there will be, in the colours of a palette.
+    Any(&'a [Color32]),
+}
 
 /// How the plots of a group are to one another.
 #[derive(Clone, Copy)]
@@ -59,7 +115,7 @@ impl Part {
 }
 
 /// What the header says of it.
-pub fn label(of: Arrangement) -> &'static str {
+fn label(of: Arrangement) -> &'static str {
     match of {
         Arrangement::Stacked => tr!("analysis-stacked"),
         Arrangement::StackedOwnX => tr!("analysis-stacked-own-x"),
@@ -96,27 +152,30 @@ fn says(of: Arrangement) -> [&'static str; 2] {
     }
 }
 
-/// What is special about it for these plots, instead of what one gets anyway; and whether they
-/// cannot be arranged like that.
-fn special(app: &App, item: &Item, of: Arrangement) -> Option<(&'static str, bool)> {
-    let lines = item.members.iter().filter(|&&key| !app.is_grid(key)).count();
-    if of.in_one() && lines < 2 {
-        return Some((tr!("analysis-lines-only"), true));
+impl Plots<'_> {
+    /// What is special about it for these plots, instead of what one gets anyway; and whether they
+    /// cannot be arranged like that.
+    fn special(self, ways: Ways, of: Arrangement) -> Option<(&'static str, bool)> {
+        let Plots::Of(app, item) = self else { return None };
+        let lines = item.members.iter().filter(|&&key| !app.is_grid(key)).count();
+        if of.in_one() && lines < 2 {
+            return Some((tr!("analysis-lines-only"), true));
+        }
+        let same = |axis: &dyn Fn(SeriesKey) -> super::axes::Along| {
+            let mut all = item.members.iter().map(|&key| axis(key));
+            all.next().is_none_or(|first| all.all(|other| other.goes_with(&first)))
+        };
+        if of.side_by_side() && !same(&|key| app.y_axis(key)) {
+            return Some((tr!("analysis-same-unit-only"), false));
+        }
+        if ways == Ways::OnAPage && of.common_x() && !same(&|key| app.x_axis(key)) {
+            return Some((tr!("analysis-numbers-x"), false));
+        }
+        if of.in_one() && of.common_y() && !same(&|key| app.y_axis(key)) {
+            return Some((tr!("analysis-numbers-y"), false));
+        }
+        None
     }
-    let same = |axis: &dyn Fn(crate::files::SeriesKey) -> super::axes::Along| {
-        let mut all = item.members.iter().map(|&key| axis(key));
-        all.next().is_none_or(|first| all.all(|other| other.goes_with(&first)))
-    };
-    if of.side_by_side() && !same(&|key| app.y_axis(key)) {
-        return Some((tr!("analysis-same-unit-only"), false));
-    }
-    if of.common_x() && !same(&|key| app.x_axis(key)) {
-        return Some((tr!("analysis-numbers-x"), false));
-    }
-    if of.in_one() && of.common_y() && !same(&|key| app.y_axis(key)) {
-        return Some((tr!("analysis-numbers-y"), false));
-    }
-    None
 }
 
 /// The colours a drawing is in: those of two plots, and of the axes they have in common.
@@ -127,13 +186,18 @@ struct Inks {
 }
 
 impl Inks {
-    /// Those of the first two of a group that have one, and that can be told apart on `ground`.
-    fn of(app: &App, item: &Item, ground: Color32, common: Color32) -> Inks {
-        let own = item.members.iter().filter(|&&key| !app.is_grid(key));
-        let own = own.filter_map(|&key| app.colour_of(key));
-        let others = app.colour_choices().into_iter().map(|(.., colour)| colour);
+    /// Those of the first two plots that have one, and that can be told apart on `ground`.
+    fn of(plots: Plots, ground: Color32, common: Color32) -> Inks {
+        let inks: Vec<Color32> = match plots {
+            Plots::Of(app, item) => {
+                let own = item.members.iter().filter(|&&key| !app.is_grid(key));
+                let own = own.filter_map(|&key| app.colour_of(key));
+                own.chain(app.colour_choices().into_iter().map(|(.., colour)| colour)).collect()
+            }
+            Plots::Any(palette) => palette.to_vec(),
+        };
         let mut lines: Vec<Color32> = Vec::new();
-        for ink in own.chain(others).map(|ink| seen_on(ink, ground, common)) {
+        for ink in inks.into_iter().map(|ink| seen_on(ink, ground, common)) {
             if ink != common && !lines.contains(&ink) {
                 lines.push(ink);
             }
@@ -246,11 +310,12 @@ fn draw(p: &Painter, rect: Rect, of: Arrangement, inks: Inks) {
     }
 }
 
-/// How wide the field is: with what is picked in words, for the longest of them, or without.
-pub fn width(ui: &Ui, words: bool) -> f32 {
-    let widest = |of: &Arrangement| Dropdown::inline_width(ui, label(*of), 0.0, carbon::LABEL);
+/// How wide the field in a header is: with what is picked in words, for the longest of them, or
+/// without.
+pub fn width(ui: &Ui, ways: Ways, words: bool) -> f32 {
+    let widest = |of| Dropdown::inline_width(ui, ways.label(of), 0.0, carbon::LABEL);
     let text = match words {
-        true => Arrangement::ALL.iter().map(widest).fold(0.0, f32::max) + BESIDE,
+        true => ways.all().map(widest).fold(0.0, f32::max) + BESIDE,
         false => Dropdown::inline_width(ui, "", 0.0, carbon::LABEL),
     };
     FIELD_PAD + SMALL.x + text + FIELD_PAD
@@ -262,77 +327,122 @@ pub fn field(
     ui: &mut Ui,
     app: &App,
     item: &Item,
+    ways: Ways,
     rect: Rect,
     words: bool,
     seen: &mut Vec<(String, Rect)>,
 ) -> Option<Arrangement> {
-    let t = carbon::of(ui);
-    let now = item.arrangement;
-    let mut says_now = LayoutJob::default();
-    if words {
-        // The ink is the field's.
-        let format = egui::TextFormat::simple(carbon::sans(carbon::LABEL), Color32::PLACEHOLDER);
-        says_now.append(label(now), SMALL.x + BESIDE, format);
-    }
+    let now = match ways {
+        Ways::OnAPage => item.arrangement,
+        Ways::OverTime => Arrangement::like(item.mode),
+    };
     let mut ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("arranged", item.id)));
-    let mut picked = None;
-    let tall: f32 = PARTS.iter().map(|(_, all)| HEADING_H + all.len() as f32 * ENTRY_H).sum();
-    // Where there is more room, below the field or above it.
-    let window = ui.ctx().content_rect();
-    let most = (window.bottom() - rect.bottom()).max(rect.top() - window.top()) - 8.0;
-    let size = vec2(list_width(&ui), (tall + FOOT_H).min(most));
-    let shown = Dropdown::new(("arrangement", item.id), says_now)
+    let says = if words { ways.label(now) } else { "" };
+    let field = Dropdown::new(("arrangement", item.id), beside_drawing(says, carbon::LABEL))
         .inline()
         .width(rect.width())
         .height(rect.height())
         .pad(FIELD_PAD)
-        .font(carbon::LABEL)
-        .list(size)
-        .show(&mut ui, |ui| {
-            carbon::on_layer(ui);
-            for (part, all) in PARTS {
-                heading(ui, part.label());
-                for &of in all {
-                    let special = special(app, item, of);
-                    let entry = entry(ui, app, item, of, of == now, special);
-                    seen.push((label(of).to_owned(), entry.rect));
-                    if entry.clicked() && of != now {
-                        picked = Some(of);
-                    }
-                }
-            }
-            let (foot, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), FOOT_H), Sense::hover());
-            let ink = carbon::of(ui).text_helper;
-            text(
-                ui.painter(),
-                foot.left() + PAD,
-                foot.center().y,
-                tr!("analysis-own-axes"),
-                carbon::sans(carbon::LABEL),
-                ink,
-            );
-        });
-    let at = Pos2::new(rect.left() + FIELD_PAD, rect.center().y - SMALL.y / 2.0);
-    let inks = Inks::of(app, item, t.layer_01, t.icon_secondary);
-    draw(ui.painter(), Rect::from_min_size(at, SMALL), now, inks);
-    let [name, what] = says(now);
-    shown.hint(tr!("analysis-arrange.hint", part = part_of(now), name = name, what = what));
+        .font(carbon::LABEL);
+    let (shown, picked) = pick(&mut ui, field, rect, ways, now, Plots::Of(app, item), seen);
+    let [name, what] = ways.says(now);
+    shown.hint(match ways.part_of(now) {
+        Some(part) => tr!("analysis-arrange.hint", part = part.label(), name = name, what = what),
+        None => tr!("plots-mode.hint", name = name, what = what),
+    });
     picked
 }
 
-fn part_of(of: Arrangement) -> &'static str {
-    PARTS.iter().find(|(_, all)| all.contains(&of)).map_or("", |(part, _)| part.label())
+/// The field of a dialog, `size` large, with what groups will be like in it; where it is.
+pub fn field_of_dialog(
+    ui: &mut Ui,
+    ways: Ways,
+    now: &mut Arrangement,
+    palette: &[Color32],
+    size: Vec2,
+    seen: &mut Vec<(String, Rect)>,
+) -> Rect {
+    let rect = Rect::from_min_size(ui.cursor().min, size);
+    let says = beside_drawing(ways.label(*now), carbon::BODY);
+    let field =
+        Dropdown::new(("groups are", ways), says).width(size.x).height(size.y).pad(FIELD_PAD);
+    let (shown, picked) = pick(ui, field, rect, ways, *now, Plots::Any(palette), seen);
+    let rect = shown.rect;
+    shown.hint(ways.says(*now)[1]);
+    *now = picked.unwrap_or(*now);
+    rect
+}
+
+/// What the field says, with room before it for the drawing. The ink is the field's.
+fn beside_drawing(says: &str, font: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    if !says.is_empty() {
+        let format = egui::TextFormat::simple(carbon::sans(font), Color32::PLACEHOLDER);
+        job.append(says, SMALL.x + BESIDE, format);
+    }
+    job
+}
+
+/// Such a field, which is at `rect`, with the list and the drawing of what it is at; and what was
+/// picked in that.
+fn pick(
+    ui: &mut Ui,
+    field: Dropdown,
+    rect: Rect,
+    ways: Ways,
+    now: Arrangement,
+    plots: Plots,
+    seen: &mut Vec<(String, Rect)>,
+) -> (egui::Response, Option<Arrangement>) {
+    let t = carbon::of(ui);
+    let mut picked = None;
+    let tall = |(part, all): &(Option<Part>, &[Arrangement])| {
+        part.map_or(0.0, |_| HEADING_H) + all.len() as f32 * ENTRY_H
+    };
+    let tall: f32 = ways.parts().iter().map(tall).sum();
+    // Where there is more room, below the field or above it.
+    let window = ui.ctx().content_rect();
+    let most = (window.bottom() - rect.bottom()).max(rect.top() - window.top()) - 8.0;
+    let size = vec2(list_width(ui, ways).max(rect.width()), (tall + FOOT_H).min(most));
+    let shown = field.list(size).show(ui, |ui| {
+        carbon::on_layer(ui);
+        for (part, all) in ways.parts() {
+            if let Some(part) = part {
+                heading(ui, part.label());
+            }
+            for &of in *all {
+                let entry = entry(ui, ways, plots, of, of == now);
+                seen.push((ways.label(of).to_owned(), entry.rect));
+                if entry.clicked() && of != now {
+                    picked = Some(of);
+                }
+            }
+        }
+        let (foot, _) = ui.allocate_exact_size(vec2(ui.available_width(), FOOT_H), Sense::hover());
+        let ink = carbon::of(ui).text_helper;
+        text(
+            ui.painter(),
+            foot.left() + PAD,
+            foot.center().y,
+            tr!("analysis-own-axes"),
+            carbon::sans(carbon::LABEL),
+            ink,
+        );
+    });
+    let at = Pos2::new(shown.rect.left() + FIELD_PAD, shown.rect.center().y - SMALL.y / 2.0);
+    let inks = Inks::of(plots, t.layer_01, t.icon_secondary);
+    draw(ui.painter(), Rect::from_min_size(at, SMALL), now, inks);
+    (shown, picked)
 }
 
 /// The list is as wide as the longest it says.
-fn list_width(ui: &Ui) -> f32 {
+fn list_width(ui: &Ui, ways: Ways) -> f32 {
     let wide = |text: &str| {
         let font = carbon::sans(carbon::LABEL);
         ui.painter().layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().x
     };
-    let special = tr!("analysis-numbers-x");
-    let texts = Arrangement::ALL.iter().map(|of| wide(says(*of)[1])).chain([wide(special)]);
+    let special = [tr!("analysis-numbers-x"), tr!("analysis-numbers-y")].map(wide);
+    let texts = ways.all().map(|of| wide(ways.says(of)[1])).chain(special);
     let entries = PAD + DRAWING.x + PAD + texts.fold(0.0, f32::max) + PAD + 16.0 + PAD;
     entries.max(PAD + wide(tr!("analysis-own-axes")) + PAD).ceil()
 }
@@ -350,15 +460,9 @@ fn heading(ui: &mut Ui, says: &str) {
     text(ui.painter(), rect.left() + PAD, rect.center().y + 2.0, says, font, t.text_secondary);
 }
 
-fn entry(
-    ui: &mut Ui,
-    app: &App,
-    item: &Item,
-    of: Arrangement,
-    picked: bool,
-    special: Option<(&str, bool)>,
-) -> egui::Response {
+fn entry(ui: &mut Ui, ways: Ways, plots: Plots, of: Arrangement, picked: bool) -> egui::Response {
     let t = carbon::of(ui);
+    let special = plots.special(ways, of);
     let cannot = special.is_some_and(|(_, cannot)| cannot);
     let size = vec2(ui.available_width(), ENTRY_H);
     let sense = if cannot { Sense::hover() } else { Sense::click() };
@@ -378,10 +482,10 @@ fn entry(
     );
     let inks = match cannot {
         true => Inks::all(t.icon_disabled),
-        false => Inks::of(app, item, ground, t.icon_secondary),
+        false => Inks::of(plots, ground, t.icon_secondary),
     };
     draw(p, drawing, of, inks);
-    let [name, what] = says(of);
+    let [name, what] = ways.says(of);
     let what = special.map_or(what, |(says, _)| says);
     let [first, second] = match cannot {
         true => [t.text_disabled, t.text_secondary],
@@ -400,7 +504,10 @@ fn entry(
     }
     let enabled = ui.is_enabled() && !cannot;
     response.widget_info(|| {
-        let says = format!("{}: {name}. {what}", part_of(of));
+        let says = match ways.part_of(of) {
+            Some(part) => format!("{}: {name}. {what}", part.label()),
+            None => format!("{name}. {what}"),
+        };
         egui::WidgetInfo::selected(egui::accesskit::Role::ListBoxOption, enabled, picked, says)
     });
     response
@@ -412,18 +519,29 @@ mod tests {
 
     #[test]
     fn every_arrangement_is_in_the_list_once() {
-        let listed: Vec<Arrangement> =
-            PARTS.iter().flat_map(|(_, all)| all.iter().copied()).collect();
-        assert_eq!(listed, Arrangement::ALL);
+        let ways = Ways::OnAPage;
+        assert_eq!(ways.all().collect::<Vec<_>>(), Arrangement::ALL);
         for of in Arrangement::ALL {
-            let named = part_of(of).split([',', ' ']).next().unwrap();
-            assert_eq!(of.in_one(), part_of(of) == "In One Plot");
+            let part = ways.part_of(of).unwrap().label();
+            let named = part.split([',', ' ']).next().unwrap();
+            assert_eq!(of.in_one(), part == "In One Plot");
             assert_eq!(of.side_by_side(), named == "Side");
             // What an axis is called is what it is.
-            let [name, _] = says(of);
+            let [name, _] = ways.says(of);
             let common = name.split("Own").next().unwrap();
             assert_eq!(common.contains('X'), of.common_x(), "{name}");
             assert!(!common.contains('Y') || of.common_y(), "{name}");
+        }
+    }
+
+    #[test]
+    fn over_time_there_are_the_ways_that_leave_x_common() {
+        let ways = Ways::OverTime;
+        assert_eq!(ways.all().collect::<Vec<_>>(), GroupMode::ALL.map(Arrangement::like));
+        for (of, mode) in ways.all().zip(GroupMode::ALL) {
+            assert!(of.common_x() && !of.side_by_side(), "{of:?}");
+            assert_eq!((ways.label(of), ways.says(of)[0]), (mode.label(), mode.label()));
+            assert_eq!(of.common_y(), mode == GroupMode::Same);
         }
     }
 

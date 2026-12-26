@@ -8,12 +8,12 @@
 
 use egui::{vec2, CornerRadius, Id, Pos2, Rect, Sense, Ui, Vec2};
 
-use super::ui::script_menu;
-use super::{MadeOf, ScriptKind};
+use super::ui::{script_menu, ScriptMenu};
+use super::{MadeOf, Order, ScriptKind};
 use crate::app::{Action, App};
 use crate::carbon::{self, Hint, Icon};
 use crate::tr;
-use crate::tree::{Row, MARK_W, ROW_H};
+use crate::tree::{Row, RowOf, MARK_W, ROW_H};
 
 /// How near to the first click a second one is to be, to either side.
 const BY: f32 = 6.0;
@@ -27,7 +27,7 @@ const END: f32 = 6.0;
 /// is nothing.
 #[derive(Clone, Debug, PartialEq)]
 struct Open {
-    of: MadeOf,
+    of: RowOf,
     /// Which of the rows it is.
     row: usize,
     lines: Vec<Vec<ScriptKind>>,
@@ -49,7 +49,7 @@ pub struct Adds {
 /// for it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Left {
-    of: MadeOf,
+    of: RowOf,
     at: Pos2,
     until: f64,
 }
@@ -90,6 +90,18 @@ fn offered(app: &App, of: MadeOf) -> &'static [ScriptKind] {
         Analysis if app.on_a_page() => &[Analysis, Highlight],
         Analysis | Highlight | Kpi => &[],
     }
+}
+
+/// The same for a row; of one that has the series of several files under it what can be added to the
+/// first of those that it stands for.
+fn offered_to(app: &App, row: &Row) -> &'static [ScriptKind] {
+    let of = match row {
+        Row::Named { depth, below, .. } => {
+            app.sources_of(&app.tree.leaves[below.clone()], *depth).next()
+        }
+        _ => row.of(),
+    };
+    of.map_or(&[], |of| offered(app, of))
 }
 
 fn hint(kind: ScriptKind) -> &'static str {
@@ -137,14 +149,14 @@ impl Adds {
         wide: f32,
         seen: Seen,
     ) -> Option<f32> {
-        let row_of = |of: MadeOf| rows.iter().position(|row| row.of() == Some(of));
+        let row_of = |of: RowOf| rows.iter().position(|row| row.is() == Some(of));
         // Looked for only where it is another row than it was: there may be very many.
-        let there = |open: &Open| rows.get(open.row).and_then(Row::of) == Some(open.of);
+        let there = |open: &Open| rows.get(open.row).and_then(Row::is) == Some(open.of);
         let was = self.open.take().and_then(|open| match there(&open) {
             true => Some(open),
             false => Some(Open { row: row_of(open.of)?, ..open }),
         });
-        let of = app.selection.of();
+        let of = app.picked_row();
         let is = of.and_then(|of| {
             let row = was.as_ref().filter(|was| was.of == of).map(|was| was.row);
             let row = row.or_else(|| row_of(of))?;
@@ -184,7 +196,7 @@ impl Adds {
 
     /// What was clicked twice, though it is somewhere else by now. To be asked over the rows once these
     /// are drawn: what is under the pointer then is not what was meant.
-    pub fn twice(&mut self, ui: &Ui) -> Option<MadeOf> {
+    pub fn twice(&mut self, ui: &Ui) -> Option<RowOf> {
         let left = self.left?;
         let there = Rect::from_center_size(left.at, Vec2::splat(2.0 * BY));
         let (now, at) = ui.input(|i| (i.time, i.pointer.latest_pos()));
@@ -216,7 +228,7 @@ impl Adds {
     }
 
     /// What has such lines, where the pointer is on it or on one of these: it is one with them.
-    pub fn lit(&self) -> Option<MadeOf> {
+    pub fn lit(&self) -> Option<RowOf> {
         self.open.as_ref().filter(|_| self.lit).map(|open| open.of)
     }
 
@@ -252,13 +264,13 @@ impl Adds {
         let t = carbon::of(ui);
         let of = open.of;
         // One with its row, which is the one that is selected, or was until just now.
-        let ground = match (app.selection.of() == Some(of), self.lit) {
+        let ground = match (app.picked_row() == Some(of), self.lit) {
             (true, true) => t.layer_selected_hover_01,
             (true, false) => t.layer_selected_01,
             (false, _) => t.layer_01,
         };
         ui.painter().rect_filled(rect, CornerRadius::ZERO, ground);
-        if app.selection.of() == Some(of) {
+        if app.picked_row() == Some(of) {
             let mark = rect.with_max_x(rect.left() + MARK_W);
             ui.painter().rect_filled(mark, CornerRadius::ZERO, t.interactive);
         }
@@ -298,14 +310,41 @@ impl Adds {
             }
             out.adds.push((kind, button));
             out.wants |= response.clicked() && !opened;
-            let shown = carbon::menu(&response)
-                .show(|ui| script_menu(ui, app, of, Some(kind), &mut out.acts));
-            if let Some(menu) = shown {
-                out.menu = Some((menu.inner.items, menu.inner.says));
+            let shown =
+                carbon::menu(&response).show(|ui| menu(ui, app, &rows[open.row], kind, out));
+            if let Some(menu) = shown.and_then(|shown| shown.inner) {
+                out.menu = Some((menu.items, menu.says));
             }
             response.hint(hint(kind));
         }
     }
+}
+
+/// The scripts of a kind for a row. Where that stands for several what is picked is made of each.
+fn menu(
+    ui: &mut Ui,
+    app: &App,
+    row: &Row,
+    kind: ScriptKind,
+    out: &mut Added,
+) -> Option<ScriptMenu> {
+    let Row::Named { depth, below, .. } = row else {
+        return Some(script_menu(ui, app, row.of()?, Some(kind), &mut out.acts));
+    };
+    let mut sources = app.sources_of(&app.tree.leaves[below.clone()], *depth);
+    let first = sources.next()?;
+    let mut acts = Vec::new();
+    let menu = script_menu(ui, app, first, Some(kind), &mut acts);
+    out.acts.extend(acts.into_iter().map(|act| match act {
+        Action::AddResult(_, script) => Action::AddOrders(
+            app.orders_beside(&Order::new(first, &script), sources.by_ref().collect()),
+        ),
+        Action::DeriveDialog(_, kind) => {
+            Action::DeriveDialogFor(std::iter::once(first).chain(sources.by_ref()).collect(), kind)
+        }
+        act => act,
+    }));
+    Some(menu)
 }
 
 /// What was done with the lines in a frame, and where they were.
@@ -323,8 +362,7 @@ pub struct Added {
 type Listed = (Vec<(String, Rect)>, Option<String>);
 
 fn lines_of(ui: &Ui, app: &App, row: &Row, wide: f32) -> Vec<Vec<ScriptKind>> {
-    let Some(of) = row.of() else { return Vec::new() };
-    let kinds = offered(app, of).iter().map(|&kind| (kind, width(ui, kind)));
+    let kinds = offered_to(app, row).iter().map(|&kind| (kind, width(ui, kind)));
     lines(kinds, wide - row.left_of_results() + PAD)
 }
 
@@ -344,7 +382,7 @@ mod tests {
     }
 
     fn open(row: usize, n: usize) -> Option<Open> {
-        Some(Open { of: MadeOf::File(row as u32), row, lines: vec![vec![Analysis]; n] })
+        Some(Open { of: MadeOf::File(row as u32).into(), row, lines: vec![vec![Analysis]; n] })
     }
 
     #[test]

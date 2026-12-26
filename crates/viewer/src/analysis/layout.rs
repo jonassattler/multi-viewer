@@ -743,6 +743,22 @@ impl Pages {
             .or_else(|_| self.drop(what, page, Place::Anywhere, room))
     }
 
+    /// How a group is arranged that dropping this onto a plot makes: as the group that is dropped, or
+    /// as `usual`. None where it is dropped onto a group, which stays as it is.
+    pub(super) fn arrangement_joined(
+        &self,
+        dragged: Dragged,
+        onto: ItemId,
+        usual: Arrangement,
+    ) -> Option<Arrangement> {
+        self.item(onto).filter(|item| !item.is_group())?;
+        let moved = match dragged {
+            Dragged::Item(id) => self.item(id).filter(|item| item.is_group()),
+            Dragged::Member(..) | Dragged::Series(_) => None,
+        };
+        Some(moved.map_or(usual, |item| item.arrangement))
+    }
+
     /// Put what is dragged on a page of that size; the item it is in then. Nothing is changed when
     /// it is refused.
     pub fn drop(

@@ -32,6 +32,7 @@ def process(series):
 | `INPUT = "series"` | A series, as every other script. This is so unless the script says otherwise. |
 | `INPUT = "group"` | A group of a file with all that is in it, such as one run of several |
 | `INPUT = "file"` | The whole file, the `dataset` of the other scripts |
+| `INPUT = "group or file"` | Either of these two: both have `name`, `series`, `groups` and `find()` |
 
 Such a script is offered under the row of a series, of a group or of a file. In the *KPIs* tab click
 that; everywhere else a right click has *Detailed Post Processing*.

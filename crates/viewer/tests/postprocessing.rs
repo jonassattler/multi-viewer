@@ -964,7 +964,7 @@ fn every_standard_tool_says_in_german_all_that_it_says() {
     let Some(mut rig) = Rig::new("german examples", &post::STANDARD) else { return };
     speak(&mut rig, Lang::GERMAN);
     let scripts = rig.app.post.scripts().to_vec();
-    assert_eq!(scripts.len(), 23);
+    assert_eq!(scripts.len(), 24);
     for s in &scripts {
         let mut all = vec![&s.title, &s.description];
         all.extend((!s.notes.is_empty()).then_some(&s.notes));
@@ -1231,7 +1231,7 @@ fn every_script_in_the_guide_runs() {
         assert_eq!(script.error, None, "{name}");
         assert!(!script.description.is_empty(), "{name}");
         let source = match script.input {
-            Input::File => MadeOf::File(rig.file),
+            Input::File | Input::GroupOrFile => MadeOf::File(rig.file),
             Input::Group => MadeOf::Group(rig.file, group),
             _ => speed.into(),
         };
@@ -1894,6 +1894,66 @@ fn a_script_says_what_colours_its_highlights_have() {
     assert_eq!(rig.app.swatch(key).unwrap().colours(), [own[0]]);
 }
 
+#[test]
+fn the_gaps_of_a_group_or_a_file_are_found_at_once() {
+    let tool = "highlights/Standard Tools/gaps_in_all";
+    let Some(mut rig) = Rig::new("all gaps", &post::STANDARD) else { return };
+    let script = rig.app.post.script(tool).expect("it is there").clone();
+    assert_eq!((script.error, script.input), (None, Input::GroupOrFile));
+    // Two groups with a time each, of which one has a hole. In the other a value is none, and a
+    // series that is also in the first.
+    let hole: Vec<f64> = (0..100).map(|i| f64::from(i) * 0.1 + f64::from(i / 50) * 7.0).collect();
+    let whole: Vec<f64> = (0..100).map(|i| f64::from(i) * 0.1).collect();
+    let mut odd = whole.clone();
+    odd[40..43].fill(f64::NAN);
+    odd[60] = f64::INFINITY;
+    let mut file = hdf5_pure::FileBuilder::new();
+    for (name, time, torque) in [("run_1", &hole, &hole), ("run_2", &whole, &odd)] {
+        let mut group = file.create_group(name);
+        group.create_dataset("time").with_f64_data(time);
+        group.create_dataset("speed").with_f64_data(time);
+        group.create_dataset("torque").with_f64_data(torque);
+        file.add_group(group.finish());
+    }
+    // One value has nothing to have a gap between.
+    file.create_dataset("limit").with_f64_data(&[1.0]);
+    let path = rig.folder.join("gaps.h5");
+    std::fs::write(&path, file.finish().unwrap()).unwrap();
+    let file = rig.app.open(path);
+    rig.settle();
+    let ds = rig.app.dataset(file).unwrap().clone();
+    let group = |name: &str| ds.groups.iter().find(|g| g.name == name).expect(name).id;
+    let marks = |rig: &Rig, id| -> Vec<(Option<Span>, String)> {
+        let d = rig.result(id);
+        assert!(d.failure.is_none(), "{:?}", d.failure);
+        d.highlights().iter().map(|m| (m.x, m.label.to_string())).collect()
+    };
+    let hole = Some(Span::From(hole[49], hole[50]));
+    // It takes the file, and either group, and names what it found it in.
+    let of_file = rig.run(MadeOf::File(file), tool);
+    let all = "run_1 › speed, run_1 › torque: Gap".to_owned();
+    assert_eq!(marks(&rig, of_file), [(hole, all)]);
+    let first = rig.run(MadeOf::Group(file, group("run_1")), tool);
+    assert_eq!(marks(&rig, first), [(hole, "speed, torque: Gap".to_owned())]);
+    rig.set(first, "at_once_as_one", json!(false));
+    let each = ["speed: Gap", "torque: Gap"].map(|label| (hole, label.to_owned()));
+    assert_eq!(marks(&rig, first), each);
+    // In the other the samples without a value are too few for a gap, and are what is looked for
+    // instead.
+    let second = rig.run(MadeOf::Group(file, group("run_2")), tool);
+    assert_eq!(marks(&rig, second), []);
+    let nan = (Some(Span::From(whole[40], whole[42])), "torque: NaN".to_owned());
+    let endless = (Some(Span::At(whole[60])), "torque: Infinite".to_owned());
+    for (what, want) in [
+        ("NaN", vec![nan.clone()]),
+        ("infinite values", vec![endless.clone()]),
+        ("NaN and infinite values", vec![nan, endless]),
+    ] {
+        rig.set(second, "look_for", json!(what));
+        assert_eq!(marks(&rig, second), want, "{what}");
+    }
+}
+
 /// Where each group, or the file, begins and ends: what `%` is.
 const ENDS: &str = r#"
 NAME = "Ends"
@@ -2043,6 +2103,161 @@ fn highlights_of_a_group_or_a_file_are_at_the_time_that_all_of_it_has() {
             rig.act(Action::Select(of));
             let adds: Vec<_> = rig.app.post.last.adds.iter().map(|(kind, _)| *kind).collect();
             assert_eq!(adds, [kind], "{of:?} in {tab:?}");
+        }
+    }
+}
+
+#[test]
+fn in_the_inverted_tree_the_top_is_the_file_and_the_bottom_the_series() {
+    let of = ["group", "file"].map(|of| ENDS.replace('%', of));
+    let kpis = "NAME = 'Mean'\nINPUT = 'file'\ndef process(dataset): return {'Mean': 1.0}\n";
+    let scripts = [
+        ("double.py", DOUBLE),
+        ("highlights/group.py", of[0].as_str()),
+        ("highlights/file.py", &of[1]),
+        ("kpi/mean.py", kpis),
+    ];
+    let Some(mut rig) = Rig::new("inverted", &scripts) else { return };
+    // Two files with the same in them but for one group, and a third that has none of the names.
+    let time: Vec<f64> = (0..100).map(|i| f64::from(i) * 0.1).collect();
+    let [one, two] = [("one.h5", &["a", "b"][..]), ("two.h5", &["a"])].map(|(name, groups)| {
+        let mut file = hdf5_pure::FileBuilder::new();
+        for group in groups {
+            let mut group = file.create_group(group);
+            group.create_dataset("time").with_f64_data(&time);
+            group.create_dataset("speed").with_f64_data(&time);
+            file.add_group(group.finish());
+        }
+        let path = rig.folder.join(name);
+        std::fs::write(&path, file.finish().unwrap()).unwrap();
+        let file = rig.app.open(path);
+        rig.settle();
+        file
+    });
+    let group = |rig: &Rig, file: FileId, name: &str| {
+        let ds = rig.app.dataset(file).unwrap();
+        MadeOf::Group(file, ds.groups.iter().find(|g| g.name == name).expect(name).id)
+    };
+    let [one_a, two_a, one_b] =
+        [(one, "a"), (two, "a"), (one, "b")].map(|(file, name)| group(&rig, file, name));
+    rig.app.tree.filters.inverted = true;
+    rig.app.tree.filters.sort_by_name = true;
+    rig.app.tree.search = "speed".into();
+    rig.settle();
+    let named = |rig: &Rig, name: &str, depth: usize| {
+        let mut rows = rig.app.tree.drawn.named.iter();
+        let row = rows.find(|(is, deep, _)| (is.as_str(), *deep) == (name, depth));
+        row.unwrap_or_else(|| panic!("no {name}")).2.center()
+    };
+    let adds = |rig: &Rig| -> Vec<ScriptKind> {
+        rig.app.post.last.adds.iter().map(|(kind, _)| *kind).collect()
+    };
+    // Add something with the line under the row that is selected; what all the new ones are of.
+    let add = |rig: &mut Rig, kind: ScriptKind, script: &str| -> Vec<MadeOf> {
+        let before = rig.app.post.results.len();
+        let all = rig.app.post.last.adds.clone();
+        rig.click(all.iter().find(|(is, _)| *is == kind).expect("a line").1.center());
+        let items = rig.app.post.last.items.clone();
+        let item = items.iter().find(|(name, _)| name == script);
+        rig.click(item.unwrap_or_else(|| panic!("{script}: {items:?}")).1.center());
+        rig.app.post.results[before..].iter().map(|d| d.source).collect()
+    };
+
+    // At the top it is as if it were added to the file, of which each has its own.
+    let at = named(&rig, "speed", 0);
+    rig.click(at);
+    assert_eq!(adds(&rig), [ScriptKind::Highlight]);
+    let files = [MadeOf::File(one), MadeOf::File(two)];
+    assert_eq!(add(&mut rig, ScriptKind::Highlight, "Ends"), files);
+    assert!(rig.app.post.results.iter().all(|d| d.script == "highlights/file"));
+    // Below that to the groups on the way: those that are called the same in either file.
+    let at = named(&rig, "a", 1);
+    rig.click(at);
+    assert_eq!(add(&mut rig, ScriptKind::Highlight, "Ends"), [one_a, two_a]);
+    let at = named(&rig, "b", 1);
+    rig.click(at);
+    assert_eq!(add(&mut rig, ScriptKind::Highlight, "Ends"), [one_b]);
+    // And at the bottom, where the files are, to the one series there.
+    let ds = rig.app.dataset(two).unwrap();
+    let speed = ds.series.iter().find(|s| s.name == "speed").unwrap().id;
+    let speed = SeriesKey { file: two, series: speed };
+    let mut rows = rig.app.tree.drawn.rows.iter();
+    let at = rows.find(|(of, _)| *of == speed.into()).expect("in sight").1.center();
+    rig.click(at);
+    assert_eq!(rig.app.selection, Selection::Series(speed));
+    assert_eq!(adds(&rig), [ScriptKind::TimeSeries, ScriptKind::Highlight]);
+    assert_eq!(add(&mut rig, ScriptKind::TimeSeries, "Double"), [speed.into()]);
+
+    // What was made of a file or a group is a name of its own, at the top, and what was made of a
+    // series is under that.
+    rig.app.tree.search.clear();
+    rig.app.tree.filters.file = Some(two);
+    rig.settle();
+    let results: Vec<(FileId, MadeOf)> =
+        rig.app.post.results.iter().map(|d| (d.id, d.source)).collect();
+    let made = |of: MadeOf| {
+        let (id, _) = results.iter().find(|(_, source)| *source == of).unwrap();
+        SeriesKey { file: *id, series: SeriesId(0) }
+    };
+    let rows = |rig: &Rig| -> Vec<(usize, Result<SeriesKey, String>)> {
+        let row = |row: &Row| match row {
+            Row::Named { called, depth, .. } => Some((*depth, Err(rig.app.called(*called).0))),
+            Row::Series { key, depth, .. } => Some((*depth, Ok(*key))),
+            _ => None,
+        };
+        rig.app.tree.rows.iter().filter_map(row).collect()
+    };
+    let name = |depth: usize, name: &str| (depth, Err(name.to_owned()));
+    let listed = rows(&rig);
+    assert_eq!(
+        listed[..4],
+        [name(0, "Ends"), (1, Ok(made(files[1]))), name(1, "a"), (2, Ok(made(two_a)))]
+    );
+    let at = listed.iter().position(|row| *row == name(0, "speed")).expect("the name");
+    assert_eq!(
+        listed[at..at + 4],
+        [name(0, "speed"), name(1, "a"), (2, Ok(speed)), (3, Ok(made(speed.into())))]
+    );
+    // Nothing can be added to what a script made of a file by its name.
+    let at = named(&rig, "Ends", 0);
+    rig.click(at);
+    assert!(rig.app.tree.picked.is_some() && adds(&rig).is_empty());
+
+    // With the dialog it is the same.
+    rig.app.tree.filters.file = None;
+    rig.settle();
+    let before = rig.app.post.results.len();
+    let at = named(&rig, "speed", 0);
+    rig.click_with(at, egui::PointerButton::Secondary);
+    let menu = rig.app.tree.drawn.menu.clone();
+    let item = menu.iter().find(|(name, _)| name == "Detailed Post Processing").expect("the item");
+    rig.click(item.1.center());
+    let draft = rig.app.post.derive.as_mut().expect("the dialog");
+    draft.browse.pick("highlights/file".to_owned());
+    rig.settle();
+    let button = rig.app.post.last.derive.as_ref().unwrap().add.center();
+    rig.click(button);
+    let sources: Vec<MadeOf> = rig.app.post.results[before..].iter().map(|d| d.source).collect();
+    assert_eq!(sources, files);
+
+    // In the KPIs tab it is these that are added.
+    rig.act(Action::ShowTab(Tab::Kpi));
+    let at = named(&rig, "speed", 0);
+    rig.click(at);
+    assert_eq!(adds(&rig), [ScriptKind::Kpi]);
+    assert_eq!(add(&mut rig, ScriptKind::Kpi, "Mean"), files);
+
+    // The other way round again all is where it always is.
+    rig.app.tree.filters.inverted = false;
+    rig.settle();
+    let listed = rows(&rig);
+    for (id, source) in results {
+        let at = listed.iter().position(|(_, of)| matches!(of, Ok(key) if key.file == id));
+        let at = at.expect("listed");
+        match source {
+            MadeOf::File(_) => assert_eq!(listed[at].0, 1),
+            MadeOf::Group(..) => assert_eq!(listed[at].0, 2),
+            MadeOf::Series(key) => assert_eq!(listed[at - 1].1, Ok(key)),
         }
     }
 }

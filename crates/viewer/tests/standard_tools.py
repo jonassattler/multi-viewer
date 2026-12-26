@@ -44,7 +44,7 @@ class Series:
     """What a script is given, without a viewer."""
 
     kind = "series"
-    is_number, is_time = True, False
+    is_number, is_time, groups = True, False, ()
     at = host.Series.at
 
     def __init__(self, values, time=None, unit="V", name="Signal", time_unit="s", rate=1.0):
@@ -319,6 +319,54 @@ def test_gaps():
 
 
 # --- time series ---------------------------------------------------------------------------------
+
+
+def test_gaps_in_all():
+    tool = "highlights/gaps_in_all"
+    # A fast one with a hole, and one ten times as slow, for which that is no gap.
+    fast = Series(np.zeros(9), [0, 1, 2, 3, 13, 14, 15, 16, 17], name="Fast")
+    slow = Series(np.zeros(4), [0, 10, 20, 30], name="Slow")
+    marks = run(tool, File(fast, slow))
+    assert marks == [{"x": [3, 13], "label": "Fast: Gap", "note": "10 s in Fast"}], marks
+    # What was recorded together has its gaps together, unless each is to have its own.
+    more = [Series(np.ones(9), fast.time, name=name) for name in ("A", "B", "C")]
+    marks = run(tool, File(fast, *more, slow))
+    assert labels(marks) == ["Fast, A, B +1: Gap"], marks
+    assert marks[0]["note"] == "10 s in Fast, A, B, C"
+    each = run(tool, File(fast, *more, slow), at_once_as_one=False)
+    assert labels(each) == ["Fast: Gap", "A: Gap", "B: Gap", "C: Gap"], each
+    # A sample without a value is none; and with less than two there is nothing to have a gap.
+    holes = Series([1, NAN, NAN, NAN, NAN, NAN, 1, 1, 1, 1, 1], name="Holes")
+    assert [m["x"] for m in run(tool, File(holes))] == [[0, 6]]
+    assert run(tool, File(Series([]), Series([1.0]), Series([NAN, NAN, 1]))) == []
+    assert run(tool, File(fast), at_least=11.0) == run(tool, File(fast), times_the_usual_step=20.0) == []
+    # What is no number, instead: those of one kind, or both, a single one at its time.
+    inf = float("inf")
+    odd = Series([1, NAN, NAN, 1, inf, 1, -inf, -inf], name="Odd")
+    alone = File(odd, slow, Series([NAN], name="One"))
+    of = lambda what: [(m["x"], m["label"]) for m in run(tool, alone, look_for=what)]
+    nan = [([1, 2], "Odd: NaN")]
+    endless = [(4, "Odd: Infinite"), ([6, 7], "Odd: Infinite")]
+    assert of("NaN") == nan and of("infinite values") == endless
+    assert of("NaN and infinite values") == nan + endless
+    assert run(tool, alone, look_for="infinite values", at_least=1.0)[0]["x"] == [6, 7]
+    # Those of one name in several groups are told apart by these, and only by what differs.
+    runs = [Series(fast.values, fast.time + n, name="Fast") for n in (0, 100)]
+    for n, one in enumerate(runs, 1):
+        one.groups = ["All", "run_%d" % n, "Engine"]
+    marks = labels(run(tool, File(*runs, slow)))
+    assert marks == ["run_1 › Engine › Fast: Gap", "run_2 › Engine › Fast: Gap"], marks
+    # Neither times nor texts are looked at, and only what is asked for is.
+    time = Series(fast.values, fast.time, name="Time")
+    time.is_time = True
+    text = Series(fast.values, fast.time, name="Text")
+    text.is_number = False
+    assert run(tool, File(time, text, slow)) == []
+    assert run(tool, File(fast, slow), called="Slow") == []
+    wrong("no series of numbers is called", tool, File(time, text))
+    # Too many of them are no help: it says where most of them are.
+    many = Series(np.zeros(16000), np.arange(16000) + 100 * (np.arange(16000) // 3), name="Many")
+    wrong("most are in Many", tool, File(fast, many))
 
 
 def test_moving_window():
@@ -684,7 +732,8 @@ def test_none_changes_what_it_is_given():
         settings = {"over": other} if name == "over_another" else {}
         if name in ("comparison", "correlation"):
             settings = {"other": other}
-        run("%s/%s" % (kind, name), File(given) if "overview" in name else given, File(given), **settings)
+        of_many = re.search(r'^INPUT = "(group|file)', path.read_text(encoding="utf-8"), re.MULTILINE)
+        run("%s/%s" % (kind, name), File(given) if of_many else given, File(given), **settings)
 
 
 if __name__ == "__main__":

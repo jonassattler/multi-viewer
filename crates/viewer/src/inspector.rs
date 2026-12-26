@@ -29,11 +29,11 @@ use tsmodel::{
 use crate::app::{groups_to, Action, App, Selection, Transform};
 use crate::files::{DbcSource, FileId, FileKind, OpenFile, SeriesKey, Status};
 use crate::geo::{dialog, distance};
-use crate::layout::GroupMode;
-use crate::names::{Name, Named};
+use crate::names::{Name, Named, WITHIN};
 use crate::post::{Failure, MadeOf, ScriptKind};
 use crate::sides::Gives;
 use crate::text;
+use crate::tree::inverted::{Called, Picked};
 use crate::units;
 
 /// What the time-base editor holds between frames.
@@ -270,6 +270,11 @@ fn details(ui: &mut Ui, app: &mut App) {
     let styles = &mut ui.style_mut().text_styles;
     styles.insert(egui::TextStyle::Body, carbon::sans(VALUE));
     styles.insert(egui::TextStyle::Button, carbon::sans(VALUE));
+    // A row of the inverted tree is selected in the list alone.
+    let picked = app.tree.picked.clone().filter(|_| app.selection == Selection::None);
+    if let Some(picked) = picked {
+        return together(ui, app, &picked);
+    }
     match app.selection {
         Selection::None => {
             title(ui, app, &tr!("info-nothing").into());
@@ -1626,23 +1631,57 @@ fn group_details(ui: &mut Ui, app: &mut App, ds: &Dataset, file: FileId, gid: Gr
             row(ui, tr!("info-comment"), c.as_str());
         }
     });
-    if !members.is_empty() {
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(Button::primary(tr!("info-group-plot-all", n = members.len())).size(Size::Xs))
-                .hint(tr!("info-group-plot-all.hint"))
-                .clicked()
-            {
-                app.act(Action::PlotGroup(members.to_vec(), GroupMode::Shared));
-            }
-            let each = ui.add(Button::secondary(tr!("info-group-plot-each")).size(Size::Xs));
-            if each.hint(tr!("info-group-plot-each.hint")).clicked() {
-                for k in members.iter() {
-                    app.act(Action::Plot(*k));
-                }
-            }
-        });
-    }
+    plot_members(ui, app, &members);
     metadata_of(ui, app, file, Item::Group(gid), &g.metadata);
+}
+
+/// What plots the series of a group: all in one, or each on its own.
+fn plot_members(ui: &mut Ui, app: &mut App, members: &[SeriesKey]) {
+    if members.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add(Button::primary(tr!("info-group-plot-all", n = members.len())).size(Size::Xs))
+            .hint(tr!("info-group-plot-all.hint"))
+            .clicked()
+        {
+            let mode = app.settings.grouped.over_time;
+            app.act(Action::PlotGroup(members.to_vec(), mode));
+        }
+        let each = ui.add(Button::secondary(tr!("info-group-plot-each")).size(Size::Xs));
+        if each.hint(tr!("info-group-plot-each.hint")).clicked() {
+            for k in members {
+                app.act(Action::Plot(*k));
+            }
+        }
+    });
+}
+
+/// The series of several files that are called the same, or those of them in the same groups, as the
+/// inverted tree has them under one row.
+fn together(ui: &mut Ui, app: &mut App, picked: &Picked) {
+    let Some(&first) = picked.below.first() else { return };
+    title(ui, app, &app.called(Called::Series(first)).0.as_str().into());
+    below_heading(ui, ("together", picked.node), |ui| {
+        table(ui, |ui| {
+            // As far as the way there goes: the innermost are the first on it.
+            let groups = app.groups_of(first.into());
+            let from = groups.len().saturating_sub(picked.depth);
+            if from < groups.len() {
+                row(ui, tr!("info-group"), groups[from..].join(WITHIN));
+            }
+            nrow(ui, tr!("info-series"), &picked.below.len().to_string());
+            let mut files: Vec<FileId> = picked.below.iter().map(|k| app.root(k.file)).collect();
+            files.sort_unstable();
+            files.dedup();
+            let files: Vec<Name> = files.into_iter().map(|id| app.file_name(id)).collect();
+            name_row(ui, tr!("info-files"), &Name::list(&files, 8));
+        });
+        let info = |key: &SeriesKey| app.info(*key).is_some_and(|s| !s.is_master);
+        let members = picked.below.iter().copied().filter(|k| app.drawable(*k) && info(k));
+        let members: Vec<SeriesKey> = members.collect();
+        plot_members(ui, app, &members);
+    });
 }

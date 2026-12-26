@@ -1069,6 +1069,7 @@ pub fn runs_on(input: post::Input) -> &'static str {
         post::Input::Any => "a series, or what an analysis made",
         post::Input::Group => "a group",
         post::Input::File => "a file",
+        post::Input::GroupOrFile => "a group or a file",
     }
 }
 

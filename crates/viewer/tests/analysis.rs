@@ -705,12 +705,12 @@ fn scripts_are_filtered_by_kind_and_picked_with_the_keys() {
     rig.act(Action::ShowTab(Tab::Kpi));
     rig.act(Action::DeriveDialog(key.into(), None));
     assert_eq!(rig.app.post.derive.as_ref().unwrap().browse.kinds, [Kpi]);
-    // Of a file there is nothing else: the other kinds cannot be picked.
+    // Of a file there are but highlights besides: the other kinds cannot be picked.
     rig.key(egui::Key::Escape);
     rig.act(Action::DeriveDialog(multi_viewer::post::MadeOf::File(key.file), None));
     let can: Vec<ScriptKind> =
         list(&rig).kinds.iter().filter(|(.., can)| *can).map(|(kind, ..)| *kind).collect();
-    assert_eq!(can, [Kpi]);
+    assert_eq!(can, [Highlight, Kpi]);
 }
 
 #[test]
@@ -1414,6 +1414,42 @@ fn how_a_group_is_arranged_is_picked_from_one_list() {
     let [[x, y, w, h], [x2, y2, w2, h2]] = there[..] else { panic!("{there:?}") };
     assert!(x + w < x2 && (y - y2).abs() < 1.0, "{there:?}");
     assert!((w - w2).abs() < 2.0 && (h - h2).abs() < 1.0, "{there:?}");
+}
+
+#[test]
+fn plots_that_are_put_together_are_arranged_as_plot_settings_say() {
+    let Some(mut rig) = Rig::new("grouped") else { return };
+    let (a, b) = (rig.series(0), rig.series(1));
+    // Both over the same: those of two series would each have an x of their own.
+    let histogram = "analysis/Standard Tools/histogram";
+    let (p, q) = (rig.run(a, histogram), rig.run(a, histogram));
+    let grids = [a, b].map(|key| rig.run(key, "analysis/Standard Tools/spectrogram"));
+    // Put one plot on another, with that set; how they are arranged then.
+    let joined = |rig: &mut Rig, analysis: Arrangement, [one, other]: [SeriesKey; 2]| {
+        rig.app.settings.grouped.analysis = analysis;
+        rig.act(Action::RemoveAll);
+        rig.act(Action::Plot(one));
+        rig.act(Action::Plot(other));
+        let (page, onto) = (rig.active(), rig.item_of(one));
+        rig.page(Act::Put(Dragged::Item(rig.item_of(other)), page, Place::Join(onto)));
+        assert_eq!(rig.items(), [vec![one, other]]);
+        rig.arranged(one)
+    };
+    for of in Arrangement::ALL {
+        assert_eq!(joined(&mut rig, of, [p, q]), of);
+        // Heat maps would hide one another.
+        assert_eq!(joined(&mut rig, of, grids), of.in_bands());
+    }
+    // What is over something else has an x of its own whatever is set.
+    assert_eq!(joined(&mut rig, Arrangement::Together, [p, grids[0]]), Arrangement::StackedOwnX);
+    // A group stays as it is, dropped onto a plot too.
+    let own = Arrangement::TogetherOwnXY;
+    joined(&mut rig, own, [p, q]);
+    rig.app.settings.grouped.analysis = Arrangement::Stacked;
+    rig.act(Action::Plot(grids[0]));
+    let (page, onto) = (rig.active(), rig.item_of(grids[0]));
+    rig.page(Act::Put(Dragged::Item(rig.item_of(p)), page, Place::Join(onto)));
+    assert_eq!((rig.items(), rig.arranged(p)), (vec![vec![grids[0], p, q]], own));
 }
 
 /// The attributes of the images in an SVG that say where they are: x, y, width and height.

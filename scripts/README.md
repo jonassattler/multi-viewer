@@ -26,7 +26,7 @@ In the folder *Standard Tools* of each kind are those that come with the viewer:
 |---|---|
 | [`timeseries`](timeseries/README.md#the-standard-tools) | Clean, Derivative, Formula, Frequency filter, Integral, Moving window, Resample |
 | [`analysis`](analysis/README.md#the-standard-tools) | Correlation, Histogram, Over another series, Spectrogram, Spectrum |
-| [`highlights`](highlights/README.md#the-standard-tools) | Beyond limit, Events, Extremes, Gaps, Peaks |
+| [`highlights`](highlights/README.md#the-standard-tools) | Beyond limit, Events, Extremes, Gaps, Gaps in all series, Peaks |
 | [`kpi`](kpi/README.md#the-standard-tools) | Beyond limit, Comparison, File overview, Group overview, Statistics, Time in zones |
 
 They are few, and made to be set: what stands beside a mark and where, a limit in values or in
@@ -75,7 +75,7 @@ is made. It finds them by what is said in them, too, so a good description is wo
 | `NAME` | What the menus call it. Required. |
 | `process(series, ...)` | What makes the result. Required. Each setting is an argument of it. |
 | `SETTINGS` | A dict of the settings and their defaults. |
-| `INPUT` | What it takes: `"series"`, a time series, unless it says otherwise; `"analysis"`, what an analysis made; or `"any"`. For analyses and highlights. [KPI scripts](kpi/README.md) take a `"series"`, a `"group"` or a `"file"`, and [highlights](highlights/README.md#of-a-group-or-a-file) can be of the last two as well. |
+| `INPUT` | What it takes: `"series"`, a time series, unless it says otherwise; `"analysis"`, what an analysis made; or `"any"`. For analyses and highlights. [KPI scripts](kpi/README.md) take a `"series"`, a `"group"` or a `"file"`, and [highlights](highlights/README.md#of-a-group-or-a-file) can be of the last two as well. What works for both of these takes a `"group or file"`. |
 | `ATTACH` | `"time"`: its highlights are shown on every plot over time. For [highlights](highlights/README.md). |
 | `TRANSLATIONS` | What all of this is called [in other languages](#in-other-languages). |
 | `AI_GENERATED` | That an AI wrote it, and which: `"<model>, <date>"`. The viewer writes this line itself. |

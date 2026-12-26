@@ -15,6 +15,8 @@ use crate::tr;
 /// The dialog while it is open.
 pub struct Derive {
     source: MadeOf,
+    /// What it is made of besides, each on its own.
+    others: Vec<MadeOf>,
     /// The scripts, and the one that is picked.
     pub browse: Browse,
     /// Whose settings these are, by its key.
@@ -55,6 +57,7 @@ impl Derive {
     pub fn new(source: MadeOf, kinds: &[ScriptKind]) -> Derive {
         Derive {
             source,
+            others: Vec::new(),
             browse: Browse::new(kinds),
             of: None,
             settings: Changed::new(),
@@ -63,6 +66,13 @@ impl Derive {
             to_all: false,
             enter: false,
         }
+    }
+
+    /// The same for several, of which the first is the one whose series and times are offered.
+    pub fn of(sources: Vec<MadeOf>, kinds: &[ScriptKind]) -> Option<Derive> {
+        let mut sources = sources.into_iter();
+        let first = Derive::new(sources.next()?, kinds);
+        Some(Derive { others: sources.collect(), ..first })
     }
 
     /// Have the settings of the script that is picked: they are at its defaults if it is another one.
@@ -112,7 +122,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     let app_ref = &*app;
     let modal = carbon::modal(ctx, "start postprocessing", width, |ui| {
         carbon::modal_body(ui, tr!("post-start"), |ui| {
-            geom.source = made_of(ui, app_ref, draft.source);
+            geom.source = made_of(ui, app_ref, draft.source, &draft.others);
             ui.add_space(8.0);
             let all = app_ref.scripts_for(draft.source);
             draft.enter |= draft.browse.head(ui, &all, &mut geom.list).entered;
@@ -160,7 +170,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
                 let kind = app.post.script(&order.script).map(|s| s.kind);
                 app.act(match draft.to_all && kind == Some(ScriptKind::Kpi) {
                     true => Action::AddOrders(app.orders_for_all(&order)),
-                    false => Action::AddOrder(order),
+                    false => Action::AddOrders(app.orders_beside(&order, draft.others)),
                 });
             }
         }
@@ -170,8 +180,8 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
 }
 
 /// What something is made of, over all else: its name, what it is, and where it is from. It looks as
-/// the row that is selected in the list of the series does.
-fn made_of(ui: &mut Ui, app: &App, source: MadeOf) -> Rect {
+/// the row that is selected in the list of the series does. Of several the first is named.
+fn made_of(ui: &mut Ui, app: &App, source: MadeOf, others: &[MadeOf]) -> Rect {
     const HIGH: f32 = 56.0;
     let t = carbon::of(ui);
     let size = vec2(ui.available_width(), HIGH);
@@ -205,7 +215,10 @@ fn made_of(ui: &mut Ui, app: &App, source: MadeOf) -> Rect {
         carbon::paint_centred(ui.painter(), at, rect.top() + 16.0, galley, 0.0, t.text_helper);
     }
     let unit = source.series().and_then(|key| app.info(key)).map_or("", |s| s.unit.label());
-    let name = app.source_name(source).with(&crate::units::in_brackets(unit));
+    let mut name = app.source_name(source).with(&crate::units::in_brackets(unit));
+    if !others.is_empty() {
+        name = name.with(&format!(" +{}", others.len()));
+    }
     line(rect.top() + 37.0, &name, carbon::semibold(16.0), t.text_primary, right);
     response.hint(name);
     rect

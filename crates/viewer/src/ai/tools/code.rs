@@ -78,8 +78,8 @@ pub static TOOLS: &[Tool] = &[
                 - highlights: a list of {\"x\": time or (from, to), \"y\": value or (from, to), \
                 \"label\": \"short\", \"note\": \"longer\"}, with x or y or both. \"color\" only \
                 where colours tell kinds apart: a whole number, the same for all of a kind, a name \
-                as \"Dark Blue\" or \"#FF8800\". With INPUT = \"group\" or \"file\" they are times, x \
-                alone, of all that is in it\n\
+                as \"Dark Blue\" or \"#FF8800\". With INPUT = \"group\", \"file\" or \
+                \"group or file\" they are times, x alone, of all that is in it\n\
                 - timeseries: an array as long as series.values, or {\"values\", \"time\", \"unit\"}\n\
                 - analysis: {\"x\", \"y\", \"x_label\", \"x_unit\", \"label\", \"unit\"}, or \
                 {\"edges\", \"counts\", ...}, or a heat map {\"x\", \"y\", \"z\", ...}\n\

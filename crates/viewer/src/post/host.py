@@ -73,8 +73,8 @@ DRAFT = "draft:"
 AI_LINE = re.compile(rb"^AI_GENERATED[ \t]*=[ \t]*(.*?)[ \t]*(?:\r?\n(?:\r?\n)?|\Z)", re.MULTILINE)
 INPUTS = ("series", "analysis", "any")
 # What KPIs can be of, and highlights besides.
-KPI_INPUTS = ("series", "group", "file")
-HIGHLIGHT_INPUTS = INPUTS + ("group", "file")
+KPI_INPUTS = ("series", "group", "file", "group or file")
+HIGHLIGHT_INPUTS = INPUTS + ("group", "file", "group or file")
 # What the viewer calls the colours that highlights can have: main() is told.
 COLORS = ()
 

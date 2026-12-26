@@ -14,6 +14,7 @@ it is made for:
 | `INPUT = "any"` | Either of these |
 | `INPUT = "group"` | A [group of a file](#of-a-group-or-a-file) with all that is in it, such as one run of several |
 | `INPUT = "file"` | A whole file |
+| `INPUT = "group or file"` | Either of these two |
 
 ```python
 # highlights/standstill.py
@@ -141,7 +142,8 @@ the viewer picked.
 ## Of a group or a file
 
 With `INPUT = "group"` or `"file"` a script is given a group, or the whole file, as [KPI
-scripts](../kpi/README.md#what-it-takes) are, and marks what it finds in several series together. It is
+scripts](../kpi/README.md#what-it-takes) are, and marks what it finds in several series together. One
+that only goes through what `find("*")` returns works with both, and says so with `"group or file"`. It is
 offered under the row of a group or a file, and with a right click there under *Detailed Post
 Processing*.
 
@@ -203,6 +205,7 @@ that to the viewer and to you.
 | `events.py` | Where the series turns, crosses a value or changes, such as a gear. Up and down have a color each, and so has every value it changes to. *Mark as* stretch has each go on until the next. |
 | `extremes.py` | The highest and the lowest value, the mean and the median, in one color or in one each |
 | `gaps.py` | Where nothing was recorded or a value is frozen, attached to time. Of both together each kind has its color. |
+| `gaps_in_all.py` | The gaps of every series in a group or a file with at least two samples, each with the name of its series beside it. Gaps that several series have at the same time are one mark with all their names, unless *At once as one* is off. *Look for* finds NaN or infinite values instead. |
 | `peaks.py` | The highest or the lowest peaks, of a series or of an analysis, in one color or in one each |
 
 What stands beside a mark is up to you. *Label* and *Note* are texts in which `{...}` is filled in:

@@ -138,6 +138,14 @@ impl App {
         }
     }
 
+    /// Arrange a group that was just made of two plots, as far as heat maps can be.
+    fn arrange_joined(&mut self, id: ItemId, of: Arrangement) {
+        let Some(item) = self.analysis.pages.item(id) else { return };
+        let lines = item.members.iter().filter(|&&key| !self.is_grid(key)).count();
+        let of = if lines < 2 { of.in_bands() } else { of };
+        self.analysis.pages.arrange(id, of);
+    }
+
     /// Give each plot of a group an x of its own where they are not over the same.
     fn tell_x_apart(&mut self, id: ItemId) {
         let Some(item) = self.analysis.pages.item(id) else { return };
@@ -171,6 +179,7 @@ impl App {
 
     pub(crate) fn act_on_page(&mut self, act: Act) {
         let room = self.analysis.room().unwrap_or(ROOM);
+        let usual = self.settings.grouped.analysis;
         let pages: &mut Pages = &mut self.analysis.pages;
         match act {
             Act::Add => {
@@ -187,8 +196,17 @@ impl App {
                         return;
                     }
                 }
+                let made = match place {
+                    Place::Join(onto) => self.analysis.pages.arrangement_joined(what, onto, usual),
+                    _ => None,
+                };
                 match self.analysis.pages.drop(what, page, place, room) {
-                    Ok(id) => self.tell_x_apart(id),
+                    Ok(id) => {
+                        if let Some(made) = made {
+                            self.arrange_joined(id, made);
+                        }
+                        self.tell_x_apart(id);
+                    }
                     Err(why) => self.notify(why.says(Holds::Plots), false),
                 }
             }

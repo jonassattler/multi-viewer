@@ -169,6 +169,8 @@ pub enum Action {
     AliasDialog(Named),
     /// Open the dialog of *Detailed Post Processing*, with only scripts of a kind listed at first.
     DeriveDialog(MadeOf, Option<ScriptKind>),
+    /// The same for several at once, of one kind.
+    DeriveDialogFor(Vec<MadeOf>, Option<ScriptKind>),
     /// What a series' Plot Options set.
     SetStyle(SeriesKey, LineStyle),
     /// The colour a series or highlights are drawn in, or another than they have.
@@ -1394,7 +1396,7 @@ impl App {
                         return;
                     }
                 }
-                if self.pane.model.drop(dragged, target) {
+                if self.pane.model.drop(dragged, target, self.settings.grouped.over_time) {
                     self.pane.reveal = match dragged {
                         Dragged::Series(k) | Dragged::Member(_, k) => self.pane.model.item_of(k),
                         Dragged::Item(id) => self.pane.model.item(id).map(|i| i.id),
@@ -1462,11 +1464,14 @@ impl App {
             }
             Action::SetAlias(what, alias) => self.aliases.set(what, alias),
             Action::DeriveDialog(source, kind) => {
+                self.apply(Action::DeriveDialogFor(vec![source], kind));
+            }
+            Action::DeriveDialogFor(sources, kind) => {
                 self.want_scripts();
                 // In the tab of the KPIs these are what is looked for.
                 let kind = kind.or(self.on_kpis().then_some(ScriptKind::Kpi));
                 let kinds: Vec<ScriptKind> = kind.into_iter().collect();
-                self.post.derive = Some(post::derive::Derive::new(source, &kinds));
+                self.post.derive = post::derive::Derive::of(sources, &kinds);
             }
             Action::AliasDialog(what) => {
                 let alias = self.aliases.of(what).unwrap_or_default().to_owned();
