@@ -2,12 +2,13 @@
 beside each stretch: its highest value, how long it lasts, or any text.
 
 Two stretches with less than the pause between them are one, and those shorter than the least
-duration are left out. A band is what is between the limit and the other limit.
+duration are left out. A band is what is between the limit and the other limit. What is above can be
+in another color than what is below, or each stretch in one of its own.
 """
 
 import numpy as np
 
-from _shared import besides, beyond, few, fill, readable, stretches
+from _shared import DOWN, UP, besides, beyond, few, fill, readable, stretches
 
 NAME = "Beyond limit"
 SETTINGS = {
@@ -22,6 +23,7 @@ SETTINGS = {
     "label_at": ["the stretch", "start", "middle", "end", "highest", "lowest", "nowhere"],
     "note": "{duration} {time_unit} long, {lowest} to {highest} {unit}",
     "show_limit": True,
+    "colors": ["one color", "above and below", "each its own"],
 }
 
 
@@ -32,10 +34,16 @@ def process(series, limit, look, other_limit, limits_are, pause, at_least, **mor
     few(len(first), "stretches", "set a pause, or a least duration")
 
     unit = readable(series.unit)
+    sides = more["colors"] == "above and below"
     found = []
     if more["show_limit"]:
         for v in limits:
-            found.append({"y": v, "label": fill("Limit {limit} {unit}", limit=v, unit=unit)})
+            line = {"y": v, "label": fill("Limit {limit} {unit}", limit=v, unit=unit)}
+            if sides:
+                # The lower one of two is what something can be below.
+                low = look == "below" or (len(limits) == 2 and v == limits[0])
+                line["color"] = DOWN if low else UP
+            found.append(line)
     for n, (a, b) in enumerate(zip(first, last), 1):
         inside = values[a : b + 1]
         high, low = a + int(np.nanargmax(inside)), a + int(np.nanargmin(inside))
@@ -56,8 +64,23 @@ def process(series, limit, look, other_limit, limits_are, pause, at_least, **mor
             "other_limit": limits[-1],
             "name": series.name,
         }
-        found += marked(series, a, b, high, low, says, look, **more)
+        color = None
+        if more["colors"] == "each its own":
+            color = n
+        elif sides:
+            color = side(look, values[high], values[low], limits)
+        found += [dict(m, color=color) for m in marked(series, a, b, high, low, says, look, **more)]
     return found
+
+
+def side(look, highest, lowest, limits):
+    """The color of a stretch by where it is: one that is on both sides of the band is where it is the
+    farthest from that, and one inside of it on neither."""
+    if look == "inside the band":
+        return None
+    if look == "outside the band":
+        return UP if highest - limits[1] >= limits[0] - lowest else DOWN
+    return UP if look == "above" else DOWN
 
 
 def marked(series, a, b, high, low, says, look, mark, label, label_at, note, **_):
@@ -150,6 +173,13 @@ TRANSLATIONS = {
                 "name": "Show the limit",
                 "description": "Draw the limit as a line, or both limits of a band.",
             },
+            "colors": {
+                "name": "Colors",
+                "description": (
+                    "One for all, which can be chosen in the list; one for what is above and another "
+                    "for what is below, the limits too; or one for each stretch."
+                ),
+            },
         },
     },
     "de": {
@@ -162,7 +192,8 @@ TRANSLATIONS = {
         "notes": (
             "Zwei Abschnitte, zwischen denen weniger als die Pause liegt, gelten als einer; "
             "kürzere als die Mindestdauer entfallen. Ein Band ist der Bereich zwischen den beiden "
-            "Grenzwerten."
+            "Grenzwerten. Was darüber liegt, kann eine andere Farbe haben als das, was darunter "
+            "liegt, oder jeder Abschnitt eine eigene."
         ),
         "settings": {
             "limit": {
@@ -256,6 +287,18 @@ TRANSLATIONS = {
             "show_limit": {
                 "name": "Grenzwert anzeigen",
                 "description": "Zeichnet den Grenzwert als Linie, oder beide Grenzen eines Bandes.",
+            },
+            "colors": {
+                "name": "Farben",
+                "description": (
+                    "Eine für alle, die in der Liste gewählt werden kann; je eine für darüber und "
+                    "darunter, auch für die Grenzwerte; oder eine für jeden Abschnitt."
+                ),
+                "choices": {
+                    "one color": "eine Farbe",
+                    "above and below": "darüber und darunter",
+                    "each its own": "jeweils eigene",
+                },
             },
         },
         "results": {"Limit {}": "Grenzwert {}", "{} long, {} to {}": "{} lang, {} bis {}"},

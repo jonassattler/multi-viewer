@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use tsmodel::{Dataset, DatasetHandle, GroupId, SeriesId, TimeBase, TimeBaseId, Unit};
+use tsmodel::{
+    Dataset, DatasetHandle, GroupId, Quantity, SeriesId, SeriesInfo, TimeBase, TimeBaseId, Unit,
+};
 
 use super::asked::{is_in, Asked, File};
 use super::made::{
@@ -19,8 +21,9 @@ use super::{
     file_of, shown, spoken, Changed, Failure, Input, Kind, Registry, Script, ScriptKind, Setting,
     Translations,
 };
-use crate::app::{App, SeriesData};
+use crate::app::{App, LineColour, SeriesData};
 use crate::files::{FileId, Jobs, Msg, SeriesKey};
+use crate::geo::PathKey;
 use crate::i18n::{self, Lang, Spoken};
 use crate::names::Named;
 use crate::tr;
@@ -36,7 +39,8 @@ const STILL: Duration = Duration::from_millis(250);
 pub enum MadeOf {
     /// A series of a file, or what another script made.
     Series(SeriesKey),
-    /// A group of a file with all that is in it, or all of a file: only KPIs are of those.
+    /// A group of a file with all that is in it, or all of a file: only KPIs and highlights are of
+    /// those.
     Group(FileId, GroupId),
     File(FileId),
 }
@@ -231,7 +235,16 @@ impl Derived {
 
     pub fn highlights(&self) -> &[Highlight] {
         match &self.output {
-            Output::Highlights(all) => all,
+            Output::Highlights(all, _) => all,
+            _ => &[],
+        }
+    }
+
+    /// The colours that the script gives its highlights, each once: None stands for that of the
+    /// result, which those have that it says nothing of. Nothing if it leaves all to the viewer.
+    pub fn colours(&self) -> &[Option<LineColour>] {
+        match &self.output {
+            Output::Highlights(_, colours) => colours,
             _ => &[],
         }
     }
@@ -246,7 +259,7 @@ impl Derived {
 
     pub(crate) fn all_highlights(&self) -> Option<&Arc<[Highlight]>> {
         match &self.output {
-            Output::Highlights(all) => Some(all),
+            Output::Highlights(all, _) => Some(all),
             _ => None,
         }
     }
@@ -612,12 +625,63 @@ impl App {
     /// Whether what a script of this kind makes of something can be of the time window alone.
     pub fn can_be_limited(&self, kind: ScriptKind, source: MadeOf) -> bool {
         match kind {
-            ScriptKind::Analysis | ScriptKind::Highlight => {
-                self.input_of(source) == Some(Input::Series)
-            }
+            ScriptKind::Analysis => self.input_of(source) == Some(Input::Series),
+            ScriptKind::Highlight => self.is_over_time(source),
             ScriptKind::Kpi => true,
             ScriptKind::TimeSeries => false,
         }
+    }
+
+    /// Whether what is found in something is at some time: in all but what an analysis made.
+    pub fn is_over_time(&self, source: MadeOf) -> bool {
+        self.input_of(source).is_some_and(|input| input != Input::Analysis)
+    }
+
+    /// Whether a series is the one a script was run on, or over time and in the group or the file it
+    /// was run on, or made from one that is.
+    pub(crate) fn is_within(&self, key: SeriesKey, of: MadeOf) -> bool {
+        let (file, group) = match of {
+            MadeOf::Series(source) => return key == source,
+            MadeOf::Group(file, group) => (file, Some(group)),
+            MadeOf::File(file) => (file, None),
+        };
+        let root = self.root_series(key).filter(|root| root.file == file);
+        let Some((root, ds)) = root.zip(self.dataset(file)) else { return false };
+        let inside = |group| ds.series(root.series).is_some_and(|s| is_in(ds, s, group));
+        self.kind_of(key) == ScriptKind::TimeSeries && group.is_none_or(inside)
+    }
+
+    /// The series of numbers in a group or a file, but for its times.
+    fn series_within(&self, of: MadeOf) -> impl Iterator<Item = &SeriesInfo> {
+        let ds = self.dataset(of.file());
+        let all = ds.into_iter().flat_map(|ds| ds.series.iter().map(move |s| (ds, s)));
+        let inside = move |ds: &Dataset, s: &SeriesInfo| match of {
+            MadeOf::Series(key) => s.id == key.series,
+            MadeOf::Group(_, group) => is_in(ds, s, group),
+            MadeOf::File(_) => true,
+        };
+        let numbers = |s: &SeriesInfo| s.dtype.is_plottable() && !s.is_master;
+        all.filter(move |(ds, s)| numbers(s) && inside(ds, s)).map(|(_, s)| s)
+    }
+
+    /// The time that all series of a group or of a file have in common, if there is one. Those that
+    /// have none, and are only numbered, do not count.
+    pub fn common_time(&self, of: MadeOf) -> Option<TimeBaseId> {
+        let ds = self.dataset(of.file())?;
+        let timed = |base: &TimeBaseId| {
+            ds.time_base(*base).is_some_and(|base| base.quantity == Quantity::Time)
+        };
+        let mut all = self.series_within(of).map(|s| s.time_base).filter(timed);
+        let first = all.next()?;
+        all.all(|base| base == first).then_some(first)
+    }
+
+    /// Whether some of a group or of a file was recorded on a path.
+    pub(crate) fn was_on(&self, of: MadeOf, path: &PathKey) -> bool {
+        let there = |s: &SeriesInfo| {
+            self.position(path.file, s.time_base).is_some_and(|on| *on == path.channels)
+        };
+        of.file() == path.file && self.series_within(of).any(there)
     }
 
     /// The series of a source's file out of some that is the nearest to it: in the innermost of the
@@ -695,6 +759,11 @@ impl App {
         let ds = self.dataset(source.file())?;
         let blank = blank(ds.origin.clone(), ds.start_time_ns, "");
         let limited = self.can_be_limited(script.kind, source);
+        // What is found in all of a group is at the time that all of it has.
+        let attach = match input {
+            Input::Group | Input::File => script.attach || self.common_time(source).is_some(),
+            _ => script.attach && input == Input::Series,
+        };
         let id = self.new_id();
         self.post.results.push(Derived {
             id,
@@ -712,7 +781,7 @@ impl App {
             failure: None,
             placed: Placed::default(),
             shown: true,
-            attach: script.attach && input == Input::Series,
+            attach,
             version: String::new(),
             window: None,
             alias: None,
@@ -809,7 +878,7 @@ impl App {
     /// Show highlights on every plot over time, or on those of their source alone. What an
     /// analysis is over is no time.
     pub(crate) fn attach_highlights(&mut self, id: FileId, yes: bool) {
-        let timed = self.result(id).is_some_and(|d| self.input_of(d.source) == Some(Input::Series));
+        let timed = self.result(id).is_some_and(|d| self.is_over_time(d.source));
         let found = self.result_mut(id).filter(|d| timed && d.kind == ScriptKind::Highlight);
         if let Some(d) = found {
             d.attach = yes;

@@ -1260,6 +1260,9 @@ fn told(app: &App, id: FileId, offset: usize, limit: usize) -> Step {
                             out.insert(name.into(), json!(text.as_str()));
                         }
                     }
+                    if let Some(colour) = h.colour {
+                        out.insert("color".into(), json!(colour.said()));
+                    }
                     if let (Some(places), Some(x)) = (&places, h.x) {
                         let place = match x {
                             Span::At(t) => places.at(t),

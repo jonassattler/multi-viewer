@@ -48,9 +48,11 @@ pub struct Drawn {
 /// From when to when what is highlighted of a path was, but for what is only a moment, and in what
 /// colour it is on a dark ground or on a light one.
 pub(super) fn spans(s: &Shown, dark: bool) -> impl Iterator<Item = ([f64; 2], Color32)> + '_ {
-    let all = s.groups.iter().map(move |group| (group.look(dark).ink, group));
-    let all = all.flat_map(|(ink, group)| group.each().map(move |(.., span)| (span, ink)));
-    all.filter_map(|(span, ink)| match span {
+    let of = move |group: &'_ highlights::Group| {
+        let one = |(_, h, span)| (span, group.look(h, dark).ink);
+        group.each().map(one).collect::<Vec<_>>()
+    };
+    s.groups.iter().flat_map(of).filter_map(|(span, ink)| match span {
         Span::From(a, b) => Some(([a, b], ink)),
         Span::At(_) => None,
     })
@@ -142,7 +144,7 @@ pub(super) fn paint(
                 continue;
             }
             let way = way(&s.track, time, at, place);
-            let look = group.look(dark);
+            let look = group.look(h, dark);
             let ink = match (s.window[0]..=s.window[1]).contains(&time) {
                 true => look.ink,
                 false => t.background.lerp_to_gamma(look.ink, FAINT),

@@ -20,10 +20,11 @@ SETTINGS = {
     "mark": ["point", "line"],
     "label": "",
     "note": "Peak {n}: {value} {unit} at {at} {x_unit}",
+    "colors": ["one color", "each its own"],
 }
 
 
-def process(given, count, look_for, apart, apart_in, least_height, mark, label, note):
+def process(given, count, look_for, apart, apart_in, least_height, mark, label, note, colors):
     if given.kind == "heat map":
         raise ValueError("a heat map has no peaks")
     known = np.isfinite(given.x) & np.isfinite(given.y)
@@ -57,6 +58,7 @@ def process(given, count, look_for, apart, apart_in, least_height, mark, label, 
             "name": given.name,
         }
         out = {"x": x[i], "label": fill(label, **says), "note": fill(note, **says)}
+        out["color"] = n if colors == "each its own" else None
         return dict(out, y=y[i]) if mark == "point" else out
 
     return [marked(n, i) for n, i in enumerate(found, 1)]
@@ -102,6 +104,13 @@ TRANSLATIONS = {
                     "What is said besides, where there is room for it and under the pointer. The "
                     "same is filled in as in the label. The usual note is left out beside a label "
                     "of your own."
+                ),
+            },
+            "colors": {
+                "name": "Colors",
+                "description": (
+                    "One for all, which can be chosen in the list; or one for each, which the first, "
+                    "the second and so on have in every series and every analysis."
                 ),
             },
         },
@@ -161,6 +170,14 @@ TRANSLATIONS = {
                     "dasselbe eingesetzt wie in der Beschriftung. Neben einer eigenen Beschriftung "
                     "entfällt der voreingestellte Hinweis."
                 ),
+            },
+            "colors": {
+                "name": "Farben",
+                "description": (
+                    "Eine für alle, die in der Liste gewählt werden kann; oder jeweils eine eigene, "
+                    "die erste, zweite und so weiter in jeder Zeitreihe und Analyse dieselbe."
+                ),
+                "choices": {"one color": "eine Farbe", "each its own": "jeweils eigene"},
             },
         },
         "results": {"Peak {}: {} at {}": "Spitze {}: {} bei {}"},

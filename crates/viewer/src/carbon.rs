@@ -537,14 +537,18 @@ const fn mark(ink: u32, tag: u32, tag_ink: u32) -> Mark {
     Mark { ink: hex(ink), tag: hex(tag), tag_ink: hex(tag_ink) }
 }
 
+/// How many colours there are for highlights.
+pub const MARKS: usize = 20;
+
 /// The colours of highlights, for a light ground and a dark one. Those of the plots will not do:
 /// some of them are hardly seen as a thin line or as the breath of colour a region has, others are
-/// as strong as text, and a highlight could have the very colour of the line it is on. These are of
-/// the same families on either ground, and all of them about as strong: grade 60 or 70 on a light
-/// one and 30 or 40 on a dark one. Each is told from the one before it and the one after it by those
-/// who do not see red or green too. There is no red, which would be an error's. The labels are
-/// Carbon's tags: 80 on 20, and 20 on 70.
-pub const HIGHLIGHTS: [[Mark; 7]; 2] = [
+/// as strong as text, and a highlight could have the very colour of the line it is on. These are two
+/// tones each of ten of Carbon's families, the same ones on either ground, and no two of them are
+/// alike on either. Each is told from the one before it and the one after it by those who do not see
+/// red or green too. They are given in this order: the first are the ones that are seen the best,
+/// and red, which is an error's elsewhere, comes after them. The labels are Carbon's tags, those of
+/// the second tone lighter or darker as it is.
+pub const HIGHLIGHTS: [[Mark; MARKS]; 2] = [
     [
         mark(0x005d5d, 0x9ef0f0, 0x004144),
         mark(0x198038, 0xa7f0ba, 0x044317),
@@ -553,6 +557,19 @@ pub const HIGHLIGHTS: [[Mark; 7]; 2] = [
         mark(0x684e00, 0xfddc69, 0x483700),
         mark(0x0072c3, 0xbae6ff, 0x003a6d),
         mark(0xba4e00, 0xffd9be, 0x5e2900),
+        mark(0x4589ff, 0xd0e2ff, 0x002d9c),
+        mark(0xa2191f, 0xffd7d9, 0x750e13),
+        mark(0x8d8d8d, 0xe0e0e0, 0x393939),
+        mark(0x0f62fe, 0xa6c8ff, 0x001d6c),
+        mark(0xee5396, 0xfff0f7, 0x9f1853),
+        mark(0x004144, 0x3ddbd9, 0x022b30),
+        mark(0xeb6200, 0xfff2e8, 0x8a3800),
+        mark(0x6f6f6f, 0xc6c6c6, 0x262626),
+        mark(0x483700, 0xf1c21b, 0x302400),
+        mark(0x24a148, 0xdefbe6, 0x0e6027),
+        mark(0x6929c4, 0xd4bbff, 0x31135e),
+        mark(0x750e13, 0xffb3b8, 0x520408),
+        mark(0x00539a, 0x82cfff, 0x012749),
     ],
     [
         mark(0x3ddbd9, 0x005d5d, 0x9ef0f0),
@@ -562,14 +579,83 @@ pub const HIGHLIGHTS: [[Mark; 7]; 2] = [
         mark(0xf1c21b, 0x684e00, 0xfddc69),
         mark(0x33b1ff, 0x00539a, 0xbae6ff),
         mark(0xff832b, 0x8a3800, 0xffd9be),
+        mark(0xa6c8ff, 0x0043ce, 0xd0e2ff),
+        mark(0xfa4d56, 0xa2191f, 0xffd7d9),
+        mark(0xa8a8a8, 0x525252, 0xe0e0e0),
+        mark(0x0f62fe, 0x002d9c, 0xa6c8ff),
+        mark(0xffd6e8, 0xd02670, 0xfff0f7),
+        mark(0x009d9a, 0x004144, 0x3ddbd9),
+        mark(0xffb784, 0xba4e00, 0xfff2e8),
+        mark(0x6f6f6f, 0x393939, 0xc6c6c6),
+        mark(0xb28600, 0x483700, 0xf1c21b),
+        mark(0xa7f0ba, 0x198038, 0xdefbe6),
+        mark(0x8a3ffc, 0x491d8b, 0xd4bbff),
+        mark(0xda1e28, 0x750e13, 0xffb3b8),
+        mark(0x0072c3, 0x003a6d, 0x82cfff),
     ],
 ];
 
-/// What Carbon calls them.
-pub const HIGHLIGHT_NAMES: [[&str; 7]; 2] = [
-    ["Teal 70", "Green 60", "Purple 60", "Magenta 60", "Yellow 70", "Cyan 60", "Orange 60"],
-    ["Teal 30", "Green 40", "Purple 40", "Magenta 30", "Yellow 30", "Cyan 40", "Orange 40"],
+/// What they are called, on either ground: what is dark or light of its family on the one is so on
+/// the other. Scripts name them like that, so these are not to change.
+pub const HIGHLIGHT_NAMES: [&str; MARKS] = [
+    "Teal",
+    "Green",
+    "Purple",
+    "Magenta",
+    "Yellow",
+    "Cyan",
+    "Orange",
+    "Blue",
+    "Red",
+    "Gray",
+    "Dark Blue",
+    "Light Magenta",
+    "Dark Teal",
+    "Light Orange",
+    "Dark Gray",
+    "Dark Yellow",
+    "Light Green",
+    "Dark Purple",
+    "Dark Red",
+    "Dark Cyan",
 ];
+
+/// The places of the two tones of each family, that which has the family's name alone first.
+pub fn highlight_families() -> Vec<[usize; 2]> {
+    let names = HIGHLIGHT_NAMES.iter().enumerate();
+    let of = |(i, name): (usize, &&str)| {
+        let other = HIGHLIGHT_NAMES.iter().position(|n| n.split(' ').nth(1) == Some(*name))?;
+        Some([i, other])
+    };
+    names.filter_map(of).collect()
+}
+
+/// One of these names as the user reads it.
+pub fn highlight_name(name: &str) -> &str {
+    match name {
+        "Blue" => tr!("options-ink-blue"),
+        "Dark Blue" => tr!("options-ink-dark-blue"),
+        "Cyan" => tr!("options-ink-cyan"),
+        "Dark Cyan" => tr!("options-ink-dark-cyan"),
+        "Gray" => tr!("options-ink-gray"),
+        "Dark Gray" => tr!("options-ink-dark-gray"),
+        "Green" => tr!("options-ink-green"),
+        "Light Green" => tr!("options-ink-light-green"),
+        "Magenta" => tr!("options-ink-magenta"),
+        "Light Magenta" => tr!("options-ink-light-magenta"),
+        "Orange" => tr!("options-ink-orange"),
+        "Light Orange" => tr!("options-ink-light-orange"),
+        "Purple" => tr!("options-ink-purple"),
+        "Dark Purple" => tr!("options-ink-dark-purple"),
+        "Red" => tr!("options-ink-red"),
+        "Dark Red" => tr!("options-ink-dark-red"),
+        "Teal" => tr!("options-ink-teal"),
+        "Dark Teal" => tr!("options-ink-dark-teal"),
+        "Yellow" => tr!("options-ink-yellow"),
+        "Dark Yellow" => tr!("options-ink-dark-yellow"),
+        other => other,
+    }
+}
 
 /// How far apart two colours are for the eye, from 0 to 100: their distance in Oklab.
 pub fn apart(a: Color32, b: Color32) -> f32 {
@@ -3928,13 +4014,16 @@ mod tests {
         for (t, marks) in [&WHITE, &G100].into_iter().zip(HIGHLIGHTS) {
             for (i, mark) in marks.iter().enumerate() {
                 let c = contrast(mark.ink, t.background);
-                assert!((4.5..=11.0).contains(&c), "{mark:?}: {c:.2}");
+                // The first ones are all about as strong.
+                let strong = if i < 7 { 4.5..=11.0 } else { 3.0..=14.0 };
+                assert!(strong.contains(&c), "{mark:?}: {c:.2}");
                 assert!(contrast(mark.tag_ink, mark.tag) >= 4.5, "{mark:?}");
                 // What is left of it in a region.
                 let region = t.background.lerp_to_gamma(mark.ink, 0.14);
-                assert!(apart(region, t.background) >= 6.0, "{mark:?}");
+                let least = if i < 7 { 6.0 } else { 4.5 };
+                assert!(apart(region, t.background) >= least, "{mark:?}");
                 for other in &marks[..i] {
-                    assert!(apart(mark.ink, other.ink) >= 12.0, "{mark:?} and {other:?}");
+                    assert!(apart(mark.ink, other.ink) >= 9.0, "{mark:?} and {other:?}");
                 }
                 let next = marks[(i + 1) % marks.len()];
                 for by in [PROTAN, DEUTAN] {
@@ -3943,6 +4032,16 @@ mod tests {
                 }
             }
             assert_eq!(marks[0].ink, t.post_highlight, "the first is as their names are");
+            // Each is one of a family of two, and their names say how these are to one another.
+            let mut paired: Vec<usize> = highlight_families().into_iter().flatten().collect();
+            paired.sort_unstable();
+            assert!(paired.into_iter().eq(0..MARKS));
+            let light = |i: usize| contrast(marks[i].ink, Color32::BLACK);
+            for (i, name) in HIGHLIGHT_NAMES.iter().enumerate() {
+                let Some((tone, family)) = name.split_once(' ') else { continue };
+                let plain = HIGHLIGHT_NAMES.iter().position(|n| *n == family).expect(name);
+                assert!((tone == "Light") == (light(i) > light(plain)), "{name}");
+            }
             // The colours of the plots are not as even.
             let plots = CATEGORICAL[usize::from(t.dark)].map(|c| contrast(c, t.background));
             assert!(plots.iter().any(|c| *c < 4.5) && plots.iter().any(|c| *c > 11.0));

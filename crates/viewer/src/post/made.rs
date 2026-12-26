@@ -6,8 +6,10 @@
 //! for them: its unit is that of the values, and its time base holds what they are over. Only the
 //! series of highlights and of KPIs are empty.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use egui::Color32;
 use serde_json::Value;
 use tsmodel::{
     Confidence, DType, Data, Dataset, DatasetHandle, F64s, Origin, Quantity, SeriesId, SeriesInfo,
@@ -16,6 +18,8 @@ use tsmodel::{
 
 use super::python::Message;
 use super::{Failure, ScriptKind, Translations};
+use crate::app::LineColour;
+use crate::carbon;
 use crate::i18n::Spoken;
 use crate::tr;
 use crate::units::{self, Measure};
@@ -84,6 +88,9 @@ pub struct Highlight {
     pub y: Option<Span>,
     pub label: Spoken,
     pub note: Spoken,
+    /// What the script has it drawn in, if it says that: one of the highlights' colours, or one of
+    /// its own.
+    pub colour: Option<LineColour>,
 }
 
 impl Highlight {
@@ -95,8 +102,65 @@ impl Highlight {
         let span = |key: &str| value.get(key).and_then(Span::from_json);
         let (x, y) = (span("x"), span("y"));
         x.or(y)?;
-        Some(Highlight { x, y, label: text("label"), note: text("note") })
+        Some(Highlight { x, y, label: text("label"), note: text("note"), colour: None })
     }
+}
+
+/// The places among the highlights' colours that numbers of a script stand for. One that is a place
+/// has that, whatever the others are, so that it is the same colour in all that scripts make. Of the
+/// others each has one that no other has, for as long as there are any.
+fn places(numbers: BTreeSet<i64>) -> BTreeMap<i64, usize> {
+    let n = carbon::MARKS;
+    let own = |number: i64| usize::try_from(number).ok().filter(|place| *place < n);
+    let mut taken = [false; carbon::MARKS];
+    numbers.iter().filter_map(|number| own(*number)).for_each(|place| taken[place] = true);
+    let place = |number: i64| {
+        let place = own(number).unwrap_or_else(|| {
+            let from = number.rem_euclid(n as i64) as usize;
+            (from..from + n).map(|i| i % n).find(|i| !taken[*i]).unwrap_or(from)
+        });
+        taken[place] = true;
+        (number, place)
+    };
+    numbers.into_iter().map(place).collect()
+}
+
+/// Highlights in the colours their script has given them.
+fn coloured(given: &[Value], words: &Translations) -> Vec<Highlight> {
+    let said = |h: &Value| h.get("color").cloned().unwrap_or_default();
+    let places = places(given.iter().filter_map(|h| said(h).as_i64()).collect());
+    let colour = |said: Value| match &said {
+        Value::Number(number) => Some(LineColour::Mark(*places.get(&number.as_i64()?)?)),
+        Value::String(name) => {
+            let place = carbon::HIGHLIGHT_NAMES.iter().position(|n| n == name)?;
+            Some(LineColour::Mark(place))
+        }
+        Value::Array(parts) => {
+            let part = |i: usize| u8::try_from(parts.get(i)?.as_u64()?).ok();
+            Some(LineColour::Custom(Color32::from_rgb(part(0)?, part(1)?, part(2)?)))
+        }
+        _ => None,
+    };
+    let one = |h| Some(Highlight { colour: colour(said(h)), ..Highlight::from_json(h, words)? });
+    given.iter().filter_map(one).collect()
+}
+
+/// What highlights are drawn in where their script says it: each colour once, those of the viewer in
+/// its order and then others as they come. None stands for the colour of the result, which those
+/// have that it says nothing of. Nothing if it says nothing at all.
+fn colours_of(all: &[Highlight]) -> Vec<Option<LineColour>> {
+    if all.iter().all(|h| h.colour.is_none()) {
+        return Vec::new();
+    }
+    let mut had = HashSet::new();
+    let each = all.iter().map(|h| h.colour).filter(|colour| had.insert(*colour));
+    let mut each: Vec<_> = each.collect();
+    each.sort_by_key(|colour| match colour {
+        None => 0,
+        Some(LineColour::Place(place) | LineColour::Mark(place)) => 1 + place,
+        Some(LineColour::Custom(_)) => usize::MAX,
+    });
+    each
 }
 
 /// A number with a name.
@@ -124,7 +188,8 @@ pub enum Output {
     #[default]
     Series,
     Analysis(Arc<Analysis>),
-    Highlights(Arc<[Highlight]>),
+    /// And the colours that their script gives them, if it does.
+    Highlights(Arc<[Highlight]>, Arc<[Option<LineColour>]>),
     Kpis(Arc<[Kpi]>),
 }
 
@@ -224,9 +289,9 @@ pub fn result(
         }
         ScriptKind::Highlight => {
             let given = answer.header.get("highlights").and_then(Value::as_array);
-            let given = given.into_iter().flatten().filter_map(|h| Highlight::from_json(h, words));
-            let all: Arc<[Highlight]> = given.collect();
-            (keep(nothing(&ds), Vec::new(), None)?, Output::Highlights(all))
+            let all = coloured(given.map_or(&[], Vec::as_slice), words);
+            let colours = colours_of(&all).into();
+            (keep(nothing(&ds), Vec::new(), None)?, Output::Highlights(all.into(), colours))
         }
         ScriptKind::Kpi => {
             let given = answer.header.get("kpis").and_then(Value::as_array);
@@ -502,13 +567,46 @@ mod tests {
         ]});
         let m = made(ScriptKind::Highlight, seconds_base("s"), Vec::new(), said).unwrap();
         assert_eq!(m.handle.dataset().validate(), Ok(()));
-        let Output::Highlights(all) = &m.output else { panic!("{:?}", m.output) };
-        assert_eq!(all.len(), 3);
+        let Output::Highlights(all, colours) = &m.output else { panic!("{:?}", m.output) };
+        assert_eq!((all.len(), colours.len()), (3, 0));
         assert_eq!((all[0].x, all[0].y), (Some(Span::At(1.5)), Some(Span::At(2.0))));
         assert_eq!((all[1].x, all[1].y), (None, Some(Span::At(3.0))));
         assert_eq!(all[2].x, Some(Span::From(1.0, 2.0)));
         // Turned round, it is still from the less to the more.
         assert_eq!(Span::From(1.0, 2.0).map(|v| -v), Span::From(-2.0, -1.0));
         assert_eq!(Span::From(1.0, 2.0).middle(), 1.5);
+    }
+
+    #[test]
+    fn highlights_have_the_colours_their_script_gives_them() {
+        let made = |given: Value| {
+            let one = |colour: &Value| json!({"x": 1.0, "color": colour});
+            let all: Vec<Value> = given.as_array().unwrap().iter().map(one).collect();
+            let said = json!({ "highlights": all });
+            let m = made(ScriptKind::Highlight, seconds_base("s"), Vec::new(), said).unwrap();
+            let Output::Highlights(all, colours) = m.output else { panic!("{:?}", m.output) };
+            (all.iter().map(|h| h.colour).collect::<Vec<_>>(), colours.to_vec())
+        };
+        let mark = |place| Some(LineColour::Mark(place));
+        let own = |r, g, b| Some(LineColour::Custom(Color32::from_rgb(r, g, b)));
+
+        // The same number is the same colour, in whatever order they come; each is there once.
+        let (all, each) = made(json!([3, 0, 3, null, 1]));
+        assert_eq!(all, [mark(3), mark(0), mark(3), None, mark(1)]);
+        assert_eq!(each, [None, mark(0), mark(1), mark(3)]);
+        // A name is a colour of the same ones, and what is made of red, green and blue is itself.
+        let names = carbon::HIGHLIGHT_NAMES;
+        let (all, each) = made(json!([[1, 2, 3], names[19], [250, 0, 9], names[4], [1, 2, 3]]));
+        assert_eq!(all, [own(1, 2, 3), mark(19), own(250, 0, 9), mark(4), own(1, 2, 3)]);
+        assert_eq!(each, [mark(4), mark(19), own(1, 2, 3), own(250, 0, 9)]);
+        // Numbers that are no places have one each that no other has, for as long as there are any.
+        let (all, each) = made(json!([-1, 19, 20, 40, 0, 1000, -7000]));
+        assert_eq!([all[1], all[4]], [mark(19), mark(0)]);
+        assert_eq!(each.len(), 7, "{all:?}");
+        let many: Vec<i64> = (100..100 + carbon::MARKS as i64).collect();
+        assert_eq!(made(json!(many)).1.len(), carbon::MARKS);
+        let (all, each) = made(json!((0..50).collect::<Vec<i64>>()));
+        assert_eq!((all.len(), each.len()), (50, carbon::MARKS));
+        assert_eq!(made(json!([i64::MIN, i64::MAX])).1.len(), 2);
     }
 }

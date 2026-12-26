@@ -40,8 +40,8 @@ of them was sampled at.
 - **KPIs:** numbers with names that a script makes of a series, of a group such as one run of
   several, or of a whole file. They are put side by side in tables, shown relative to one another,
   and drawn as bars or donuts.
-- **Highlights:** points, lines and stretches that a script finds, marked on the plots, the
-  timeline and the map.
+- **Highlights:** points, lines and stretches that a script finds in a series, a group or a file,
+  marked on the plots, the timeline and the map, in one color or in one for each kind.
 - **An AI beside the data,** if you connect one: ask in the *AI Chat* where values are large,
   or have it plot, derive, mark and compare for you. It works with models on your own computer
   and with those of a provider. What it made is labelled as AI wherever it is shown. See [AI
@@ -212,6 +212,7 @@ where the viewer has no letters for that.
 
 Click a series in the list and a line opens under it with what scripts can make of it: a time series
 or highlights in the *Time Series* and *Geospatial* tabs, an analysis as well in the *Analysis* tab.
+Under a group or a file it has highlights, for scripts that look at all that is in there.
 Each opens the menu of its scripts. The [Standard Tools](scripts/README.md#the-standard-tools) are
 there from the start: where there is no scripts folder, the viewer makes one with them in it. It never
 touches one that is there, and *Add Standard Tools* in the same menu puts those into it that are
@@ -223,16 +224,24 @@ what it is:
 | Blue | A time series, plotted wherever the series can be |
 | Magenta | An analysis, plotted in the *Analysis* tab |
 | Purple | KPIs, in the tables of the *KPIs* tab |
-| Teal | Highlights, drawn on what they were made from in a colour of their own |
+| Teal | Highlights, drawn on what they were made from in colours of their own |
 
 In the same colors is what a script made in the name of a series, wherever that is written: on a
 plot, in a menu, in a legend or a picture. The hint of a plot's name says of which times it is.
 
 Highlights get a colour each, as time series do, which is before their name in the list and on the
-plots, the timeline and the map. There are seven for them, each with a shade for the light theme and
-one for the dark one, all of them about as easy to see. They are given none that is hard to tell from
+plots, the timeline and the map. There are twenty for them, each with a shade for the light theme and
+one for the dark one, and no two are alike in either. They are given none that is hard to tell from
 the line or the path they are on. A right click on them in the list has *Different Color* and *Choose
 Color*.
+
+A script can also [say itself](scripts/highlights/README.md#colors) which colour each of its highlights
+has, to tell gears or kinds of events apart. All of them are in the dot before their name then, and only
+the script and its settings change them.
+
+Highlights of a group or a file are on every plot over time if all that is in there has one time in
+common, and otherwise on the plots of what is in there. *Attach to Time* and *Detach from Time*, with a
+right click on them, change that.
 
 Drag what a script made to have it anywhere in the list: before or after another, or under another
 series, a group or a file. That changes where it is listed, and not what it is made from. *Move Back

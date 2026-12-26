@@ -21,7 +21,7 @@ use crate::geo::PathKey;
 use crate::i18n::in_text;
 use crate::names::Name;
 use crate::pixels::{self, Pixels};
-use crate::post::{Derived, Highlight, ScriptKind, Span};
+use crate::post::{Derived, Highlight, MadeOf, ScriptKind, Span};
 use crate::slider::{Slider, STEP_INSET};
 
 /// How far from what is marked the pointer may be to be on it, in points.
@@ -42,7 +42,8 @@ pub(crate) struct Group {
     over: bool,
     /// An AI had a part in them, which each says.
     ai: bool,
-    /// What they are drawn in, on a light ground and on a dark one.
+    /// What those are drawn in that their script gives no colour, on a light ground and on a dark
+    /// one.
     looks: [Mark; 2],
     /// A place of theirs in the plot's: multiplied by the first, and the second added.
     x: [f64; 2],
@@ -66,9 +67,9 @@ impl Group {
         }
     }
 
-    /// What they are drawn in on a dark ground, or on a light one.
-    pub fn look(&self, dark: bool) -> Mark {
-        self.looks[usize::from(dark)]
+    /// What one of them is drawn in on a dark ground, or on a light one.
+    pub fn look(&self, h: &Highlight, dark: bool) -> Mark {
+        h.colour.map_or(self.looks[usize::from(dark)], |colour| colour.mark(dark))
     }
 
     /// Where one is on the plot: what it says of the axes that count.
@@ -83,11 +84,6 @@ impl Group {
         let one = |(n, h)| Some(((self.of, n), h, self.place(h).0?));
         self.all.iter().enumerate().filter_map(one)
     }
-
-    /// When they are: the marks of the timeline.
-    pub fn times(&self) -> impl Iterator<Item = Span> + '_ {
-        self.all.iter().filter_map(|h| self.place(h).0)
-    }
 }
 
 impl App {
@@ -97,8 +93,8 @@ impl App {
         results.filter(|d| d.kind == ScriptKind::Highlight && d.shown && !d.highlights().is_empty())
     }
 
-    /// The highlights of a plot with these series: those found in one of them, and with `timed`
-    /// those attached to time.
+    /// The highlights of a plot with these series: those found in one of them, or in a group or a
+    /// file that one is in, and with `timed` those attached to time.
     pub(crate) fn highlights_on(
         &self,
         members: &[SeriesKey],
@@ -107,8 +103,22 @@ impl App {
     ) -> Vec<Group> {
         let over = members.iter().any(|&key| self.is_grid(key));
         let group = |d: &Derived| {
-            let source = d.source.series()?;
-            let here = members.contains(&source);
+            let here = || members.iter().any(|&key| self.is_within(key, d.source));
+            let Some(source) = d.source.series() else {
+                // They are at the times of all that is in there, and at no value of any of it.
+                let all = d.all_highlights().filter(|_| (timed && d.attached()) || here())?;
+                return Some(Group {
+                    of: d.id,
+                    all: all.clone(),
+                    on: None,
+                    over,
+                    ai: self.is_by_ai(d.id),
+                    looks: self.mark_looks(d.key()),
+                    x: [1.0, offsets.get(&d.source.file()).copied().unwrap_or(0.0)],
+                    y: [1.0, 0.0],
+                });
+            };
+            let here = here();
             if !(here || (timed && d.attached())) {
                 return None;
             }
@@ -134,7 +144,8 @@ impl App {
     }
 
     /// The highlights of a path, at its own times, which `offset` moves to those of the plots:
-    /// of the series recorded on it, and those attached to time.
+    /// of the series recorded on it, or of a group or a file with such a series, and those attached
+    /// to time.
     pub(crate) fn highlights_on_path(
         &self,
         path: &PathKey,
@@ -142,10 +153,18 @@ impl App {
         offsets: &HashMap<FileId, f64>,
     ) -> Vec<Group> {
         let group = |d: &Derived| {
-            let source = d.source.series()?;
-            let timed = self.kind_of(source) == ScriptKind::TimeSeries;
-            let here = timed && self.path_of(source).as_ref() == Some(path);
-            (here || d.attached()).then_some(())?;
+            let here = || match d.source {
+                MadeOf::Series(key) => {
+                    let timed = self.kind_of(key) == ScriptKind::TimeSeries;
+                    timed && self.path_of(key).as_ref() == Some(path)
+                }
+                of => self.was_on(of, path),
+            };
+            (d.attached() || here()).then_some(())?;
+            let later = match d.source {
+                MadeOf::Series(key) => self.time_shift(key, offsets),
+                of => offsets.get(&of.file()).copied().unwrap_or(0.0),
+            };
             Some(Group {
                 of: d.id,
                 all: d.all_highlights()?.clone(),
@@ -153,7 +172,7 @@ impl App {
                 over: false,
                 ai: self.is_by_ai(d.id),
                 looks: self.mark_looks(d.key()),
-                x: [1.0, self.time_shift(source, offsets) - offset],
+                x: [1.0, later - offset],
                 y: [1.0, 0.0],
             })
         };
@@ -169,7 +188,11 @@ impl App {
     pub(crate) fn highlight_says(&self, (of, n): (FileId, usize)) -> Option<Name> {
         let d = self.result(of)?;
         let h = d.highlights().get(n)?;
-        let source = self.label(d.source.series()?).to_string();
+        let source = match d.source {
+            MadeOf::Series(key) => self.label(key),
+            of => self.source_name(of),
+        };
+        let source = source.to_string();
         let (label, note) = (in_text(&h.label), in_text(&h.note));
         let lines = [&*label, &*note, d.name.as_str()];
         let lines: Vec<&str> = lines.into_iter().filter(|l| !l.is_empty()).collect();
@@ -203,7 +226,7 @@ pub(crate) fn put_on(
         };
         for (n, h) in group.all.iter().enumerate() {
             let (x, y) = group.place(h);
-            let look = (group.look(dark), carbon::tokens(dark).background);
+            let look = (group.look(h, dark), carbon::tokens(dark).background);
             if let Some(id) = put(f, x, y, h, &group.label(&in_text(&h.label)), line, look) {
                 if group.over {
                     let _ = f.set_reference_bool(id, "over", true);
@@ -293,35 +316,37 @@ pub(crate) fn paint_times(ui: &Ui, slider: &Slider, groups: &[Group]) -> Vec<Rec
     let [e0, e1] = slider.whole;
     let across = |r: Rect| Rect::from_x_y_ranges(r.x_range(), slider.track.y_range());
     let inner = |r: Rect| across(r).shrink2(Vec2::new(0.0, px.wide(STEP_INSET - 1.0)));
-    let all = groups.iter().map(|group| {
-        let (mut bands, mut lines) = (Vec::new(), Vec::new());
-        for span in group.times() {
+    let mut bands: Vec<(Color32, Rect)> = Vec::new();
+    let mut lines: Vec<(Color32, Rect)> = Vec::new();
+    for group in groups {
+        let from = lines.len();
+        for (_, h, span) in group.each() {
+            let ink = group.look(h, dark).ink;
             match span {
                 Span::At(at) if at >= e0 && at <= e1 => {
-                    lines.push(inner(slider.marked([at, at], false)));
+                    lines.push((ink, inner(slider.marked([at, at], false))));
                 }
                 Span::From(a, b) if b >= e0 && a <= e1 => {
-                    bands.push(inner(slider.marked([a.max(e0), b.min(e1)], true)));
+                    bands.push((ink, inner(slider.marked([a.max(e0), b.min(e1)], true))));
                 }
                 _ => {}
             }
         }
         // Ten thousand of them are as many lines as the track has pixels.
-        lines.sort_by(|a, b| a.left().total_cmp(&b.left()));
-        lines.dedup_by_key(|r| r.left());
-        (group.look(dark).ink, bands, lines)
-    });
-    let all: Vec<(Color32, Vec<Rect>, Vec<Rect>)> = all.collect();
-    // No stretch is over a moment of others.
-    let p = ui.painter();
-    for (ink, bands, _) in &all {
-        pixels::fill(p, bands.iter().copied(), ink.gamma_multiply(0.4));
+        let mut own = lines.split_off(from);
+        own.sort_by(|(_, a), (_, b)| a.left().total_cmp(&b.left()));
+        own.dedup_by_key(|(_, r)| r.left());
+        lines.extend(own);
     }
-    for (ink, _, lines) in &all {
-        pixels::fill(p, lines.iter().copied(), *ink);
+    // No stretch is over a moment of others. Those in one colour that follow one another are one
+    // shape.
+    for (all, part) in [(&bands, 0.4), (&lines, 1.0)] {
+        for run in all.chunk_by(|a, b| a.0 == b.0) {
+            let ink = run[0].0.gamma_multiply(part);
+            pixels::fill(ui.painter(), run.iter().map(|(_, r)| *r), ink);
+        }
     }
-    let (bands, lines): (Vec<_>, Vec<_>) = all.into_iter().map(|(_, b, l)| (b, l)).unzip();
-    bands.into_iter().chain(lines).flatten().collect()
+    bands.into_iter().chain(lines).map(|(_, r)| r).collect()
 }
 
 /// A label as it is on the map, a tag as plotcore draws those of the plots: its text, and how

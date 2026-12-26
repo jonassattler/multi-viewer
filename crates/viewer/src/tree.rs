@@ -1804,8 +1804,7 @@ fn alias_items(ui: &mut Ui, app: &mut App, of: Named) {
 /// What a series has in its menu besides.
 fn series_items(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     if let Some(d) = app.result(key.file).filter(|d| d.kind == ScriptKind::Highlight) {
-        let timed = |key| app.kind_of(key) == ScriptKind::TimeSeries;
-        let timed = d.source.series().is_some_and(timed);
+        let timed = app.is_over_time(d.source);
         let (id, attached) = (d.id, d.attached());
         carbon::menu_divider(ui);
         let (mut acts, mut seen) = (Vec::new(), Vec::new());

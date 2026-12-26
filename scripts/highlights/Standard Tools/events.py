@@ -2,11 +2,13 @@
 a value, or changes, such as a gear or a switch. Each with a label of your own.
 
 A turn counts only if the series goes back by more than the least change, which keeps noise out.
+Marked as stretches, each goes on until the next one: so a gear or a state is in the color of its
+value for as long as it is on.
 """
 
 import numpy as np
 
-from _shared import few, fill, readable
+from _shared import DOWN, UP, few, fill, readable
 
 NAME = "Events"
 SETTINGS = {
@@ -22,13 +24,14 @@ SETTINGS = {
     "value": 0.0,
     "least_change": 0.0,
     "apart": 0.0,
-    "mark": ["point", "line"],
+    "mark": ["point", "line", "stretch"],
     "label": "{value} {unit}",
     "note": "",
+    "colors": ["by kind", "one color"],
 }
 
 
-def process(series, when, value, least_change, apart, mark, label, note):
+def process(series, when, value, least_change, apart, mark, label, note, colors):
     known = np.isfinite(series.values)
     time, values = series.time[known], series.values[known]
     if len(values) < 2:
@@ -39,11 +42,13 @@ def process(series, when, value, least_change, apart, mark, label, note):
         # Of a hundredth of the range nobody would say that it turned.
         back = least_change or 0.01 * (values.max() - values.min())
         high, low = turns(values, back)
+        is_up = np.isin(np.arange(len(values)), high)
         found = {"turns": np.sort(high + low), "starts to fall": high, "starts to rise": low}[when]
     elif when == "changes":
         found = np.flatnonzero(np.abs(np.diff(values)) > least_change) + 1
     else:
         above = values > value
+        is_up = above
         up, down = above[1:] & ~above[:-1], above[:-1] & ~above[1:]
         found = {"rises above the value": up, "falls below the value": down}.get(when, up | down)
         found = np.flatnonzero(found) + 1
@@ -54,7 +59,16 @@ def process(series, when, value, least_change, apart, mark, label, note):
             if time[i] - time[kept[-1]] >= apart:
                 kept.append(i)
         found = np.array(kept)
+    if mark == "stretch" and when == "changes" and 0 not in found:
+        # What it was before its first change is a state as well.
+        found = np.append(0, found)
     few(len(found), "events", "set a least change, or how far apart they are")
+
+    color = [None] * len(found)
+    if colors == "by kind" and when == "changes":
+        color = numbered(values[found])
+    elif colors == "by kind" and when in ("turns", "crosses the value"):
+        color = [UP if is_up[i] else DOWN for i in found]
 
     out = []
     for n, i in enumerate(found, 1):
@@ -69,8 +83,22 @@ def process(series, when, value, least_change, apart, mark, label, note):
             "name": series.name,
         }
         one = {"x": time[i], "label": fill(label, **says), "note": fill(note, **says)}
-        out.append(dict(one, y=values[i]) if mark == "point" else one)
+        one["color"] = color[n - 1]
+        if mark == "point":
+            one["y"] = values[i]
+        elif mark == "stretch":
+            end = time[found[n]] if n < len(found) else time[-1]
+            one["x"] = (time[i], end) if end > time[i] else time[i]
+        out.append(one)
     return out
+
+
+def numbered(values):
+    """A whole number for each value, the same for the same one. Those that are whole are their own, for
+    a gear to have the same color wherever it is."""
+    if np.all((values == np.round(values)) & (np.abs(values) < 2**53)):
+        return [int(v) for v in values]
+    return [int(n) for n in np.unique(values, return_inverse=True)[1]]
 
 
 def turns(values, back):
@@ -129,7 +157,13 @@ TRANSLATIONS = {
                     "the time."
                 ),
             },
-            "mark": {"name": "Mark as", "description": "A point, or a line over the whole height."},
+            "mark": {
+                "name": "Mark as",
+                "description": (
+                    "A point, a line over the whole height, or a stretch that goes on until the next "
+                    "one."
+                ),
+            },
             "label": {
                 "name": "Label",
                 "description": (
@@ -145,6 +179,14 @@ TRANSLATIONS = {
                     "same is filled in as in the label."
                 ),
             },
+            "colors": {
+                "name": "Colors",
+                "description": (
+                    "By kind: one for each maximum and for where it goes above the value, another for "
+                    "each minimum and for where it goes below, and for changes one for each value. Or "
+                    "one for all, which can be chosen in the list."
+                ),
+            },
         },
     },
     "de": {
@@ -156,7 +198,9 @@ TRANSLATIONS = {
         ),
         "notes": (
             "Ein Wendepunkt zählt nur, wenn die Zeitreihe danach um mehr als die Mindeständerung "
-            "zurückgeht. So bleibt Rauschen außen vor."
+            "zurückgeht. So bleibt Rauschen außen vor. Als Abschnitte markiert reicht jedes "
+            "Ereignis bis zum nächsten: So hat ein Gang oder ein Zustand die Farbe seines Werts, "
+            "solange er anliegt."
         ),
         "settings": {
             "when": {
@@ -196,8 +240,11 @@ TRANSLATIONS = {
             },
             "mark": {
                 "name": "Markieren als",
-                "description": "Ein Punkt oder eine Linie über die ganze Höhe.",
-                "choices": {"point": "Punkt", "line": "Linie"},
+                "description": (
+                    "Ein Punkt, eine Linie über die ganze Höhe oder ein Abschnitt bis zum nächsten "
+                    "Ereignis."
+                ),
+                "choices": {"point": "Punkt", "line": "Linie", "stretch": "Abschnitt"},
             },
             "label": {
                 "name": "Beschriftung",
@@ -213,6 +260,15 @@ TRANSLATIONS = {
                     "Was zusätzlich angezeigt wird, wo Platz ist und unter dem Zeiger. Es wird "
                     "dasselbe eingesetzt wie in der Beschriftung."
                 ),
+            },
+            "colors": {
+                "name": "Farben",
+                "description": (
+                    "Nach Art: eine für Maxima und dort, wo sie den Wert überschreitet, eine andere "
+                    "für Minima und dort, wo sie ihn unterschreitet, und bei Änderungen eine für "
+                    "jeden Wert. Oder eine für alle, die in der Liste gewählt werden kann."
+                ),
+                "choices": {"by kind": "nach Art", "one color": "eine Farbe"},
             },
         },
     },

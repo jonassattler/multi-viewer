@@ -73,8 +73,11 @@ pub struct Seen {
 fn offered(app: &App, of: MadeOf) -> &'static [ScriptKind] {
     use ScriptKind::{Analysis, Highlight, Kpi, TimeSeries};
     let kpis = app.on_kpis();
-    if !(kpis || of.series().is_some()) || !app.can_process(of) {
+    if !app.can_process(of) {
         return &[];
+    }
+    if of.series().is_none() {
+        return if kpis { &[Kpi] } else { &[Highlight] };
     }
     match of.series().map_or(TimeSeries, |key| app.kind_of(key)) {
         // In the KPIs tab nothing else can be added.

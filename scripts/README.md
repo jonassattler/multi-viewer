@@ -75,7 +75,7 @@ is made. It finds them by what is said in them, too, so a good description is wo
 | `NAME` | What the menus call it. Required. |
 | `process(series, ...)` | What makes the result. Required. Each setting is an argument of it. |
 | `SETTINGS` | A dict of the settings and their defaults. |
-| `INPUT` | What it takes: `"series"`, a time series, unless it says otherwise; `"analysis"`, what an analysis made; or `"any"`. For analyses and highlights. [KPI scripts](kpi/README.md) take a `"series"`, a `"group"` or a `"file"`. |
+| `INPUT` | What it takes: `"series"`, a time series, unless it says otherwise; `"analysis"`, what an analysis made; or `"any"`. For analyses and highlights. [KPI scripts](kpi/README.md) take a `"series"`, a `"group"` or a `"file"`, and [highlights](highlights/README.md#of-a-group-or-a-file) can be of the last two as well. |
 | `ATTACH` | `"time"`: its highlights are shown on every plot over time. For [highlights](highlights/README.md). |
 | `TRANSLATIONS` | What all of this is called [in other languages](#in-other-languages). |
 | `AI_GENERATED` | That an AI wrote it, and which: `"<model>, <date>"`. The viewer writes this line itself. |

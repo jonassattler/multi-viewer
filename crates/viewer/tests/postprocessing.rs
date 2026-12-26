@@ -871,7 +871,20 @@ fn what_an_analysis_or_highlights_return_wrongly_is_said() {
         ("[{'x': np.nan}]", "'x' must be finite"),
         ("[{'x': 'soon'}]", "must be a number, not 'soon'"),
         ("[{'x': (1, 2), 'y': 1}]", "both numbers, or both two"),
-        ("[{'x': 1, 'color': 'red'}]", "'color', which is not one of 'x', 'y', 'label', 'note'"),
+        (
+            "[{'x': 1, 'colour': 1}]",
+            "'colour', which is not one of 'x', 'y', 'label', 'note', 'color'",
+        ),
+        (
+            "[{'x': 1, 'color': 'rosy'}]",
+            "highlight 0: there is no color 'rosy'. There are Teal, Green",
+        ),
+        ("[{'x': 1, 'color': '#12345'}]", "any other as '#RRGGBB'"),
+        ("[{'x': 1}, {'x': 1, 'color': 1.5}]", "highlight 1: 'color' is a whole number, the name"),
+        ("[{'x': 1, 'color': True}]", "and not True"),
+        ("[{'x': 1, 'color': (1, 2)}]", "three whole numbers from 0 to 255, or three decimals"),
+        ("[{'x': 1, 'color': (0, 256, 0)}]", "and not (0, 256, 0)"),
+        ("[{'x': 1, 'color': (0.5, 1.2, 0)}]", "and not (0.5, 1.2, 0)"),
         ("[{'x': i} for i in range(10_001)]", "10001 highlights"),
     ];
     let text = |returned: &str| {
@@ -1200,7 +1213,7 @@ fn written_in(page: &str) -> Vec<(String, String)> {
 fn every_script_in_the_guide_runs() {
     let pages = post::STANDARD.iter().filter(|(name, _)| name.ends_with(".md"));
     let written: Vec<(String, String)> = pages.flat_map(|(_, page)| written_in(page)).collect();
-    assert_eq!(written.len(), 13);
+    assert_eq!(written.len(), 16);
     let all: Vec<(&str, &str)> = written.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
     let Some(mut rig) = Rig::new("guide", &all) else { return };
     // A file with several series that have something to do with one another.
@@ -1759,6 +1772,286 @@ fn there_are_more_highlights_than_colours() {
     assert!(most.unwrap() - least.unwrap() <= 1, "{had:?}");
 }
 
+/// What it gives its highlights as their colours is a setting.
+const IN_COLOURS: &str = r##"
+import numpy as np
+from multi_viewer import colors
+
+NAME = "In colors"
+SETTINGS = {"by": ["number", "name", "parts", "some", "none"], "named": colors()}
+
+
+def process(series, by, named):
+    given = {
+        "number": [4, np.int64(7), 4.0],
+        "name": [colors()[1], "dark red", named],
+        "parts": ["#102030", (200, 0, 100), (0.0, 0.5, 1.0)],
+        "some": [None, 4, 4],
+        "none": [None, None, None],
+    }[by]
+    return [{"x": 1.0 + i, "label": "Mark %d" % i, "color": c} for i, c in enumerate(given)]
+"##;
+
+#[test]
+fn a_script_says_what_colours_its_highlights_have() {
+    let scripts = [("sine.py", SINE), ("highlights/in_colours.py", IN_COLOURS)];
+    let Some(mut rig) = Rig::new("in colours", &scripts) else { return };
+    let script = rig.app.post.script("highlights/in_colours").unwrap();
+    assert_eq!(script.error, None);
+    // It can offer all the names there are.
+    let post::Kind::Choice(names) = &script.settings[1].kind else { panic!("{script:?}") };
+    let names: Vec<&str> = names.iter().map(|name| name.original()).collect();
+    assert_eq!(names, carbon::HIGHLIGHT_NAMES);
+    let sine = rig.run(rig.series(0), "sine");
+    let line = rig.result(sine).key();
+    let id = rig.run(line, "highlights/in_colours");
+    let key = rig.result(id).key();
+    let inks = |place: usize| carbon::HIGHLIGHTS.map(|marks| marks[place].ink);
+    let place = |name: &str| names_at(name);
+    fn names_at(name: &str) -> usize {
+        carbon::HIGHLIGHT_NAMES.iter().position(|n| *n == name).expect(name)
+    }
+    let all = |rig: &Rig| [false, true].map(|dark| rig.app.script_colours(key, dark));
+    let of =
+        |inks: &[[egui::Color32; 2]]| [0, 1].map(|dark| inks.iter().map(|i| i[dark]).collect());
+
+    // The same number is the same colour, which goes with the theme; and so is a name.
+    let both: [Vec<_>; 2] = of(&[inks(4), inks(7)]);
+    assert_eq!(all(&rig), both);
+    assert!(both[0] != both[1] && rig.app.coloured_by_script(key));
+    let shown = rig.app.swatch(key).expect("a dot");
+    assert_eq!(shown.colours(), both[usize::from(rig.app.dark)]);
+    rig.set(id, "by", json!("name"));
+    let mut named = [place("Green"), place("Dark Red"), place("Teal")];
+    named.sort_unstable();
+    assert_eq!(all(&rig), of(&named.map(inks)));
+    // What is made of red, green and blue stays as it is.
+    rig.set(id, "by", json!("parts"));
+    let own = [(0x10, 0x20, 0x30), (200, 0, 100), (0, 128, 255)];
+    let own = own.map(|(r, g, b)| egui::Color32::from_rgb(r, g, b));
+    assert_eq!(all(&rig), [own.to_vec(), own.to_vec()]);
+
+    // In a picture each label is on the ground of its colour, and on no other's.
+    let pixels = |rig: &mut Rig, dark: bool, of: &[LineColour]| -> Vec<usize> {
+        let item = rig.app.pane.model.item_of(line).expect("a plot");
+        let subject = rig.app.pane.subject(&rig.app, &[item]);
+        rig.act(Action::Export(item));
+        let page = rig.app.export.window.take().expect("the window").page(0);
+        let look = Look { dark, ..page.look };
+        let sheet = Studio::default().draw(&subject, &subject.plots, None, &look).unwrap();
+        let sheet = sheet.pixels().unwrap();
+        let count = |colour: &LineColour| {
+            let tag = match colour {
+                LineColour::Mark(i) => carbon::HIGHLIGHTS[usize::from(dark)][*i],
+                LineColour::Custom(c) => carbon::Mark::custom(*c, dark),
+                LineColour::Place(_) => unreachable!("that is a line's"),
+            };
+            let tag = [tag.tag.r(), tag.tag.g(), tag.tag.b()];
+            sheet.data().chunks(4).filter(|p| p[..3] == tag).count()
+        };
+        of.iter().map(count).collect()
+    };
+    for dark in [false, true] {
+        let seen = pixels(&mut rig, dark, &own.map(LineColour::Custom));
+        assert!(seen.iter().all(|n| *n > 300), "{seen:?}");
+    }
+    rig.set(id, "by", json!("number"));
+    for dark in [false, true] {
+        let seen = pixels(&mut rig, dark, &[4, 7, 3, 8].map(LineColour::Mark));
+        assert!(seen[0] > 300 && seen[1] > 300 && seen[2..] == [0, 0], "{seen:?}");
+    }
+
+    // Nobody else says it: their menu has what does that, and it does nothing.
+    let menu = |rig: &mut Rig| {
+        let mut rows = rig.app.tree.drawn.series.iter();
+        let row = rows.find(|(of, ..)| *of == key).expect("a row").1;
+        rig.click_with(row.right_center() + Vec2::new(40.0, 0.0), egui::PointerButton::Secondary);
+    };
+    let item = |rig: &Rig, name: &str| {
+        let mut menu = rig.app.tree.drawn.menu.iter();
+        menu.find(|(text, _)| text == name).unwrap_or_else(|| panic!("no {name}")).1.center()
+    };
+    menu(&mut rig);
+    let before = all(&rig);
+    for name in ["Different Color", "Choose Color"] {
+        let at = item(&rig, name);
+        rig.click(at);
+        assert!(!rig.app.tree.drawn.menu.iter().any(|(name, _)| name == "Custom"), "{name}");
+    }
+    rig.act(Action::SetColour(key, LineColour::Custom(own[0])));
+    rig.act(Action::OtherColour(key));
+    assert_eq!(all(&rig), before);
+
+    // Those it says nothing of have the colour of the result, which is still the script's to say.
+    rig.set(id, "by", json!("some"));
+    let first = [false, true].map(|dark| rig.app.colour_in(key, dark));
+    assert_eq!(all(&rig), of(&[first, inks(4)]));
+    assert!(!own.contains(&first[0]), "what was asked for before is not kept for later");
+    // Once it says nothing at all it is the user's.
+    rig.set(id, "by", json!("none"));
+    assert!(!rig.app.coloured_by_script(key) && all(&rig)[0].is_empty());
+    rig.act(Action::SetColour(key, LineColour::Custom(own[0])));
+    assert_eq!(rig.app.swatch(key).unwrap().colours(), [own[0]]);
+}
+
+/// Where each group, or the file, begins and ends: what `%` is.
+const ENDS: &str = r#"
+NAME = "Ends"
+INPUT = "%"
+
+
+def process(given):
+    times = [s.time for s in given.find("*") if s.is_number and not s.is_time and len(s)]
+    first, last = min(t[0] for t in times), max(t[-1] for t in times)
+    return [
+        {"x": float(last), "label": "Ends"},
+        {"x": (float(first), float(last)), "label": "Goes on", "color": 2},
+    ]
+"#;
+
+#[test]
+fn highlights_of_a_group_or_a_file_are_at_the_time_that_all_of_it_has() {
+    let of = ["group", "file"].map(|of| ENDS.replace('%', of));
+    let wrong = |found: &str| {
+        format!("NAME = 'Wrong'\nINPUT = 'file'\ndef process(dataset): return [{found}]\n")
+    };
+    let wrong = [wrong("{'y': 3}"), wrong("{'x': 1, 'y': 3}")];
+    let old = "NAME = 'Old'\ndef process(dataset): return []\n";
+    let scripts = [
+        ("highlights/group.py", of[0].as_str()),
+        ("highlights/file.py", &of[1]),
+        ("highlights/no_time.py", &wrong[0]),
+        ("highlights/value.py", &wrong[1]),
+        ("highlights/old.py", old),
+    ];
+    let Some(mut rig) = Rig::new("ends", &scripts) else { return };
+    let error = &rig.app.post.script("highlights/old").unwrap().error.as_ref().expect("one").text;
+    assert!(error.contains("INPUT = \"file\""), "{error}");
+
+    // A file with one time for all of it, but for what is only numbered; one with two, which are
+    // in a group each; and one that has nothing to do with it.
+    let time: Vec<f64> = (0..100).map(|i| 2.0 + f64::from(i) * 0.1).collect();
+    let later: Vec<f64> = (0..50).map(|i| 5.0 + f64::from(i) * 0.1).collect();
+    let write = |rig: &mut Rig, name: &str, groups: &[(&str, &[f64])]| {
+        let mut file = hdf5_pure::FileBuilder::new();
+        for (group, time) in groups {
+            let mut group = file.create_group(group);
+            group.create_dataset("time").with_f64_data(time);
+            group.create_dataset("speed").with_f64_data(time);
+            group.create_dataset("torque").with_f64_data(time);
+            file.add_group(group.finish());
+        }
+        // This has no time, and is not in the way of what the others have in common.
+        file.create_dataset("limits").with_f64_data(&[1.0, 2.0, 3.0]);
+        let path = rig.folder.join(name);
+        std::fs::write(&path, file.finish().unwrap()).unwrap();
+        let file = rig.app.open(path);
+        rig.settle();
+        file
+    };
+    let one = write(&mut rig, "one.h5", &[("run", &time)]);
+    let two = write(&mut rig, "two.h5", &[("a", &time), ("b", &later)]);
+    let find = |rig: &Rig, file: FileId, group: &str, name: &str| {
+        let ds = rig.app.dataset(file).unwrap();
+        let group = ds.groups.iter().find(|g| g.name == group).expect(group).id;
+        let mut all = ds.series.iter().filter(|s| s.group == Some(group));
+        let series = all.find(|s| s.name == name).expect(name).id;
+        (SeriesKey { file, series }, MadeOf::Group(file, group))
+    };
+    let (speed, run) = find(&rig, one, "run", "speed");
+    let (torque, _) = find(&rig, one, "run", "torque");
+    let (in_a, a) = find(&rig, two, "a", "speed");
+    let (in_b, b) = find(&rig, two, "b", "speed");
+    let other = rig.series(0);
+    // A plot with room for it has the labels of both.
+    rig.act(Action::Plot(speed));
+    for (source, script) in [(run, "highlights/group"), (MadeOf::File(one), "highlights/file")] {
+        let id = rig.run(source, script);
+        assert_eq!(rig.label_names(speed), ["Ends", "Goes on"], "{source:?}");
+        rig.act(Action::RemoveResult(id));
+    }
+    for key in [torque, in_a, in_b, other] {
+        rig.act(Action::Plot(key));
+    }
+    let keys = [speed, torque, in_a, in_b, other];
+    let on = |rig: &Rig| keys.map(|key| !rig.label_names(key).is_empty());
+
+    // There is a time that all have in common: they are on every plot over time, and the timeline.
+    for source in [run, MadeOf::File(one), a, b] {
+        let script = match source {
+            MadeOf::File(_) => "highlights/file",
+            _ => "highlights/group",
+        };
+        let id = rig.run(source, script);
+        assert!(rig.app.common_time(source).is_some() && rig.result(id).attached(), "{source:?}");
+        assert_eq!(rig.result(id).failure, None);
+        assert!(rig.label_names(speed).contains(&"Ends".to_owned()), "{source:?}");
+        assert_eq!((on(&rig), rig.app.pane.last.highlights.len()), ([true; 5], 2));
+        // Off that they are on the plots of what they are of.
+        rig.act(Action::AttachHighlights(id, false));
+        let own = match source {
+            _ if source == a => [false, false, true, false, false],
+            _ if source == b => [false, false, false, true, false],
+            _ => [true, true, false, false, false],
+        };
+        assert_eq!((on(&rig), rig.app.pane.last.highlights.len()), (own, 0), "{source:?}");
+        rig.act(Action::RemoveResult(id));
+    }
+    // The other file has two times, and which of them is meant nobody knows.
+    let both = MadeOf::File(two);
+    let id = rig.run(both, "highlights/file");
+    assert!(rig.app.common_time(both).is_none() && !rig.result(id).attached());
+    assert_eq!(on(&rig), [false, false, true, true, false]);
+    // It is called after the file, wherever that is said, and has two colours beside its name.
+    let key = rig.result(id).key();
+    assert_eq!(rig.app.swatch(key).unwrap().colours().len(), 2);
+    assert_eq!(rig.result(id).dataset.series[0].name, "two.h5 › Ends");
+    // Its menu attaches it all the same.
+    let mut rows = rig.app.tree.drawn.series.iter();
+    let row = rows.find(|(of, ..)| *of == key).expect("a row").1;
+    rig.click_with(row.right_center() + Vec2::new(40.0, 0.0), egui::PointerButton::Secondary);
+    let mut menu = rig.app.tree.drawn.menu.iter();
+    let attach = menu.find(|(text, _)| text == "Attach to Time").expect("the item").1.center();
+    rig.click(attach);
+    assert!(rig.result(id).attached());
+    assert_eq!(on(&rig), [true; 5]);
+
+    // They can be of the times that are shown alone.
+    rig.act(Action::SetWindow([4.0, 8.0]));
+    rig.act(Action::SetRange(id, Range::Window));
+    std::thread::sleep(Duration::from_millis(300));
+    rig.settle();
+    let first = rig.result(id).highlights()[1].x;
+    assert_eq!(first, Some(Span::From(4.0, 8.0)));
+    rig.act(Action::RemoveResult(id));
+
+    // What is in there is at some time, and at no value of anything.
+    for (script, says) in [("no_time", "has no 'x'"), ("value", "has a 'y'")] {
+        let id = rig.run(MadeOf::File(one), &format!("highlights/{script}"));
+        let error = rig.result(id).failure.clone().expect("it fails").text;
+        assert!(error.contains(says) && error.contains("a group or a file"), "{error}");
+    }
+
+    // Under the row of a group or of a file is what adds them; in the KPIs tab what is of there.
+    for of in [Selection::File(one), run_selected(run)] {
+        for (tab, kind) in [
+            (Tab::TimeSeries, ScriptKind::Highlight),
+            (Tab::Analysis, ScriptKind::Highlight),
+            (Tab::Kpi, ScriptKind::Kpi),
+        ] {
+            rig.act(Action::ShowTab(tab));
+            rig.act(Action::Select(of));
+            let adds: Vec<_> = rig.app.post.last.adds.iter().map(|(kind, _)| *kind).collect();
+            assert_eq!(adds, [kind], "{of:?} in {tab:?}");
+        }
+    }
+}
+
+fn run_selected(of: MadeOf) -> Selection {
+    let MadeOf::Group(file, group) = of else { panic!("{of:?} is no group") };
+    Selection::Group(file, group)
+}
+
 #[test]
 fn what_is_highlighted_is_said_under_the_pointer() {
     let scripts = [("sine.py", SINE), ("highlights/marks.py", MARKS)];
@@ -1812,7 +2105,13 @@ def process(series):
 
 #[test]
 fn highlights_are_on_the_path_of_their_series_where_it_was_at_the_time() {
-    let Some(mut rig) = Rig::new("ways", &[("highlights/way.py", ON_THE_WAY)]) else { return };
+    let [of_group, of_file] = ["group", "file"].map(|of| ENDS.replace('%', of));
+    let scripts = [
+        ("highlights/way.py", ON_THE_WAY),
+        ("highlights/group.py", &of_group),
+        ("highlights/file.py", &of_file),
+    ];
+    let Some(mut rig) = Rig::new("ways", &scripts) else { return };
     let geo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/generated/geo");
     let file = rig.app.open(geo.join("decimal_degrees.mf4"));
     rig.settle();
@@ -1870,6 +2169,18 @@ fn highlights_are_on_the_path_of_their_series_where_it_was_at_the_time() {
     rig.act(Action::ShowHighlights(marks, false));
     assert!(rig.app.map.last.highlights.is_empty());
 
+    // Those of the file and of the group it is in are on it too, attached to time or not.
+    let group = MadeOf::Group(file, ds.series(key.series).unwrap().group.expect("a group"));
+    for (source, script) in [(MadeOf::File(file), "highlights/file"), (group, "highlights/group")] {
+        let id = rig.run(source, script);
+        for attach in [true, false] {
+            rig.act(Action::AttachHighlights(id, attach));
+            let drawn = &rig.app.map.last.highlights;
+            assert!(drawn.iter().any(|d| d.of == (id, 1)), "{source:?}: {drawn:?}");
+        }
+        rig.act(Action::RemoveResult(id));
+    }
+
     // Those of a series that was recorded nowhere are on the map once they are attached to time.
     let elsewhere = rig.run(rig.series(0), "highlights/way");
     assert!(rig.app.map.last.highlights.is_empty());
@@ -1881,7 +2192,8 @@ const THREE_TIMES: &str = r#"
 NAME = "Three times"
 
 def process(series):
-    return [{"x": (30.0, 50.0), "label": "There"}, {"x": (130.0, 150.0), "label": "Back"}]
+    back = {"x": (130.0, 150.0), "label": "Back", "color": "magenta"}
+    return [{"x": (30.0, 50.0), "label": "There"}, back]
 "#;
 
 #[test]
@@ -1945,7 +2257,10 @@ fn highlights_on_the_map_are_over_all_of_it_and_on_their_side_of_the_road() {
     rig.act(Action::AddToMap(vec![key]));
     let [above, below] = seen(&mut rig, 45.0, ink);
     assert!(below > above && below > 1, "there: {above} above and {below} below");
-    let [above, below] = seen(&mut rig, 135.0, ink);
+    assert_eq!(seen(&mut rig, 135.0, ink), [0, 0], "its script has that in another colour");
+    let place = carbon::HIGHLIGHT_NAMES.iter().position(|name| *name == "Magenta").unwrap();
+    let other = carbon::HIGHLIGHTS[usize::from(rig.app.dark)][place].ink;
+    let [above, below] = seen(&mut rig, 135.0, other);
     assert!(above > below && above > 1, "back: {above} above and {below} below");
 
     // Where the plots show another time it is faint, as the path is.

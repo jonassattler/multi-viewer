@@ -927,7 +927,8 @@ impl Placed<'_> {
                         ink
                     }
                     // A piece of each of its colours, from the first to the last.
-                    Swatch::Many(colours) => {
+                    all => {
+                        let colours = all.colours();
                         let wide = look.lines.mapped.max(3.0);
                         let one = vec2(LEGEND_SWATCH / colours.len() as f32, wide);
                         for (i, &c) in colours.iter().enumerate() {

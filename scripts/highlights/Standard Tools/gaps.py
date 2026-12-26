@@ -20,10 +20,13 @@ SETTINGS = {
     "frozen_for": 10.0,
     "label": "{which}",
     "note": "Nothing new for {duration} {time_unit}",
+    "colors": ["by kind", "one color"],
 }
+# Of what there is one kind of is in the color that the viewer has for it.
+COLORS = {"Gap": "Orange", "Frozen": "Cyan"}
 
 
-def process(series, look_for, times_the_usual_step, at_least, frozen_for, label, note):
+def process(series, look_for, times_the_usual_step, at_least, frozen_for, label, note, colors):
     known = np.isfinite(series.values)
     time, values = series.time[known], series.values[known]
     if len(time) < 2:
@@ -44,6 +47,7 @@ def process(series, look_for, times_the_usual_step, at_least, frozen_for, label,
         found += [(time[a], time[b], "Frozen", values[a]) for a, b in some]
     few(len(found), "gaps", "set how long they are at least")
     out, note = [], besides(note, label, SETTINGS)
+    color = COLORS if colors == "by kind" and look_for == "both" else {}
     for n, (a, b, which, value) in enumerate(sorted(found), 1):
         says = {
             "n": n,
@@ -55,7 +59,8 @@ def process(series, look_for, times_the_usual_step, at_least, frozen_for, label,
             "value": value,
             "name": series.name,
         }
-        out.append({"x": (a, b), "label": fill(label, **says), "note": fill(note, **says)})
+        one = {"x": (a, b), "label": fill(label, **says), "note": fill(note, **says)}
+        out.append(dict(one, color=color.get(which)))
     return out
 
 
@@ -99,6 +104,13 @@ TRANSLATIONS = {
                     "What is said besides, where there is room for it and under the pointer. The "
                     "same is filled in as in the label. The usual note is left out beside a label "
                     "of your own."
+                ),
+            },
+            "colors": {
+                "name": "Colors",
+                "description": (
+                    "By kind: where both are looked for, gaps in one color and frozen values in "
+                    "another. Or one for all, which can be chosen in the list."
                 ),
             },
         },
@@ -157,6 +169,14 @@ TRANSLATIONS = {
                     "dasselbe eingesetzt wie in der Beschriftung. Neben einer eigenen Beschriftung "
                     "entfällt der voreingestellte Hinweis."
                 ),
+            },
+            "colors": {
+                "name": "Farben",
+                "description": (
+                    "Nach Art: Wird beides gesucht, haben Lücken eine Farbe und eingefrorene Werte "
+                    "eine andere. Oder eine für alle, die in der Liste gewählt werden kann."
+                ),
+                "choices": {"by kind": "nach Art", "one color": "eine Farbe"},
             },
         },
         "results": {

@@ -366,7 +366,7 @@ pub static TOOLS: &[Tool] = &[
                 .may("show_in", text("Convert the values to this unit, as m/s; \"file\" for that of \
                                       the file"))
                 .may("colour", text("A colour as #FF8800, or one of the names the viewer has, as \
-                                     Blue 60"))
+                                     Blue 60, or Dark Blue for highlights"))
                 .may("colour_by_value", one_of(
                     "Colour the line by its values, on the map too; \"none\" for one colour",
                     &["none", "Viridis", "Plasma", "Inferno", "Turbo", "Carbon Blue", "Carbon Purple",
@@ -676,7 +676,8 @@ pub fn show_result(app: &mut App, id: FileId) {
                     on_a_page(app, source)
                 }
                 Some(source) => plot_over_time(app, source),
-                None => {}
+                // They are on what is plotted already.
+                None => over_time(app),
             }
         }
         ScriptKind::Kpi => {
@@ -810,7 +811,15 @@ fn plot(app: &mut App, input: &Input) -> Result<Step, String> {
         // Highlights are in the plot of what they mark, and stand for that.
         let marked = match app.result(key.file).filter(|d| d.kind == ScriptKind::Highlight) {
             Some(d) => {
-                d.source.series().ok_or_else(|| format!("{} marks no series", id_of(key)))?
+                let of = d.source.series();
+                of.ok_or_else(|| {
+                    format!(
+                        "{} marks times of {}, and is on the plots of all that is in it: plot some \
+                         series of that",
+                        id_of(key),
+                        id_of(d.source)
+                    )
+                })?
             }
             None => key,
         };
@@ -1613,6 +1622,13 @@ fn set_series(app: &mut App, input: &Input) -> Result<Step, String> {
     }
     if let Some(name) = input.text("colour") {
         for &key in &keys {
+            if app.coloured_by_script(key) {
+                return Err(format!(
+                    "The script of {} says itself which colours its highlights have: only another \
+                     script, or a setting of this one, can change them",
+                    id_of(key)
+                ));
+            }
             acts.push(Action::SetColour(key, colour_of(app, key, &name)?));
         }
     }

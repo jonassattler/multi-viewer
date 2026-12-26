@@ -8,6 +8,10 @@ import numpy as np
 # as many.
 MOST = 5000
 
+# What is up is in the one and what is down in the other, in every tool that tells them apart: those
+# who do not see red or green tell these from each other too.
+UP, DOWN = "Orange", "Cyan"
+
 
 class Number(float):
     """A number as it is read in a label, unless that says how: {value:.1f}."""

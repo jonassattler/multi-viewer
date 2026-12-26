@@ -414,10 +414,12 @@ pub struct Hello {
 
 // --- the process ---------------------------------------------------------------------------
 
-/// What Python is started with, for the scripts in the folders of `config`.
-fn arguments(config: &Config) -> [OsString; 5] {
+/// What Python is started with, for the scripts in the folders of `config`, which can name the
+/// colours of highlights.
+fn arguments(config: &Config) -> [OsString; 6] {
     let (folder, drafts) = (config.folder.clone().into(), config.drafts.clone().into());
-    ["-c".into(), STARTER.into(), folder, drafts, HOST.len().to_string().into()]
+    let colours = crate::carbon::HIGHLIGHT_NAMES.join(",").into();
+    ["-c".into(), STARTER.into(), folder, drafts, colours, HOST.len().to_string().into()]
 }
 
 /// Stops what Python does, from another thread: kills the process, which the next request

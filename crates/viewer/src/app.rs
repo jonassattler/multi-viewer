@@ -693,10 +693,12 @@ impl App {
     /// The first of the highlights' colours from `from` on that these do not have, that can be told
     /// from the line and the path they are on, and that the fewest others have.
     fn free_mark(&self, key: SeriesKey, from: usize) -> usize {
-        let n = carbon::HIGHLIGHTS[0].len();
+        let n = carbon::MARKS;
         let own = self.colours.get(&key).copied();
         let mut had = vec![0; n];
-        for d in self.marks().filter(|d| d.key() != key) {
+        // One that has none of its own to show takes none from the others.
+        let shows = |d: &&post::Derived| d.colours().is_empty() || d.colours().contains(&None);
+        for d in self.marks().filter(|d| d.key() != key).filter(shows) {
             if let Some(LineColour::Mark(i)) = self.colours.get(&d.key()) {
                 had[i % n] += 1;
             }
@@ -715,16 +717,24 @@ impl App {
         others.min_by_key(|&i| (on_it(i), had[i])).unwrap_or(0)
     }
 
-    /// What highlights are drawn in on a light ground and on a dark one.
+    /// What highlights are drawn in on a light ground and on a dark one, but for those that have a
+    /// colour from their script.
     pub(crate) fn mark_looks(&self, key: SeriesKey) -> [carbon::Mark; 2] {
-        [false, true].map(|dark| {
-            let marks = &carbon::HIGHLIGHTS[usize::from(dark)];
-            match self.colours.get(&key) {
-                Some(LineColour::Custom(c)) => carbon::Mark::custom(*c, dark),
-                Some(LineColour::Mark(i)) => marks[i % marks.len()],
-                Some(LineColour::Place(_)) | None => marks[0],
-            }
-        })
+        let colour = self.colours.get(&key).copied().unwrap_or(LineColour::Mark(0));
+        [false, true].map(|dark| colour.mark(dark))
+    }
+
+    /// Whether the colours of these are what their script says, and nobody else's to choose.
+    pub fn coloured_by_script(&self, key: SeriesKey) -> bool {
+        self.result(key.file).is_some_and(|d| !d.colours().is_empty())
+    }
+
+    /// The colours that these highlights are drawn in as their script says, each once; none where it
+    /// leaves that to the viewer.
+    pub fn script_colours(&self, key: SeriesKey, dark: bool) -> Vec<Color32> {
+        let all = self.result(key.file).map_or(&[][..], |d| d.colours());
+        let own = self.mark_looks(key)[usize::from(dark)];
+        all.iter().map(|colour| colour.map_or(own, |colour| colour.mark(dark)).ink).collect()
     }
 
     /// The colour of a series that has one, on a light ground and on a dark one.
@@ -737,12 +747,11 @@ impl App {
         if self.kind_of(key) != ScriptKind::Highlight {
             return self.colour_choices();
         }
-        let dark = usize::from(self.dark);
-        let all = carbon::HIGHLIGHT_NAMES[dark].into_iter().zip(carbon::HIGHLIGHTS[dark]);
-        let one = |(i, (name, mark)): (usize, (&str, carbon::Mark))| {
-            (carbon::colour_name(name), LineColour::Mark(i), mark.ink)
+        let one = |(i, name): (usize, &str)| {
+            let colour = LineColour::Mark(i);
+            (carbon::highlight_name(name).to_owned(), colour, colour.mark(self.dark).ink)
         };
-        all.enumerate().map(one).collect()
+        carbon::HIGHLIGHT_NAMES.into_iter().enumerate().map(one).collect()
     }
 
     /// The colours there are to choose from, those of the palette that is set, by name: Carbon's,
@@ -1471,6 +1480,9 @@ impl App {
                     self.styles.insert(key, Styled::new(style, usual));
                 }
             }
+            // What a script says of its highlights is so.
+            Action::SetColour(key, _) | Action::OtherColour(key)
+                if self.coloured_by_script(key) => {}
             Action::SetColour(key, colour) => {
                 self.colours.insert(key, colour);
                 self.one_colour(key);
@@ -1884,11 +1896,32 @@ fn alike(a: [Color32; 2], b: [Color32; 2]) -> bool {
 /// What a series is drawn in: a place in the palette, whose colour is that of the theme and of the
 /// palette picked in Options; for highlights a place among [`carbon::HIGHLIGHTS`], which are those
 /// of the theme too; or a colour of the user's own, which stays as it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LineColour {
     Place(usize),
     Mark(usize),
     Custom(Color32),
+}
+
+impl LineColour {
+    /// As highlights are drawn in it, on a dark ground or on a light one.
+    pub(crate) fn mark(self, dark: bool) -> carbon::Mark {
+        match self {
+            LineColour::Custom(c) => carbon::Mark::custom(c, dark),
+            LineColour::Mark(i) => carbon::HIGHLIGHTS[usize::from(dark)][i % carbon::MARKS],
+            LineColour::Place(_) => carbon::HIGHLIGHTS[usize::from(dark)][0],
+        }
+    }
+
+    /// What a script calls it that has highlights in it: its name, or what it is made of.
+    pub(crate) fn said(self) -> String {
+        match self {
+            LineColour::Mark(i) | LineColour::Place(i) => {
+                carbon::HIGHLIGHT_NAMES[i % carbon::MARKS].to_owned()
+            }
+            LineColour::Custom(c) => format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()),
+        }
+    }
 }
 
 /// The colours plotted series take, in turn: one of plotcore's palettes, or Carbon's, which is

@@ -77,6 +77,7 @@ tree-set-alias = Alias festlegen…
 tree-remove-alias = Alias entfernen
 tree-other-color =
     .hint = Die nächste Farbe für Highlights, die keine anderen verwenden
+tree-colors-by-script = Das Skript legt die Farben dieser Highlights fest. Gibt es eine Auswahl, steht sie in seinen Einstellungen
 tree-attach = An Zeitachse anheften
     .hint = In allen Diagrammen über der Zeit und auf der Zeitleiste anzeigen
 tree-detach = Von Zeitachse lösen

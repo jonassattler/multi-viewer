@@ -74,6 +74,7 @@ tree-set-alias = Set Alias…
 tree-remove-alias = Remove Alias
 tree-other-color =
     .hint = The next of the highlights' colors that no others have
+tree-colors-by-script = The script sets the colors of these highlights. If there is a choice, it is among its settings
 tree-attach = Attach to Time
     .hint = Show them on every plot over time, and on the timeline
 tree-detach = Detach from Time

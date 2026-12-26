@@ -302,6 +302,17 @@ pub(crate) fn colour_items(
     seen: &mut Vec<(String, Rect)>,
 ) {
     let mut note = |text: &str, rect: Rect| seen.push((text.to_owned(), rect));
+    if app.coloured_by_script(key) {
+        // They are there all the same, to say why they do nothing.
+        ui.add_enabled_ui(false, |ui| {
+            for name in [tr!("plots-other-color"), tr!("plots-choose-color")] {
+                let item = carbon::menu_item(ui, name);
+                note(name, item.rect);
+                item.hint_disabled(tr!("tree-colors-by-script"));
+            }
+        });
+        return;
+    }
     let other = carbon::menu_item(ui, tr!("plots-other-color"));
     note(tr!("plots-other-color"), other.rect);
     let hint = match app.kind_of(key) {
@@ -334,13 +345,33 @@ pub(crate) fn colour_items(
             note(tr!("plots-custom-color"), r);
         }
         carbon::menu_divider(ui);
-        for (name, choice, colour) in choices {
-            let item = carbon::menu_colour(ui, &name, colour, now == Some(colour));
-            note(&name, item.rect);
+        let mut one = |ui: &mut Ui, (name, choice, colour): &(String, LineColour, Color32)| {
+            let item = carbon::menu_colour(ui, name, *colour, now == Some(*colour));
+            note(name, item.rect);
             if item.clicked() {
-                acts.push(Action::SetColour(key, choice));
+                acts.push(Action::SetColour(key, *choice));
             }
+        };
+        if app.kind_of(key) != ScriptKind::Highlight {
+            choices.iter().for_each(|choice| one(ui, choice));
+            return;
         }
+        // Those of highlights are too many for one column: both tones of a family are in a line.
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.horizontal_top(|ui| {
+            // While the menu is only measured each is as wide as what is in it.
+            let half = (!ui.is_sizing_pass()).then(|| ui.available_width() / 2.0);
+            for tone in 0..2 {
+                ui.vertical(|ui| {
+                    if let Some(half) = half {
+                        ui.set_max_width(half);
+                    }
+                    for pair in carbon::highlight_families() {
+                        one(ui, &choices[pair[tone]]);
+                    }
+                });
+            }
+        });
     });
     note(tr!("plots-choose-color"), choose.rect);
 }

@@ -3,7 +3,7 @@ line."""
 
 import numpy as np
 
-from _shared import fill, readable
+from _shared import DOWN, UP, fill, readable
 
 NAME = "Extremes"
 INPUT = "any"
@@ -14,10 +14,13 @@ SETTINGS = {
     "note": "",
     "mean": False,
     "median": False,
+    "colors": ["one color", "each its own"],
 }
+# What each has if it has one of its own.
+COLORS = {"Max": UP, "Min": DOWN, "Mean": "Purple", "Median": "Green"}
 
 
-def process(given, look_for, mark, label, note, mean, median):
+def process(given, look_for, mark, label, note, mean, median, colors):
     if given.kind == "heat map":
         raise ValueError("a heat map has no x and y to mark")
     known = np.isfinite(given.x) & np.isfinite(given.y)
@@ -25,6 +28,7 @@ def process(given, look_for, mark, label, note, mean, median):
         raise ValueError("the series has no values")
     x, y = given.x[known], given.y[known]
     unit = readable(given.unit)
+    color = COLORS if colors == "each its own" else {}
 
     def at(i, which):
         says = {
@@ -36,6 +40,7 @@ def process(given, look_for, mark, label, note, mean, median):
             "name": given.name,
         }
         out = {"x": x[i], "label": fill(label, **says), "note": fill(note, **says)}
+        out["color"] = color.get(which)
         return dict(out, y=y[i]) if mark == "point" else out
 
     found = []
@@ -47,7 +52,7 @@ def process(given, look_for, mark, label, note, mean, median):
         if wanted:
             middle = value(y)
             says = fill("{which} {value} {unit}", which=which, value=middle, unit=unit)
-            found.append({"y": middle, "label": says})
+            found.append({"y": middle, "label": says, "color": color.get(which)})
     return found
 
 
@@ -73,6 +78,13 @@ TRANSLATIONS = {
             },
             "mean": {"name": "Mean", "description": "Draw the mean of all values as a line."},
             "median": {"name": "Median", "description": "Draw the median of all values as a line."},
+            "colors": {
+                "name": "Colors",
+                "description": (
+                    "One for all, which can be chosen in the list, or one each for the highest and the "
+                    "lowest value, the mean and the median."
+                ),
+            },
         },
     },
     "de": {
@@ -118,6 +130,14 @@ TRANSLATIONS = {
             "median": {
                 "name": "Median",
                 "description": "Zeichnet den Median aller Werte als Linie.",
+            },
+            "colors": {
+                "name": "Farben",
+                "description": (
+                    "Eine für alle, die in der Liste gewählt werden kann, oder je eine für den "
+                    "höchsten und den niedrigsten Wert, den Mittelwert und den Median."
+                ),
+                "choices": {"one color": "eine Farbe", "each its own": "jeweils eigene"},
             },
         },
         "results": {

@@ -133,7 +133,7 @@ pub enum Input {
     Analysis,
     /// A series or an analysis.
     Any,
-    /// A group of a file, or all of it, which only KPIs can be of.
+    /// A group of a file, or all of it, which only KPIs and highlights can be of.
     Group,
     File,
 }

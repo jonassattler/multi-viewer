@@ -1,9 +1,11 @@
 """The viewer's side of the Python process that runs the user's post processing scripts.
 
-The viewer starts Python with two folders as its arguments, that of the scripts and that of the
-drafts, which an AI wrote and nobody saved yet; hands it this file on stdin and keeps it running. Messages go both ways, each a line of JSON followed by arrays of float64, little
-endian, of the lengths its "arrays" lists: the viewer's come on stdin after this file, this one's go
-to stdout. What a script prints goes to stderr, so that it never mixes with them.
+The viewer starts Python with three arguments: the folder of the scripts, that of the drafts, which an
+AI wrote and nobody saved yet, and the names of the colours that highlights can have, with commas
+between them. It hands it this file on stdin and keeps it running. Messages go both ways, each a line
+of JSON followed by arrays of float64, little endian, of the lengths its "arrays" lists: the viewer's
+come on stdin after this file, this one's go to stdout. What a script prints goes to stderr, so that
+it never mixes with them.
 
 The viewer asks, one at a time:
   {"op": "describe"}        every script there is: its key, kind, name, description and settings,
@@ -70,8 +72,11 @@ DRAFT = "draft:"
 # With it goes the empty line after it, as it does there.
 AI_LINE = re.compile(rb"^AI_GENERATED[ \t]*=[ \t]*(.*?)[ \t]*(?:\r?\n(?:\r?\n)?|\Z)", re.MULTILINE)
 INPUTS = ("series", "analysis", "any")
-# What KPIs can be of.
+# What KPIs can be of, and highlights besides.
 KPI_INPUTS = ("series", "group", "file")
+HIGHLIGHT_INPUTS = INPUTS + ("group", "file")
+# What the viewer calls the colours that highlights can have: main() is told.
+COLORS = ()
 
 # Samples kept for the next run, in bytes: a setting that is dragged runs a script on the same ones
 # again and again.
@@ -562,7 +567,7 @@ def declared(kind, given, signature, doc):
     takes = given.get("INPUT", "series")
     if takes != "series" and kind == "timeseries":
         raise Mistake("a time series is made of a time series: INPUT is for the other scripts")
-    inputs = KPI_INPUTS if kind == "kpi" else INPUTS
+    inputs = {"kpi": KPI_INPUTS, "highlights": HIGHLIGHT_INPUTS}.get(kind, INPUTS)
     if takes not in inputs:
         raise Mistake("INPUT must be one of %s" % ", ".join(map(repr, inputs)))
     attach = given.get("ATTACH")
@@ -570,10 +575,10 @@ def declared(kind, given, signature, doc):
         raise Mistake('ATTACH = "time" is all there is, and only for highlights')
     names = list(signature.parameters)
     dataset = "dataset" in names
-    if kind == "kpi" and names[:1] == ["dataset"]:
+    if kind in ("kpi", "highlights") and names[:1] == ["dataset"]:
         # It is what the script is given, and not what it wants besides.
         if takes != "file":
-            raise Mistake('a KPI script that is given the whole file needs INPUT = "file"')
+            raise Mistake('%s that is given the whole file needs INPUT = "file"' % KINDS[kind])
         dataset = False
     try:
         more = {"dataset": None} if dataset else {}
@@ -1151,8 +1156,47 @@ def number(given, what):
     return out
 
 
-def the_highlights(np, result):
-    """What a highlight script returned: a list of points, lines and regions."""
+def a_color(np, given, what):
+    """What a highlight is to be drawn in: a whole number, for which the viewer chooses, the name of
+    one of its colours, or red, green and blue."""
+    if isinstance(given, str):
+        text = given.strip()
+        if re.fullmatch("#[0-9A-Fa-f]{6}", text):
+            return [int(text[i : i + 2], 16) for i in (1, 3, 5)]
+        name = next((c for c in COLORS if c.lower() == text.lower()), None)
+        if name is None:
+            raise Mistake(
+                "%s: there is no color %r. There are %s, and any other as '#RRGGBB'"
+                % (what, given, ", ".join(COLORS))
+            )
+        return name
+    if isinstance(given, (tuple, list)) or getattr(given, "ndim", 0) == 1:
+        parts = [p.item() if isinstance(p, np.generic) else p for p in given]
+        if len(parts) == 3 and all(type(p) in (int, float) for p in parts):
+            if all(type(p) is int for p in parts):
+                if all(0 <= p <= 255 for p in parts):
+                    return parts
+            elif all(0.0 <= p <= 1.0 for p in parts):
+                return [int(round(255 * p)) for p in parts]
+        raise Mistake(
+            "%s: a color of red, green and blue is three whole numbers from 0 to 255, or three "
+            "decimals from 0.0 to 1.0, and not %r" % (what, given)
+        )
+    number = given.item() if isinstance(given, np.generic) else given
+    if type(number) is float and number.is_integer():
+        # The values of a series are decimals, also where they are the number of a gear.
+        number = int(number)
+    if type(number) is not int or abs(number) > 2**53:
+        raise Mistake(
+            "%s: 'color' is a whole number, the name of a color, or its red, green and blue, and not "
+            "%r" % (what, given)
+        )
+    return number
+
+
+def the_highlights(np, result, timed=False):
+    """What a highlight script returned: a list of points, lines and regions. Those of a group or a
+    file have to be at some time: they are `timed`."""
     wants = "a highlight script returns a list, of {'x': ...}, {'y': ...} or both"
     if result is None:
         raise Mistake("process() returned nothing: %s" % wants)
@@ -1172,8 +1216,10 @@ def the_highlights(np, result):
         what = "highlight %d" % i
         if not isinstance(given, dict):
             raise Mistake("%s is %r: %s" % (what, given, wants))
-        known(given, ("x", "y", "label", "note"))
+        known(given, ("x", "y", "label", "note", "color"))
         entry = texts(given, ("label", "note"))
+        if given.get("color") is not None:
+            entry["color"] = a_color(np, given["color"], what)
         for axis in ("x", "y"):
             at = given.get(axis)
             if at is None:
@@ -1187,6 +1233,10 @@ def the_highlights(np, result):
                 entry[axis] = number(at, "%s: %r" % (what, axis))
         if "x" not in entry and "y" not in entry:
             raise Mistake("%s has neither 'x' nor 'y'" % what)
+        if timed and "x" not in entry:
+            raise Mistake("%s has no 'x': in a group or a file it needs a time" % what)
+        if timed and "y" in entry:
+            raise Mistake("%s has a 'y': a group or a file has only times to mark" % what)
         if isinstance(entry.get("x"), list) != isinstance(entry.get("y"), list) and len(
             {"x", "y"} & set(entry)
         ) == 2:
@@ -1240,7 +1290,7 @@ def process(np, viewer, scripts, header):
     elif script.kind == "analysis":
         reply, out = an_analysis(np, result)
     elif script.kind == "highlights":
-        reply, out = the_highlights(np, result)
+        reply, out = the_highlights(np, result, timed=kind in ("group", "file"))
     else:
         reply, out = the_kpis(np, result)
     return dict(reply, ok=True), out
@@ -1257,13 +1307,20 @@ def built_in(viewer):
         """Say how far a script is, from 0 to 1, and what it is at."""
         viewer.progress(min(max(float(fraction), 0.0), 1.0), str(text))
 
+    def colors():
+        """The names of the colours that highlights can have, in the viewer's order."""
+        return list(COLORS)
+
     module.Channel = Channel
+    module.colors = colors
     module.progress = progress
     sys.modules["multi_viewer"] = module
 
 
 def main():
-    folder, drafts = sys.argv[1:3]
+    global COLORS
+    folder, drafts, names = sys.argv[1:4]
+    COLORS = tuple(names.split(","))
     # The pipes to the viewer are kept from everything else: what a script or a library of C
     # prints goes to stderr, and a script that reads its input finds it empty.
     requests = os.fdopen(os.dup(0), "rb")

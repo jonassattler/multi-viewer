@@ -499,6 +499,9 @@ impl App {
 
     /// What stands for a series beside its name.
     pub fn swatch(&self, key: SeriesKey) -> Option<Swatch> {
+        if let Some(each) = Swatch::each(&self.script_colours(key, self.dark)) {
+            return Some(each);
+        }
         let mapped = self.plot_scale(key);
         mapped.map(|s| s.swatch()).or_else(|| self.colour_of(key).map(Swatch::One))
     }
@@ -506,12 +509,18 @@ impl App {
 
 // --- beside a name --------------------------------------------------------------------------
 
-/// What stands for a series beside its name: its colour, or those of its colour map.
+/// What stands for a series beside its name: its colour, or those of its colour map; for highlights
+/// the colours that their script gave them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Swatch {
     One(Color32),
     Many(Ramp),
+    /// So many of these, with nothing between them: they do not go from one to the next.
+    Each([Color32; PARTS], usize),
 }
+
+/// As many colours beside one another as a dot can have.
+const PARTS: usize = crate::carbon::MARKS;
 
 impl From<Color32> for Swatch {
     fn from(c: Color32) -> Swatch {
@@ -520,6 +529,27 @@ impl From<Color32> for Swatch {
 }
 
 impl Swatch {
+    /// Of some colours: every one of them, or as many as there is room for, evenly from the first to
+    /// the last. None if there are none.
+    pub fn each(colours: &[Color32]) -> Option<Swatch> {
+        let n = colours.len().min(PARTS);
+        let of = |i: usize| colours[i * (colours.len() - 1) / (n - 1).max(1)];
+        match n {
+            0 => None,
+            1 => Some(Swatch::One(colours[0])),
+            _ => Some(Swatch::Each(std::array::from_fn(|i| of(i.min(n - 1))), n)),
+        }
+    }
+
+    /// Its colours, from the first to the last.
+    pub fn colours(&self) -> &[Color32] {
+        match self {
+            Swatch::One(colour) => std::slice::from_ref(colour),
+            Swatch::Many(colours) => colours,
+            Swatch::Each(colours, n) => &colours[..*n],
+        }
+    }
+
     /// As a dot of radius `r`, its colours from left to right.
     pub fn dot(&self, p: &Painter, centre: egui::Pos2, r: f32) {
         self.turned_dot(p, centre, r, false);
@@ -531,30 +561,43 @@ impl Swatch {
     }
 
     fn turned_dot(&self, p: &Painter, centre: egui::Pos2, r: f32, upright: bool) {
-        let colours = match self {
+        const STEPS: u32 = 20;
+        // From where to where on the way across each piece is, and what it is in there.
+        let ink = |part: f32| along(self.colours(), part);
+        let pieces: Vec<([f32; 2], Option<Color32>)> = match self {
             Swatch::One(c) => {
                 p.circle_filled(centre, r, *c);
                 return;
             }
-            Swatch::Many(colours) => colours,
+            Swatch::Many(_) => vec![([0.0, 1.0], None)],
+            Swatch::Each(colours, n) => {
+                let end = |i: usize| i as f32 / *n as f32;
+                let one = |(i, c): (usize, &Color32)| ([end(i), end(i + 1)], Some(*c));
+                colours[..*n].iter().enumerate().map(one).collect()
+            }
         };
-        const STEPS: u32 = 20;
         // Over the last pixel it goes out, as egui has the edge of a circle.
         let soft = 0.5 / p.pixels_per_point();
         let mut mesh = Mesh::default();
-        for i in 0..=STEPS {
-            let (up, left) = (std::f32::consts::PI * i as f32 / STEPS as f32).sin_cos();
-            let ink = along(colours, (1.0 - left) / 2.0);
-            let clear = Color32::TRANSPARENT;
-            let edge = [(-up, r + soft, clear), (-up, r - soft, ink), (up, r - soft, ink)];
-            for (up, reach, ink) in edge.into_iter().chain([(up, r + soft, clear)]) {
-                let to = if upright { vec2(up, left) } else { vec2(-left, up) };
-                mesh.colored_vertex(centre + reach * to, ink);
-            }
-            if i < STEPS {
-                for k in 4 * i..4 * i + 3 {
-                    mesh.add_triangle(k, k + 1, k + 4);
-                    mesh.add_triangle(k + 1, k + 4, k + 5);
+        for (ends, only) in pieces {
+            let first = mesh.vertices.len() as u32;
+            // As angles, for the edge to be round.
+            let [from, to] = ends.map(|part| (1.0 - 2.0 * part).acos());
+            let steps = (STEPS as f32 * (to - from) / std::f32::consts::PI).ceil().max(1.0) as u32;
+            for i in 0..=steps {
+                let (up, left) = (from + (to - from) * i as f32 / steps as f32).sin_cos();
+                let ink = only.unwrap_or_else(|| ink((1.0 - left) / 2.0));
+                let clear = Color32::TRANSPARENT;
+                let edge = [(-up, r + soft, clear), (-up, r - soft, ink), (up, r - soft, ink)];
+                for (up, reach, ink) in edge.into_iter().chain([(up, r + soft, clear)]) {
+                    let to = if upright { vec2(up, left) } else { vec2(-left, up) };
+                    mesh.colored_vertex(centre + reach * to, ink);
+                }
+                if i < steps {
+                    for k in first + 4 * i..first + 4 * i + 3 {
+                        mesh.add_triangle(k, k + 1, k + 4);
+                        mesh.add_triangle(k + 1, k + 4, k + 5);
+                    }
                 }
             }
         }
@@ -788,6 +831,21 @@ mod tests {
         }
         let viridis = Scheme::Viridis.ramp();
         assert_eq!([viridis[0], viridis[COLOURS - 1]], [hex(0x440154), hex(0xfde725)]);
+    }
+
+    #[test]
+    fn a_dot_has_each_colour_there_is() {
+        let inks: Vec<Color32> = (0..50).map(|i| Color32::from_rgb(5 * i, 0, 0)).collect();
+        assert_eq!(Swatch::each(&[]), None);
+        assert_eq!(Swatch::each(&inks[..1]), Some(Swatch::One(inks[0])));
+        for n in [2, 3, PARTS] {
+            assert_eq!(Swatch::each(&inks[..n]).unwrap().colours(), &inks[..n]);
+        }
+        // Of more than there is room for as many as there is, from the first to the last.
+        let some = Swatch::each(&inks).unwrap();
+        assert_eq!(some.colours().len(), PARTS);
+        assert_eq!([some.colours()[0], some.colours()[PARTS - 1]], [inks[0], inks[49]]);
+        assert!(some.colours().windows(2).all(|w| w[0].r() < w[1].r()));
     }
 
     /// How far from black each colour of a map is.

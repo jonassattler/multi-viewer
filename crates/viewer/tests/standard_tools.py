@@ -33,6 +33,10 @@ def host_without_its_loop():
 
 
 host = host_without_its_loop()
+# What the viewer tells it: the names that the tools use have to be among these.
+names = (HERE.parent / "src/carbon.rs").read_text(encoding="utf-8")
+names = names.split("HIGHLIGHT_NAMES: [&str; MARKS] = [")[1].split("];")[0]
+host.COLORS = tuple(re.findall('"(.*?)"', names))
 sys.modules["multi_viewer"] = types.SimpleNamespace(Channel=host.Channel, progress=lambda *_: None)
 
 
@@ -183,6 +187,19 @@ def test_beyond_limit():
     assert len(run(limit, holes, show_limit=False)) == 2
     joined = run(limit, holes, show_limit=False, pause=3.0, label_at="middle")
     assert joined[0]["x"] == [0, 4] and np.isfinite(joined[1]["y"])
+    # Above in one color and below in another, the limits too; or each stretch in its own.
+    assert not any("color" in m for m in run(limit, STEPS, limit=4.0))
+    sides = {"colors": "above and below"}
+    out = run(limit, STEPS, look="outside the band", limit=6.0, other_limit=1.0, **sides)
+    assert [(m["y"], m["color"]) for m in out[:2]] == [(1, "Cyan"), (6, "Orange")]
+    assert [m["color"] for m in out[2:]] == ["Cyan", "Orange", "Orange", "Cyan"]
+    for look, color in {"above": "Orange", "below": "Cyan"}.items():
+        out = run(limit, STEPS, look=look, limit=4.0, label="x", label_at="end", **sides)
+        assert {m["color"] for m in out} == {color}, look
+    inside = run(limit, STEPS, look="inside the band", limit=6.0, other_limit=1.0, **sides)
+    assert ["color" in m for m in inside] == [True] * 2 + [False] * 3
+    own = run(limit, STEPS, limit=4.0, colors="each its own")
+    assert [m.get("color") for m in own] == [None, 1, 2, 3]
     wrong("no values", limit, Series([NAN, NAN]))
     noise = Series(np.tile([0.0, 2.0], 6000))
     wrong("too many", limit, noise)
@@ -207,6 +224,8 @@ def test_peaks():
     assert labels(run(peaks, line, count=1, label="{x} {x_unit}, {y} {unit}")) == ["3 Hz, 5 V"]
     wrong("{at}", peaks, line, label="{z}")
     assert len(run(peaks, line, least_height=30.0)) == 2
+    assert [m["color"] for m in run(peaks, line, count=2, colors="each its own")] == [1, 2]
+    assert "color" not in run(peaks, line)[0]
     assert run(peaks, Series([1, 2])) == []
 
 
@@ -217,6 +236,9 @@ def test_extremes():
     assert labels(marks) == ["Peak 9 km/h"] and [m["y"] for m in marks] == [9, 49 / 16, 2.5]
     assert marks[1]["label"] == "Mean 3.062 km/h"
     assert "y" not in run(extremes, STEPS, mark="line")[0]
+    assert not any("color" in m for m in marks)
+    own = run(extremes, STEPS, colors="each its own", mean=True, median=True)
+    assert [m["color"] for m in own] == ["Orange", "Cyan", "Purple", "Green"]
     wrong("no values", extremes, Series([NAN]))
 
 
@@ -244,6 +266,24 @@ def test_events():
     assert len(run(events, STEPS, when="crosses the value", value=4.0)) == 6
     for nothing in (Series([]), Series([NAN, NAN]), Series([1.0]), Series([2.0] * 50)):
         assert run(events, nothing) == []
+    # Up and down are two kinds, and so is each value it changes to: a gear is its own number.
+    colors = lambda marks: [m.get("color") for m in marks]
+    assert colors(run(events, wave)) == ["Orange", "Cyan"] * 3
+    both = run(events, STEPS, when="crosses the value", value=4.0)
+    assert colors(both) == ["Orange", "Cyan"] * 3
+    assert colors(run(events, gears, when="changes")) == [2, 3, 1]
+    halves = Series([0.5, 1.5, 0.5, 2.5, 1.5])
+    assert colors(run(events, halves, when="changes")) == [1, 0, 2, 1]
+    # Where only one kind is looked for, or none are to be told apart, the viewer has one for them.
+    assert set(colors(run(events, wave, when="starts to fall"))) == {None}
+    assert set(colors(run(events, gears, when="changes", colors="one color"))) == {None}
+    # Each goes on until the next, and the first gear is there from the start.
+    marks = run(events, gears, when="changes", mark="stretch")
+    assert [m["x"] for m in marks] == [[0, 2], [2, 5], [5, 6], 6] and colors(marks) == [1, 2, 3, 1]
+    assert labels(marks) == ["1", "2", "3", "1"] and not any("y" in m for m in marks)
+    down = run(events, wave, when="starts to fall", mark="stretch")
+    assert [round(m["x"][1], 3) for m in down] == [1.25, 2.25, 2.999]
+    assert [m["x"] for m in run(events, Series([2.0] * 5), when="changes", mark="stretch")] == [[0, 4]]
 
 
 def test_labels_of_the_prompt():
@@ -269,6 +309,12 @@ def test_gaps():
     marks = run(gaps, stuck, look_for="both", label="{which} at {value}")
     assert marks[0]["x"] == [20, 49] and labels(marks) == ["Frozen at 7"]
     assert run(gaps, stuck, look_for="frozen values", frozen_for=40.0) == []
+    # Two kinds have two colors, and one has that of the viewer.
+    values = np.concatenate((np.full(12, 7.0), np.arange(5.0)))
+    two = Series(values, np.concatenate((np.arange(12.0), 60 + np.arange(5.0))))
+    assert [m["color"] for m in run(gaps, two, look_for="both")] == ["Cyan", "Orange"]
+    for one in {"look_for": "both", "colors": "one color"}, {"look_for": "gaps"}:
+        assert not any("color" in m for m in run(gaps, two, **one)), one
     assert run(gaps, Series([NAN])) == []
 
 
