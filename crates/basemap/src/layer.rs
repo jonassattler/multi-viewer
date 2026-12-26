@@ -189,6 +189,8 @@ pub struct Layer {
     /// What tiles are to be drawn with now, and since when that is so.
     pen: Pen,
     since: f64,
+    /// Whether a map of pictures is light or dark, once one of them was there that says so.
+    looks: Option<Theme>,
     /// The tiles that were painted last.
     painted: Vec<Painted>,
     names: Names,
@@ -301,6 +303,7 @@ impl Layer {
             failure: None,
             pen,
             since: f64::NEG_INFINITY,
+            looks: None,
             painted: Vec::new(),
             names: Names::new(still),
         }
@@ -314,6 +317,15 @@ impl Layer {
     /// Whether there is more to come of what was painted last.
     pub fn loading(&self) -> bool {
         self.waiting
+    }
+
+    /// Whether it is light or dark, for what is painted over it. One of pictures is what the first
+    /// of them is that was there: it does not become the other as it is moved.
+    pub fn looks(&self) -> Theme {
+        match self.vector {
+            true => self.pen.theme,
+            false => self.looks.unwrap_or(Theme::Light),
+        }
     }
 
     /// How many tiles were painted last.
@@ -608,6 +620,9 @@ impl Layer {
             let (slot, bytes) = match read {
                 Ok(Some(tile)) => {
                     let bytes = bytes_of(&tile);
+                    if !self.vector && self.looks.is_none() {
+                        self.looks = looks_of(&tile.picture);
+                    }
                     let seen = if self.still {
                         Seen::InPicture(Arc::new(tile.picture))
                     } else {
@@ -656,6 +671,18 @@ impl Layer {
 
 fn bytes_of(tile: &Tile) -> usize {
     tile.picture.pixels.len() * size_of::<Color32>()
+}
+
+/// Whether a picture is light or dark. None if there is nothing on it.
+fn looks_of(picture: &ColorImage) -> Option<Theme> {
+    // There is no need to look at all of it.
+    let some = picture.pixels.iter().step_by(37).filter(|pixel| pixel.a() > 127);
+    let (sum, many) = some.fold((0.0, 0), |(sum, many), pixel| {
+        let [r, g, b, _] = pixel.to_array().map(f64::from);
+        (sum + 0.299 * r + 0.587 * g + 0.114 * b, many + 1)
+    });
+    let light = sum / f64::from(many) >= 127.5;
+    (many > 0).then_some(if light { Theme::Light } else { Theme::Dark })
 }
 
 #[cfg(test)]
@@ -776,6 +803,18 @@ mod tests {
             assert!(seen.len() >= 4, "{seen:?}");
         }
         assert_eq!(layer.failure(), None);
+    }
+
+    #[test]
+    fn a_picture_is_light_or_dark() {
+        let of = |grey: u8| ColorImage::filled([64, 64], Color32::from_gray(grey));
+        assert_eq!(looks_of(&of(235)), Some(Theme::Light));
+        assert_eq!(looks_of(&of(70)), Some(Theme::Dark));
+        // What is not there is neither, whatever its colour.
+        let mut half = of(235);
+        half.pixels[..2048].fill(Color32::TRANSPARENT);
+        assert_eq!(looks_of(&half), Some(Theme::Light));
+        assert_eq!(looks_of(&ColorImage::filled([64, 64], Color32::TRANSPARENT)), None);
     }
 
     #[test]

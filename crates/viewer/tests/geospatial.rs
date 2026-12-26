@@ -1909,6 +1909,23 @@ fn over_ground(name: &str, at: impl Fn(f64) -> [f64; 2]) -> PathBuf {
     path
 }
 
+/// The same on a plane, by its x and y, which the file may say are in metres.
+fn over_plane(name: &str, metres: bool, at: impl Fn(f64) -> [f64; 2]) -> PathBuf {
+    let time: Vec<f64> = (0..2000).map(|i| f64::from(i) * 0.1).collect();
+    let way: Vec<[f64; 2]> = (0..2000).map(|i| at(f64::from(i) / 1999.0)).collect();
+    let [x, y] = [0, 1].map(|axis| way.iter().map(|at| at[axis]).collect::<Vec<f64>>());
+    let mut file = hdf5_pure::FileBuilder::new();
+    for (name, values) in [("time", &time), ("x", &x), ("y", &y), ("clock", &time)] {
+        let of = file.create_dataset(name).with_f64_data(values);
+        if metres && ["x", "y"].contains(&name) {
+            of.set_attr("unit", hdf5_pure::AttrValue::String("m".into()));
+        }
+    }
+    let path = std::env::temp_dir().join(format!("multi-viewer {} {name}.h5", std::process::id()));
+    std::fs::write(&path, file.finish().unwrap()).unwrap();
+    path
+}
+
 #[test]
 fn nothing_of_a_path_is_under_the_wind_rose_once_all_of_it_is_shown() {
     // Around a field, up into each corner of the map.
@@ -1968,11 +1985,9 @@ fn a_road_that_is_taken_there_and_back_is_one_with_the_marks_on_it() {
     run.map_of(clock);
     let of = run.place(clock, Kind::LatLon);
     let track = run.app.geo.track(&of).unwrap().clone();
-    let pane = run.app.map.last.pane.unwrap();
-    run.wheel(pane.center(), 5.0);
     let there = |run: &Run, t: f64| run.app.map.on_screen(track.at(t).unwrap()).unwrap();
     let apart = there(&run, 150.0).y - there(&run, 50.0).y;
-    assert!((2.0..6.0).contains(&apart), "{apart}");
+    assert!((1.0..3.0).contains(&apart), "{apart}");
     // Where the mark is once about a time is pointed at in the plots, and which it is.
     let mark = |run: &mut Run, t: f64| {
         let plot = run.app.pane.last.items[0].rows[0].pane.unwrap();
@@ -2007,48 +2022,222 @@ fn a_road_that_is_taken_there_and_back_is_one_with_the_marks_on_it() {
 }
 
 #[test]
-fn a_road_is_one_line_wherever_it_is_seen_or_nowhere() {
-    // There and back, as far apart as lanes and what a receiver is off by: from 2 to 9 metres, the
-    // most of it at the beginning and at the end of the road.
+fn series_are_on_the_outer_sides_of_a_road_that_is_taken_there_and_back() {
+    // To the east, and back 18 m to the south of that or to the north: on the left of the road, or
+    // on the right. Where nobody says what x and y are in, a road is a small part of all there is.
+    let maps = [(Kind::LatLon, true, 18.0), (Kind::Plane, true, 18.0), (Kind::Plane, false, 2.5)];
+    for ((kind, metres, apart), left) in maps.into_iter().flat_map(|m| [(m, true), (m, false)]) {
+        let south = if left { apart } else { -apart };
+        let way = |k: f64| match k < 0.5 {
+            true => [1600.0 * k, 0.0],
+            false => [1600.0 * (1.0 - k), -south],
+        };
+        let path = match kind {
+            Kind::LatLon => over_ground("sides", way),
+            Kind::Plane => over_plane("sides", metres, way),
+        };
+        let mut run = Run::new();
+        let file = run.app.open(path.clone());
+        run.settle();
+        let clock = run.series(file, None, "clock");
+        run.map_of(clock);
+        let of = run.place(clock, kind);
+        run.app.settings.export.legend = false;
+        run.act(Action::AddToMap(vec![clock]));
+        let pane = run.app.map.last.pane.unwrap();
+        run.wheel(pane.center(), if metres { 8.0 } else { 11.0 });
+        let colour = run.app.geo.colour(&of, run.app.dark);
+        let ground = multi_viewer::carbon::tokens(run.app.dark).background;
+        // Down across the road, in the middle of the picture: where the two lines are.
+        let picture = copy_map(&mut run);
+        let x = picture.width() / 2;
+        let is = |y: &u32| off(picture.get_pixel(x, *y), colour) < 6;
+        let lines: Vec<u32> = (0..picture.height()).filter(is).collect();
+        let (upper, lower) = (lines[0], lines[lines.len() - 1]);
+        assert!(lower - upper > 14 && lines.len() < 8, "{south} {kind:?}: {lines:?}");
+        // The band is from 2 to 6 points off the line, and at the inner side there is nothing.
+        let bare = |y: u32| off(picture.get_pixel(x, y), ground) < 2;
+        for (outer, inner) in [(upper - 3, upper + 7), (lower + 3, lower - 7)] {
+            assert!(!bare(outer), "{south} {kind:?}: nothing at the outer side");
+            assert!(bare(inner), "{south} {kind:?}: something at the inner side");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn what_the_plots_show_is_on_top_in_a_picture_if_it_is_to_be() {
+    // Three times around the same field, and the plots show the second time.
     let way = |k: f64| {
-        let s = 1.0 - (2.0 * k - 1.0).abs();
-        let apart = 5.5 + 3.5 * (s * std::f64::consts::TAU).cos();
-        [800.0 * s, if k < 0.5 { 0.0 } else { apart }]
+        let a = (k * 3.0).fract() * std::f64::consts::TAU;
+        [300.0 * a.sin(), 200.0 * a.cos()]
     };
-    let path = over_ground("lanes", way);
+    for (kind, banded) in [Kind::LatLon, Kind::Plane].map(|k| [(k, false), (k, true)]).concat() {
+        let path = match kind {
+            Kind::LatLon => over_ground("on top", way),
+            Kind::Plane => over_plane("on top", true, way),
+        };
+        let mut run = Run::new();
+        let file = run.app.open(path.clone());
+        run.settle();
+        let clock = run.series(file, None, "clock");
+        run.map_of(clock);
+        let of = run.place(clock, kind);
+        run.app.settings.export.legend = false;
+        if banded {
+            run.act(Action::AddToMap(vec![clock]));
+        }
+        assert!(run.app.settings.selected_on_top, "it is, unless somebody says otherwise");
+        let colour = run.app.geo.colour(&of, run.app.dark);
+        // While they show all of it there is no difference.
+        let all = copy_map(&mut run);
+        run.act(Action::SelectedOnTop(false));
+        assert!(copy_map(&mut run) == all, "{kind:?} {banded}");
+        run.act(Action::SelectedOnTop(true));
+        show_part(&mut run, 0.35, 0.65);
+        // How much there is in the colour of the path, but for the disc where the part ends.
+        let inked = |run: &mut Run| {
+            let picture = copy_map(run);
+            picture.pixels().filter(|pixel| off(pixel, colour) < 6).count()
+        };
+        let there = inked(&mut run);
+        assert!(there > 1000, "{kind:?} {banded}: all of it is seen, {there}");
+        run.act(Action::SelectedOnTop(false));
+        let there = inked(&mut run);
+        assert!(there < 250, "{kind:?} {banded}: the third time is over it, {there}");
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// A run: out of a village along its road, around a field and home along the same road, on the left
+/// side of it both times. How far apart the two are goes from 1 to 9 metres.
+fn round_a_field(k: f64) -> [f64; 2] {
+    const ROAD: f64 = 600.0;
+    let road = |x: f64| [x, 40.0 * (x / 90.0).sin()];
+    let fork = road(ROAD);
+    // Where it leaves the road it goes along the way it will come back on for a while, 40 m from it.
+    let corners = [
+        [0.0, 0.0],
+        [30.0, -30.0],
+        [170.0, -45.0],
+        [300.0, -500.0],
+        [600.0, 200.0],
+        [300.0, 0.0],
+        [0.0, 0.0],
+    ];
+    let far = |[from, to]: [[f64; 2]; 2]| (to[0] - from[0]).hypot(to[1] - from[1]);
+    let sides: Vec<[[f64; 2]; 2]> = corners.windows(2).map(|w| [w[0], w[1]]).collect();
+    let around: f64 = sides.iter().map(|side| far(*side)).sum();
+    let mut on = k * (2.0 * ROAD + around);
+    if on < ROAD {
+        return road(on);
+    }
+    on -= ROAD;
+    for side in sides {
+        let long = far(side);
+        if on < long {
+            let at = |i: usize| fork[i] + side[0][i] + (side[1][i] - side[0][i]) * on / long;
+            return [at(0), at(1)];
+        }
+        on -= long;
+    }
+    let [x, y] = road((ROAD - on).max(0.0));
+    // It came to the road where it had left it.
+    [x, y - (5.0 + 4.0 * (x / 60.0).sin()) * (on / 20.0).min(1.0)]
+}
+
+/// How far a place on the screen is from a line.
+fn from_line(at: Pos2, line: &[Pos2]) -> f32 {
+    let off = |w: &[Pos2]| {
+        let (long, since) = (w[1] - w[0], at - w[0]);
+        let part = (since.dot(long) / long.length_sq().max(1e-6)).clamp(0.0, 1.0);
+        (since - long * part).length()
+    };
+    line.windows(2).map(off).fold(f32::INFINITY, f32::min)
+}
+
+#[test]
+fn no_line_goes_anywhere_as_the_map_is_zoomed() {
+    let path = over_ground("round a field", round_a_field);
     let mut run = Run::new();
     let file = run.app.open(path.clone());
     run.settle();
     let clock = run.series(file, None, "clock");
     run.map_of(clock);
     let of = run.place(clock, Kind::LatLon);
-    run.act(Action::AddToMap(vec![clock]));
     let track = run.app.geo.track(&of).unwrap().clone();
-    let pane = run.app.map.last.pane.unwrap();
-    let turns = track.at(100.0).unwrap();
-    let mut were = Vec::new();
-    for _ in 0..14 {
-        let turns = run.app.map.on_screen(turns).unwrap();
-        // How far the marks of the way back are from the way there, on the screen.
-        let mut lines = Vec::new();
-        for i in 0..=40 {
-            let t = 104.0 + 92.0 * f64::from(i) / 40.0;
-            let at = track.at(t).unwrap();
-            let [is, there] = [at, [at[0], 54.0]].map(|at| run.app.map.on_screen(at).unwrap());
-            // Where it turns round the two lines go from one to the other.
-            if pane.shrink(30.0).contains(is) && is.distance(turns) > 70.0 {
-                lines.push((is.y + run.app.map.moved(&of, t).y - there.y, is.y - there.y));
+    let times: Vec<f64> = (0..=500).map(|i| f64::from(i) * 199.9 / 500.0).collect();
+    let places: Vec<[f64; 2]> = times.iter().map(|t| track.at(*t).unwrap()).collect();
+    // From far off to near by, where the road forks, with one series beside it and with three.
+    for more in [&["clock"][..], &["latitude", "longitude"]] {
+        run.act(Action::AddToMap(more.iter().map(|n| run.series(file, None, n)).collect()));
+        run.click(run.app.map.last.fit.unwrap().center());
+        let pane = run.app.map.last.pane.unwrap();
+        run.wheel(pane.center(), -6.0);
+        let mut last: Option<Vec<Vec2>> = None;
+        let mut most = 0.0f32;
+        for step in 0..36 {
+            let points = larger(&run) as f32;
+            let by: Vec<Vec2> = times.iter().map(|t| run.app.map.moved(&of, *t)).collect();
+            for (by, at) in by.iter().zip(&places) {
+                // Never so far that it can be seen, nor farther than the two ways are apart.
+                assert!(by.length() < 3.01, "{by} at {at:?}, zoom {step}");
+                assert!(by.length() <= 9.1 * points, "{by} at {at:?}, zoom {step}");
             }
+            // Nor does anything jump from one zoom to the next.
+            for (by, was) in by.iter().zip(last.iter().flatten()) {
+                assert!((*by - *was).length() < 1.6, "from {was} to {by}, zoom {step}");
+            }
+            most = by.iter().map(|by| by.length()).fold(most, f32::max);
+            // What went another way than the road is where it was recorded.
+            for (by, t) in by.iter().zip(&times).filter(|(_, t)| (40.0..158.0).contains(*t)) {
+                assert!(by.length() < 0.01, "{by} at {t}, zoom {step}");
+            }
+            last = Some(by);
+            let fork = run.app.map.on_screen(track.at(36.0).unwrap()).unwrap();
+            run.wheel(fork, 0.5);
         }
-        assert!(lines.len() > 2, "{lines:?}");
-        let one = lines.iter().all(|(is, _)| is.abs() < 1.0);
-        let two = lines.iter().all(|(is, was)| (is - was).abs() < 0.01);
-        assert!(one || two, "{lines:?}");
-        were.push(one);
+        assert!(most > 2.0, "they are one line from far off");
+        assert!(last.unwrap().iter().all(|by| *by == Vec2::ZERO), "and two from near by");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn the_line_of_a_path_is_where_it_was_recorded_in_a_picture_at_every_zoom() {
+    let path = over_ground("in pictures", round_a_field);
+    let mut run = Run::new();
+    let file = run.app.open(path.clone());
+    run.settle();
+    let clock = run.series(file, None, "clock");
+    run.map_of(clock);
+    let of = run.place(clock, Kind::LatLon);
+    let track = run.app.geo.track(&of).unwrap().clone();
+    // Its line has the colour of the path in a legend as well.
+    run.app.settings.export.legend = false;
+    let three = ["clock", "latitude", "longitude"].map(|name| run.series(file, None, name));
+    run.act(Action::AddToMap(three.to_vec()));
+    let pane = run.app.map.last.pane.unwrap();
+    run.wheel(pane.center(), -4.0);
+    let colour = run.app.geo.colour(&of, run.app.dark);
+    for zoom in 0..8 {
+        let to_picture = EDGE - run.app.map.last.pane.unwrap().min.to_vec2();
+        let place = |i| run.app.map.on_screen(track.at(f64::from(i) * 199.9 / 2000.0)?);
+        let line: Vec<Pos2> = (0..=2000).filter_map(place).map(|at| at + to_picture).collect();
+        let marks: Vec<Pos2> = run.app.map.last.ends.iter().map(|e| e.mark + to_picture).collect();
+        let picture = copy_map(&mut run);
+        let there: Vec<f32> = (picture.enumerate_pixels())
+            .filter(|(.., pixel)| off(pixel, colour) < 6)
+            .map(|(x, y, _)| Pos2::new(x as f32 + 0.5, y as f32 + 0.5))
+            .filter(|at| marks.iter().all(|mark| mark.distance(*at) > 14.0))
+            .map(|at| from_line(at, &line))
+            .collect();
+        let far = there.iter().copied().fold(0.0, f32::max);
+        assert!(there.len() > 200, "{} at zoom {zoom}", there.len());
+        // Half of what it is wide, and what nobody sees.
+        assert!(far < 4.5, "{far} points off at zoom {zoom}");
         run.wheel(pane.center(), 1.0);
     }
-    assert!(were[0] && !were[13], "one from far off, two from near by: {were:?}");
-    assert_eq!(were.windows(2).filter(|w| w[0] != w[1]).count(), 1, "{were:?}");
     std::fs::remove_file(path).unwrap();
 }
 

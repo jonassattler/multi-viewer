@@ -22,6 +22,7 @@ use crate::analysis::{
     layout::{is_here, is_table},
     AnalysisState,
 };
+use crate::carbon;
 use crate::colourmap::ColourMap;
 use crate::controls::{self, Controls};
 use crate::export::ui::Of;
@@ -170,7 +171,7 @@ pub enum Action {
     DeriveDialog(MadeOf, Option<ScriptKind>),
     /// What a series' Plot Options set.
     SetStyle(SeriesKey, LineStyle),
-    /// The colour a series is drawn in, or another than it has.
+    /// The colour a series or highlights are drawn in, or another than they have.
     SetColour(SeriesKey, LineColour),
     /// The colours of a series' values, and whether its plot is drawn in them.
     SetColourMap(SeriesKey, ColourMap),
@@ -266,6 +267,8 @@ pub enum Action {
     ColourMap(crate::geo::maps::Colours),
     /// Whether roads that are driven more than once are drawn as one.
     MergeRoads(bool),
+    /// Whether what the plots show of a path is drawn over all the rest of it.
+    SelectedOnTop(bool),
     /// Collapse the panel with the details of what is selected to its bar, or open it.
     CollapseInfo(bool),
     /// Open the AI Chat, or close it.
@@ -663,8 +666,83 @@ impl App {
         let another = |i: &usize| Some(self.palette_colour(*i)) != own;
         let n = self.palettes[usize::from(self.dark)].len();
         let mut places = (from..from + n).filter(another);
-        let free = places.clone().find(|i| !taken.contains(&self.palette_colour(*i)));
-        free.or_else(|| places.next()).unwrap_or(from)
+        // What is highlighted of it already is to be seen on it.
+        let marks = self.marks().filter(|d| d.source.series() == Some(key));
+        let marks: Vec<[Color32; 2]> = marks.filter_map(|d| self.in_themes(d.key())).collect();
+        let of =
+            |i: usize| [false, true].map(|d| plotcore_egui::colour(self.palette_colour_in(i, d)));
+        let mut free = places.clone().filter(|i| !taken.contains(&self.palette_colour(*i)));
+        let clear = free.clone().find(|i| !marks.iter().any(|mark| alike(*mark, of(*i))));
+        clear.or_else(|| free.next()).or_else(|| places.next()).unwrap_or(from)
+    }
+
+    /// The highlights there are, shown or not.
+    fn marks(&self) -> impl Iterator<Item = &post::Derived> {
+        self.post.results.iter().filter(|d| d.kind == ScriptKind::Highlight)
+    }
+
+    /// Give all highlights a colour that have none: once, and they keep it, as series do.
+    fn colour_marks(&mut self) {
+        let new = self.marks().map(|d| d.key()).filter(|key| !self.colours.contains_key(key));
+        for key in new.collect::<Vec<_>>() {
+            let place = self.free_mark(key, 0);
+            self.colours.insert(key, LineColour::Mark(place));
+        }
+    }
+
+    /// The first of the highlights' colours from `from` on that these do not have, that can be told
+    /// from the line and the path they are on, and that the fewest others have.
+    fn free_mark(&self, key: SeriesKey, from: usize) -> usize {
+        let n = carbon::HIGHLIGHTS[0].len();
+        let own = self.colours.get(&key).copied();
+        let mut had = vec![0; n];
+        for d in self.marks().filter(|d| d.key() != key) {
+            if let Some(LineColour::Mark(i)) = self.colours.get(&d.key()) {
+                had[i % n] += 1;
+            }
+        }
+        let source = self.result(key.file).and_then(|d| d.source.series());
+        let line = source.and_then(|source| self.in_themes(source));
+        let path = source.and_then(|source| self.path_of(source));
+        let path = path.map(|path| [false, true].map(|dark| self.geo.colour(&path, dark)));
+        let on: Vec<[Color32; 2]> = line.into_iter().chain(path).collect();
+        let on_it = |i: usize| {
+            let ink = carbon::HIGHLIGHTS.map(|marks| marks[i].ink);
+            on.iter().any(|on| alike(*on, ink))
+        };
+        let places = (from..from + n).map(|i| i % n);
+        let others = places.filter(|&i| own != Some(LineColour::Mark(i)));
+        others.min_by_key(|&i| (on_it(i), had[i])).unwrap_or(0)
+    }
+
+    /// What highlights are drawn in on a light ground and on a dark one.
+    pub(crate) fn mark_looks(&self, key: SeriesKey) -> [carbon::Mark; 2] {
+        [false, true].map(|dark| {
+            let marks = &carbon::HIGHLIGHTS[usize::from(dark)];
+            match self.colours.get(&key) {
+                Some(LineColour::Custom(c)) => carbon::Mark::custom(*c, dark),
+                Some(LineColour::Mark(i)) => marks[i % marks.len()],
+                Some(LineColour::Place(_)) | None => marks[0],
+            }
+        })
+    }
+
+    /// The colour of a series that has one, on a light ground and on a dark one.
+    fn in_themes(&self, key: SeriesKey) -> Option<[Color32; 2]> {
+        self.colours.contains_key(&key).then(|| [false, true].map(|dark| self.colour_in(key, dark)))
+    }
+
+    /// The colours a series or highlights can have, by name.
+    pub fn choices_for(&self, key: SeriesKey) -> Vec<(String, LineColour, Color32)> {
+        if self.kind_of(key) != ScriptKind::Highlight {
+            return self.colour_choices();
+        }
+        let dark = usize::from(self.dark);
+        let all = carbon::HIGHLIGHT_NAMES[dark].into_iter().zip(carbon::HIGHLIGHTS[dark]);
+        let one = |(i, (name, mark)): (usize, (&str, carbon::Mark))| {
+            (carbon::colour_name(name), LineColour::Mark(i), mark.ink)
+        };
+        all.enumerate().map(one).collect()
     }
 
     /// The colours there are to choose from, those of the palette that is set, by name: Carbon's,
@@ -712,10 +790,10 @@ impl App {
     fn rgba_in(&self, key: SeriesKey, dark: bool) -> Option<Rgba> {
         self.colours.get(&key).map(|c| match *c {
             LineColour::Place(i) => self.palette_colour_in(i, dark),
-            LineColour::Custom(c) => {
-                let part = |v: u8| f64::from(v) / 255.0;
-                Rgba::new(part(c.r()), part(c.g()), part(c.b()), 1.0)
+            LineColour::Mark(_) => {
+                crate::figure::rgba(self.mark_looks(key)[usize::from(dark)].ink, 1.0)
             }
+            LineColour::Custom(c) => crate::figure::rgba(c, 1.0),
         })
     }
 
@@ -1056,6 +1134,7 @@ impl App {
         for key in self.coloured().collect::<Vec<_>>() {
             self.colour(key);
         }
+        self.colour_marks();
         // What is neither any more lets go of its copy for plotting (the file's cache keeps the
         // samples).
         self.data.retain(|k, _| shown.contains(k));
@@ -1403,6 +1482,14 @@ impl App {
                     self.colour_maps.insert(key, map);
                 }
             }
+            Action::OtherColour(key) if self.kind_of(key) == ScriptKind::Highlight => {
+                let from = match self.colours.get(&key) {
+                    Some(LineColour::Mark(i)) => i + 1,
+                    _ => 0,
+                };
+                let place = self.free_mark(key, from);
+                self.colours.insert(key, LineColour::Mark(place));
+            }
             Action::OtherColour(key) => {
                 // From the one it has on, so that one after the other comes up.
                 let from = match self.colours.get(&key) {
@@ -1471,6 +1558,7 @@ impl App {
             Action::ShowMap(id) => self.settings.map = id,
             Action::ColourMap(colours) => self.settings.map_colours = colours,
             Action::MergeRoads(merge) => self.settings.merge_roads = merge,
+            Action::SelectedOnTop(on_top) => self.settings.selected_on_top = on_top,
             Action::WantScripts => self.want_scripts(),
             Action::AddResult(source, script) => {
                 self.apply(Action::AddOrder(Order::new(source, &script)));
@@ -1785,11 +1873,21 @@ fn levels_apart(paths: &[Vec<&str>]) -> usize {
     (0..=deepest).find(|&levels| told(levels) == best).unwrap_or(deepest)
 }
 
+/// Whether two colours, each on a light ground and on a dark one, can hardly be told apart on
+/// either.
+fn alike(a: [Color32; 2], b: [Color32; 2]) -> bool {
+    /// As far apart as two neighbouring families of the same grade are.
+    const LEAST: f32 = 12.0;
+    a.into_iter().zip(b).any(|(a, b)| carbon::apart(a, b) < LEAST)
+}
+
 /// What a series is drawn in: a place in the palette, whose colour is that of the theme and of the
-/// palette picked in Options, or a colour of the user's own, which stays as it is.
+/// palette picked in Options; for highlights a place among [`carbon::HIGHLIGHTS`], which are those
+/// of the theme too; or a colour of the user's own, which stays as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineColour {
     Place(usize),
+    Mark(usize),
     Custom(Color32),
 }
 

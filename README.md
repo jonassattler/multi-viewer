@@ -149,17 +149,20 @@ shows it alone and leads to its position.
 
 A time series is put on the map by the button with the map at the right of its plot, by a right click
 on it in the list on the left, or by dragging it there from either. It is drawn beside the path it was
-recorded on, to the right of the way it went, in the colours of its values, and its plot has a small
-map before its name. Where many of its samples are in one place it has the colour of the one that is
+recorded on, to the right of the way it went or to the left of it, in the colours of its values, and
+its plot has a small map before its name. Where many of its samples are in one place it has the colour of the one that is
 the farthest from its mean, so that nothing out of the ordinary is lost. Where a path crosses itself,
-what was later is over what was before.
+what was later is over what was before. The part that the plots show is over all the rest, for the
+third of ten laps to be seen: *Draw Selected Timespan on Top*, in the *Map Settings* under *Options ▸
+Geospatial Settings*, is on unless you switch it off. The rest is faint, and in its order below that.
 
 A road that was taken there and back is one line with the series of either way on its own side, though
-a receiver has the two some metres apart. A lap is right on the last one, and another path beside it.
-That is so for all of the map or for nothing on it: where most of what goes along one another is closer
-together on the screen than it is wide, all of it is drawn as one road, and once the map is zoomed so
-near that it is not, every line is where it was recorded. *Map Settings*, under *Options ▸ Geospatial
-Settings*, switches it off altogether.
+a receiver has the two some metres apart, and so is one that was taken by several laps or paths. That
+is so only while the map shows the lines so close together that nobody could tell them apart: no line
+is ever drawn more than 3 points from where it was recorded, and nearer by every one is right there.
+Which roads are the same is found once, on the ground, so nothing goes anywhere as the map is zoomed.
+The series of all of a map are on that side of their paths where there and back do not cover one
+another. The *Map Settings* switch it off altogether.
 
 What is highlighted is over everything else on the map: around a stretch of a path, or around its line
 and the series beside it, on the side of the road that these are on. It is faint where the plots do not
@@ -220,10 +223,16 @@ what it is:
 | Blue | A time series, plotted wherever the series can be |
 | Magenta | An analysis, plotted in the *Analysis* tab |
 | Purple | KPIs, in the tables of the *KPIs* tab |
-| Teal | Highlights, drawn on what they were made from |
+| Teal | Highlights, drawn on what they were made from in a colour of their own |
 
 In the same colors is what a script made in the name of a series, wherever that is written: on a
 plot, in a menu, in a legend or a picture. The hint of a plot's name says of which times it is.
+
+Highlights get a colour each, as time series do, which is before their name in the list and on the
+plots, the timeline and the map. There are seven for them, each with a shade for the light theme and
+one for the dark one, all of them about as easy to see. They are given none that is hard to tell from
+the line or the path they are on. A right click on them in the list has *Different Color* and *Choose
+Color*.
 
 Drag what a script made to have it anywhere in the list: before or after another, or under another
 series, a group or a file. That changes where it is listed, and not what it is made from. *Move Back

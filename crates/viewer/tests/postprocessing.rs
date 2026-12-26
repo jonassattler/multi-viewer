@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Pos2, RawInput, Rect, Vec2};
 use multi_viewer::ai::{label, AiSettings};
-use multi_viewer::app::{Action, App, Selection, SeriesData, Transform};
+use multi_viewer::app::{Action, App, LineColour, Selection, SeriesData, Transform};
 use multi_viewer::carbon;
 use multi_viewer::export::{Board, Look, Studio};
 use multi_viewer::files::{FileId, SeriesKey, Status};
@@ -104,9 +104,12 @@ impl Rig {
     }
 
     fn click(&mut self, at: Pos2) {
+        self.click_with(at, egui::PointerButton::Primary);
+    }
+
+    fn click_with(&mut self, at: Pos2, button: egui::PointerButton) {
         self.hover(at);
         for pressed in [true, false] {
-            let button = egui::PointerButton::Primary;
             let modifiers = egui::Modifiers::NONE;
             let event = egui::Event::PointerButton { pos: at, button, pressed, modifiers };
             self.frame_with(vec![event]);
@@ -1643,6 +1646,120 @@ fn highlights_are_on_the_plots_of_their_series_and_go_where_that_does() {
 }
 
 #[test]
+fn all_highlights_have_a_colour_of_their_own_which_their_menu_changes() {
+    let scripts = [("sine.py", SINE), ("highlights/marks.py", MARKS)];
+    let Some(mut rig) = Rig::new("colours", &scripts) else { return };
+    let sine = rig.run(rig.series(0), "sine");
+    let key = rig.result(sine).key();
+    // On a light ground the line is in the teal that is the first of the highlights' colours.
+    rig.act(Action::SetColour(key, LineColour::Place(2)));
+    let marks: Vec<SeriesKey> = (0..6)
+        .map(|_| {
+            let id = rig.run(key, "highlights/marks");
+            rig.result(id).key()
+        })
+        .collect();
+    let all = |rig: &Rig, dark: bool| -> Vec<egui::Color32> {
+        marks.iter().map(|key| rig.app.colour_in(*key, dark)).collect()
+    };
+    let was = [false, true].map(|dark| all(&rig, dark));
+    for (dark, inks) in [false, true].into_iter().zip(&was) {
+        let line = rig.app.colour_in(key, dark);
+        for (i, ink) in inks.iter().enumerate() {
+            assert!(carbon::HIGHLIGHTS[usize::from(dark)].iter().any(|mark| mark.ink == *ink));
+            assert!(carbon::apart(*ink, line) >= 12.0, "{ink:?} on {line:?}");
+            assert!(!inks[..i].contains(ink), "{inks:?}");
+        }
+    }
+    // They keep it, hidden or not, and whichever others go.
+    rig.act(Action::ShowHighlights(marks[1].file, false));
+    rig.act(Action::RemoveResult(marks[0].file));
+    rig.act(Action::ShowHighlights(marks[1].file, true));
+    assert_eq!(all(&rig, true)[1..], was[1][1..]);
+
+    // What their labels are on in a picture of the plot is of that colour, and of no other's.
+    let plot = key;
+    let grounds = |rig: &mut Rig, key: SeriesKey| {
+        let look = rig.app.colour_in(key, false);
+        let mark = carbon::HIGHLIGHTS[0].iter().find(|mark| mark.ink == look);
+        let tag = mark.map_or(carbon::Mark::custom(look, false), |mark| *mark).tag;
+        let item = rig.app.pane.model.item_of(plot).expect("a plot");
+        let subject = rig.app.pane.subject(&rig.app, &[item]);
+        rig.act(Action::Export(item));
+        let page = rig.app.export.window.take().expect("the window").page(0);
+        let look = Look { dark: false, ..page.look };
+        let sheet = Studio::default().draw(&subject, &subject.plots, None, &look).unwrap();
+        let tag = [tag.r(), tag.g(), tag.b()];
+        sheet.pixels().unwrap().data().chunks(4).filter(|p| p[..3] == tag).count()
+    };
+    for other in &marks[2..] {
+        rig.act(Action::ShowHighlights(other.file, false));
+    }
+    assert!(grounds(&mut rig, marks[1]) > 1000);
+    assert_eq!(grounds(&mut rig, marks[2]), 0);
+
+    // Their menu in the tree: another colour, one of those there are, and one of one's own.
+    let of = marks[1];
+    let row = |rig: &Rig| {
+        let mut rows = rig.app.tree.drawn.series.iter();
+        rows.find(|(key, ..)| *key == of).expect("a row").1.right_center() + Vec2::new(40.0, 0.0)
+    };
+    let item = |rig: &Rig, name: &str| {
+        let mut menu = rig.app.tree.drawn.menu.iter();
+        menu.find(|(text, _)| text == name).unwrap_or_else(|| panic!("no {name}")).1.center()
+    };
+    let at = row(&rig);
+    rig.click_with(at, egui::PointerButton::Secondary);
+    let before = rig.app.colour_of(of);
+    let at = item(&rig, "Different Color");
+    rig.click(at);
+    let other = rig.app.colour_of(of);
+    assert!(other != before && !all(&rig, rig.app.dark)[2..].contains(&other.unwrap()));
+    let at = item(&rig, "Choose Color");
+    rig.click(at);
+    let choices = rig.app.choices_for(of);
+    assert_eq!(choices.len(), carbon::HIGHLIGHTS[0].len());
+    let (name, _, want) = choices[3].clone();
+    let at = item(&rig, &name);
+    rig.click(at);
+    assert_eq!(rig.app.colour_of(of), Some(want), "{name}");
+    let own = egui::Color32::from_rgb(0x12, 0x80, 0xff);
+    rig.act(Action::SetColour(of, LineColour::Custom(own)));
+    assert_eq!([false, true].map(|dark| rig.app.colour_in(of, dark)), [own; 2]);
+    assert!(grounds(&mut rig, of) > 1000);
+    // The line is what it was.
+    assert_eq!(rig.app.colour_in(key, false), carbon::CATEGORICAL[0][2]);
+}
+
+#[test]
+fn there_are_more_highlights_than_colours() {
+    let scripts = [("sine.py", SINE), ("highlights/marks.py", MARKS)];
+    let Some(mut rig) = Rig::new("many colours", &scripts) else { return };
+    let sine = rig.run(rig.series(0), "sine");
+    let key = rig.result(sine).key();
+    let n = carbon::HIGHLIGHTS[0].len();
+    let marks: Vec<FileId> = (0..2 * n).map(|_| rig.run(key, "highlights/marks")).collect();
+    // None is in what cannot be told from the line, and the others are had as often as one another.
+    let line = [false, true].map(|dark| rig.app.colour_in(key, dark));
+    let alike = |i: &usize| {
+        let of = carbon::HIGHLIGHTS.map(|all| all[*i].ink);
+        line.iter().zip(of).any(|(line, ink)| carbon::apart(*line, ink) < 12.0)
+    };
+    let had: Vec<usize> = (0..n)
+        .map(|i| {
+            let ink = carbon::HIGHLIGHTS[1][i].ink;
+            let is =
+                |id: &&FileId| rig.app.colour_in(rig.app.result(**id).unwrap().key(), true) == ink;
+            marks.iter().filter(is).count()
+        })
+        .collect();
+    let (on_it, off): (Vec<usize>, Vec<usize>) = (0..n).partition(alike);
+    assert!(on_it.iter().all(|i| had[*i] == 0), "{had:?}");
+    let [least, most] = [off.iter().map(|i| had[*i]).min(), off.iter().map(|i| had[*i]).max()];
+    assert!(most.unwrap() - least.unwrap() <= 1, "{had:?}");
+}
+
+#[test]
 fn what_is_highlighted_is_said_under_the_pointer() {
     let scripts = [("sine.py", SINE), ("highlights/marks.py", MARKS)];
     let Some(mut rig) = Rig::new("pointed", &scripts) else { return };
@@ -1730,6 +1847,21 @@ fn highlights_are_on_the_path_of_their_series_where_it_was_at_the_time() {
     assert_eq!(rig.app.map.last.highlight, Some((marks, 1)));
     rig.hover(drawn[0].at);
     assert_eq!(rig.app.map.last.highlight, Some((marks, 0)));
+
+    // They can be told from the path, and so can all others until there are more than colours.
+    for _ in 0..3 {
+        rig.run(key, "highlights/way");
+    }
+    let results: Vec<SeriesKey> = rig.app.post.results.iter().map(|d| d.key()).collect();
+    assert_eq!(results.len(), 4);
+    for dark in [false, true] {
+        let [on, line] = [rig.app.geo.colour(&path, dark), rig.app.colour_in(key, dark)];
+        for ink in results.iter().map(|of| rig.app.colour_in(*of, dark)) {
+            assert!(carbon::apart(ink, on) >= 12.0, "{ink:?} on the path in {on:?}");
+            assert!(carbon::apart(ink, line) >= 12.0, "{ink:?} on the line in {line:?}");
+        }
+    }
+    results[1..].iter().for_each(|of| rig.act(Action::RemoveResult(of.file)));
 
     // Shifted by hand, it was elsewhere then.
     rig.act(Action::SetTransform(key, Transform { shift: 5.0, ..Transform::default() }));

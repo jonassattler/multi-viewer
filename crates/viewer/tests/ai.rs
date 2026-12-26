@@ -1282,6 +1282,24 @@ fn series_are_shown_otherwise() {
 }
 
 #[test]
+fn highlights_are_given_one_of_their_colours() {
+    let Some(mut rig) = with_examples("marked", Api::OpenAi) else { return };
+    let file = rig.open("geo/decimal_degrees.mf4");
+    let speed = id(rig.find(file, "VehicleSpeed"));
+    let run = json!({"script": "highlights/Standard Tools/extremes", "on": [speed]});
+    rig.call("run_script", run).unwrap();
+    let marks = rig.app.post.results.last().unwrap().key();
+    let (name, colour, ink) = rig.app.choices_for(marks)[4].clone();
+    assert_ne!(rig.app.colour_of(marks), Some(ink));
+    rig.call("set_series", json!({"series": [id(marks)], "colour": name})).unwrap();
+    assert_eq!(rig.app.colour_of(marks), Some(ink), "{colour:?}");
+    // The two have other colours, and each is told which.
+    let both = json!({"series": [speed, id(marks)], "colour": name});
+    let why = rig.call("set_series", both).unwrap_err();
+    assert!(why.contains(&format!("There is no colour {name}")), "{why}");
+}
+
+#[test]
 fn a_position_is_said_and_found() {
     let mut rig = Rig::new("position", Api::OpenAi);
     let file = rig.open("geo/decimal_degrees.mf4");

@@ -1569,7 +1569,7 @@ fn series_row(
         let at = egui::pos2(x + 4.0, rect.center().y);
         ui.painter().circle_filled(at, 4.0, colours[usize::from(app.dark)]);
         x += 8.0 + 8.0;
-    } else if !kpis && ((plotted && !marks) || on_map) {
+    } else if !kpis && (plotted || on_map) {
         if let Some(swatch) = if on_map { app.map_swatch(key) } else { app.swatch(key) } {
             swatch.dot(ui.painter(), egui::pos2(x + 4.0, rect.center().y), 4.0);
         }
@@ -1805,11 +1805,16 @@ fn alias_items(ui: &mut Ui, app: &mut App, of: Named) {
 fn series_items(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     if let Some(d) = app.result(key.file).filter(|d| d.kind == ScriptKind::Highlight) {
         let timed = |key| app.kind_of(key) == ScriptKind::TimeSeries;
-        if !d.source.series().is_some_and(timed) {
-            return;
-        }
+        let timed = d.source.series().is_some_and(timed);
         let (id, attached) = (d.id, d.attached());
         carbon::menu_divider(ui);
+        let (mut acts, mut seen) = (Vec::new(), Vec::new());
+        crate::plot_header::colour_items(ui, app, key, &mut acts, &mut seen);
+        app.tree.drawn.menu.extend(seen);
+        acts.into_iter().for_each(|act| app.act(act));
+        if !timed {
+            return;
+        }
         let (name, hint) = match attached {
             false => (tr!("tree-attach"), tr!("tree-attach.hint")),
             true => (tr!("tree-detach"), tr!("tree-detach.hint")),

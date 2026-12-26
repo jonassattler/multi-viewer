@@ -381,6 +381,8 @@ pub struct Geom {
     pub pages: Vec<Rect>,
     /// Whether roads that are driven more than once are drawn as one.
     pub merge: Option<Rect>,
+    /// Whether what the plots show of a path is drawn over all the rest of it.
+    pub on_top: Option<Rect>,
     pub none: Option<Rect>,
     pub rows: Vec<RowGeom>,
     /// What picks the colours of vector maps.
@@ -461,6 +463,14 @@ fn settings(ui: &mut Ui, app: &mut App, geom: &mut Geom) {
         app.act(Action::MergeRoads(merge));
     }
     carbon::helper(ui, tr!("map-merge-about"));
+    ui.add_space(12.0);
+    let mut on_top = app.settings.selected_on_top;
+    let tick = carbon::checkbox(ui, &mut on_top, tr!("map-on-top"));
+    geom.on_top = Some(tick.rect);
+    if tick.changed() {
+        app.act(Action::SelectedOnTop(on_top));
+    }
+    carbon::helper(ui, tr!("map-on-top-about"));
 }
 
 fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {

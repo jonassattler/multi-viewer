@@ -29,7 +29,8 @@ use plotcore::{Axis, Figure};
 use plotcore_egui::{PlotView, Strokes};
 use tsmodel::{Pass, Stay, Track};
 
-use super::bands::{self, Band, Bands, Ground};
+use super::aside::{PART, ROAD};
+use super::bands::{self, Band, Bands, Ground, Manner, Part};
 use super::earth::Earth;
 use super::highlights;
 use super::line::{Line, OnMap};
@@ -595,8 +596,9 @@ struct Lines {
 }
 
 /// What the figure has of them: of each its colour, the window of its times, and whether there are
-/// series beside it, and what is highlighted of it; and what is under them.
-type Drawn = (Vec<(Color32, [f64; 2], bool, Vec<Group>)>, Color32);
+/// series beside it, and what is highlighted of it; what is under them, and whether what the plots
+/// show is on top.
+type Drawn = (Vec<(Color32, [f64; 2], bool, Vec<Group>)>, Color32, bool);
 
 /// The map of x and y.
 #[derive(Default)]
@@ -1242,8 +1244,9 @@ impl MapState {
     /// Mark what is highlighted, and say what the pointer is on of that.
     fn highlights(&mut self, ui: &Ui, app: &App, pane: Rect, kind: Kind, shown: &[Shown]) {
         let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
+        let look = (1.0, self.bands.left());
         self.last.highlights =
-            highlights::paint(&p, app.dark, pane, shown, 1.0, |path, place, time| {
+            highlights::paint(&p, app.dark, pane, shown, look, |path, place, time| {
                 Some(self.at(kind, pane, place)? + self.bands.moved(path, time))
             });
         let at = ui.input(|i| i.pointer.latest_pos().filter(|_| !i.pointer.any_down()));
@@ -1911,9 +1914,10 @@ impl Map {
         let (Some(view), Some(lines)) = (&mut self.view, &self.lines) else { return pane };
         let of =
             shown.iter().map(|s| (s.colour, s.window, s.is_banded(), s.groups.clone())).collect();
-        let drawn = (of, t.background);
+        let manner = Manner::of(&app.settings);
+        let drawn = (of, t.background, manner.on_top);
         if self.drawn.as_ref() != Some(&drawn) {
-            draw_lines(&mut view.figure, shown, &lines.lines, t, 1.0);
+            draw_lines(&mut view.figure, shown, &lines.lines, t, (1.0, manner.on_top));
             self.drawn = Some(drawn);
         }
         let _ = view.figure.set_view(sees[0], sees[1], sees[2], sees[3]);
@@ -1948,8 +1952,9 @@ impl Map {
             let up = (y - sees[2]) / (sees[3] - sees[2]) * f64::from(pane.height());
             pane.left_bottom() + Vec2::new(across as f32, -up as f32)
         };
-        bands.make(shown, sees, place.per, |_, _| 0.25 / place.per, |_, _| [place.per; 2], |at| at);
-        let ground = Ground::on_screen(t, false, app.settings.merge_roads);
+        let (per, road) = (place.per, road(shown, metres));
+        bands.make(shown, sees, per, |_, _| 0.25 / per, |_, _| [per; 2], |_| [road; 2], |at| at);
+        let ground = Ground::on_screen(t, None, manner);
         bands.paint(&p, shown, &ground, on_screen, |at| at);
         let of: Vec<&Line> = lines.lines.iter().collect();
         highlights::paint_stretches(&p, shown, &of, bands, &ground, on_screen, |at| at);
@@ -2087,6 +2092,17 @@ pub(super) fn bounds(shown: &[Shown]) -> Option<[f64; 4]> {
         .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].max(b[3])])
 }
 
+/// How wide a road is at the most, on a plane that is in metres or in nobody says what.
+pub(super) fn road(shown: &[Shown], metres: bool) -> f64 {
+    let [x0, x1, y0, y1] = bounds(shown).unwrap_or_default();
+    let far = (x1 - x0).max(y1 - y0);
+    if metres || far <= 0.0 {
+        ROAD
+    } else {
+        far * PART
+    }
+}
+
 /// What a drag with the right button is over.
 pub(super) fn paint_band(app: &App, ui: &Ui, pane: Rect, from: Pos2, to: Pos2) {
     let t = carbon::of(ui);
@@ -2108,15 +2124,16 @@ pub(super) fn plane_lines(shown: &[Shown], area: [f64; 4], per: f64) -> Vec<Line
     shown.iter().map(|s| Line::new(&s.track, area, 0.25 / per, &map)).collect()
 }
 
-/// Those lines on a figure, so many times as wide as on the screen: all of each, faint, and over
-/// those of every path what the plots show. Not those of paths with series beside them, which are
+/// Those lines on a figure, so many times as wide as on the screen: what the plots do not show of
+/// them, faint, and over that what they show; or if that is not to be on top, each path in the
+/// order it was driven. Not those of paths with series beside them, which are
 /// painted with these, nor what is highlighted, which is over all of that.
 pub(super) fn draw_lines(
     figure: &mut Figure,
     shown: &[Shown],
     lines: &[Line],
     t: &carbon::Tokens,
-    wider: f32,
+    (wider, on_top): (f32, bool),
 ) {
     let _ = figure.clear();
     let mut add = |line: &[[f64; 2]], stroke: Stroke| {
@@ -2129,13 +2146,15 @@ pub(super) fn draw_lines(
             let _ = figure.set_line_number(line, "width", f64::from(stroke.width));
         }
     };
-    let alone = || shown.iter().zip(lines).filter(|(s, _)| !s.is_banded());
-    for (s, line) in alone() {
-        add(&line.at, faint(s, t.background, wider));
-    }
-    for (s, line) in alone() {
-        let line = line.between(s.window, |t| s.track.at(t));
-        add(&line, Stroke::new(BRIGHT_W * wider, s.colour));
+    let alone: Vec<_> = shown.iter().zip(lines).filter(|(s, _)| !s.is_banded()).collect();
+    for (n, part) in Part::order(alone.len(), on_top) {
+        let (s, line) = alone[n];
+        let stroke = match part {
+            Part::Shown => Stroke::new(BRIGHT_W * wider, s.colour),
+            _ => faint(s, t.background, wider),
+        };
+        let Some(times) = part.times(s) else { continue };
+        add(&line.between(times, |t| s.track.at(t)), stroke);
     }
 }
 

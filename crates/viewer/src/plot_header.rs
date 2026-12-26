@@ -16,7 +16,7 @@ use crate::figure::{Pin, RowRects, SELECTS};
 use crate::files::SeriesKey;
 use crate::layout::{Dragged, GroupMode, Item, ItemId};
 use crate::names::{FilePart, Name, Named};
-use crate::post;
+use crate::post::{self, ScriptKind};
 use crate::style::{self};
 use crate::tab::Tab;
 use crate::tr;
@@ -281,16 +281,40 @@ pub fn plot_options(
     seen: &mut Vec<(String, Rect)>,
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
+    colour_items(ui, app, key, acts, seen);
+    let mapped = carbon::submenu(ui, tr!("plots-color-map"), None, |ui| {
+        colourmap::menu(ui, app, key, true, acts, seen);
+    });
+    seen.push((tr!("plots-color-map").to_owned(), mapped.rect));
+    carbon::menu_divider(ui);
+    if let Some(s) = style::options_menu(ui, app.style(key), app.default_style(key)) {
+        acts.push(Action::SetStyle(key, s));
+    }
+}
+
+/// What gives a series, or highlights, another colour: the next that is free, or one that is
+/// picked. The menu stays open, for the colour to be seen where it is.
+pub(crate) fn colour_items(
+    ui: &mut Ui,
+    app: &App,
+    key: SeriesKey,
+    acts: &mut Vec<Action>,
+    seen: &mut Vec<(String, Rect)>,
+) {
     let mut note = |text: &str, rect: Rect| seen.push((text.to_owned(), rect));
     let other = carbon::menu_item(ui, tr!("plots-other-color"));
     note(tr!("plots-other-color"), other.rect);
-    if other.hint(tr!("plots-other-color.hint")).clicked() {
+    let hint = match app.kind_of(key) {
+        ScriptKind::Highlight => tr!("tree-other-color.hint"),
+        _ => tr!("plots-other-color.hint"),
+    };
+    if other.hint(hint).clicked() {
         acts.push(Action::OtherColour(key));
     }
     let now = app.colour_of(key);
     let choose = carbon::submenu(ui, tr!("plots-choose-color"), None, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let choices = app.colour_choices();
+        let choices = app.choices_for(key);
         let custom = now.filter(|c| choices.iter().all(|(.., of)| of != c));
         let mut picker = None;
         let own = carbon::submenu(ui, tr!("plots-custom"), custom.map(Swatch::One), |ui| {
@@ -319,14 +343,6 @@ pub fn plot_options(
         }
     });
     note(tr!("plots-choose-color"), choose.rect);
-    let mapped = carbon::submenu(ui, tr!("plots-color-map"), None, |ui| {
-        colourmap::menu(ui, app, key, true, acts, seen);
-    });
-    seen.push((tr!("plots-color-map").to_owned(), mapped.rect));
-    carbon::menu_divider(ui);
-    if let Some(s) = style::options_menu(ui, app.style(key), app.default_style(key)) {
-        acts.push(Action::SetStyle(key, s));
-    }
 }
 
 /// The Plot Options of several series: a list of them, each opening its own.

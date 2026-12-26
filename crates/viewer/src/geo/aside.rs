@@ -1,141 +1,216 @@
-//! Where ribbons go on the screen that go along one another, or along themselves once more: a road
-//! that is driven there and back, or a lap after the other.
+//! Roads that were driven more than once: there and back, lap after lap, or by two paths.
 //!
-//! No receiver says twice that it is at quite the same place. Two times along a road are a few metres
-//! apart, now more and now less, and now to one side and now to the other. Were each place looked at
-//! by itself, some of a road would be one line and some of it two, as if something had happened there.
-//! So it is asked once, for all that is on the map: is most of what goes along something else so near
-//! to it that the two are over one another?
+//! No receiver says twice that it is at quite the same place. Two times along a road are some metres
+//! apart, now more and now less, and seen from far off they are a line that is wider in one place
+//! than in the next. There they are drawn as one line, that of the first time.
 //!
-//! - If so, all of it is drawn together, and that is taken generously: what is a good deal farther
-//!   apart than that is still the same road.
-//! - If not, nothing is moved at all, and everything is where it was recorded.
+//! But a line on a map says where something was. If it goes anywhere as the map is zoomed, nobody
+//! can trust any of it. So the zoom has no say in what is moved, and where to:
 //!
-//! So it is the one or the other wherever one looks, and changes as the map is zoomed. What is drawn
-//! together has its place as on a printed map:
+//! - What is one road is found out once, on the ground: ways that go along one another for a while,
+//!   no farther apart than two receivers are off and a road is wide.
+//! - So is by how much each place is to be moved for the two to be one line, which is never more
+//!   than they are apart.
+//! - All of it is moved, or nothing is: nothing where that could be seen, all of it once it is no
+//!   more than [`UNSEEN`] points, and in between all of it by the same share, so that there is no
+//!   zoom at which a line jumps.
 //!
-//! - There and back share one line, with the bands of the one on its right side and those of the
-//!   other on its left.
-//! - The same way once more is right on top of the last time: of a lap there is all to be seen, or
-//!   nothing. That of another path is to the right of it, for the two to be compared.
+//! No line is ever farther than those few points from where it was recorded, whatever the zoom is,
+//! and however many series are beside it.
 //!
-//! It is always the later one that moves.
+//! The roads also say on which side of its way the series of a path are the least in the way of one
+//! another. Where one drives on the right it is the right side: there and back have theirs on the
+//! outer sides of the road then. Who goes on the left has them on the inner sides like that, one
+//! over the other where the map is near, and each on the other side of the one line where it is not.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
-use egui::{Pos2, Vec2};
+/// Two ways along one road are no farther apart than so many metres.
+pub const ROAD: f64 = 20.0;
+/// Where nobody says what a path is given in, it is such a part of how far all of them reach.
+pub const PART: f64 = 1.0 / 250.0;
+/// How many points a line can be off without anybody seeing it: hardly more than it is wide.
+pub const UNSEEN: f64 = 3.0;
 
-/// Two that are nearer than one of them is wide are taken for one road. Up to so many times that they
-/// are drawn as one where that is done at all, and from the second on they are not; in between it is
-/// the less the farther they are apart, for a road that forks to do so without a jump.
-const FULL: f32 = 2.0;
-const FREE: f32 = 3.0;
-/// Where things are drawn together there is a little less needed for it to stay so: it does not go to
-/// and fro at one place of the zoom.
-const STAYS: f32 = 0.7;
-/// Two ways go along one another if there is less than about 15° between them on the whole. Where
-/// they do for most of a stretch it may be 30° for some of it.
-const ALONG: f32 = 0.965;
-const NEARLY: f32 = 0.866;
-const MOSTLY: f32 = 0.6;
-/// What crosses another one at a slant is as long near to it as farther off. A road is mostly near.
-const CROSSES: f32 = 0.45;
+/// The places of a way are so far from one another, in parts of how wide a road is.
+pub const STEP: f64 = 0.25;
+/// More places than this are not looked at: those there are are farther apart then.
+pub const MANY: usize = 60_000;
+
+/// Two ways go along one another if there is less than about 25° between them on the whole.
+const ALONG: f64 = 0.9;
+/// A way comes by a place again only after so many times as much as a road is wide. What is nearer
+/// is a bend, or where it turned round.
+const AGAIN: f64 = 3.0;
+/// Two ways that go along one another for less than that do so by chance.
+const WHILE: f64 = 3.0;
+/// What goes across another way at a slant is as long far from it as near to it. Along a road this
+/// much of it is near.
+const NEAR: f64 = 0.7;
+/// So much of all that goes along something is as near to it as that is said to be: what is left
+/// is where a road forks, and where a receiver was lost for a moment.
+const USUAL: f64 = 0.9;
+/// So many times as much has to speak for the left side as for the right one.
+const CLEARLY: f64 = 2.0;
 /// So many steps are looked at in each square, the last ones: with more than that all of it is full
 /// of lines, and nobody sees which of them is where.
-const MANY: usize = 48;
+const MOST: usize = 48;
 
-/// A ribbon as it was recorded: where its steps begin and end on the screen, broken where one is not
-/// a number, and how much there is to the right of its line.
-pub struct Ribbon {
-    pub at: Vec<Pos2>,
-    pub wide: f32,
+/// A path in steps on the map, broken where a place is not a number, with when it was at each.
+pub struct Way {
+    pub at: Vec<[f64; 2]>,
+    pub time: Vec<f64>,
+    /// How wide a road is at the most, as the map has it there.
+    pub road: f64,
 }
 
-/// What all ribbons have in common: how far to the left of the way its line goes, and what is to be
-/// between two of them.
-#[derive(Clone, Copy)]
-pub struct Look {
-    pub line: f32,
-    pub apart: f32,
+/// By how much each of some ways is to be moved on the map for a road that was driven more than
+/// once to be one line.
+#[derive(Default)]
+pub struct Roads {
+    moved: Vec<Moved>,
+    /// How far apart the ways along one road are: by no more than that is anything moved.
+    apart: f64,
+    /// How much there is between there and back, right of the way there and left of it, on a map
+    /// whose y goes down.
+    sides: [f64; 2],
 }
 
-/// By how much each place of each ribbon is to be moved for those that go along one another to be
-/// drawn together; None where everything is to stay where it is. `was` is whether they were drawn
-/// together until now.
-pub fn together(ribbons: &[Ribbon], look: Look, was: bool) -> Option<Vec<Vec<Vec2>>> {
-    let ways: Vec<Way> = ribbons.iter().map(|ribbon| Way::new(ribbon, look)).collect();
-    let mut beside = beside(&ways, look);
-    let mut stretches: Vec<Vec<Range<usize>>> = Vec::new();
-    // How much of all there is goes along something right beside it, and how much a little off it.
-    let (mut near, mut off) = (0.0, 0.0);
-    for (way, beside) in ways.iter().zip(&mut beside) {
-        let those = stretches_of(way, beside);
-        near += those.iter().map(|stretch| stretch.near).sum::<f32>();
-        off += those.iter().map(|stretch| stretch.off).sum::<f32>();
-        stretches.push(those.into_iter().map(|stretch| stretch.places).collect());
+/// That of a way: at some times, ascending ones.
+struct Moved {
+    time: Vec<f64>,
+    by: Vec<[f64; 2]>,
+}
+
+impl Roads {
+    pub fn new(ways: &[Way]) -> Roads {
+        let walks: Vec<Walk> = ways.iter().map(Walk::new).collect();
+        let mut links = links(&walks);
+        let roads: Vec<Vec<Range<usize>>> =
+            walks.iter().zip(&mut links).map(|(walk, links)| stretches(walk, links)).collect();
+        let parts = || {
+            let of = walks.iter().zip(&roads).enumerate();
+            of.flat_map(|(n, (walk, roads))| roads.iter().map(move |road| (n, walk, road)))
+        };
+        let mut sides = [0.0; 2];
+        for (n, walk, road) in parts() {
+            for i in road.clone().skip(1) {
+                let Some(link) = links[n][i] else { continue };
+                let long = walk.along[i] - walk.along[i - 1];
+                sides[usize::from(link.facing < 0.0)] += link.facing.abs() * long;
+            }
+        }
+        // How far apart ways on one road are: how far each is from the first of them. One that is
+        // half as far from another as a road is wide has a road of its own, for who goes along it.
+        let first = to_first(
+            &walks,
+            &links,
+            |by, road| {
+                if length(by) > road / 2.0 {
+                    [0.0; 2]
+                } else {
+                    by
+                }
+            },
+        );
+        let mut all = Vec::new();
+        for (n, walk, road) in parts() {
+            let long = |i: usize| walk.along[i] - walk.along[i - 1];
+            let far = |i: usize| Some((length(first[n][i]?), long(i)));
+            all.extend(road.clone().skip(1).filter_map(far));
+        }
+        let apart = usual(all);
+        // Then each goes to where that is drawn which it goes along.
+        let mut by = to_first(&walks, &links, |by, _| kept(by, apart));
+        for (n, walk, road) in parts() {
+            bridge(&walk.along[road.clone()], &mut by[n][road.clone()]);
+        }
+        let moved = walks.iter().zip(by).map(|(walk, by)| {
+            let by: Vec<[f64; 2]> =
+                by.into_iter().map(|by| by.map_or([0.0; 2], |by| kept(by, apart))).collect();
+            let there = |i: &usize| !walk.way.time[*i].is_nan();
+            let places = || (0..by.len()).filter(there);
+            Moved {
+                time: places().map(|i| walk.way.time[i]).collect(),
+                by: places().map(|i| walk.eased(&by, i)).collect(),
+            }
+        });
+        Roads { moved: moved.collect(), apart, sides }
     }
-    let enough = if was { STAYS * off } else { off };
-    if near == 0.0 || near < enough {
-        return None;
+
+    /// Whether the series beside the paths are to be on the left of the way these went, and not on
+    /// the right. `up` is whether the y of the map goes up.
+    pub fn left(&self, up: bool) -> bool {
+        let [right, left] = self.sides;
+        let [inner, outer] = if up { [left, right] } else { [right, left] };
+        inner > CLEARLY * outer
     }
-    let mut moved: Vec<Vec<Vec2>> = Vec::new();
-    for (i, way) in ways.iter().enumerate() {
-        let by = put(&ways, &moved, i, &beside[i], &stretches[i], look);
-        debug_assert_eq!(by.len(), way.at.len());
-        moved.push(by);
+
+    /// Which share of that is done where what the map is given in is `per` points long: none of it
+    /// where it could be seen, and all of it from where on nobody can. `wider` is as how many times
+    /// as large as on the screen everything is.
+    pub fn share(&self, per: f64, wider: f64) -> f64 {
+        if self.apart <= 0.0 {
+            return 0.0;
+        }
+        (2.0 - self.apart * per / (UNSEEN * wider)).clamp(0.0, 1.0)
     }
-    Some(moved)
+
+    /// By how much the `n`th way is to be moved on the map at a time, if all of it is done.
+    pub fn moved(&self, n: usize, time: f64) -> [f64; 2] {
+        let Some(Moved { time: times, by }) = self.moved.get(n) else { return [0.0; 2] };
+        let after = times.partition_point(|&t| t <= time);
+        let Some(i) = after.checked_sub(1) else { return [0.0; 2] };
+        let Some(&next) = times.get(after) else { return by[i] };
+        between(by[i], by[after], (time - times[i]) / (next - times[i]))
+    }
 }
 
-/// A ribbon, with how far along it each of its places is, and which way it goes there on the whole.
-struct Way<'a> {
-    at: &'a [Pos2],
-    along: Vec<f32>,
-    goes: Vec<Vec2>,
-    wide: f32,
-    /// How wide it is with its line and what is to be between it and another one.
-    needs: f32,
+/// A way, with how far along it each of its places is, and which way it goes there on the whole.
+struct Walk<'a> {
+    way: &'a Way,
+    along: Vec<f64>,
+    goes: Vec<[f64; 2]>,
 }
 
-impl Way<'_> {
-    fn new(ribbon: &Ribbon, look: Look) -> Way<'_> {
-        let (at, wide) = (&ribbon.at[..], ribbon.wide);
-        let needs = wide + 2.0 * look.line + look.apart;
+impl Walk<'_> {
+    fn new(way: &Way) -> Walk<'_> {
+        let (at, road) = (&way.at, way.road);
         let n = at.len();
         let mut along = vec![0.0; n];
         for i in 1..n {
-            let far = at[i - 1].distance(at[i]);
+            let far = length(from_to(at[i - 1], at[i]));
             // What comes after a break has nothing to do with what was before it.
-            along[i] = along[i - 1] + if far.is_nan() { 8.0 * needs } else { far };
+            along[i] = along[i - 1] + if far.is_nan() { 2.0 * AGAIN * road } else { far };
         }
-        // Over less than that it would go where the noise of the receiver does.
-        let whole = 2.0 * needs;
         let goes = |i: usize| {
-            let near = |k: &usize| (along[*k] - along[i]).abs() <= whole && !at[*k].any_nan();
+            // Over less than that it would go where the noise of the receiver does. The places next
+            // to it are asked in any case.
+            let near = |k: &usize| {
+                !at[*k][0].is_nan() && (k.abs_diff(i) == 1 || (along[*k] - along[i]).abs() <= road)
+            };
             let from = (0..i).rev().take_while(near).last().unwrap_or(i);
             let to = (i + 1..n).take_while(near).last().unwrap_or(i);
-            (at[to] - at[from]).normalized()
+            let way = from_to(at[from], at[to]);
+            let far = length(way);
+            way.map(|v| if far > 0.0 { v / far } else { 0.0 })
         };
         let goes = (0..n).map(goes).collect();
-        Way { at, along, goes, wide, needs }
+        Walk { way, along, goes }
     }
 
-    /// It gets to where it is to be over so much of its way, to either side.
-    fn eases(&self) -> f32 {
-        FULL * self.needs
-    }
-
-    /// It is still beside the same one where there was none for so long.
-    fn pauses(&self) -> f32 {
-        self.needs
-    }
-
-    /// Whether it has come by once more, and is not only in a bend or where it turned round, so far
-    /// along from where it is so near to itself. All that is that far behind has its place by then.
-    fn is_back(&self, along: f32, far: f32) -> bool {
-        along > (4.0 * far + 2.0 * self.wide).max(2.0 * self.eases() + self.pauses())
+    /// What those around a place are moved by, on the whole, the nearer ones the more: where a road
+    /// begins and ends it gets there little by little.
+    fn eased(&self, by: &[[f64; 2]], i: usize) -> [f64; 2] {
+        let near = |k: usize| 1.0 - (self.along[k] - self.along[i]).abs() / self.way.road;
+        let before = (0..i).rev().map(|k| (k, near(k))).take_while(|(_, near)| *near > 0.0);
+        let after = (i..by.len()).map(|k| (k, near(k))).take_while(|(_, near)| *near > 0.0);
+        let (sum, all) = before.chain(after).fold(([0.0; 2], 0.0), |([x, y], all), (k, near)| {
+            ([x + by[k][0] * near, y + by[k][1] * near], all + near)
+        });
+        sum.map(|v| v / all)
     }
 }
 
@@ -144,26 +219,7 @@ impl Way<'_> {
 struct Step {
     of: usize,
     to: usize,
-    ends: [Pos2; 2],
-    /// How far from its end something beside it is at the most, squared.
-    reach: f32,
-}
-
-/// The one that a place of a way goes along: a step of it, and how far into that; how far off it is;
-/// and whether both go the same way.
-#[derive(Clone, Copy, Debug)]
-struct Beside {
-    of: usize,
-    to: usize,
-    part: f32,
-    off: f32,
-    /// To the right of the other one, by the way that goes, as far as `off`.
-    right: bool,
-    same_way: bool,
-    /// They go the same way as exactly as two on a road do.
-    along: bool,
-    /// The two are over one another if they are nearer than this, or taken for one road.
-    needs: f32,
+    ends: [[f64; 2]; 2],
 }
 
 /// Tells squares apart, of which there are nine to ask for each place: all that a hash that nobody
@@ -177,421 +233,537 @@ impl Hasher for Quick {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        bytes.iter().for_each(|&byte| self.write_i32(i32::from(byte)));
+        bytes.iter().for_each(|&byte| self.write_i64(i64::from(byte)));
     }
 
-    fn write_i32(&mut self, n: i32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(n as u32)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    fn write_i64(&mut self, n: i64) {
+        self.0 = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 }
 
-/// What each place of each way goes along, of what there was before it.
-fn beside(ways: &[Way], look: Look) -> Vec<Vec<Option<Beside>>> {
-    let size = ways.iter().map(|way| FREE * way.needs).fold(1.0, f32::max);
-    let square = |at: Pos2| ((at.x / size).floor() as i32, (at.y / size).floor() as i32);
-    let mut squares: HashMap<(i32, i32), Vec<Step>, BuildHasherDefault<Quick>> = HashMap::default();
+/// What a place of a way is the nearest to, of all that came along there before.
+#[derive(Clone, Copy)]
+struct Link {
+    /// The way, the place that the step ends at, and in which part of that step it is.
+    of: usize,
+    to: usize,
+    part: f64,
+    /// From the place to there.
+    by: [f64; 2],
+    /// How far it is to the right of that, if it goes the other way.
+    facing: f64,
+}
+
+/// Of each place of each way what it goes along, None where that is nothing that was there before.
+fn links(walks: &[Walk]) -> Vec<Vec<Option<Link>>> {
+    let size = walks.iter().map(|walk| walk.way.road).fold(f64::MIN_POSITIVE, f64::max);
+    let square = |[x, y]: [f64; 2]| ((x / size).floor() as i64, (y / size).floor() as i64);
+    let mut squares: HashMap<(i64, i64), Vec<Step>, BuildHasherDefault<Quick>> = HashMap::default();
     let mut out = Vec::new();
-    for (of, way) in ways.iter().enumerate() {
-        let mut those = vec![None; way.at.len()];
-        for i in 0..way.at.len() {
-            if way.at[i].any_nan() {
+    for (of, walk) in walks.iter().enumerate() {
+        let at = &walk.way.at;
+        let mut links = vec![None; at.len()];
+        for i in 0..at.len() {
+            if at[i][0].is_nan() {
                 continue;
             }
-            let (x, y) = square(way.at[i]);
+            let (x, y) = square(at[i]);
             let around = (-1..=1).flat_map(|i| (-1..=1).map(move |j| (x + i, y + j)));
             let steps = around.filter_map(|square| squares.get(&square)).flatten();
-            let mut best: Option<Beside> = None;
-            for step in steps {
-                // Most of what is in these squares is farther off than what is asked for.
-                if way.at[i].distance_sq(step.ends[1]) > step.reach {
-                    continue;
-                }
-                let Some(is) = goes_along(ways, (of, i), step, look) else { continue };
-                // Beside another path that goes the same way, the last one of them: that is where
-                // there is room. Else whatever is the nearest.
-                let rank = |b: &Beside| if b.same_way && b.of != of { b.of + 1 } else { 0 };
-                let better = best.is_none_or(|b| {
-                    (rank(&is), -is.off).partial_cmp(&(rank(&b), -b.off))
-                        == Some(std::cmp::Ordering::Greater)
-                });
-                if better {
-                    best = Some(is);
-                }
-            }
-            those[i] = best;
-            if i == 0 || way.at[i - 1].any_nan() {
+            let nearest = steps
+                .filter_map(|step| Some((step, goes_along(walks, (of, i), step)?)))
+                .min_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
+            links[i] = nearest.map(|(step, (_, part))| {
+                let by = from_to(at[i], between(step.ends[0], step.ends[1], part));
+                let goes = walks[step.of].goes[step.to];
+                let facing = match dot(walk.goes[i], goes) < 0.0 {
+                    true => right(goes, by.map(|v| -v)),
+                    false => 0.0,
+                };
+                Link { of: step.of, to: step.to, part, by, facing }
+            });
+            if i == 0 || at[i - 1][0].is_nan() {
                 continue;
             }
-            // A step is not longer than some points, but where there are too many of them.
-            let ends = [way.at[i - 1], way.at[i]];
-            let long = ends[0].distance(ends[1]);
-            let reach = (size + long) * (size + long);
-            let parts = (long / size).ceil().clamp(1.0, 64.0) as usize;
+            let ends = [at[i - 1], at[i]];
+            let parts = (length(from_to(ends[0], ends[1])) / size).ceil().clamp(1.0, 64.0) as usize;
             for part in 0..parts {
-                let middle = ends[0].lerp(ends[1], (part as f32 + 0.5) / parts as f32);
+                let middle = between(ends[0], ends[1], (part as f64 + 0.5) / parts as f64);
                 let those = squares.entry(square(middle)).or_default();
-                if those.len() == MANY {
+                if those.len() == MOST {
                     those.remove(0);
                 }
-                those.push(Step { of, to: i, ends, reach });
+                those.push(Step { of, to: i, ends });
             }
         }
-        out.push(those);
+        out.push(links);
     }
     out
 }
 
-/// Whether a place, the `i`th of a way, goes along a step, and how.
-fn goes_along(ways: &[Way], (of, i): (usize, usize), step: &Step, look: Look) -> Option<Beside> {
-    let (way, other) = (&ways[of], &ways[step.of]);
-    let dot = way.goes[i].dot(other.goes[step.to]);
-    if dot.abs() < NEARLY {
-        return None;
+/// From each place of each way to where that is drawn which it goes along. That one may itself be
+/// drawn where another is, and in the end all are where the first of them was: `kept` is what is
+/// done of that, on a road so wide. What is too far from another to be drawn there stays where it
+/// is, and so does what goes along it: each side of a hairpin is a road of its own, for all laps.
+fn to_first(
+    walks: &[Walk],
+    links: &[Vec<Option<Link>>],
+    kept: impl Fn([f64; 2], f64) -> [f64; 2],
+) -> Vec<Vec<Option<[f64; 2]>>> {
+    let mut out: Vec<Vec<Option<[f64; 2]>>> = Vec::new();
+    for (walk, links) in walks.iter().zip(links) {
+        out.push(vec![None; links.len()]);
+        for (i, link) in links.iter().enumerate() {
+            let Some(link) = link else { continue };
+            let [a, b] = [link.to - 1, link.to]
+                .map(|k| out[link.of][k].map_or([0.0; 2], |by| kept(by, walk.way.road)));
+            let ([x, y], [dx, dy]) = (link.by, between(a, b, link.part));
+            let by = [x + dx, y + dy];
+            let last = out.len() - 1;
+            out[last][i] = Some(by).filter(|by| length(*by) < walk.way.road);
+        }
     }
-    let ([from, to], at) = (step.ends, way.at[i]);
-    let (long, since) = (to - from, at - from);
-    let length = long.length();
-    if length < 1e-3 {
-        return None;
-    }
-    let part = (since.dot(long) / (length * length)).clamp(0.0, 1.0);
-    let off = at.distance(from + long * part);
-    let right = (long.x * since.y - long.y * since.x) / length;
-    // Past an end of the other one it is not beside that.
-    if off > right.abs() + 2.0 * look.apart {
-        return None;
-    }
-    let needs = (way.needs + other.needs) / 2.0;
-    let own = step.of == of && !way.is_back(way.along[i] - other.along[step.to], off);
-    if own || off >= FREE * needs {
-        return None;
-    }
-    // With the bands of both between their lines there is more to be over one another.
-    let faces = dot < 0.0 && right > 0.0;
-    let needs = if faces { way.wide + other.wide + look.apart } else { needs };
-    Some(Beside {
-        of: step.of,
-        to: step.to,
-        part,
-        off,
-        right: right > 0.0,
-        same_way: dot > 0.0,
-        along: dot.abs() > ALONG,
-        needs,
-    })
+    out
 }
 
-/// Some of a way that goes along another one from its first place to its last, but for pauses.
-struct Stretch {
-    places: Range<usize>,
-    /// How much of it is right beside the other one, and how much is a little off it.
-    near: f32,
-    off: f32,
+/// How far a place, the `i`th of a way, is from a step that it goes along, and in which part of
+/// that it is the nearest. None if it does not go along it.
+fn goes_along(walks: &[Walk], (of, i): (usize, usize), step: &Step) -> Option<(f64, f64)> {
+    let (walk, other) = (&walks[of], &walks[step.of]);
+    let (at, road) = (walk.way.at[i], walk.way.road);
+    if step.of == of && walk.along[i] - walk.along[step.to] < AGAIN * road {
+        return None;
+    }
+    let (long, since) = (from_to(step.ends[0], step.ends[1]), from_to(step.ends[0], at));
+    let square = dot(long, long);
+    if square <= 0.0 || dot(walk.goes[i], other.goes[step.to]).abs() < ALONG {
+        return None;
+    }
+    let on = dot(since, long) / square;
+    let part = on.clamp(0.0, 1.0);
+    let off = length(from_to(between(step.ends[0], step.ends[1], part), at));
+    // Past an end of the other one it is not beside that, but for the corner between two steps.
+    let past = (on - part).abs() * square.sqrt();
+    (off < road && past < STEP * road).then_some((off, part))
 }
 
-/// Those of a way: not where it only crosses something, nor where it is beside something for so
-/// far off that this is another road.
-fn stretches_of(way: &Way, beside: &mut [Option<Beside>]) -> Vec<Stretch> {
+/// Those of a way that are along a road which was driven before. What is along something for but a
+/// moment, or only goes across it, is not: it stays where it is.
+fn stretches(walk: &Walk, links: &mut [Option<Link>]) -> Vec<Range<usize>> {
+    let (along, road) = (&walk.along, walk.way.road);
     let mut out = Vec::new();
     let mut i = 0;
-    while i < beside.len() {
-        let Some(first) = beside[i] else {
+    while i < links.len() {
+        if links[i].is_none() {
             i += 1;
             continue;
-        };
-        let start = i;
-        let (mut near, mut off, mut along) = (0.0, 0.0, 0.0);
-        let (mut last, mut end) = (first, i + 1);
-        // One that shares its line with another for a moment is beside it all the same.
-        let alike = |b: &Beside| (b.of, b.same_way) == (first.of, first.same_way);
-        while let Some(k) = (end..beside.len())
-            .take_while(|&k| way.along[k] - way.along[end - 1] <= way.pauses())
-            .find(|&k| beside[k].as_ref().is_some_and(alike))
-        {
-            let Some(is) = beside[k] else { break };
-            beside[end..k].fill(None);
-            let long = way.along[k] - way.along[end - 1];
-            *(if is.off < is.needs { &mut near } else { &mut off }) += long;
-            along += if is.along { long } else { 0.0 };
-            (last, end) = (is, k + 1);
         }
-        let all = near + off;
-        // It was at the one side of it before, and is at the other after.
-        let sides = first.right != last.right && first.off.min(last.off) > way.needs;
-        let crosses = sides && near < CROSSES * all;
-        let far = beside[start..end].iter().flatten().filter(|b| b.off > FULL * way.needs).count();
-        let elsewhere = 2 * far > end - start;
-        if all > 0.0 && along >= MOSTLY * all && !crosses && !elsewhere {
-            out.push(Stretch { places: start..end, near, off });
+        let (start, mut end) = (i, i + 1);
+        while let Some(next) = (end..links.len())
+            .take_while(|&k| along[k] - along[end - 1] <= road)
+            .find(|&k| links[k].is_some())
+        {
+            end = next + 1;
         }
         i = end;
+        // To which side of it the other one is, where it begins and where it ends.
+        let [first, last] =
+            [start, end - 1].map(|i| links[i].map_or(0.0, |link| right(walk.goes[i], link.by)));
+        let sides = first * last < 0.0 && first.abs().min(last.abs()) > road / 2.0;
+        let those = || links[start..end].iter().flatten();
+        let near = those().filter(|link| length(link.by) < road / 2.0).count() as f64;
+        let across = sides && near < NEAR * those().count() as f64;
+        if along[end - 1] - along[start] < WHILE * road || across {
+            links[start..end].fill(None);
+        } else {
+            out.push(start..end);
+        }
     }
     out
 }
 
-/// What each place of a way is to be moved by to be together with what it goes along, those before it
-/// having been `moved`.
-fn put(
-    ways: &[Way],
-    moved: &[Vec<Vec2>],
-    of: usize,
-    beside: &[Option<Beside>],
-    stretches: &[Range<usize>],
-    look: Look,
-) -> Vec<Vec2> {
-    let way = &ways[of];
-    let (n, along, eases) = (way.at.len(), &way.along, way.eases());
-    let mut wanted = vec![Vec2::ZERO; n];
-    let mut own = vec![Vec2::ZERO; n];
-    let mut once: Vec<Vec2> = Vec::with_capacity(n);
-    let mut placed = 0;
-    let mut each = stretches.iter().cloned().flatten().peekable();
-    for i in 0..=n {
-        // Those that all is known around have their place then, and what comes by later can be put
-        // beside them.
-        while placed < n && (i == n || along[placed] + 2.0 * eases < along[i]) {
-            while once.len() < n && along[once.len()] <= along[placed] + eases {
-                once.push(eased(|k| wanted[k], along, once.len(), eases));
-            }
-            // What that takes off where they bend is given back in the same way.
-            let rest = eased(|k| wanted[k] - once[k], along, placed, 0.999 * eases);
-            own[placed] = once[placed] + rest;
-            placed += 1;
+/// Where it was not seen for a moment along what a way goes, it goes from where it was to where it
+/// will be. Both ends of a stretch are known.
+fn bridge(along: &[f64], by: &mut [Option<[f64; 2]>]) {
+    let mut last = 0;
+    for i in 1..by.len() {
+        let Some(to) = by[i] else { continue };
+        let from = by[last].unwrap_or(to);
+        for k in last + 1..i {
+            let part = (along[k] - along[last]) / (along[i] - along[last]);
+            by[k] = Some(between(from, to, part));
         }
-        if each.next_if_eq(&i).is_none() {
-            continue;
-        }
-        let place = |of_other: usize, k: usize| {
-            let by = if of_other == of { own[k] } else { moved[of_other][k] };
-            ways[of_other].at[k] + by
-        };
-        let to_be = |i: usize, b: &Beside| {
-            let [from, to] = [b.to - 1, b.to].map(|k| place(b.of, k));
-            let long = to - from;
-            let mut foot = from + long * b.part;
-            if b.same_way && b.of != of {
-                let right = Vec2::new(-long.y, long.x).normalized();
-                foot += right * (ways[b.of].wide + look.line + look.apart);
-            }
-            let much = (FREE - b.off / way.needs.max(1e-3)) / (FREE - FULL);
-            (foot - way.at[i]) * much.clamp(0.0, 1.0)
-        };
-        wanted[i] = match &beside[i] {
-            Some(b) => to_be(i, b),
-            // In a pause it goes from where it was to where it will be.
-            None => {
-                let next = (i + 1..n).find_map(|k| Some((k, beside[k].as_ref()?)));
-                let last = i.saturating_sub(1);
-                let (k, b) = next.expect("a stretch ends beside something");
-                let part = (along[i] - along[last]) / (along[k] - along[last]).max(1e-3);
-                wanted[last] + (to_be(k, b) - wanted[last]) * part
-            }
-        };
+        last = i;
     }
-    own
 }
 
-/// What those around a place of a way are to be moved by, on the whole, the nearer ones the more.
-fn eased(by: impl Fn(usize) -> Vec2, along: &[f32], i: usize, over: f32) -> Vec2 {
-    let near = |k: usize| 1.0 - (along[k] - along[i]).abs() / over;
-    let before = (0..i).rev().map(|k| (k, near(k))).take_while(|(_, near)| *near > 0.0);
-    let after = (i..along.len()).map(|k| (k, near(k))).take_while(|(_, near)| *near > 0.0);
-    let (sum, all) = before
-        .chain(after)
-        .fold((Vec2::ZERO, 0.0), |(sum, all), (k, near)| (sum + by(k) * near, all + near));
-    sum / all
+/// How far apart ways along one road usually are, of how far they are and for how long: but for a
+/// few, no more than that.
+fn usual(mut all: Vec<(f64, f64)>) -> f64 {
+    all.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+    let most = USUAL * all.iter().map(|(_, long)| long).sum::<f64>();
+    let mut sum = 0.0;
+    let those = all.iter().take_while(|(_, long)| {
+        let is = sum <= most;
+        sum += long;
+        is
+    });
+    those.last().map_or(0.0, |(off, _)| *off)
+}
+
+/// What is kept of a way that something would be moved: all of it if it is no longer than ways along
+/// a road are apart, and the less the longer it is, down to nothing. It is never longer than that.
+fn kept(by: [f64; 2], apart: f64) -> [f64; 2] {
+    let far = length(by);
+    let much = if far > apart { (2.0 - far / apart).max(0.0) } else { 1.0 };
+    by.map(|v| v * much)
+}
+
+fn from_to([x0, y0]: [f64; 2], [x1, y1]: [f64; 2]) -> [f64; 2] {
+    [x1 - x0, y1 - y0]
+}
+
+fn between([x0, y0]: [f64; 2], [x1, y1]: [f64; 2], part: f64) -> [f64; 2] {
+    [x0 + (x1 - x0) * part, y0 + (y1 - y0) * part]
+}
+
+fn length([x, y]: [f64; 2]) -> f64 {
+    x.hypot(y)
+}
+
+fn dot(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+
+/// How far something is to the right of a way that `goes` there on a map whose y goes down, or to
+/// the left of it on one whose y goes up.
+fn right(goes: [f64; 2], to: [f64; 2]) -> f64 {
+    goes[0] * to[1] - goes[1] * to[0]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const WIDE: f32 = 6.0;
-    const LOOK: Look = Look { line: 1.0, apart: 2.5 };
-    /// What one of them needs: see [`Way::needs`].
-    const NEEDS: f32 = WIDE + 2.0 + 2.5;
+    const METRES: f64 = ROAD * STEP;
 
-    /// Steps of 3 points to the right, or back, so far down as `y` has it.
-    fn line(back: bool, y: impl Fn(f32) -> f32) -> Vec<Pos2> {
-        let there = (0..400).map(|i| i as f32 * 3.0).map(|x| Pos2::new(x, y(x)));
-        if back {
-            there.rev().collect()
-        } else {
-            there.collect()
+    /// A way of places in metres in steps of 5, a second each.
+    fn way(at: impl IntoIterator<Item = [f64; 2]>) -> Way {
+        let at: Vec<[f64; 2]> = at.into_iter().collect();
+        let time = at.iter().enumerate();
+        let time = time.map(|(i, at)| if at[0].is_nan() { f64::NAN } else { i as f64 });
+        Way { time: time.collect(), at, road: ROAD }
+    }
+
+    /// To the east for `long`, so far down as `y` has it, or the same back.
+    fn line(long: f64, back: bool, y: impl Fn(f64) -> f64) -> Vec<[f64; 2]> {
+        let n = (long / METRES) as i32;
+        let there = (0..=n).map(|i| f64::from(i) * METRES).map(|x| [x, y(x)]);
+        match back {
+            true => there.rev().collect(),
+            false => there.collect(),
         }
     }
 
-    /// Where these are drawn, one path after the other; None if they stay where they are.
-    fn drawn(paths: &[Vec<Pos2>], was: bool) -> Option<Vec<Vec<Pos2>>> {
-        let of = |at: &Vec<Pos2>| Ribbon { at: at.clone(), wide: WIDE };
-        let ribbons: Vec<Ribbon> = paths.iter().map(of).collect();
-        let moved = together(&ribbons, LOOK, was)?;
-        let to = |at: &[Pos2], by: Vec<Vec2>| at.iter().zip(by).map(|(a, b)| *a + b).collect();
-        Some(paths.iter().zip(moved).map(|(at, by)| to(at, by)).collect())
-    }
-
-    /// How far down one is, but for its ends.
-    fn middle(at: &[Pos2]) -> Vec<f32> {
-        at.iter().filter(|at| (100.0..1100.0).contains(&at.x)).map(|at| at.y).collect()
-    }
-
-    /// There, and back so far from that: one path, that turns round at its end.
-    fn there_and_back(apart: impl Fn(f32) -> f32) -> Vec<Pos2> {
-        let mut way = line(false, |_| 0.0);
-        way.extend(line(true, apart));
-        way
-    }
-
-    /// What a receiver is off by: some points, slowly to and fro.
-    fn noise(x: f32) -> f32 {
-        0.6 * (x / 90.0).sin() + 0.4 * (x / 37.0).cos()
-    }
-
-    #[test]
-    fn there_and_back_share_a_line_whatever_side_they_are_at() {
-        for apart in [-6.0, 0.0, 6.0] {
-            let way = there_and_back(|x| apart + 3.0 * noise(x));
-            let is = &drawn(std::slice::from_ref(&way), false).expect("one road")[0];
-            // But for where it turns round, from where on the two are one line.
-            assert_eq!(is[..380], way[..380], "the way there stays");
-            for y in middle(&is[400..]) {
-                assert!(y.abs() < 0.5, "{y} of {apart}");
-            }
+    /// On from where a way is, straight to each of these.
+    fn on(way: &mut Vec<[f64; 2]>, to: &[[f64; 2]]) {
+        for &to in to {
+            let from = way[way.len() - 1];
+            let n = (length(from_to(from, to)) / METRES).ceil();
+            way.extend((1..=n as i32).map(|i| between(from, to, f64::from(i) / n)));
         }
     }
 
-    #[test]
-    fn a_road_is_all_one_line_or_all_of_it_is_two() {
-        // From 2 to 15 metres apart, most at its beginning and at its end, looked at from ever
-        // nearer: a metre is so many points.
-        let apart = |x: f32| 8.5 + 6.5 * (x / 1200.0 * std::f32::consts::TAU).cos();
-        let mut were = Vec::new();
-        for i in 0..60 {
-            let per = 0.1 * 1.08f32.powi(i);
-            let way = there_and_back(|x| -apart(x) * per);
-            let Some(is) = drawn(std::slice::from_ref(&way), false) else {
-                were.push(false);
-                continue;
-            };
-            were.push(true);
-            let most =
-                middle(&is[0][400..]).into_iter().fold(0.0, |most: f32, y| most.max(y.abs()));
-            assert!(most < 1.0, "{most} off where a metre is {per} points");
-        }
-        // From far off it is one, from near by two, and it changes once.
-        assert!(were[0] && !were[59]);
-        assert_eq!(were.windows(2).filter(|w| w[0] != w[1]).count(), 1, "{were:?}");
+    /// What a receiver is off by: some metres, slowly to and fro.
+    fn noise(x: f64) -> f64 {
+        2.0 * (x / 90.0).sin() + 1.5 * (x / 37.0).cos()
     }
 
-    #[test]
-    fn it_does_not_go_to_and_fro_at_one_place_of_the_zoom() {
-        // A little more of it off than near: as it was, whichever that is.
-        let way = there_and_back(|x| if x < 540.0 { 5.0 } else { -14.0 });
-        assert!(drawn(std::slice::from_ref(&way), false).is_none());
-        assert!(drawn(std::slice::from_ref(&way), true).is_some());
-        let way = there_and_back(|_| -14.0);
-        assert!(drawn(&[way], true).is_none());
-    }
-
-    #[test]
-    fn a_lap_is_right_on_the_last_one() {
-        // Around and around, each lap a little off, and then past there.
-        let lap = |i: i32| {
-            let a = i as f32 * 0.03;
-            let r = 100.0 + 3.0 * (a / 6.4).sin() + (a * 1.7).sin();
-            Pos2::new(r * a.cos(), r * a.sin())
+    /// Where all places of some ways are once all of it is done.
+    fn drawn(ways: &[Way]) -> (Roads, Vec<Vec<[f64; 2]>>) {
+        let roads = Roads::new(ways);
+        let to = |(n, way): (usize, &Way)| {
+            let each = way.at.iter().zip(&way.time);
+            each.map(|(at, time)| {
+                let by = if time.is_nan() { [0.0; 2] } else { roads.moved(n, *time) };
+                [at[0] + by[0], at[1] + by[1]]
+            })
+            .collect()
         };
-        let laps: Vec<Pos2> = (0..840).map(lap).collect();
-        let is = &drawn(&[laps], false).expect("one road")[0];
-        let far = |at: &Pos2| at.to_vec2().length();
-        let round = std::f32::consts::TAU / 0.03;
-        for (i, at) in is.iter().enumerate().skip(240).take(560) {
-            let first = &is[(i as f32 % round) as usize];
-            assert!((far(at) - far(first)).abs() < 1.0, "{i}: {} {}", far(at), far(first));
+        let all = ways.iter().enumerate().map(to).collect();
+        (roads, all)
+    }
+
+    /// How far a place is from a way.
+    fn off(at: [f64; 2], way: &[[f64; 2]]) -> f64 {
+        let near = |w: &[[f64; 2]]| {
+            let (long, since) = (from_to(w[0], w[1]), from_to(w[0], at));
+            let part = (dot(since, long) / dot(long, long).max(1e-9)).clamp(0.0, 1.0);
+            length(from_to(between(w[0], w[1], part), at))
+        };
+        way.windows(2).map(near).fold(f64::INFINITY, f64::min)
+    }
+
+    /// Out of a village along its road, around a field and back along the road, on the other side
+    /// of it. How many places of it are on the road at first, and which is the first that is again.
+    fn run() -> (Vec<[f64; 2]>, usize, usize) {
+        let mut way = line(600.0, false, |x| 30.0 * (x / 80.0).sin());
+        let there = way.len();
+        let fork = way[there - 1];
+        let by = |x: f64, y: f64| [fork[0] + x, fork[1] + y];
+        // To the south at first, and back from the east: it forks at a right angle.
+        on(&mut way, &[by(0.0, 60.0), by(300.0, 400.0), by(700.0, 0.0), by(400.0, 0.0), fork]);
+        let again = way.len();
+        way.extend(line(600.0, true, |x| 30.0 * (x / 80.0).sin() + 5.5 + 0.9 * noise(x)));
+        (way, there, again)
+    }
+
+    #[test]
+    fn there_and_back_are_one_line_whatever_side_they_are_at() {
+        for apart in [-9.0, -2.0, 0.0, 5.0, 12.0] {
+            let mut at = line(1200.0, false, |_| 0.0);
+            let there = at.len();
+            at.extend(line(1200.0, true, |x| apart + 0.4 * noise(x)));
+            let (roads, is) = drawn(&[way(at.clone())]);
+            assert_eq!(is[0][..there], at[..there], "the way there stays");
+            // But for where it turns round, from where on the two are one line.
+            for at in is[0][there..].iter().filter(|at| at[0] < 1100.0) {
+                assert!(at[1].abs() < 0.6, "{at:?} of {apart}");
+            }
+            assert!((roads.apart - apart.abs()).abs() < 1.5, "{} of {apart}", roads.apart);
         }
     }
 
     #[test]
-    fn another_path_is_to_the_right_of_the_one_before_it() {
-        // Three on one road, there and back, now to the one side of one another and now to the
-        // other: beside the way there of the first is that of the next, and so it is on the way back.
-        let paths = [0.0, 1.0, -1.0].map(|by| {
-            let mut way = line(false, |x| by * 3.0 * noise(x));
-            way.extend(line(true, |x| -2.0 + by * 2.0 * noise(x + 200.0)));
-            way
-        });
-        let is = drawn(&paths, false).expect("one road");
-        let beside = WIDE + LOOK.line + LOOK.apart;
-        for (n, way) in is.iter().enumerate() {
-            let to_be = n as f32 * beside;
-            for y in middle(&way[..400]) {
-                assert!((y - to_be).abs() < 0.7, "{n}: {y} there");
+    fn no_line_goes_anywhere_that_could_be_seen_whatever_the_zoom_is() {
+        let (at, ..) = run();
+        let path = way(at.clone());
+        let roads = Roads::new(std::slice::from_ref(&path));
+        for wider in [1.0, 2.5] {
+            // From 5 cm a point to a kilometre.
+            let shares: Vec<f64> = (0..2000)
+                .map(|i| {
+                    let per = 20.0 * 0.995f64.powi(i);
+                    let share = roads.share(per, wider);
+                    for (at, time) in at.iter().zip(&path.time) {
+                        let by = length(roads.moved(0, *time)) * share;
+                        assert!(by * per <= UNSEEN * wider * 1.001, "{at:?} at {per} a metre");
+                        // Nor by more than the two ways are apart at the most.
+                        assert!(by <= 5.5 + 0.9 * 3.5, "{at:?}: {by} metres");
+                    }
+                    share
+                })
+                .collect();
+            // Nothing from near by, all of it from far off, and nowhere is there a jump.
+            assert!(shares[0] == 0.0 && shares[1999] == 1.0);
+            assert!(shares.windows(2).all(|w| w[0] <= w[1] && w[1] - w[0] < 0.01));
+        }
+    }
+
+    #[test]
+    fn where_a_road_forks_each_goes_its_own_way() {
+        let (at, there, again) = run();
+        let (_, is) = drawn(&[way(at.clone())]);
+        let moved = |i: usize| length(from_to(at[i], is[0][i]));
+        // What was there first is where it was, and so is the way around the field until it is
+        // about to be on the road once more.
+        assert!((0..there).all(|i| moved(i) == 0.0));
+        for i in there..again {
+            if off(at[i], &at[..there]) > ROAD {
+                assert!(moved(i) < 0.5, "{:?} by {}", at[i], moved(i));
             }
-            for y in middle(&way[400..]) {
-                assert!((y + to_be).abs() < 0.7, "{n}: {y} back");
+        }
+        // On the road the two are one line, but for where it comes to it.
+        for (i, place) in is[0].iter().enumerate().skip(again + 6) {
+            assert!(off(*place, &at[..there]) < 0.5, "{i}: {place:?}");
+        }
+        // Two that part at a slant do so where they did.
+        for slope in [0.1, 0.3, 1.0] {
+            let one = line(1500.0, false, |_| 0.0);
+            let other = line(1500.0, false, |x| 3.0 + (x - 800.0).max(0.0) * slope);
+            let (roads, is) = drawn(&[way(one), way(other.clone())]);
+            assert!((3.0..12.0).contains(&roads.apart), "{} at {slope}", roads.apart);
+            for (is, was) in is[1].iter().zip(&other) {
+                let by = length(from_to(*is, *was));
+                let most = if was[1] < 2.0 * ROAD { roads.apart * 1.001 } else { 0.0 };
+                assert!(by <= most, "{was:?} by {by} at {slope}");
             }
+        }
+    }
+
+    #[test]
+    fn a_lap_is_right_on_the_first_one_and_so_is_another_path() {
+        // Around and around, each lap a little off.
+        let lap = |i: i32| {
+            let a = f64::from(i) * METRES / 150.0;
+            let r = 150.0 + 3.0 * (a / 6.4).sin() + (a * 1.7).sin();
+            [r * a.cos(), r * a.sin()]
+        };
+        let round = (std::f64::consts::TAU * 150.0 / METRES) as usize;
+        let laps: Vec<[f64; 2]> = (0..840).map(lap).collect();
+        let other = (0..190).rev().map(|i| lap(i).map(|v| v * 1.03));
+        let (_, is) = drawn(&[way(laps.clone()), way(other)]);
+        for at in is[0].iter().skip(round + 8).chain(&is[1][8..180]) {
+            assert!(off(*at, &laps[..round + 2]) < 1.0, "{at:?}");
+        }
+    }
+
+    /// So many laps of a course, each of them some metres off where the first one was.
+    fn laps(corners: &[[f64; 2]], n: usize) -> (Vec<[f64; 2]>, usize) {
+        let mut one = vec![corners[0]];
+        on(&mut one, &corners[1..]);
+        on(&mut one, &corners[..1]);
+        one.pop();
+        let place = |i: usize| {
+            let (lap, k) = (i / one.len(), i % one.len());
+            let far = i as f64 * METRES;
+            let by = if lap == 0 { [0.0; 2] } else { [far, far + 777.0].map(|x| 0.7 * noise(x)) };
+            [one[k][0] + by[0], one[k][1] + by[1]]
+        };
+        ((0..n * one.len()).map(place).collect(), one.len())
+    }
+
+    /// How far the places of all laps but the first are from that, where that was about when they
+    /// were there: as they were recorded, and as they are drawn. Not where the laps begin.
+    fn from_first(at: &[[f64; 2]], is: &[[f64; 2]], round: usize) -> Vec<([f64; 2], f64, f64)> {
+        let those = (round..at.len()).filter(|i| (15..round - 15).contains(&(i % round)));
+        those
+            .map(|i| {
+                let near = i % round - 12..i % round + 13;
+                (at[i], off(at[i], &at[near.clone()]), off(is[i], &is[near]))
+            })
+            .collect()
+    }
+
+    /// All of it, but for a few places at the corners, and none is farther off than it was.
+    fn assert_one_line(mut those: Vec<([f64; 2], f64, f64)>) {
+        those.sort_by(|(.., a), (.., b)| b.total_cmp(a));
+        for (at, was, is) in &those {
+            assert!(*is < 2.0 && *is < was + 0.5, "{at:?}: {was} and now {is}");
+        }
+        let (at, _, is) = those[those.len() / 100];
+        assert!(is < 0.7, "{at:?}: {is}");
+    }
+
+    #[test]
+    fn laps_are_one_line_on_either_side_of_a_hairpin() {
+        // Its sides are nearer to one another than a road can be wide, and farther than laps are.
+        for apart in [12.0, 16.0, 19.0] {
+            let corners = [
+                [0.0, 0.0],
+                [600.0, 0.0],
+                [600.0, apart],
+                [300.0, apart],
+                [100.0, 150.0],
+                [-150.0, 150.0],
+                [-150.0, 0.0],
+            ];
+            let (at, round) = laps(&corners, 8);
+            let (roads, is) = drawn(&[way(at.clone())]);
+            assert!(roads.apart < 5.0, "{} at {apart}", roads.apart);
+            assert_one_line(from_first(&at, &is[0], round));
+        }
+    }
+
+    #[test]
+    fn a_street_that_is_run_up_and_down_is_one_line() {
+        // Always on the right side of it, so that there are some metres between up and down.
+        let mut at = Vec::new();
+        for n in 0..10 {
+            let y = |x: f64| [1.0, 8.0][n % 2] + 0.4 * noise(x + 300.0 * n as f64);
+            at.extend(line(600.0, n % 2 == 1, y));
+        }
+        let (roads, is) = drawn(&[way(at.clone())]);
+        assert!((6.0..10.0).contains(&roads.apart), "{}", roads.apart);
+        let there = at.len() / 10;
+        let those = is[0][there..].iter().filter(|at| (60.0..540.0).contains(&at[0]));
+        let mut left: Vec<f64> = those.map(|at| off(*at, &is[0][..there])).collect();
+        left.sort_by(f64::total_cmp);
+        // Where the two are farther from one another than they mostly are, a little is left.
+        let [most, all] = [left.len() * 8 / 10, left.len() - 1].map(|i| left[i]);
+        assert!(most < 0.7 && all < 2.0, "{most} {all}");
+    }
+
+    #[test]
+    fn laps_are_one_line_where_they_go_across_another_road() {
+        for slope in [0.2, 0.4, 2.0] {
+            let corners = [[0.0, 0.0], [900.0, 0.0], [900.0, 700.0], [0.0, 700.0]];
+            let (at, round) = laps(&corners, 8);
+            let older = line(900.0, false, |x| (x - 450.0) * slope);
+            let (_, is) = drawn(&[way(older), way(at.clone())]);
+            assert_one_line(from_first(&at, &is[1], round));
         }
     }
 
     #[test]
     fn what_goes_across_or_is_only_a_bend_stays_where_it_is() {
-        let across = |i: i32| Pos2::new(300.0, i as f32 * 3.0);
-        let across: Vec<Pos2> = (-60..60).map(across).collect();
-        assert!(drawn(&[line(false, |_| 0.0), across], true).is_none());
-        // Nor is it pulled along where it crosses at a slant.
-        for slope in [0.4, -0.3, 0.2] {
-            let slant = line(slope < 0.0, |x| (x - 600.0) * slope);
-            assert!(drawn(&[line(false, |_| 0.0), slant], true).is_none(), "{slope}");
+        let stays = |ways: &[Way]| {
+            let roads = Roads::new(ways);
+            let still = |(n, way): (usize, &Way)| {
+                way.time.iter().all(|time| roads.moved(n, *time) == [0.0; 2])
+            };
+            ways.iter().enumerate().all(still) && roads.share(1e-9, 1.0) == 0.0
+        };
+        let road = || way(line(1200.0, false, |_| 0.0));
+        let across = (-60..60).map(|i| [300.0, f64::from(i) * METRES]);
+        assert!(stays(&[road(), way(across)]));
+        for slope in [0.4, -0.3, 0.2, 0.12] {
+            let slant = line(1200.0, slope < 0.0, |x| (x - 600.0) * slope);
+            assert!(stays(&[road(), way(slant)]), "{slope}");
         }
-        // Roundabouts, whose other side is near.
-        for r in [5.0, 9.0, 12.0, 14.0, 20.0] {
-            let step = 3.0 / r;
-            let n = (std::f32::consts::TAU / step) as i32;
-            let around = |i: i32| Vec2::angled(i as f32 * step) * r;
-            let around: Vec<Pos2> = (0..n).map(|i| Pos2::ZERO + around(i)).collect();
-            assert!(drawn(&[around], true).is_none(), "{r}");
+        // Roundabouts, whose other side is near, and a road that goes along it.
+        for r in [6.0, 9.0, 12.0, 20.0, 40.0] {
+            let n = (std::f64::consts::TAU * r / METRES) as i32;
+            let around = |i: i32| f64::from(i) * METRES / r;
+            let around = (0..n).map(|i| [r * around(i).cos(), r * around(i).sin()]);
+            assert!(stays(&[way(around)]), "{r}");
         }
+        assert!(stays(&[road(), way(line(1200.0, true, |x| 25.0 + noise(x)))]));
+        assert!(stays(&[]) && stays(&[way([])]) && stays(&[way([[1.0, 1.0]; 40])]));
     }
 
     #[test]
-    fn another_road_that_is_farther_off_is_left_alone() {
-        // The way back is on the road itself, and another path is on one that goes along it.
-        let way = there_and_back(|x| -3.0 + noise(x));
-        let other = line(false, |x| 2.5 * NEEDS + 2.0 * noise(x));
-        let is = drawn(&[way, other.clone()], false).expect("one road there and back");
-        assert_eq!(is[1], other);
-        assert!(middle(&is[0][400..]).iter().all(|y| y.abs() < 0.5));
-    }
-
-    #[test]
-    fn it_gets_there_little_by_little() {
+    fn it_gets_there_little_by_little_and_over_what_is_missing() {
         // Back, from far off to right beside it and away again: two roads that meet for a while.
-        let meet = |x: f32| -4.0 - ((x - 600.0) / 60.0).powi(2);
-        let way = there_and_back(meet);
-        let is = &drawn(std::slice::from_ref(&way), true).expect("one road")[0];
-        let on = is[400..].iter().filter(|at| (at.x - 600.0).abs() < 150.0);
-        assert!(on.clone().count() > 90 && on.clone().all(|at| at.y.abs() < 0.7));
-        for i in 402..is.len() {
-            let (is, was) = (is[i] - is[i - 1], way[i] - way[i - 1]);
-            assert!(is.dot(was) > 0.0 && (is - was).length() < 1.5 * was.length(), "{i}: {is:?}");
+        let mut at = line(2000.0, false, |_| 0.0);
+        let there = at.len();
+        at.extend(line(2000.0, true, |x| 4.0 + ((x - 1000.0) / 60.0).powi(2)));
+        let (_, is) = drawn(&[way(at.clone())]);
+        for i in there + 1..at.len() {
+            let ([is_x, is_y], [x, y]) =
+                (from_to(is[0][i - 1], is[0][i]), from_to(at[i - 1], at[i]));
+            // It never goes back, nor straight across.
+            assert!((is_x - x).hypot(is_y - y) < 0.9 * METRES, "{i}: {:?}", is[0][i]);
         }
-        // Far from there it is where it was.
-        let away = |i: &usize| (way[*i].x - 600.0).abs() > 450.0;
-        assert!((400..800).filter(away).all(|i| is[i].distance(way[i]) < 0.1));
-        // A break in it changes nothing.
-        let mut broken = there_and_back(|_| -5.0);
-        broken[600] = Pos2::new(f32::NAN, f32::NAN);
-        let is = &drawn(&[broken], false).expect("one road")[0];
-        let but = middle(&is[400..]).into_iter().filter(|y| !y.is_nan());
-        assert!(but.clone().count() > 300 && but.into_iter().all(|y| y.abs() < 1e-3));
+        // Lost for a moment, as under a bridge, and off by more than a road there.
+        let kink = |x: f64| 4.0 + 30.0 * (-((x - 600.0) / 12.0).powi(2)).exp();
+        let mut at = line(1200.0, false, |_| 0.0);
+        at.extend(line(1200.0, true, kink));
+        let broken = at.len() - 60;
+        at[broken] = [f64::NAN; 2];
+        let (roads, is) = drawn(&[way(at)]);
+        assert!((3.9..5.0).contains(&roads.apart), "{}", roads.apart);
+        for at in is[0][there / 2 + 80..].iter().filter(|at| (at[0] - 600.0).abs() > 60.0) {
+            assert!(at[1].abs() < 0.3 || at[0] > 1100.0, "{at:?}");
+        }
     }
 
     #[test]
-    fn where_it_is_not_seen_for_a_moment_which_way_it_goes_it_stays_on_the_line() {
-        // A kink in the way back, as a receiver has it under a bridge.
-        let kink = |x: f32| -4.0 - 12.0 * (-((x - 600.0) / 9.0).powi(2)).exp();
-        let is = &drawn(&[there_and_back(kink)], false).expect("one road")[0];
-        let on = middle(&is[400..]);
-        assert!(on.iter().all(|y| y.abs() < 4.0), "{on:?}");
+    fn the_series_are_on_the_outer_sides_of_the_road() {
+        let there_and_back = |apart: f64| {
+            let mut at = line(1200.0, false, |_| 0.0);
+            at.extend(line(1200.0, true, |x| apart + noise(x)));
+            Roads::new(&[way(at)])
+        };
+        // To the east, and back south of that: it kept to the left, where y goes down.
+        let left = there_and_back(6.0);
+        assert!(left.left(false) && !left.left(true));
+        let right = there_and_back(-6.0);
+        assert!(!right.left(false) && right.left(true));
+        // Where nobody can say, and where there is no way back, it is the right one.
+        let neither = there_and_back(0.0);
+        assert!(!neither.left(false) && !neither.left(true));
+        let twice = [0.0, 5.0].map(|y| way(line(1200.0, false, |_| y)));
+        assert!(!Roads::new(&twice).left(false) && !Roads::new(&twice).left(true));
     }
 }

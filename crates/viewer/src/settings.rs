@@ -202,6 +202,9 @@ pub struct Settings {
     /// Geospatial Settings: a road that is driven more than once is drawn as one, with the series of
     /// each time beside it, wherever all of it is near enough to itself for that.
     pub merge_roads: bool,
+    /// Geospatial Settings: what the plots show of a path is over the rest of it, and not only over
+    /// what was before.
+    pub selected_on_top: bool,
     /// What is over the whole application, from the Watermarking dialog.
     pub watermark: crate::watermark::Watermark,
     /// The Units menu: which quantities convert to which units.
@@ -244,6 +247,7 @@ impl Default for Settings {
             side: OneSide::default(),
             map_share: crate::geo::map::SHARE,
             merge_roads: true,
+            selected_on_top: true,
             map: None,
             map_colours: crate::geo::maps::Colours::default(),
             watermark: crate::watermark::Watermark::default(),
@@ -305,6 +309,7 @@ mod tests {
         let s = Settings {
             antialias: false,
             merge_roads: false,
+            selected_on_top: false,
             palette: "tol muted".into(),
             lines: LineWidths { one: 2.25, mapped: 4.0 },
             post: crate::post::PostSettings { python, folder: "/home/me/my scripts".into() },
@@ -317,6 +322,7 @@ mod tests {
         assert!(!old.antialias);
         assert!(old.auto_fit_other, "Auto Fit Other is on unless turned off");
         assert!(old.merge_roads, "and so is the merging of roads");
+        assert!(old.selected_on_top, "and what the plots show is on top, as it always was");
         // A settings file from before the Units menu gains one with nothing converting.
         assert_eq!(old.units, crate::units::UnitsSettings::default());
         // ...and one from before the Controls dialog the keys there were.

@@ -9,7 +9,8 @@ use egui::{CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use basemap::{Camera, Corner, Faces, Fit, Keep, Layer, Look, Over, Sight, Turn, View};
 use tsmodel::Track;
 
-use super::bands::{right_of_line, Bands, Ground, CASING};
+use super::aside::ROAD;
+use super::bands::{right_of_line, Bands, Ground, Manner, Part, CASING};
 use super::highlights;
 use super::line::{Line, OnMap};
 use super::map::{self, track_id, Move, On, Shown, Told, Wheel};
@@ -23,8 +24,6 @@ use crate::tr;
 const BESIDE: f32 = 14.0;
 /// Two points of a line nearer to one another than this cannot be told apart.
 const FINE: f64 = 0.25;
-/// What the plots do not show of a path lets the map through, by so much of its colour.
-const THROUGH: f32 = 0.6;
 /// How wide the corner is that the places and the values in it are written into, and how much
 /// smaller the paths may be for none of them to be under those; to a lesser extent under the wind
 /// rose, which says less; and hardly for the scale and for whom the map is of, which hide little.
@@ -183,7 +182,8 @@ impl Earth {
             }
             self.lines(view, shown);
             let on_map = matches!(self.sight, Some(Sight::Map | Sight::Rough));
-            let ground = Ground::on_screen(t, on_map, app.settings.merge_roads);
+            let looks = layer.as_ref().map(|(layer, _)| layer.looks()).filter(|_| on_map);
+            let ground = Ground::on_screen(t, looks, Manner::of(&app.settings));
             if let Some(drawn) = &self.drawn {
                 drawn.paint(&p, view, shown, bands, &ground);
             }
@@ -323,7 +323,8 @@ impl Drawn {
     }
 
     /// Paint the paths over the map: first what the plots do not show of them, then those with
-    /// series beside them, what the plots show, and last what is around what is highlighted.
+    /// series beside them, what the plots show, and last what is around what is highlighted. Where
+    /// what the plots show is not to be on top, each path is painted in the order it was driven.
     pub fn paint(
         &self,
         p: &egui::Painter,
@@ -333,34 +334,39 @@ impl Drawn {
         ground: &Ground,
     ) {
         let wider = ground.wider;
-        // Those with series beside them are painted with these.
-        let alone = || shown.iter().zip(&self.lines).filter(|(s, _)| !s.is_banded());
-        for (s, (_, line)) in alone() {
-            let stroke = match ground.on_map {
-                true => {
-                    let width = (map::FAINT_W + 1.0) * wider;
-                    Stroke::new(width, s.colour.gamma_multiply(THROUGH))
-                }
-                false => map::faint(s, ground.colour, wider),
-            };
-            p.extend(view.line(&line.at, stroke));
-        }
-        let fine = |s: &Shown, area: [f64; 4]| fine(view, s, area);
         let world = basemap::world;
-        let per = view.world_width();
-        let large = |s: &Shown, area: [f64; 4]| on_map(per, s, area).scale;
-        bands.make(shown, view.bounds(), per, fine, large, world);
-        bands.paint(p, shown, ground, |at| view.on_screen(at), world);
-        for (s, (_, line)) in alone() {
-            let line = line.between(s.window, |t| s.track.at(t).map(world));
-            let stroke = Stroke::new(map::BRIGHT_W * wider, s.colour);
+        // Those with series beside them are painted with these.
+        let alone: Vec<_> = shown.iter().zip(&self.lines).filter(|(s, _)| !s.is_banded()).collect();
+        let paint = |(n, part): (usize, Part)| {
+            let (s, (_, line)) = alone[n];
+            let (stroke, around) = match part {
+                Part::Shown => (Stroke::new(map::BRIGHT_W * wider, s.colour), ground.colour),
+                _ => (map::faint(s, ground.pale, wider), ground.pale),
+            };
+            let Some(times) = part.times(s) else { return };
+            let line = line.between(times, |t| s.track.at(t).map(world));
             if ground.on_map {
                 // It can not be seen through: it is over itself where a path is.
-                let around = Stroke::new(stroke.width + 2.0 * CASING * wider, ground.colour);
+                let around = Stroke::new(stroke.width + 2.0 * CASING * wider, around);
                 p.extend(view.round_line(&line, around));
             }
             p.extend(view.round_line(&line, stroke));
-        }
+        };
+        let on_top = ground.manner.on_top;
+        let parts = Part::order(alone.len(), on_top).into_iter();
+        let (below, above): (Vec<_>, _) =
+            parts.partition(|(_, part)| on_top && *part != Part::Shown);
+        below.into_iter().for_each(paint);
+        let fine = |s: &Shown, area: [f64; 4]| fine(view, s, area);
+        let per = view.world_width();
+        let large = |s: &Shown, area: [f64; 4]| on_map(per, s, area).scale;
+        let road = |s: &Shown| {
+            let [.., south, north] = s.track.bounds();
+            [ROAD, ROAD / view.metres_per_point((south + north) / 2.0) / per]
+        };
+        bands.make(shown, view.bounds(), per, fine, large, road, world);
+        bands.paint(p, shown, ground, |at| view.on_screen(at), world);
+        above.into_iter().for_each(paint);
         let of: Vec<&Line> = self.lines.iter().map(|(_, line)| line).collect();
         let on_screen = |at| view.on_screen(at);
         highlights::paint_stretches(p, shown, &of, bands, ground, on_screen, world);

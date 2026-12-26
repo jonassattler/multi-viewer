@@ -9,14 +9,14 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use egui::{Painter, Pos2, Rect, Shape, Stroke, Vec2};
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use tsmodel::{Stay, Track};
 
 use super::bands::{parts, right_of_line, Bands, Ground, CASING, FAINT};
 use super::line::Line;
 use super::map::{self, Shown, BRIGHT_W};
 use super::PathKey;
-use crate::carbon;
+use crate::carbon::{self, Mark};
 use crate::files::FileId;
 use crate::highlights;
 use crate::post::Span;
@@ -45,10 +45,13 @@ pub struct Drawn {
     pub label: Option<Rect>,
 }
 
-/// From when to when what is highlighted of a path was, but for what is only a moment.
-pub(super) fn spans(s: &Shown) -> impl Iterator<Item = [f64; 2]> + '_ {
-    s.groups.iter().flat_map(|group| group.each()).filter_map(|(.., span)| match span {
-        Span::From(a, b) => Some([a, b]),
+/// From when to when what is highlighted of a path was, but for what is only a moment, and in what
+/// colour it is on a dark ground or on a light one.
+pub(super) fn spans(s: &Shown, dark: bool) -> impl Iterator<Item = ([f64; 2], Color32)> + '_ {
+    let all = s.groups.iter().map(move |group| (group.look(dark).ink, group));
+    let all = all.flat_map(|(ink, group)| group.each().map(move |(.., span)| (span, ink)));
+    all.filter_map(|(span, ink)| match span {
+        Span::From(a, b) => Some(([a, b], ink)),
         Span::At(_) => None,
     })
 }
@@ -69,21 +72,26 @@ pub(super) fn paint_stretches(
     let alone = || shown.iter().zip(lines).filter(|(s, _)| !s.is_banded());
     // First where the plots do not show it.
     for now in [false, true] {
-        let around = Stroke::new(AROUND * ground.wider, ground.highlight_where(now));
+        // The path keeps something of the ground around it: it can have the same colour.
+        let edge = if now { ground.colour } else { ground.pale };
+        let edge = Stroke::new((BRIGHT_W + 2.0 * CASING) * ground.wider, edge);
         for (s, line) in alone() {
             let own = match now {
                 true => Stroke::new(BRIGHT_W * ground.wider, s.colour),
-                false => map::faint(s, ground.colour, ground.wider),
+                false => map::faint(s, ground.pale, ground.wider),
             };
-            for (times, _, shows) in spans(s).flat_map(|span| parts(span, s.window)) {
+            let all = spans(s, ground.dark)
+                .flat_map(|(span, ink)| parts(span, s.window).map(move |part| (part, ink)));
+            for ((times, _, shows), ink) in all {
                 if shows != now {
                     continue;
                 }
+                let around = Stroke::new(AROUND * ground.wider, ground.highlight_where(ink, now));
                 let there = line.between(times, |t| s.track.at(t).map(&to_map));
                 let runs = there.split(|at| at[0].is_nan()).filter(|run| run.len() > 1);
                 let runs: Vec<Vec<Pos2>> =
                     runs.map(|run| run.iter().map(|at| place(*at)).collect()).collect();
-                for stroke in [around, own] {
+                for stroke in [around, edge, own] {
                     let mut line = runs.iter().map(|at| Shape::line(at.clone(), stroke)).collect();
                     basemap::round_off(&mut line, stroke);
                     p.extend(line);
@@ -95,26 +103,29 @@ pub(super) fn paint_stretches(
 }
 
 /// Mark them all, and label those there is room for. The paths are so many times as wide as on
-/// the screen, and `at` is where one was at a time, at a place of it.
+/// the screen, the series beside them on the `left` of them or not, and `at` is where one was at a
+/// time, at a place of it.
 pub(super) fn paint(
     p: &Painter,
     dark: bool,
     pane: Rect,
     shown: &[Shown],
-    wider: f32,
+    (wider, left): (f32, bool),
     at: impl Fn(&PathKey, [f64; 2], f64) -> Option<Pos2>,
 ) -> Vec<Drawn> {
     let t = carbon::tokens(dark);
     let mut out: Vec<Drawn> = Vec::new();
-    // Which way the path goes at each, and what its label says.
-    let mut says: Vec<(Vec2, Cow<str>)> = Vec::new();
+    // Which way the path goes at each, what its label says, and what it is drawn in.
+    let mut says: Vec<(Vec2, Cow<str>, Mark)> = Vec::new();
     // Of those that are at one place only the first can be seen.
     let mut had = HashSet::new();
     for s in shown {
         // To the left and to the right of the way it goes.
-        let reach = match s.bands.len() {
-            0 => [BAR; 2],
-            n => [PAST + 1.0, right_of_line(n) * wider + PAST],
+        let reach = match (s.bands.len(), [PAST + 1.0, right_of_line(s.bands.len()) * wider + PAST])
+        {
+            (0, _) => [BAR; 2],
+            (_, [line, bands]) if left => [bands, line],
+            (_, reach) => reach,
         };
         let place = |time: f64| at(&s.key, s.track.at(time)?, time);
         let all = s.groups.iter().flat_map(|group| group.each().map(move |each| (group, each)));
@@ -131,9 +142,10 @@ pub(super) fn paint(
                 continue;
             }
             let way = way(&s.track, time, at, place);
+            let look = group.look(dark);
             let ink = match (s.window[0]..=s.window[1]).contains(&time) {
-                true => t.post_highlight,
-                false => t.background.lerp_to_gamma(t.post_highlight, FAINT),
+                true => look.ink,
+                false => t.background.lerp_to_gamma(look.ink, FAINT),
             };
             if !stretch {
                 if h.y.is_some() {
@@ -148,12 +160,12 @@ pub(super) fn paint(
                 }
             }
             out.push(Drawn { path: s.key.clone(), of, at, label: None });
-            says.push((way, Cow::Owned(group.label(&highlights::short(h)).into_owned())));
+            says.push((way, Cow::Owned(group.label(&highlights::short(h)).into_owned()), look));
         }
     }
     let mut taken: Vec<Rect> = Vec::new();
     let marks: Vec<Pos2> = out.iter().map(|d| d.at).collect();
-    for (i, (d, (way, says))) in out.iter_mut().zip(says).enumerate() {
+    for (i, (d, (way, says, look))) in out.iter_mut().zip(says).enumerate() {
         if taken.len() == MOST {
             break;
         }
@@ -168,7 +180,7 @@ pub(super) fn paint(
                 && !marks.iter().enumerate().any(|(k, at)| k != i && clear.contains(*at))
         };
         if let Some(rect) = beside(d.at, way, size).into_iter().find(free) {
-            highlights::paint_tag(p, dark, rect, says);
+            highlights::paint_tag(p, look, rect, says);
             taken.push(rect);
             d.label = Some(rect);
         }

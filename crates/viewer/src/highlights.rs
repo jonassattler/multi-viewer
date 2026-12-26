@@ -14,7 +14,7 @@ use egui::{Color32, Rect, Ui, Vec2};
 use plotcore::{Axis, Figure, Layer, MarkKind, ReferencePart, Scene};
 
 use crate::app::App;
-use crate::carbon;
+use crate::carbon::{self, Mark};
 use crate::figure::rgba;
 use crate::files::{FileId, SeriesKey};
 use crate::geo::PathKey;
@@ -42,6 +42,8 @@ pub(crate) struct Group {
     over: bool,
     /// An AI had a part in them, which each says.
     ai: bool,
+    /// What they are drawn in, on a light ground and on a dark one.
+    looks: [Mark; 2],
     /// A place of theirs in the plot's: multiplied by the first, and the second added.
     x: [f64; 2],
     y: [f64; 2],
@@ -49,7 +51,7 @@ pub(crate) struct Group {
 
 impl PartialEq for Group {
     fn eq(&self, other: &Group) -> bool {
-        let of = |g: &Group| (g.of, g.on, g.over, g.ai, g.x, g.y);
+        let of = |g: &Group| (g.of, g.on, g.over, g.ai, g.looks, g.x, g.y);
         of(self) == of(other) && Arc::ptr_eq(&self.all, &other.all)
     }
 }
@@ -62,6 +64,11 @@ impl Group {
             true => format!("AI: {text}").into(),
             false => text.into(),
         }
+    }
+
+    /// What they are drawn in on a dark ground, or on a light one.
+    pub fn look(&self, dark: bool) -> Mark {
+        self.looks[usize::from(dark)]
     }
 
     /// Where one is on the plot: what it says of the axes that count.
@@ -118,6 +125,7 @@ impl App {
                 on: here.then_some(source),
                 over,
                 ai: self.is_by_ai(d.id),
+                looks: self.mark_looks(d.key()),
                 x: [self.x_axis(source).by, self.time_shift(source, offsets)],
                 y,
             })
@@ -144,6 +152,7 @@ impl App {
                 on: None,
                 over: false,
                 ai: self.is_by_ai(d.id),
+                looks: self.mark_looks(d.key()),
                 x: [1.0, self.time_shift(source, offsets) - offset],
                 y: [1.0, 0.0],
             })
@@ -194,7 +203,8 @@ pub(crate) fn put_on(
         };
         for (n, h) in group.all.iter().enumerate() {
             let (x, y) = group.place(h);
-            if let Some(id) = put(f, x, y, h, &group.label(&in_text(&h.label)), line, dark) {
+            let look = (group.look(dark), carbon::tokens(dark).background);
+            if let Some(id) = put(f, x, y, h, &group.label(&in_text(&h.label)), line, look) {
                 if group.over {
                     let _ = f.set_reference_bool(id, "over", true);
                 }
@@ -212,16 +222,15 @@ fn put(
     h: &Highlight,
     label: &str,
     line: Option<i32>,
-    dark: bool,
+    (look, ground): (Mark, Color32),
 ) -> Option<i32> {
-    let t = carbon::tokens(dark);
     const ALL: [f64; 2] = [f64::NEG_INFINITY, f64::INFINITY];
     let ends = |s: Option<Span>| match s {
         None => ALL,
         Some(Span::At(v)) => [v, v],
         Some(Span::From(a, b)) => [a, b],
     };
-    let ink = rgba(t.post_highlight, 1.0);
+    let ink = rgba(look.ink, 1.0);
     let id = match (x, y) {
         (None, None) => return None,
         (Some(Span::At(x)), Some(Span::At(y))) => {
@@ -229,22 +238,22 @@ fn put(
             let _ = f.set_reference_bool(id, "over", true);
             let _ = f.set_reference_number(id, "width", 2.0);
             // Its middle as the pane is: the line does not run through it.
-            let _ = f.set_reference_colour(id, "fill", Some(rgba(t.background, 0.6)));
+            let _ = f.set_reference_colour(id, "fill", Some(rgba(ground, 0.6)));
             id
         }
         (Some(Span::At(x)), None) => f.add_rule(Axis::X, x, label).ok()?,
         (None, Some(Span::At(y))) => f.add_rule(Axis::Y, y, label).ok()?,
         _ => {
             let id = f.add_box(ends(x), ends(y), label).ok()?;
-            let _ = f.set_reference_colour(id, "fill", Some(rgba(t.post_highlight, REGION)));
+            let _ = f.set_reference_colour(id, "fill", Some(rgba(look.ink, REGION)));
             id
         }
     };
     let _ = f.set_reference_colour(id, "colour", Some(ink));
     let _ = f.set_reference_bool(id, "tag", true);
     let _ = f.set_reference_number(id, "labelWidth", WIDEST);
-    let _ = f.set_reference_colour(id, "ground", Some(rgba(t.highlight_tag, 1.0)));
-    let _ = f.set_reference_colour(id, "ink", Some(rgba(t.highlight_tag_ink, 1.0)));
+    let _ = f.set_reference_colour(id, "ground", Some(rgba(look.tag, 1.0)));
+    let _ = f.set_reference_colour(id, "ink", Some(rgba(look.tag_ink, 1.0)));
     if !h.note.is_empty() {
         let _ = f.set_reference_text(id, "note", &in_text(&h.note));
     }
@@ -280,30 +289,39 @@ pub(crate) fn say(ui: &Ui, app: &App, which: (FileId, usize)) {
 /// Mark on the timeline when they are: a line for a moment and a band for a stretch, inside of
 /// the track, whose edges are its window's.
 pub(crate) fn paint_times(ui: &Ui, slider: &Slider, groups: &[Group]) -> Vec<Rect> {
-    let (t, px) = (carbon::of(ui), Pixels::of(ui));
+    let (dark, px) = (carbon::of(ui).dark, Pixels::of(ui));
     let [e0, e1] = slider.whole;
     let across = |r: Rect| Rect::from_x_y_ranges(r.x_range(), slider.track.y_range());
     let inner = |r: Rect| across(r).shrink2(Vec2::new(0.0, px.wide(STEP_INSET - 1.0)));
-    let (mut bands, mut lines) = (Vec::new(), Vec::new());
-    for span in groups.iter().flat_map(Group::times) {
-        match span {
-            Span::At(at) if at >= e0 && at <= e1 => {
-                lines.push(inner(slider.marked([at, at], false)));
+    let all = groups.iter().map(|group| {
+        let (mut bands, mut lines) = (Vec::new(), Vec::new());
+        for span in group.times() {
+            match span {
+                Span::At(at) if at >= e0 && at <= e1 => {
+                    lines.push(inner(slider.marked([at, at], false)));
+                }
+                Span::From(a, b) if b >= e0 && a <= e1 => {
+                    bands.push(inner(slider.marked([a.max(e0), b.min(e1)], true)));
+                }
+                _ => {}
             }
-            Span::From(a, b) if b >= e0 && a <= e1 => {
-                bands.push(inner(slider.marked([a.max(e0), b.min(e1)], true)));
-            }
-            _ => {}
         }
-    }
-    // Ten thousand of them are as many lines as the track has pixels.
-    lines.sort_by(|a, b| a.left().total_cmp(&b.left()));
-    lines.dedup_by_key(|r| r.left());
+        // Ten thousand of them are as many lines as the track has pixels.
+        lines.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        lines.dedup_by_key(|r| r.left());
+        (group.look(dark).ink, bands, lines)
+    });
+    let all: Vec<(Color32, Vec<Rect>, Vec<Rect>)> = all.collect();
+    // No stretch is over a moment of others.
     let p = ui.painter();
-    pixels::fill(p, bands.iter().copied(), t.post_highlight.gamma_multiply(0.4));
-    pixels::fill(p, lines.iter().copied(), t.post_highlight);
-    bands.extend(lines);
-    bands
+    for (ink, bands, _) in &all {
+        pixels::fill(p, bands.iter().copied(), ink.gamma_multiply(0.4));
+    }
+    for (ink, _, lines) in &all {
+        pixels::fill(p, lines.iter().copied(), *ink);
+    }
+    let (bands, lines): (Vec<_>, Vec<_>) = all.into_iter().map(|(_, b, l)| (b, l)).unzip();
+    bands.into_iter().chain(lines).flatten().collect()
 }
 
 /// A label as it is on the map, a tag as plotcore draws those of the plots: its text, and how
@@ -320,11 +338,9 @@ pub(crate) fn tag(p: &egui::Painter, label: &str) -> (Arc<egui::Galley>, Vec2) {
     (text, size.ceil())
 }
 
-pub(crate) fn paint_tag(p: &egui::Painter, dark: bool, rect: Rect, text: Arc<egui::Galley>) {
-    let t = carbon::tokens(dark);
-    p.rect_filled(rect, 0.0, t.highlight_tag);
-    let ink = t.highlight_tag_ink;
-    carbon::paint_centred(p, rect.left() + 6.0, rect.center().y, text, 0.0, ink);
+pub(crate) fn paint_tag(p: &egui::Painter, look: Mark, rect: Rect, text: Arc<egui::Galley>) {
+    p.rect_filled(rect, 0.0, look.tag);
+    carbon::paint_centred(p, rect.left() + 6.0, rect.center().y, text, 0.0, look.tag_ink);
 }
 
 /// What a highlight is called where there is room for few words: its label, or its note.

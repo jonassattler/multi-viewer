@@ -1579,13 +1579,13 @@ fn maps(walk: &mut Walk, dir: &Path) {
             && dialog.is_some_and(|g| g.rows.is_empty() && g.add.is_some()),
         "Options > Geospatial Settings opens its dialog, which lists none",
     );
-    // The other page: roads are merged, or not, and that is kept.
+    // The other page: roads are merged, or not, and what the plots show is on top, or not.
     let page = |walk: &mut Walk, n: usize| {
         let at = geom(walk).pages.get(n).copied();
         click(walk, at);
     };
     page(walk, 1);
-    let merge = geom(walk).merge;
+    let (merge, on_top) = (geom(walk).merge, geom(walk).on_top);
     let is = |walk: &Walk| walk.app.settings.merge_roads;
     let was = is(walk);
     click(walk, merge.map(|r| r.with_max_x(r.left() + 16.0)));
@@ -1594,6 +1594,15 @@ fn maps(walk: &mut Walk, dir: &Path) {
     walk.check(
         merge.is_some() && geom(walk).add.is_none() && [was, off, is(walk)] == [true, false, true],
         "Map Settings has the merging of roads, which is on, and is switched off and on",
+    );
+    let is = |walk: &Walk| walk.app.settings.selected_on_top;
+    let was = is(walk);
+    click(walk, on_top.map(|r| r.with_max_x(r.left() + 16.0)));
+    let off = is(walk);
+    click(walk, on_top.map(|r| r.with_max_x(r.left() + 16.0)));
+    walk.check(
+        on_top.is_some() && [was, off, is(walk)] == [true, false, true],
+        "and whether the selected timespan is drawn on top, which is so as well",
     );
     page(walk, 0);
     let town = dir.join("made_up.mbtiles");

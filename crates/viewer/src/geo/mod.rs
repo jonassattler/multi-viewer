@@ -251,7 +251,7 @@ impl Geo {
                 self.custom.insert(path.clone(), colour);
                 return;
             }
-            LineColour::Place(place) => place,
+            LineColour::Place(place) | LineColour::Mark(place) => place,
         };
         let has = |p: &&PathKey| *p != path && self.place_of_colour(p) == Some(place);
         let other = self.shown.iter().find(has).cloned();

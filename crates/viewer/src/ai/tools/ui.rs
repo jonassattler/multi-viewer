@@ -355,8 +355,9 @@ pub static TOOLS: &[Tool] = &[
         name: "set_series",
         kind: Kind::Ui,
         always: false,
-        about: "Changes how series are shown: name, unit, colour, line, and moved or scaled values. \
-                The file stays as it is. Give only what is to change.",
+        about: "Changes how series are shown: name, unit, colour, line, and moved or scaled values; \
+                and the name and the colour of highlights. The file stays as it is. Give only \
+                what is to change.",
         input: || {
             Fields::none()
                 .need("series", texts("Ids of the series, or of one file to give it an alias"))
@@ -1500,8 +1501,8 @@ fn set_position(app: &mut App, input: &Input) -> Result<Step, String> {
 
 // --- how series are shown --------------------------------------------------------------------------
 
-fn colour_of(app: &App, name: &str) -> Result<LineColour, String> {
-    let all = app.colour_choices();
+fn colour_of(app: &App, key: SeriesKey, name: &str) -> Result<LineColour, String> {
+    let all = app.choices_for(key);
     if let Some((_, colour, _)) = all.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name)) {
         return Ok(*colour);
     }
@@ -1611,8 +1612,9 @@ fn set_series(app: &mut App, input: &Input) -> Result<Step, String> {
         }
     }
     if let Some(name) = input.text("colour") {
-        let colour = colour_of(app, &name)?;
-        acts.extend(keys.iter().map(|&key| Action::SetColour(key, colour)));
+        for &key in &keys {
+            acts.push(Action::SetColour(key, colour_of(app, key, &name)?));
+        }
     }
     if let Some(name) = input.text("colour_by_value") {
         let schemes = Scheme::ALL.map(|scheme| (scheme.label(), Some(scheme)));

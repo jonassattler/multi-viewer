@@ -104,9 +104,6 @@ pub struct Tokens {
     pub post_series: Color32,
     pub post_analysis: Color32,
     pub post_highlight: Color32,
-    /// The label of a highlight on a plot: Carbon's tag in teal.
-    pub highlight_tag: Color32,
-    pub highlight_tag_ink: Color32,
     /// Key figures are Purple 80 and Purple 40, a grade darker than the others: Purple 70 and
     /// Purple 30 cannot be told from the blues without red or green. Red would be an error's.
     pub post_kpi: Color32,
@@ -245,8 +242,6 @@ pub const WHITE: Tokens = Tokens {
     post_series: hex(0x0043ce),
     post_analysis: hex(0x9f1853),
     post_highlight: hex(0x005d5d),
-    highlight_tag: hex(0x9ef0f0),
-    highlight_tag_ink: hex(0x004144),
     post_kpi: hex(0x491d8b),
     post_kpi_selected: hex(0x491d8b),
     link_primary: hex(0x0f62fe),
@@ -361,8 +356,6 @@ pub const G100: Tokens = Tokens {
     post_series: hex(0xa6c8ff),
     post_analysis: hex(0xffafd2),
     post_highlight: hex(0x3ddbd9),
-    highlight_tag: hex(0x005d5d),
-    highlight_tag_ink: hex(0x9ef0f0),
     post_kpi: hex(0xbe95ff),
     post_kpi_selected: hex(0xd4bbff),
     link_primary: hex(0x78a9ff),
@@ -510,7 +503,7 @@ pub const CATEGORICAL: [[Color32; 14]; 2] = [
 
 /// The colours of paths on the map, for a light ground and a dark one, out of the same families:
 /// each on its ground is told from the one before it and the one after it by those who do not see
-/// red or green too. None is the teal of the highlights.
+/// red or green too.
 pub const PATHS: [[Color32; 5]; 2] = [
     [hex(0x24a148), hex(0x8a3ffc), hex(0xeb6200), hex(0x0072c3), hex(0xd02670)],
     [hex(0x24a148), hex(0xa56eff), hex(0xeb6200), hex(0x1192e8), hex(0xee5396)],
@@ -521,6 +514,79 @@ pub const PATH_NAMES: [[&str; 5]; 2] = [
     ["Green 50", "Purple 60", "Orange 50", "Cyan 60", "Magenta 60"],
     ["Green 50", "Purple 50", "Orange 50", "Cyan 50", "Magenta 50"],
 ];
+
+/// What a highlight is drawn in on a ground: its lines, and its label's ground and what is written
+/// on that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub ink: Color32,
+    pub tag: Color32,
+    pub tag_ink: Color32,
+}
+
+impl Mark {
+    /// In a colour of the user's own, which stays as it is; its label has something of it.
+    pub fn custom(ink: Color32, dark: bool) -> Mark {
+        let t = tokens(dark);
+        let much = if dark { 0.35 } else { 0.25 };
+        Mark { ink, tag: t.background.lerp_to_gamma(ink, much), tag_ink: t.text_primary }
+    }
+}
+
+const fn mark(ink: u32, tag: u32, tag_ink: u32) -> Mark {
+    Mark { ink: hex(ink), tag: hex(tag), tag_ink: hex(tag_ink) }
+}
+
+/// The colours of highlights, for a light ground and a dark one. Those of the plots will not do:
+/// some of them are hardly seen as a thin line or as the breath of colour a region has, others are
+/// as strong as text, and a highlight could have the very colour of the line it is on. These are of
+/// the same families on either ground, and all of them about as strong: grade 60 or 70 on a light
+/// one and 30 or 40 on a dark one. Each is told from the one before it and the one after it by those
+/// who do not see red or green too. There is no red, which would be an error's. The labels are
+/// Carbon's tags: 80 on 20, and 20 on 70.
+pub const HIGHLIGHTS: [[Mark; 7]; 2] = [
+    [
+        mark(0x005d5d, 0x9ef0f0, 0x004144),
+        mark(0x198038, 0xa7f0ba, 0x044317),
+        mark(0x8a3ffc, 0xe8daff, 0x491d8b),
+        mark(0xd02670, 0xffd6e8, 0x740937),
+        mark(0x684e00, 0xfddc69, 0x483700),
+        mark(0x0072c3, 0xbae6ff, 0x003a6d),
+        mark(0xba4e00, 0xffd9be, 0x5e2900),
+    ],
+    [
+        mark(0x3ddbd9, 0x005d5d, 0x9ef0f0),
+        mark(0x42be65, 0x0e6027, 0xa7f0ba),
+        mark(0xbe95ff, 0x6929c4, 0xe8daff),
+        mark(0xffafd2, 0x9f1853, 0xffd6e8),
+        mark(0xf1c21b, 0x684e00, 0xfddc69),
+        mark(0x33b1ff, 0x00539a, 0xbae6ff),
+        mark(0xff832b, 0x8a3800, 0xffd9be),
+    ],
+];
+
+/// What Carbon calls them.
+pub const HIGHLIGHT_NAMES: [[&str; 7]; 2] = [
+    ["Teal 70", "Green 60", "Purple 60", "Magenta 60", "Yellow 70", "Cyan 60", "Orange 60"],
+    ["Teal 30", "Green 40", "Purple 40", "Magenta 30", "Yellow 30", "Cyan 40", "Orange 40"],
+];
+
+/// How far apart two colours are for the eye, from 0 to 100: their distance in Oklab.
+pub fn apart(a: Color32, b: Color32) -> f32 {
+    let lab = |c: Color32| {
+        let [r, g, b, _] = egui::Rgba::from(c).to_array();
+        let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+        let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+        let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+        [
+            0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+            1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+            0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+        ]
+    };
+    let (a, b) = (lab(a), lab(b));
+    100.0 * a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt()
+}
 
 /// What Carbon calls the colours of the plots.
 pub const CATEGORICAL_NAMES: [[&str; 14]; 2] = [
@@ -3832,15 +3898,59 @@ mod tests {
                 }
             }
         }
-        for t in [&WHITE, &G100] {
-            assert!(contrast(t.highlight_tag_ink, t.highlight_tag) >= 4.5);
-        }
         // The grade next to each cannot.
         for next in [0x0f62fe, 0xd02670, 0x007d79] {
             assert!(contrast(hex(next), WHITE.layer_selected_hover_01) < 4.5);
         }
         for next in [0x78a9ff, 0xff7eb6, 0x08bdba] {
             assert!(contrast(hex(next), G100.layer_selected_hover_01) < 4.5);
+        }
+    }
+
+    #[test]
+    fn every_highlight_is_seen_on_either_ground_and_told_from_the_next() {
+        // What those see who do not see red, and those who do not see green (Machado et al., 2009).
+        const PROTAN: [[f32; 3]; 3] = [
+            [0.152286, 1.052583, -0.204868],
+            [0.114503, 0.786281, 0.099216],
+            [-0.003882, -0.048116, 1.051998],
+        ];
+        const DEUTAN: [[f32; 3]; 3] = [
+            [0.367322, 0.860646, -0.227968],
+            [0.280085, 0.672501, 0.047413],
+            [-0.01182, 0.04294, 0.968881],
+        ];
+        let seen = |c: Color32, by: [[f32; 3]; 3]| {
+            let [r, g, b, _] = egui::Rgba::from(c).to_array();
+            let [r, g, b] = by.map(|of| (of[0] * r + of[1] * g + of[2] * b).clamp(0.0, 1.0));
+            Color32::from(egui::Rgba::from_rgb(r, g, b))
+        };
+        for (t, marks) in [&WHITE, &G100].into_iter().zip(HIGHLIGHTS) {
+            for (i, mark) in marks.iter().enumerate() {
+                let c = contrast(mark.ink, t.background);
+                assert!((4.5..=11.0).contains(&c), "{mark:?}: {c:.2}");
+                assert!(contrast(mark.tag_ink, mark.tag) >= 4.5, "{mark:?}");
+                // What is left of it in a region.
+                let region = t.background.lerp_to_gamma(mark.ink, 0.14);
+                assert!(apart(region, t.background) >= 6.0, "{mark:?}");
+                for other in &marks[..i] {
+                    assert!(apart(mark.ink, other.ink) >= 12.0, "{mark:?} and {other:?}");
+                }
+                let next = marks[(i + 1) % marks.len()];
+                for by in [PROTAN, DEUTAN] {
+                    let far = apart(seen(mark.ink, by), seen(next.ink, by));
+                    assert!(far >= 10.0, "{mark:?} and {next:?}: {far:.1}");
+                }
+            }
+            assert_eq!(marks[0].ink, t.post_highlight, "the first is as their names are");
+            // The colours of the plots are not as even.
+            let plots = CATEGORICAL[usize::from(t.dark)].map(|c| contrast(c, t.background));
+            assert!(plots.iter().any(|c| *c < 4.5) && plots.iter().any(|c| *c > 11.0));
+            // Whatever somebody picks, its label can be read.
+            for own in [0x000000, 0xffffff, 0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0x808080] {
+                let mark = Mark::custom(hex(own), t.dark);
+                assert!(contrast(mark.tag_ink, mark.tag) >= 4.5, "{mark:?}");
+            }
         }
     }
 
