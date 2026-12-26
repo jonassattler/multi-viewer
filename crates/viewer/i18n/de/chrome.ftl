@@ -60,15 +60,9 @@ chrome-status-kpis =
             [one] 1 KPI-Ergebnis
            *[other] {$n} KPI-Ergebnisse
         }
-chrome-rail-info = Info: Details zur Auswahl
-chrome-rail-chat = KI-Chat: Fragen zu den Daten stellen und den Viewer bedienen lassen
-chrome-rail-close = Dieses Fenster schließen
-chrome-rail-waits =
-        {$hint}
-        Wartet auf Sie
-chrome-rail-works =
-        {$hint}
-        Ist beschäftigt
+chrome-chat = Fragen zu den Daten stellen und den Viewer bedienen lassen
+chrome-chat-waits = Wartet auf Sie
+chrome-chat-works = Ist beschäftigt
 chrome-tab-time-series = Zeitreihen
     .hint = Die Diagramme
 chrome-tab-map = Karte

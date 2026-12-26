@@ -824,6 +824,8 @@ pub enum Icon {
     Code,
     Copy,
     Draggable,
+    /// A pencil over a line: what gives something another name.
+    Edit,
     Email,
     ErrorFilled,
     /// An arrow up out of a tray.
@@ -863,9 +865,12 @@ pub enum Icon {
     Recent,
     /// An arrow in a circle: back to what it was.
     Reset,
+    RightPanelClose,
+    RightPanelOpen,
     Save,
     Search,
     Send,
+    SendFilled,
     Settings,
     /// Carbon's empty checkbox: a window's outline, for maximising it.
     Square,
@@ -901,7 +906,8 @@ impl Icon {
             Icon::Information => icon!("information"),
             Icon::Recent => icon!("recently-viewed"),
             Icon::Save => icon!("save"),
-            Icon::Send => icon!("send--alt--filled"),
+            Icon::Send => icon!("send"),
+            Icon::SendFilled => icon!("send--filled"),
             Icon::Stop => icon!("stop--filled--alt"),
             Icon::Translate => icon!("translate"),
             Icon::TrashCan => icon!("trash-can"),
@@ -920,6 +926,7 @@ impl Icon {
             Icon::ChevronDown => icon!("chevron--down"),
             Icon::Close => icon!("close"),
             Icon::Draggable => icon!("draggable"),
+            Icon::Edit => icon!("edit"),
             Icon::Email => icon!("email"),
             Icon::ErrorFilled => icon!("error--filled"),
             Icon::Export => icon!("export"),
@@ -938,6 +945,8 @@ impl Icon {
             Icon::RotateFit => icon!("rotate-fit"),
             Icon::Popup => icon!("popup"),
             Icon::Reset => icon!("reset"),
+            Icon::RightPanelClose => icon!("right-panel--close"),
+            Icon::RightPanelOpen => icon!("right-panel--open"),
             Icon::Search => icon!("search"),
             Icon::Settings => icon!("settings"),
             Icon::Square => icon!("checkbox"),
@@ -1248,22 +1257,46 @@ fn chat_frame(t: &Tokens) -> egui::Frame {
         .inner_margin(Margin::same(CARD_PAD as i8))
 }
 
-/// The ground of a panel in which an AI answers, or that is about what one made, over all of
-/// `rect`: `fill`, lit from below, with a glow at the foot, and Carbon's line for it at the left,
-/// where the panel ends.
+/// The ground of a panel that is about what an AI made, over all of `rect`: `fill`, lit from below,
+/// with a glow at the foot. The line around it is [`ai_outline`].
 pub fn ai_panel(p: &Painter, t: &Tokens, rect: Rect, fill: Color32) {
     p.rect_filled(rect, CornerRadius::ZERO, fill);
     p.add(aura(rect, 0.0, t.ai_aura_start_sm));
     p.add(foot_glow(rect, 0.0, t.ai_inner_shadow));
-    let mut line = Mesh::default();
-    let edge = rect.with_max_x(rect.left() + 1.0);
-    for (y, ink) in [(edge.top(), t.ai_border_start), (edge.bottom(), t.ai_border_end)] {
-        line.colored_vertex(Pos2::new(edge.left(), y), ink);
-        line.colored_vertex(Pos2::new(edge.right(), y), ink);
+}
+
+/// The ground of the chat, over all of `rect`: lit from below, without the glow, as in Carbon's AI
+/// Chat, where what is said covers that. The prompt line covers the foot of it.
+pub fn chat_ground(p: &Painter, t: &Tokens, rect: Rect) {
+    p.rect_filled(rect, CornerRadius::ZERO, t.chat_shell_background);
+    p.add(aura(rect, 0.0, t.ai_aura_start_sm));
+}
+
+/// The line around a panel of an AI's, on all of its sides: pale at the top, and stronger towards
+/// the foot, which is where its light is from. Drawn after what is in the panel, that reaches as far.
+/// `right` is whether it has one at the right, and not that of a panel that has one of its own.
+pub fn ai_outline(p: &Painter, t: &Tokens, rect: Rect, right: bool) {
+    let (from, to) = (t.ai_border_start, t.ai_border_end);
+    let mut lines = Mesh::default();
+    // The corners are the upright ones': where two were, they would be darker.
+    let across = Rect::from_x_y_ranges(rect.shrink(1.0).x_range(), rect.y_range());
+    let across = if right { across } else { across.with_max_x(rect.right()) };
+    let mut part = |part: Rect, [top, bottom]: [Color32; 2]| {
+        let first = lines.vertices.len() as u32;
+        for (y, ink) in [(part.top(), top), (part.bottom(), bottom)] {
+            lines.colored_vertex(Pos2::new(part.left(), y), ink);
+            lines.colored_vertex(Pos2::new(part.right(), y), ink);
+        }
+        lines.add_triangle(first, first + 1, first + 2);
+        lines.add_triangle(first + 1, first + 3, first + 2);
+    };
+    part(rect.with_max_x(rect.left() + 1.0), [from, to]);
+    if right {
+        part(rect.with_min_x(rect.right() - 1.0), [from, to]);
     }
-    line.add_triangle(0, 1, 2);
-    line.add_triangle(1, 3, 2);
-    p.add(Shape::mesh(line));
+    part(across.with_max_y(rect.top() + 1.0), [from; 2]);
+    part(across.with_min_y(rect.bottom() - 1.0), [to; 2]);
+    p.add(Shape::mesh(lines));
 }
 
 /// Widgets on the ground of a chat: that is a layer in the dark theme, and none in the light one.
@@ -1788,13 +1821,7 @@ pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: Icon) {
 }
 
 /// The same with an icon that is `size` large.
-pub(crate) fn paint_icon_button_of(
-    ui: &Ui,
-    rect: Rect,
-    response: &Response,
-    icon: Icon,
-    size: f32,
-) {
+fn paint_icon_button_of(ui: &Ui, rect: Rect, response: &Response, icon: Icon, size: f32) {
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -3424,9 +3451,37 @@ pub fn header_tab(
     (name, named): (&str, bool),
     open: bool,
 ) -> Response {
-    let response = ui.interact(rect, Id::unique(("header tab", name)), Sense::click());
-    let p = ui.painter();
-    let fill = if response.is_pointer_button_down_on() {
+    let id = Id::unique(("header tab", name));
+    let response = header_part(ui, rect, id, (icon, Some(colour)), (name, named), open);
+    response.widget_info(|| WidgetInfo::selected(Role::Tab, true, open, name));
+    response
+}
+
+/// What opens a panel under the header, and closes it, as wide as a tab ([`header_tab_width`]) and
+/// at `rect`. It is `open` as a menu of the header is: on a lighter ground, with a line under it.
+/// `dot` is what goes on in the panel, which is on its icon.
+pub fn header_toggle(
+    ui: &mut Ui,
+    rect: Rect,
+    icon: Icon,
+    (name, named): (&str, bool),
+    open: bool,
+    dot: Option<Color32>,
+) -> Response {
+    let id = Id::unique(("header toggle", name));
+    let response = header_part(ui, rect, id, (icon, None), (name, named), open);
+    if let Some(ink) = dot {
+        let at = Pos2::new(rect.left() + TOOL_PAD + 15.0, rect.center().y - 6.0);
+        ui.painter().circle_filled(at, 4.5, header_ground(&response, open));
+        ui.painter().circle_filled(at, 3.5, ink);
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, open, name));
+    response
+}
+
+/// The ground of a part of the header.
+fn header_ground(response: &Response, open: bool) -> Color32 {
+    if response.is_pointer_button_down_on() {
         header::ACTIVE
     } else if response.hovered() {
         header::HOVER
@@ -3434,11 +3489,25 @@ pub fn header_tab(
         header::OPEN
     } else {
         header::BACKGROUND
-    };
-    p.rect_filled(rect, CornerRadius::ZERO, fill);
-    let at = Pos2::new(rect.left() + TOOL_PAD + 8.0, rect.center().y);
-    paint_icon(p, Rect::from_center_size(at, Vec2::splat(16.0)), icon, colour);
+    }
+}
+
+/// A part of the header with an icon, in a colour of its own or in that of the text, and a name.
+fn header_part(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    (icon, colour): (Icon, Option<Color32>),
+    (name, named): (&str, bool),
+    open: bool,
+) -> Response {
+    let response = ui.interact(rect, id, Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::ZERO, header_ground(&response, open));
     let ink = if open || response.hovered() { header::TEXT_HOVER } else { header::TEXT };
+    let at = Pos2::new(rect.left() + TOOL_PAD + 8.0, rect.center().y);
+    let icon_ink = colour.unwrap_or(ink);
+    paint_icon(p, Rect::from_center_size(at, Vec2::splat(16.0)), icon, icon_ink);
     if named {
         let font = if open { semibold(BODY) } else { sans(BODY) };
         let galley = p.layout_no_wrap(name.to_owned(), font, ink);
@@ -3447,13 +3516,12 @@ pub fn header_tab(
     }
     if open {
         let line = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 2.0), rect.max);
-        p.rect_filled(line, CornerRadius::ZERO, colour);
+        p.rect_filled(line, CornerRadius::ZERO, colour.unwrap_or(header::ACCENT));
     }
     if response.has_focus() {
         let line = Stroke::new(2.0, header::FOCUS);
         p.rect_stroke(rect, CornerRadius::ZERO, line, StrokeKind::Inside);
     }
-    response.widget_info(|| WidgetInfo::selected(Role::Tab, true, open, name));
     response
 }
 
@@ -3564,6 +3632,7 @@ mod tests {
             Icon::Recent,
             Icon::Save,
             Icon::Send,
+            Icon::SendFilled,
             Icon::Stop,
             Icon::TrashCan,
             Icon::Copy,
@@ -3578,6 +3647,7 @@ mod tests {
             Icon::ChevronDown,
             Icon::Close,
             Icon::Draggable,
+            Icon::Edit,
             Icon::Email,
             Icon::ErrorFilled,
             Icon::Export,
@@ -3599,6 +3669,8 @@ mod tests {
             Icon::Pointer,
             Icon::Popup,
             Icon::Reset,
+            Icon::RightPanelClose,
+            Icon::RightPanelOpen,
             Icon::RotateFit,
             Icon::Search,
             Icon::Settings,

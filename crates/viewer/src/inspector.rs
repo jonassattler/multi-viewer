@@ -6,8 +6,9 @@
 //! assigned). For a file, its header, its warnings, DBC
 //! decoding and the layout of tables.
 //!
-//! The button at the end of the first line, in the corner of the window, collapses the panel to
-//! a bar with the one that opens it, at the same place.
+//! The button at the end of the first line collapses the panel to a bar with the one that opens
+//! it, at the same place: in the corner of the window, or beside the AI Chat while that is open.
+//! Where there is not the room for both, it is collapsed for the chat (see [`crate::sides`]).
 //!
 //! The name stays at the top whatever the panel's height; what is under it scrolls. A series'
 //! Transform Data and Information scroll apart: when they do not fit, the Information gives
@@ -31,6 +32,7 @@ use crate::geo::{dialog, distance};
 use crate::layout::GroupMode;
 use crate::names::{Name, Named};
 use crate::post::{Failure, MadeOf, ScriptKind};
+use crate::sides::Gives;
 use crate::text;
 use crate::units;
 
@@ -69,6 +71,8 @@ pub struct Drawn {
     pub information: Option<(egui::Rect, f32)>,
     /// The first line, as wide as the panel's content.
     pub head: Option<egui::Rect>,
+    /// The button that collapses the panel, or opens it again.
+    pub collapse: Option<egui::Rect>,
     /// What is folded: Post processing, Time and Metadata; their rows, and whether each is open.
     pub folds: [Option<(egui::Rect, bool)>; 3],
     /// And where it was recorded.
@@ -133,17 +137,57 @@ fn count(app: &mut App) {
 /// The panel's margins at the left and the right, while it is open, and at its foot.
 pub const MARGIN: f32 = 12.0;
 pub const FOOT: f32 = 8.0;
+/// The panel while it is collapsed: as wide as the button on it.
+pub const COLLAPSED_W: f32 = carbon::HEAD_H;
+
+/// The panel collapsed: a bar with the button that opens it.
+pub fn collapsed(ui: &mut Ui, app: &mut App) {
+    app.inspector = Drawn::default();
+    app.geo.last.panel = None;
+    let bar = ui.available_rect_before_wrap();
+    let head = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width(), carbon::HEAD_H));
+    app.inspector.head = Some(head);
+    carbon::head_line(ui, head);
+    collapse_button(ui, app, head, false);
+    line_at_left(ui, bar.with_max_y(bar.bottom() + FOOT));
+}
+
+/// The line between the panel, whose `ground` this is, and what is at its left.
+fn line_at_left(ui: &Ui, ground: egui::Rect) {
+    let line = egui::Stroke::new(1.0, carbon::of(ui).border_subtle_00);
+    ui.painter().vline(ground.left() + 0.5, ground.y_range(), line);
+}
+
+/// The button at the end of `head`, the first line, that collapses the panel while it is `open`,
+/// and opens it while not. The line ends at the same place either way, so the button stays under
+/// the pointer that clicked it. Where it is.
+fn collapse_button(ui: &mut Ui, app: &mut App, head: egui::Rect, open: bool) -> egui::Rect {
+    let rect = head.with_min_x(head.right() - head.height());
+    let (icon, hint) = match (open, app.sides.gives) {
+        (true, _) => (Icon::RightPanelClose, tr!("info-collapse")),
+        (false, Gives::Way) => (Icon::RightPanelOpen, tr!("info-open-beside")),
+        (false, _) => (Icon::RightPanelOpen, tr!("info-open")),
+    };
+    let button = carbon::icon_button_at(ui, rect, egui::Id::unique("collapse the panel"), icon);
+    app.inspector.collapse = Some(rect);
+    if button.hint(hint).clicked() {
+        app.act(Action::CollapseInfo(open));
+    }
+    rect
+}
+
 /// The panel's first line: what is selected, cut in the middle if it is too long, and at its right
-/// the AI label where an AI had a part in it.
+/// the AI label where an AI had a part in it, and the button that collapses the panel.
 fn title(ui: &mut Ui, app: &mut App, name: &Name) -> egui::Response {
     let row = ui.available_rect_before_wrap();
     let row = egui::Rect::from_min_size(row.min, egui::vec2(row.width(), carbon::HEAD_H));
     let head = row.expand2(egui::vec2(MARGIN, 0.0));
     carbon::head_line(ui, head);
+    let button = collapse_button(ui, app, head, true);
 
     let by_ai = selected_by_ai(app);
     let label = egui::Rect::from_center_size(
-        egui::pos2(row.right() - carbon::AI_XS / 2.0, row.center().y),
+        egui::pos2(button.left() - 4.0 - carbon::AI_XS / 2.0, row.center().y),
         egui::Vec2::splat(carbon::AI_XS),
     );
     if let Some(key) = by_ai {
@@ -157,7 +201,8 @@ fn title(ui: &mut Ui, app: &mut App, name: &Name) -> egui::Response {
     let font = carbon::semibold(16.0);
     let bare = by_ai.map(|_| name.clone().without_ai());
     let name = bare.as_ref().unwrap_or(name);
-    let room = if by_ai.is_some() { label.left() - 8.0 - row.left() } else { row.width() };
+    let end = if by_ai.is_some() { label.left() } else { button.left() };
+    let room = (end - 8.0 - row.left()).max(40.0);
     let shown = name.fitted(ui.ctx(), &font, room);
     let cut = shown != *name;
     let ground = carbon::of(ui).background;
@@ -197,15 +242,20 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let t = carbon::of(ui);
     // Over the margins of the panel, too.
     let ground = full.expand2(egui::vec2(MARGIN, 0.0)).with_max_y(full.bottom() + FOOT);
-    if is_about_ai(app) {
+    let ai = is_about_ai(app);
+    if ai {
         carbon::ai_panel(ui.painter(), t, ground, t.background);
     } else {
         // Where that has its line, so that nothing moves from the one to the other.
-        let line = egui::Stroke::new(1.0, t.border_subtle_00);
-        ui.painter().vline(ground.left() + 0.5, ground.y_range(), line);
+        line_at_left(ui, ground);
     }
     let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(full).id_salt("details"));
     details(&mut inside, app);
+    if ai {
+        // The chat beside it has a line there.
+        let ground = crate::chrome::within_edges(ui, ground);
+        carbon::ai_outline(ui.painter(), t, ground, !app.settings.chat_open);
+    }
     app.inspector.over = inside.min_rect().right() - full.right();
     ui.advance_cursor_after_rect(full);
 }

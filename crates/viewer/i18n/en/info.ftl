@@ -1,5 +1,10 @@
 info-nothing = Nothing selected
     .hint = Select a file or a time series on the left to see its details here.
+info-collapse = Collapse this panel
+info-open = Show the details of what is selected
+info-open-beside =
+        Show the details of what is selected
+        They made room for the AI Chat
 info-transform = Transform Data
 info-information = Information
 info-kpis-failed = The script failed

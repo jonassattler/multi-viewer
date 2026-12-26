@@ -1,12 +1,15 @@
 //! The folder of the AI: what it is to know, which tools it can use, and the chats.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use llm::History;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::chat::Entry;
+use super::title;
 use super::tools::{self, Rule, Rules};
 use crate::files::replace;
 use crate::{i18n, tr};
@@ -98,7 +101,30 @@ pub struct Known {
     pub name: String,
     /// Its first line.
     pub about: String,
+    /// The headings after that, which say what else is in it.
+    pub parts: Vec<String>,
     pub bytes: u64,
+}
+
+impl Known {
+    /// It in a line, for who has not read it: with its headings, where it may be read unasked.
+    fn listed(&self, open: bool) -> String {
+        let has = match open && !self.parts.is_empty() {
+            true => format!(" (in it: {})", self.parts.join("; ")),
+            false => String::new(),
+        };
+        format!("- {}: {}{has}", self.name, self.about)
+    }
+}
+
+/// The headings among some lines of Markdown: not what begins with # within code.
+fn headings<'a>(lines: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+    let mut code = false;
+    lines.filter(move |line| {
+        let fence = line.trim_start().starts_with("```");
+        code ^= fence;
+        !code && !fence && line.trim_start_matches('#').starts_with(' ') && line.starts_with('#')
+    })
 }
 
 /// All of them, by name.
@@ -122,11 +148,16 @@ pub fn knowledge(folder: &Path) -> Vec<Known> {
                 place.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
             let text = std::fs::read(&path).unwrap_or_default();
             let text = String::from_utf8_lossy(&text);
-            let line =
-                text.lines().map(|l| l.trim_start_matches('#').trim()).find(|l| !l.is_empty());
+            let short = |line: &str, most: usize| -> String {
+                line.trim_start_matches('#').trim().chars().take(most).collect()
+            };
+            let mut lines = text.lines().filter(|l| !short(l, 1).is_empty());
+            let about = lines.next().map(|l| short(l, 200)).unwrap_or_default();
+            let has = headings(lines).take(20).map(|l| short(l, 80)).collect();
             out.push(Known {
                 name: parts.join("/"),
-                about: line.unwrap_or_default().chars().take(200).collect(),
+                about,
+                parts: has,
                 bytes: entry.metadata().map_or(0, |m| m.len()),
             });
         }
@@ -147,12 +178,12 @@ pub fn knowledge_is_open(folder: &Path) -> bool {
 }
 
 /// The knowledge base for the beginning of a chat: what is in short files, as far as that is not much
-/// in all, and of the others their first lines.
-pub fn knowledge_told(folder: &Path) -> String {
+/// in all, and of the others what they are about. With it those that are in it in full, by their names.
+pub fn knowledge_told(folder: &Path) -> (String, Vec<(String, String)>) {
     const EACH: u64 = 2_000;
     const ALL: u64 = 6_000;
     let (mut room, open) = (ALL, knowledge_is_open(folder));
-    let (mut whole, mut listed) = (Vec::new(), Vec::new());
+    let (mut whole, mut listed, mut texts) = (Vec::new(), Vec::new(), Vec::new());
     for known in knowledge(folder).into_iter().take(200) {
         let text = (open && known.bytes <= EACH.min(room))
             .then(|| read_knowledge(folder, &known.name).ok())
@@ -161,20 +192,21 @@ pub fn knowledge_told(folder: &Path) -> String {
             Some(text) => {
                 room -= known.bytes;
                 whole.push(format!("<file name=\"{}\">\n{}\n</file>", known.name, text.trim()));
+                texts.push((known.name, text));
             }
-            None => listed.push(format!("- {}: {}", known.name, known.about)),
+            None => listed.push(known.listed(open)),
         }
     }
     if whole.is_empty() && listed.is_empty() {
-        return "It is empty so far.".to_owned();
+        return ("It is empty so far.".to_owned(), texts);
     }
     if !listed.is_empty() {
         whole.push(format!(
-            "Only their first lines, read_knowledge has the rest:\n{}",
+            "Of these you have only what they are about. read_knowledge has the rest:\n{}",
             listed.join("\n")
         ));
     }
-    whole.join("\n\n")
+    (whole.join("\n\n"), texts)
 }
 
 /// The lines of the knowledge base that a word is in, each after the name of its file.
@@ -258,6 +290,28 @@ pub struct Head {
     pub title: String,
     /// When something was said in it last, in seconds since 1970.
     pub changed: u64,
+    /// Whether it is only called by how it begins: the model may still find a better name.
+    pub provisional: bool,
+}
+
+/// Who found a name for a chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    User,
+    Model,
+}
+
+impl Head {
+    /// Call it something else. What the model finds only takes the place of how it begins. Whether
+    /// that is what it is called now.
+    pub fn call(&mut self, title: &str, by: By) -> bool {
+        let title = title::one_line(title);
+        if title.is_empty() || (by == By::Model && !self.provisional) {
+            return false;
+        }
+        (self.title, self.provisional) = (title, false);
+        true
+    }
 }
 
 /// The rest of it: what the user sees, and what the model does.
@@ -271,14 +325,58 @@ fn chat_file(folder: &Path, id: &str) -> PathBuf {
     folder.join("chats").join(format!("{id}.jsonl"))
 }
 
-pub fn save(folder: &Path, head: &Head, kept: &Kept) -> Result<(), String> {
-    let path = chat_file(folder, &head.id);
+/// The chats that are to be written, by their files. Jobs do that, in whatever order they come: each
+/// has the last there is of a chat, and whoever changes the file of one has this meanwhile.
+static TO_WRITE: Mutex<BTreeMap<PathBuf, (Head, Kept)>> = Mutex::new(BTreeMap::new());
+
+fn to_write() -> MutexGuard<'static, BTreeMap<PathBuf, (Head, Kept)>> {
+    TO_WRITE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Have a chat written as it is now. [`write`] does it, which takes a while for a long one.
+pub fn keep(folder: &Path, head: Head, kept: Kept) {
+    to_write().insert(chat_file(folder, &head.id), (head, kept));
+}
+
+/// Write the last there is of a chat, unless that was done or it was deleted.
+pub fn write(folder: &Path, id: &str) -> Result<(), String> {
+    let path = chat_file(folder, id);
+    let mut all = to_write();
+    let Some((head, kept)) = all.remove(&path) else { return Ok(()) };
     let line = |v: serde_json::Result<String>| v.map_err(|e| format!("{}: {e}", path.display()));
-    let text =
-        format!("{}\n{}\n", line(serde_json::to_string(head))?, line(serde_json::to_string(kept))?);
+    let text = format!(
+        "{}\n{}\n",
+        line(serde_json::to_string(&head))?,
+        line(serde_json::to_string(&kept))?
+    );
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| said(parent, &e))?;
     }
+    replace(&path, text.as_bytes()).map_err(|e| said(&path, &e))
+}
+
+/// Call a chat something else, as [`Head::call`] does. One that has no file is not kept, or was
+/// deleted, and gets none.
+pub fn call(folder: &Path, id: &str, title: &str, by: By) -> Result<(), String> {
+    if !is_id(id) {
+        return Err(format!("{id} is no chat"));
+    }
+    let path = chat_file(folder, id);
+    let mut all = to_write();
+    if let Some((head, _)) = all.get_mut(&path) {
+        head.call(title, by);
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        text => text.map_err(|e| said(&path, &e))?,
+    };
+    let odd = |e: serde_json::Error| format!("{}: {e}", path.display());
+    let (head, kept) = text.split_once('\n').unwrap_or((&text, ""));
+    let mut head: Head = serde_json::from_str(head).map_err(odd)?;
+    if !head.call(title, by) {
+        return Ok(());
+    }
+    let text = format!("{}\n{kept}", serde_json::to_string(&head).map_err(odd)?);
     replace(&path, text.as_bytes()).map_err(|e| said(&path, &e))
 }
 
@@ -323,6 +421,8 @@ pub fn delete(folder: &Path, id: &str) -> Result<(), String> {
         }
     }
     let path = chat_file(folder, id);
+    let mut all = to_write();
+    all.remove(&path);
     match std::fs::remove_file(&path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(said(&path, &e)),
         _ => Ok(()),
@@ -433,16 +533,24 @@ mod tests {
         assert_eq!(said, [("bench/oil.txt", "Oil"), ("names.md", "What names mean")]);
         assert!(read_knowledge(folder, "names").unwrap().contains("speed"));
         // Short ones are told in full, others by their first line.
-        let long = format!("# Rigs\n\n{}", "The rig has a pump.\n".repeat(200));
+        let long = "The rig has a pump.\n".repeat(200);
+        let long =
+            format!("# Rigs\n\n{long}\n## Limits\n\n```sh\n# a note\n```\n### Of the pipes\n");
         std::fs::write(folder.join("knowledge/rigs.md"), long).unwrap();
-        let told = knowledge_told(folder);
-        assert!(told.contains("n: speed") && told.contains("- rigs.md: Rigs"), "{told}");
+        let (told, whole) = knowledge_told(folder);
+        let whole: Vec<&str> = whole.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(whole, ["bench/oil.txt", "names.md"]);
+        assert!(told.contains("n: speed"), "{told}");
+        assert!(told.contains("- rigs.md: Rigs (in it: Limits; Of the pipes)"), "{told}");
         assert!(!told.contains("pump"), "{told}");
         assert_eq!(known_of(folder, "*OIL*"), ["bench/oil.txt: Oil"]);
         assert_eq!((known_of(folder, "pump").len(), known_of(folder, "?").len()), (8, 0));
         // But only what the user lets it read without being asked.
         std::fs::write(folder.join("tools.json"), "{\"read_knowledge\": \"ask\"}").unwrap();
-        assert!(!knowledge_told(folder).contains("n: speed") && known_of(folder, "oil").is_empty());
+        let (told, whole) = knowledge_told(folder);
+        assert!(whole.is_empty());
+        assert!(told.contains("Rigs") && known_of(folder, "oil").is_empty(), "{told}");
+        assert!(!told.contains("n: speed") && !told.contains("Limits"), "{told}");
         for wrong in ["../README.md", "/etc/passwd", "a/../../b", "", ".hidden.md", "C:\\x.md"] {
             assert!(knowledge_file(folder, wrong).is_err(), "{wrong}");
         }
@@ -456,17 +564,57 @@ mod tests {
         let id = new_id(folder);
         assert!(is_id(&id), "{id}");
         let kept = Kept { entries: vec![Entry::note("Hello")], history: None };
-        let head = Head { id: id.clone(), title: "First".into(), changed: 5 };
-        save(folder, &head, &kept).unwrap();
+        let head = Head { id: id.clone(), title: "First".into(), changed: 5, provisional: true };
+        keep(folder, head.clone(), kept.clone());
+        write(folder, &id).unwrap();
         assert_ne!(new_id(folder), id);
-        let other = Head { id: "other".into(), title: "Second".into(), changed: 9 };
-        save(folder, &other, &kept).unwrap();
+        let other = Head { id: "other".into(), title: "Second".into(), changed: 9, ..head.clone() };
+        keep(folder, other.clone(), kept.clone());
+        write(folder, &other.id).unwrap();
         assert_eq!(chats(folder), [other, head.clone()]);
         assert_eq!(load(folder, &id).unwrap().0, head);
+
+        // What the model finds takes the place of how it begins, and of nothing else. What is in it
+        // and when something was said in it last stays.
+        let called = |title: &str, by| {
+            call(folder, &id, title, by).unwrap();
+            let (now, in_it) = load(folder, &id).unwrap();
+            assert_eq!((now.changed, &in_it.entries), (head.changed, &kept.entries));
+            now.title
+        };
+        assert_eq!(called(" Oil\npressure ", By::Model), "Oil pressure");
+        assert_eq!(called("Something else", By::Model), "Oil pressure");
+        assert_eq!(called("  ", By::User), "Oil pressure");
+        assert_eq!(called("Mine", By::User), "Mine");
+        assert_eq!(called("Something else", By::Model), "Mine");
+        assert!(call(folder, "../chats", "Mine", By::User).is_err());
         std::fs::create_dir_all(folder.join("scratch").join(&id)).unwrap();
+        // The last there is is written, whichever job comes first, and only once.
+        keep(folder, Head { title: "Older".into(), ..head.clone() }, kept.clone());
+        keep(folder, Head { title: "Newer".into(), ..head.clone() }, kept.clone());
+        write(folder, &id).unwrap();
+        write(folder, &id).unwrap();
+        assert_eq!(load(folder, &id).unwrap().0.title, "Newer");
+        // What is still to be written gets the name too, and is gone with the chat.
+        keep(folder, head.clone(), kept.clone());
+        call(folder, &id, "Mine", By::User).unwrap();
+        write(folder, &id).unwrap();
+        assert_eq!(load(folder, &id).unwrap().0.title, "Mine");
+        keep(folder, head.clone(), kept.clone());
         delete(folder, &id).unwrap();
+        write(folder, &id).unwrap();
         assert!(!folder.join("scratch").join(&id).exists() && load(folder, &id).is_err());
         assert!(delete(folder, "../chats").is_err());
         assert_eq!(chats(folder).len(), 1);
+        call(folder, &id, "Mine", By::User).unwrap();
+        assert_eq!(chats(folder).len(), 1, "a name does not bring back what was deleted");
+    }
+
+    #[test]
+    fn a_chat_of_an_older_viewer_keeps_its_name() {
+        let mut head: Head =
+            serde_json::from_str(r#"{"id":"a","title":"Hello","changed":5}"#).unwrap();
+        assert!(!head.call("Greeting", By::Model));
+        assert_eq!(head.title, "Hello");
     }
 }

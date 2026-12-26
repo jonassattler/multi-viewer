@@ -125,10 +125,26 @@ impl Asked {
     }
 }
 
+impl Asked {
+    /// Whether the last that is said has this in it, which is as it would be in JSON.
+    fn ends_with(&self, text: &str) -> bool {
+        let last = self.body["messages"].as_array().and_then(|all| all.last());
+        last.is_some_and(|last| last.to_string().contains(text))
+    }
+}
+
+/// What is said to requests that end with a message with this in it, and those that came.
+struct Aside {
+    of: String,
+    answer: Answer,
+    asked: Vec<Asked>,
+}
+
 #[derive(Default)]
 struct Told {
     answers: VecDeque<Answer>,
     asked: Vec<Asked>,
+    asides: Vec<Aside>,
     models: Option<Answer>,
 }
 
@@ -161,6 +177,23 @@ impl Fake {
     /// What it says to the next request for a reply, after what it was given before.
     pub fn answers(&self, answers: impl IntoIterator<Item = Answer>) {
         self.told.lock().unwrap().answers.extend(answers);
+    }
+
+    /// What it says to every request whose last message has this in it. Such requests come beside
+    /// the others, nobody knows when: they take none of the answers that those have, and are not
+    /// among them either, but are told by [`Fake::asked_aside`].
+    pub fn aside(&self, of: &str, answer: Answer) {
+        let mut told = self.told.lock().unwrap();
+        match told.asides.iter_mut().find(|aside| aside.of == of) {
+            Some(aside) => aside.answer = answer,
+            None => told.asides.push(Aside { of: of.to_owned(), answer, asked: Vec::new() }),
+        }
+    }
+
+    /// The requests since the last time that [`Fake::aside`] has the answers to.
+    pub fn asked_aside(&self) -> Vec<Asked> {
+        let mut told = self.told.lock().unwrap();
+        told.asides.iter_mut().flat_map(|aside| std::mem::take(&mut aside.asked)).collect()
     }
 
     /// What it says when it is asked for its models. Without this it has one, called `fake`.
@@ -202,9 +235,16 @@ fn serve(stream: TcpStream, told: &Mutex<Told>) -> std::io::Result<()> {
             let models = json!({"data": [{"id": "fake", "max_model_len": 100_000}]});
             told.models.clone().unwrap_or_else(|| Answer::whole(200, &models))
         } else {
-            told.asked.push(Asked { method, path, headers, body });
-            let none = || Answer::error(500, "the test has no answer to this");
-            told.answers.pop_front().unwrap_or_else(none)
+            let asked = Asked { method, path, headers, body };
+            let aside = told.asides.iter_mut().find(|a| asked.ends_with(&a.of));
+            if let Some(aside) = aside {
+                aside.asked.push(asked);
+                aside.answer.clone()
+            } else {
+                told.asked.push(asked);
+                let none = || Answer::error(500, "the test has no answer to this");
+                told.answers.pop_front().unwrap_or_else(none)
+            }
         }
     };
     write!(

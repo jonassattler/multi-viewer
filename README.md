@@ -277,8 +277,10 @@ name in purple in the list, with an × that removes them.
 
 ### AI Chat
 
-At the right edge of the window is a rail with two buttons: *Info*, the details of what is
-selected, and *AI Chat*. A click opens a panel, and a click on the one that is open closes it.
+*AI Chat*, at the right of the title bar, opens a column of its own at the edge of the window, and
+closes it. The panel with the details of what is selected stays beside it. Where the window is too
+narrow for both, that panel is collapsed until the chat is closed; the button on it opens it
+all the same.
 
 The first time the chat asks for a server: one with an **OpenAI-compatible** API, as local
 programs such as llama.cpp, Ollama, vLLM or LM Studio have it, or with an **Anthropic** one. It
@@ -308,11 +310,19 @@ on a file, a series, a plot or a KPI, points at that.
   the source of a script, the row of a table. The label is a line in the script. Once you have
   checked a script, *AI-Generated* under *Options ▸ Post Processing* takes it out, and the light
   goes with it.
-- **Its folder,** beside that of the scripts, has a knowledge base of Markdown files, yours and
-  those it writes when you tell it to remember something; which of its tools it may use; and tools
-  of your own in Python. [What is in it](crates/viewer/assets/llm/README.md) is said there as
-  well.
-- **Chats** are kept in that folder, to be read and gone on with, unless you switch that off.
+- **It goes by what you write down.** Its knowledge base is a folder of Markdown files, yours and
+  those it writes when you tell it to remember something: what names and abbreviations mean, what is
+  filtered before a value is read, the steps of your usual evaluation, which part of a track is damaged
+  on purpose, when a run is not valid. Those that name an open file or its signals are given to it with
+  your question, which the chat says below that, and it says in its answer which rules it went by. What
+  you say in the chat goes before what is written there.
+- **Its folder,** beside that of the scripts, has that knowledge base, which of its tools it may use,
+  and tools of your own in Python. [What is in it, and how to write such
+  files](crates/viewer/assets/llm/README.md) is said there as well.
+- **Chats** are kept in that folder, to be read and gone on with, unless you switch that off. After
+  its first answer the model finds a name for a chat, so that you find it again; the pencil beside it
+  in the list gives it one of your own, which stays. If the model finds none, it is called by how it
+  begins.
 
 What you should know before you use it:
 

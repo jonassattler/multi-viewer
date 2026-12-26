@@ -142,24 +142,25 @@ impl Reading {
         }
         self.calls.sort_by_key(|(at, _)| *at);
         let mut message = json!({"role": "assistant", "content": self.text});
-        let mut calls = Vec::new();
+        let (mut calls, mut as_said) = (Vec::new(), Vec::new());
         for (n, (_, call)) in self.calls.into_iter().enumerate() {
             // Its result has to name it.
             let id = if call.id.is_empty() { format!("call_{n}") } else { call.id };
-            calls.push(Call { id, name: call.name, input: input_of(&call.input) });
+            let input = input_of(&call.input);
+            // To the letter, as all that a model said. What cannot be read is not sent back as it
+            // is: servers read it as well.
+            let written = match &input {
+                Ok(_) if serde_json::from_str::<Value>(&call.input).is_ok() => call.input,
+                Ok(input) => input.to_string(),
+                Err(written) => json!({"unreadable": written}).to_string(),
+            };
+            as_said.push(json!({"id": id, "type": "function", "function": {
+                "name": call.name, "arguments": written,
+            }}));
+            calls.push(Call { id, name: call.name, input });
         }
         if !calls.is_empty() {
-            let as_said = |call: &Call| {
-                // What cannot be read is not sent back as it is: servers read it as well.
-                let input = match &call.input {
-                    Ok(input) => input.to_string(),
-                    Err(written) => json!({"unreadable": written}).to_string(),
-                };
-                json!({"id": call.id, "type": "function", "function": {
-                    "name": call.name, "arguments": input,
-                }})
-            };
-            message["tool_calls"] = calls.iter().map(as_said).collect();
+            message["tool_calls"] = Value::Array(as_said);
             // Not every server says so when it is that.
             if stop == Stop::Done {
                 stop = Stop::Tools;

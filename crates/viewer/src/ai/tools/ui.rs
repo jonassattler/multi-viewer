@@ -1143,7 +1143,13 @@ fn settings_of(
             post::Kind::Float => {
                 json!(as_number().filter(|n| n.is_finite()).ok_or_else(|| wrong("a number"))?)
             }
-            post::Kind::Text => json!(post::said(v)),
+            // Several of something are written with commas between them, which some give as a list.
+            post::Kind::Text => match v {
+                Value::Array(all) if all.iter().all(|v| !v.is_array() && !v.is_object()) => {
+                    json!(all.iter().map(post::said).collect::<Vec<_>>().join(", "))
+                }
+                v => json!(post::said(v)),
+            },
             post::Kind::Choice(all) => {
                 let said = post::said(v);
                 let is = |c: &&Spoken| c.every().any(|c| c.eq_ignore_ascii_case(said.trim()));

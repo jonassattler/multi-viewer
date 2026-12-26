@@ -12,7 +12,7 @@ pub struct Table {
 }
 
 impl Table {
-    fn new(names: &[(&'static str, &'static str)], rows: Vec<Vec<f64>>) -> Table {
+    pub fn new(names: &[(&'static str, &'static str)], rows: Vec<Vec<f64>>) -> Table {
         Table { names: names.to_vec(), rows }
     }
 
@@ -40,7 +40,7 @@ fn written(v: f64) -> String {
 }
 
 /// Numbers from -1 to 1 that look like chance and are the same every time.
-fn noise(i: usize) -> f64 {
+pub fn noise(i: usize) -> f64 {
     let mut x = i as u64 ^ 0x9e37_79b9_7f4a_7c15;
     for _ in 0..3 {
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

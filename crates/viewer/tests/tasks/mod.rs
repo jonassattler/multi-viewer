@@ -20,6 +20,8 @@
 //! sake of the others: they say whether that helps with what nobody thought of.
 
 mod data;
+mod drives;
+pub mod known;
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -37,6 +39,8 @@ enum There {
     Tool,
     /// None: a script of its own is what is wanted.
     Nothing,
+    /// What is written in the knowledge base.
+    Known,
 }
 use There::{Nothing, Tool};
 
@@ -45,7 +49,8 @@ struct Task {
     /// It is only there to see how the AI does, and not to make it better by.
     held_out: bool,
     there: There,
-    /// The data it is about: one of [`data::table`], or a file of the test data.
+    /// The data it is about: one of [`data::table`], some of [`drives::file`] with commas between them,
+    /// or a file of the test data.
     data: &'static str,
     say: &'static str,
     /// What is wrong with what came of it.
@@ -603,6 +608,8 @@ struct Went {
     wrong: Option<String>,
     wrote: usize,
     python: usize,
+    /// How often it looked into the knowledge base.
+    looked: usize,
     calls: usize,
     seconds: f64,
 }
@@ -615,7 +622,8 @@ impl Went {
 }
 
 fn go(task: &'static Task, api: Api, n: usize) -> Went {
-    let mut went = Went { task, wrong: None, wrote: 0, python: 0, calls: 0, seconds: 0.0 };
+    let mut went =
+        Went { task, wrong: None, wrote: 0, python: 0, looked: 0, calls: 0, seconds: 0.0 };
     let done = catch_unwind(AssertUnwindSafe(|| {
         let mut live = Live::new(&format!("{} {n}", task.name), api);
         if task.say.contains(['ä', 'ö', 'ü', 'ß']) || task.say.starts_with(['Z', 'E']) {
@@ -624,19 +632,28 @@ fn go(task: &'static Task, api: Api, n: usize) -> Went {
             settings.locale.decimal = Decimal::Comma;
             live.app.set_settings(settings);
         }
-        let table = data::table(task.data);
-        let path = match &table {
-            None => task.data.to_owned(),
-            Some(table) => {
-                let path = live.folder.join(format!("{}.csv", task.data));
-                std::fs::write(&path, table.csv()).unwrap();
-                path.display().to_string()
-            }
+        if task.there == There::Known {
+            known::write_down_what_is_known(&live.app.settings.ai.folder(), task.data);
+        }
+        // Those that are made, by the names of their files.
+        let made: Vec<(&str, Table)> = match data::table(task.data) {
+            Some(table) => vec![(task.data, table)],
+            None => task.data.split(", ").filter_map(drives::file).collect(),
         };
-        let file = live.open(&path);
+        let mut files = Vec::new();
+        for (name, table) in &made {
+            let path = live.folder.join(format!("{name}.csv"));
+            std::fs::write(&path, table.csv()).unwrap();
+            files.push(live.open(&path.display().to_string()));
+        }
+        if files.is_empty() {
+            files.push(live.open(task.data));
+        }
+        let (file, table) = (files[0], made.into_iter().next().map(|(_, table)| table));
         let answer = live.say(task.say);
         let of = |tool: &str| live.did().filter(|d| d.tool == tool).count();
-        let counts = (of("write_script"), of("run_python"), live.did().count());
+        let counts =
+            [of("write_script"), of("run_python"), of("read_knowledge"), live.did().count()];
         let seconds = live.asked.elapsed().as_secs_f64();
         let seen = Seen { live: &live, file, table, answer: &answer };
         let wrong = catch_unwind(AssertUnwindSafe(|| (task.check)(&seen)));
@@ -644,9 +661,9 @@ fn go(task: &'static Task, api: Api, n: usize) -> Went {
         (wrong, counts, seconds)
     }));
     match done {
-        Ok((wrong, (wrote, python, calls), seconds)) => {
+        Ok((wrong, [wrote, python, looked, calls], seconds)) => {
             (went.wrong, went.wrote, went.python) = (wrong, wrote, python);
-            (went.calls, went.seconds) = (calls, seconds);
+            (went.looked, went.calls, went.seconds) = (looked, calls, seconds);
         }
         Err(e) => {
             let text = e.downcast_ref::<String>().cloned();
@@ -663,13 +680,14 @@ fn go(task: &'static Task, api: Api, n: usize) -> Went {
 fn write_down(went: &Went, api: Api, n: usize) {
     let of = |yes: bool| if yes { "yes" } else { "no" };
     let line = format!(
-        "{};{api:?};{n};{};{:?};{};{};{};{};{:.0};{}\n",
+        "{};{api:?};{n};{};{:?};{};{};{};{};{};{:.0};{}\n",
         went.task.name,
         if went.task.held_out { "held out" } else { "tuned" },
         went.task.there,
         of(went.wrong.is_none()),
         went.wrote,
         went.python,
+        went.looked,
         went.calls,
         went.seconds,
         went.wrong.as_deref().unwrap_or_default().replace([';', '\n'], " "),
@@ -683,7 +701,8 @@ fn write_down(went: &Went, api: Api, n: usize) {
         if new {
             let _ = writeln!(
                 file,
-                "task;api;run;set;there;right;wrote scripts;ran Python;calls;seconds;what is wrong"
+                "task;api;run;set;there;right;wrote scripts;ran Python;read knowledge;calls;\
+                 seconds;what is wrong"
             );
         }
         let _ = file.write_all(line.as_bytes());
@@ -696,16 +715,16 @@ fn share(all: &[&Went], is: impl Fn(&Went) -> bool) -> String {
     format!("{n} of {} ({:.0} %)", all.len(), 100.0 * n as f64 / all.len().max(1) as f64)
 }
 
-#[test]
-#[ignore = "needs a server with a model, and an hour or more"]
-fn it_prefers_the_tools_there_are() {
+/// Do those of some tasks that are asked for, as often as is asked for: how many those are, and how each
+/// went.
+fn go_through(tasks: &'static [Task]) -> (usize, Vec<Went>) {
     let wanted = var("MULTI_VIEWER_LLM_TASKS");
     let names: Vec<&str> = wanted.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
     let is = |t: &&'static Task| {
         let set = if t.held_out { "held-out" } else { "tuned" };
         names.is_empty() || names.iter().any(|n| *n == t.name || *n == set)
     };
-    let tasks: Vec<&'static Task> = TASKS.iter().filter(is).collect();
+    let tasks: Vec<&'static Task> = tasks.iter().filter(is).collect();
     assert!(!tasks.is_empty(), "there is no task called {wanted}");
     let times: usize = var("MULTI_VIEWER_LLM_REPEAT").parse().unwrap_or(1);
     let api = match var("MULTI_VIEWER_LLM_API").as_str() {
@@ -720,6 +739,13 @@ fn it_prefers_the_tools_there_are() {
             all.push(went);
         }
     }
+    (tasks.len(), all)
+}
+
+#[test]
+#[ignore = "needs a server with a model, and an hour or more"]
+fn it_prefers_the_tools_there_are() {
+    let (tasks, all) = go_through(TASKS);
     let mut out = String::new();
     for (name, there) in [("covered", Tool), ("not covered", Nothing)] {
         for (set, held_out) in [("tuned", false), ("held out", true)] {
@@ -749,7 +775,7 @@ fn it_prefers_the_tools_there_are() {
         let of: Vec<&Went> = all.iter().filter(|w| w.task.there == there).collect();
         of.iter().filter(|w| is(w)).count() as f64 / of.len().max(1) as f64
     };
-    if tasks.len() == TASKS.len() {
+    if tasks == TASKS.len() {
         assert!(share(Tool, &|w| w.wrote == 0) >= 0.9, "it writes what there is:\n{out}");
         assert!(share(Tool, &|w| w.wrong.is_none()) >= 0.85, "it does not do it right:\n{out}");
         assert!(share(Nothing, &|w| w.wrong.is_none()) >= 0.6, "it writes nothing:\n{out}");

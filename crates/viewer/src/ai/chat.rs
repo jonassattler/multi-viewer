@@ -9,7 +9,9 @@ use llm::{Agent, Call, Delta, Event, Finish, History, Part, State, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::store::{self, Head, Kept};
+use super::knowledge::{Given, Open};
+use super::store::{self, By, Head, Kept};
+use super::title;
 use super::tools::{self, code, read, Called, Input, Kind, Later, Returned, Rule, Step};
 use super::undo::Turns;
 use crate::app::App;
@@ -148,8 +150,12 @@ pub struct Chat {
     pub waits: Option<String>,
     /// What was open in the viewer when it was told last.
     told: String,
+    /// What it has of the knowledge base.
+    given: Given,
     /// Whether something was said or done that is not in its file.
     changed: bool,
+    /// How often the model was asked what the chat could be called.
+    asked_for_name: u32,
     /// What it changed of what is seen, to be taken back.
     pub turns: Turns,
     /// What the user is asked about before it is taken back: more was changed since.
@@ -211,6 +217,11 @@ impl Chat {
         !self.at_work() && std::mem::take(&mut self.changed)
     }
 
+    /// Whether the model is asked what it could be called. The user can go on meanwhile.
+    pub fn seeks_name(&self) -> bool {
+        self.agent.as_ref().is_some_and(Agent::is_aside)
+    }
+
     pub fn kept(&self) -> Kept {
         Kept { entries: self.entries.clone(), history: self.history().cloned() }
     }
@@ -242,14 +253,15 @@ impl Chat {
     ) {
         let text = text.trim();
         if self.head.title.is_empty() {
-            let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or(tr!("ai-chat")).trim();
-            self.head.title = line.chars().take(80).collect();
+            self.head.title = title::first_line(text).unwrap_or_else(|| tr!("ai-chat").to_owned());
+            self.head.provisional = true;
         }
         self.entries.push(Entry::User { text: text.to_owned(), about });
         self.changed = true;
         let Some((provider, model)) = app.ai.provider(&app.settings.ai) else {
             return self.fail(tr!("ai-no-connection"));
         };
+        let context = model.context;
         if self.agent.is_none() {
             let history = match self.kept.take() {
                 Some(kept) if kept.api() != provider.api() => {
@@ -259,7 +271,10 @@ impl Chat {
                 }
                 Some(kept) => kept,
                 None => match super::prompt::begin(app, provider.api()) {
-                    Ok(history) => history,
+                    Ok((history, given)) => {
+                        self.given = given;
+                        history
+                    }
                     Err(why) => return self.fail(why),
                 },
             };
@@ -282,6 +297,13 @@ impl Chat {
         if state != self.told {
             said.push_str(&format!("<viewer>\n{state}\n</viewer>\n\n"));
             self.told = state;
+        }
+        let new = self.given.more(&app.settings.ai.folder(), &Open::of(app), context);
+        said.push_str(&new.text);
+        if !new.files.is_empty() {
+            // The user sees what it goes by, as they do with all that it looks up itself.
+            let files = new.files.join(i18n::between());
+            self.note(Note { text: tr!("ai-given", files = files), ..Note::default() });
         }
         for of in std::mem::take(&mut self.undone) {
             said.push_str(&format!(
@@ -401,8 +423,10 @@ impl Chat {
             Event::Summarised(detail) => {
                 let text = tr!("ai-summed-up").to_owned();
                 self.told.clear();
+                self.given.forget();
                 self.note(Note { text, detail, ..Note::default() });
             }
+            Event::Aside(title) => _ = self.head.call(&title, By::Model),
             Event::Finished(why) => self.finished(why),
         }
     }
@@ -414,6 +438,11 @@ impl Chat {
             Finish::Done => {
                 if matches!(self.entries.last(), Some(Entry::User { .. } | Entry::Thought(_))) {
                     self.note(Note { text: tr!("ai-silent").into(), ..Note::default() });
+                } else if self.head.provisional && self.asked_for_name < title::TRIES {
+                    self.asked_for_name += 1;
+                    if let Some(agent) = &mut self.agent {
+                        agent.aside(title::QUESTION, title::of);
+                    }
                 }
                 return;
             }

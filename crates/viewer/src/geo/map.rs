@@ -49,7 +49,6 @@ use crate::names::Name;
 use crate::pane;
 use crate::pixels::Pixels;
 use crate::same::Same;
-use crate::settings::Side;
 use crate::slider::{Hold, Marked, Moved, Slider};
 use crate::text;
 use crate::tr;
@@ -1122,7 +1121,7 @@ impl MapState {
                 let says = tr!("map-path-position.hint");
                 if item(ui, tr!("map-path-position"), says) {
                     app.act(Action::Select(Selection::Series(key)));
-                    app.act(Action::ShowSide(Side::Info));
+                    app.act(Action::CollapseInfo(false));
                 }
             }
         });

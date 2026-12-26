@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use llm::fake::{Answer, Fake};
+use llm::fake::{Answer, Asked, Fake};
 use llm::{
     Agent, Api, Call, Connection, Delta, Error, Event, Finish, History, Limits, Model, Part,
-    Provider, State, Stopper, ToolResult, ToolSpec, SUMMARY_BEGINS,
+    Provider, Reply, State, Stopper, ToolResult, ToolSpec, SUMMARY_BEGINS,
 };
 use serde_json::{json, Value};
 
@@ -466,6 +466,96 @@ fn input_that_is_no_json_is_told_and_not_sent_back() {
     assert_eq!(calls[0].id, "call_0", "a call without an id gets one");
     let sent = &agent.history().messages()[1]["tool_calls"][0]["function"]["arguments"];
     assert!(serde_json::from_str::<Value>(sent.as_str().unwrap()).is_ok());
+}
+
+/// A server that remembers what it wrote can find it again only where it is the same to the letter.
+#[test]
+fn a_call_goes_back_as_it_was_written() {
+    let written = r#"{"what": "Größe", "series": ["b", "a"],  "from": 1.50, "code": "x\u003d1"}"#;
+    let fake = Fake::new().unwrap();
+    let delta =
+        |delta: Value, why: Value| json!({"choices": [{"delta": delta, "finish_reason": why}]});
+    let call = json!({"index": 0, "id": "a", "function": {"name": "look", "arguments": written}});
+    fake.answers([Answer::events([
+        delta(json!({"tool_calls": [call]}), json!(null)),
+        delta(json!({}), json!("tool_calls")),
+    ])]);
+    let mut openai = agent(&fake, Api::OpenAi, limits());
+    openai.say(&text("Go"), "Go");
+    assert_eq!(calls(&wait(&mut openai))[0].input.as_ref().unwrap()["code"], "x=1");
+    let sent = &openai.history().messages()[1]["tool_calls"][0]["function"]["arguments"];
+    assert_eq!(sent, written);
+    // Over the other API it is no text, and its fields are in the order they came in.
+    let input: Value = serde_json::from_str(written).unwrap();
+    fake.answers([Answer::reply(Api::Anthropic, "", &[("look", input)])]);
+    let mut anthropic = agent(&fake, Api::Anthropic, limits());
+    anthropic.say(&text("Go"), "Go");
+    wait(&mut anthropic);
+    let sent = anthropic.history().messages()[1].to_string();
+    let at = ["what", "series", "from", "code"].map(|field| sent.find(&format!("\"{field}\":")));
+    assert!(at.is_sorted() && at[0].is_some(), "{sent}");
+}
+
+/// What is asked aside is no matter of the person's, and the chat goes on from it: each request begins
+/// with all of the one before, which is all that some servers remember.
+#[test]
+fn something_is_asked_aside() {
+    let take = |reply: &Reply| Some(reply.text.clone()).filter(|text| text != "No idea");
+    for api in BOTH {
+        let fake = Fake::new().unwrap();
+        fake.answers([Answer::reply(api, "At 3 s.", &[])]);
+        fake.aside("What is it called?", Answer::reply(api, "Peaks", &[]));
+        let mut agent = agent(&fake, api, limits());
+        agent.aside("What is it called?", take);
+        assert!(!agent.is_aside(), "nothing was said yet");
+        agent.say(&text("Where?"), "Where?");
+        wait(&mut agent);
+        let before = agent.history().clone();
+        agent.aside("What is it called?", take);
+        // It is still their turn, and what they say comes after it.
+        assert_eq!((agent.state(), agent.is_aside()), (State::Idle, true));
+        assert_eq!(*agent.history(), before, "it is not to be kept without an answer");
+        fake.answers([Answer::reply(api, "At 5 s.", &[])]);
+        agent.say(&text("And then?"), "And then?");
+        assert_eq!(agent.state(), State::Replying);
+        let events = wait(&mut agent);
+        assert_eq!((&events[0], finish(&events)), (&Event::Aside("Peaks".into()), &Finish::Done));
+        let messages = |asked: &Asked| asked.body["messages"].as_array().unwrap().clone();
+        let (chat, aside) = (fake.asked(), fake.asked_aside());
+        assert!(messages(&aside[0]).starts_with(&messages(&chat[0])));
+        assert!(messages(&chat[1]).starts_with(&messages(&aside[0])));
+        assert_eq!(chat[0].body["tools"], aside[0].body["tools"]);
+        assert_eq!(agent.history().messages().len(), 6);
+
+        // Where nothing comes of it, it was never asked.
+        let before = agent.history().clone();
+        for nothing in [
+            Answer::reply(api, "No idea", &[]),
+            Answer::reply(api, "Peaks", &[("look", json!({}))]),
+            Answer::error(400, "too odd"),
+            Answer::error(529, "busy"),
+        ] {
+            fake.aside("What is it called?", nothing);
+            agent.aside("What is it called?", take);
+            let start = Instant::now();
+            while agent.is_aside() {
+                assert_eq!(agent.poll(), []);
+                assert!(start.elapsed() < Duration::from_secs(20));
+            }
+            assert_eq!((agent.poll(), agent.history()), (vec![], &before));
+        }
+
+        // Stopped while they wait for it, what they said is there, and nothing of what it was asked.
+        let slow = Answer::reply(api, "Peaks", &[]).slowly(Duration::from_secs(5));
+        fake.aside("What is it called?", slow);
+        agent.aside("What is it called?", take);
+        agent.say(&text("Never mind"), "Never mind");
+        agent.stop();
+        assert_eq!(agent.poll(), [Event::Finished(Finish::Stopped)]);
+        assert_eq!((agent.state(), agent.is_aside()), (State::Idle, false));
+        assert_eq!(agent.history().messages().len(), before.messages().len() + 1);
+        assert!(agent.history().messages().last().unwrap().to_string().contains("Never mind"));
+    }
 }
 
 #[test]

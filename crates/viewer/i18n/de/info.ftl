@@ -1,5 +1,10 @@
 info-nothing = Keine Auswahl
     .hint = Wählen Sie links eine Datei oder eine Zeitreihe aus, um hier deren Details zu sehen.
+info-collapse = Diesen Bereich einklappen
+info-open = Details zur Auswahl anzeigen
+info-open-beside =
+        Details zur Auswahl anzeigen
+        Sie haben dem KI-Chat Platz gemacht
 info-transform = Daten transformieren
 info-information = Informationen
 info-kpis-failed = Das Skript ist fehlgeschlagen

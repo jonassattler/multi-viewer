@@ -293,7 +293,9 @@ pub static TOOLS: &[Tool] = &[
                 Some(file) => store::read_knowledge(&folder, &file).map(|t| Step::Done(cut(t).into())),
                 None => {
                     let all = store::knowledge(&folder).into_iter();
-                    let all = all.map(|k| json!({"file": k.name, "about": k.about, "bytes": k.bytes}));
+                    let all = all.map(|k| {
+                        json!({"file": k.name, "about": k.about, "in_it": k.parts, "bytes": k.bytes})
+                    });
                     Ok(json!({"files": all.collect::<Vec<_>>()}).into())
                 }
             }
@@ -604,6 +606,10 @@ pub fn of_result(app: &App, d: &Derived) -> Value {
         ("script".to_owned(), json!(d.script)),
         ("of".to_owned(), json!(id_of(d.source))),
     ]);
+    // A model that took a wrong id sees here what it was that of.
+    if let MadeOf::Series(key) = d.source {
+        out.extend(app.info(key).map(|s| ("of_name".to_owned(), json!(s.name))));
+    }
     let seen = i18n::with(app.settings.locale.into(), || d.label());
     if seen != d.label() {
         out.insert("user_sees_name".into(), json!(seen));

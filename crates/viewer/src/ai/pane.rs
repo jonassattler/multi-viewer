@@ -1,11 +1,13 @@
-//! The chat, as it is in the panel at the right: what was said and done in it from the top down, and
+//! The chat, as it is in its panel at the edge of the window: what was said and done in it from the top down, and
 //! under that what is written, the model, and what the AI may do unasked.
 //!
 //! What the AI does is never hidden: each tool it calls has a line that says what it does in the
 //! words of the viewer, and that shows what it was given and what it returned when it is opened.
 //!
-//! It looks as Carbon for AI has it: the panel is lit from below, what the AI wants to do is on a
-//! tile that is too and has the AI label, and what the viewer itself asks is on a plain card.
+//! It looks as Carbon's AI Chat does at the side of a window: the panel is lit from below and has a
+//! line around it that is stronger towards the foot; what is written is in a strip as wide as the
+//! panel, at its foot; what the AI wants to do is on a tile that is lit too and has the AI label, and
+//! what the viewer itself asks is on a plain card.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -16,25 +18,31 @@ use super::chat::{Chat, Decision, Did, Entry, Note, Question, Stage, ASK};
 use super::settings::Server;
 use super::tools::{code::WRITE_SCRIPT, Kind};
 use super::undo::Can;
-use super::{markdown, setup, Act, AiSettings, Link, Saving};
-use crate::app::App;
+use super::{markdown, setup, Act, AiSettings, Link, Renaming, Saving};
+use crate::analysis::tabs::select_all;
+use crate::app::{Action, App};
 use crate::carbon::{self, Button, Dropdown, Hint, Icon, Severity, Size};
 use crate::post::source::Source;
 use crate::tr;
 
-/// The panel's margins at the left and the right.
-pub const MARGIN: f32 = 12.0;
+/// The panel's margins at the left and the right: where the text in the prompt line begins.
+pub const MARGIN: f32 = 16.0;
 
 /// Where its widgets were last frame, for the tests.
 #[derive(Clone, Debug, Default)]
 pub struct Drawn {
     pub setup: Option<setup::Drawn>,
     pub label: Option<Rect>,
+    /// The button that closes the chat, in the corner of the window.
+    pub close: Option<Rect>,
     pub new: Option<Rect>,
     pub chats: Option<Rect>,
     pub settings: Option<Rect>,
     /// The chats in the list: their ids, where they are, and the buttons that delete them.
     pub listed: Vec<(String, Rect, Rect)>,
+    /// The buttons in the list that give a chat another name, and where that is written.
+    pub rename: Vec<Rect>,
+    pub renaming: Option<Rect>,
     pub input: Option<Rect>,
     /// What is written, the model and the button that sends it, all in one.
     pub prompt: Option<Rect>,
@@ -69,7 +77,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let full = ui.available_rect_before_wrap();
     let t = carbon::of(ui);
     let ground = full.expand2(Vec2::new(MARGIN, 0.0));
-    carbon::ai_panel(ui.painter(), t, ground, t.chat_shell_background);
+    carbon::chat_ground(ui.painter(), t, ground);
+    let mut over = 0.0;
     let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(full).id_salt("chat"));
     carbon::on_chat(&mut inside);
     let mut drawn = Drawn::default();
@@ -84,16 +93,35 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         if app.ai.chats.is_some() {
             chats(&mut inside, app, &mut drawn);
         } else {
-            let bottom =
-                egui::Panel::bottom("chat input").frame(egui::Frame::NONE).resizable(false);
-            let bottom = bottom.show_separator_line(false);
-            bottom.show(&mut inside, |ui| below(ui, app, &mut drawn));
+            // What is written is from edge to edge of the panel, and what was said within its margins.
+            let rest = inside.available_rect_before_wrap();
+            let wide = rest.expand2(Vec2::new(MARGIN, 0.0));
+            let mut wide = ui.new_child(egui::UiBuilder::new().max_rect(wide).id_salt("foot"));
+            carbon::on_chat(&mut wide);
+            let foot = egui::Panel::bottom("chat input").frame(egui::Frame::NONE);
+            let foot = foot.resizable(false).show_separator_line(false);
+            let foot = foot.show(&mut wide, |ui| below(ui, app, &mut drawn)).response.rect;
+            over = foot.right() - ground.right();
+            let rest = rest.with_max_y(foot.top());
+            inside = ui.new_child(egui::UiBuilder::new().max_rect(rest).id_salt("said"));
+            carbon::on_chat(&mut inside);
             entries(&mut inside, app, &mut drawn);
+            floats(ui, ground, drawn.prompt);
         }
     }
-    drawn.over = inside.min_rect().right() - full.right();
+    carbon::ai_outline(ui.painter(), t, crate::chrome::within_edges(ui, ground), true);
+    drawn.over = over.max(inside.min_rect().right() - full.right());
     app.ai.last = drawn;
     ui.advance_cursor_after_rect(full);
+}
+
+/// While something is written the prompt line floats a little: it throws a shadow on what is over it.
+fn floats(ui: &Ui, ground: Rect, prompt: Option<Rect>) {
+    let Some(prompt) = prompt.filter(|_| ui.memory(|m| m.has_focus(input_id()))) else { return };
+    let colour = carbon::of(ui).ai_drop_shadow;
+    let shadow = egui::Shadow { offset: [0, -4], blur: 8, spread: 0, color: colour };
+    let p = ui.painter().with_clip_rect(ground.with_max_y(prompt.top()));
+    p.add(shadow.as_shape(prompt, CornerRadius::ZERO));
 }
 
 // --- the first line ----------------------------------------------------------------------------
@@ -111,6 +139,11 @@ fn head(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
         let response = carbon::icon_button_at(ui, rect, ui.scope_id().with(name), icon);
         (rect, response.hint(hint).clicked())
     };
+    let (rect, clicked) = button(ui, Icon::Close, "close", tr!("ai-close.hint"));
+    drawn.close = Some(rect);
+    if clicked {
+        app.act(Action::ShowChat(false));
+    }
     if app.settings.ai.server.is_some() {
         let (rect, clicked) = button(ui, Icon::Settings, "settings", tr!("ai-settings.hint"));
         drawn.settings = Some(rect);
@@ -198,9 +231,15 @@ fn fact(ui: &mut Ui, what: &str, is: &str) {
 // --- the chats that are kept -------------------------------------------------------------------
 
 fn chats(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
-    let all = app.ai.chats.clone().unwrap_or_default();
+    let mut all = app.ai.chats.clone().unwrap_or_default();
+    // It may have got a name since they were listed.
+    let open = app.ai.chat.as_ref().map(|chat| &chat.head);
+    for head in all.iter_mut().filter(|head| open.is_some_and(|open| open.id == head.id)) {
+        head.title = open.map_or_else(String::new, |open| open.title.clone());
+    }
     let mut acts = Vec::new();
     let mut deleting = app.ai.deleting.clone();
+    let mut renaming = app.ai.renaming.take();
     egui::ScrollArea::vertical().id_salt("chats").auto_shrink(false).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.add_space(8.0);
@@ -239,8 +278,18 @@ fn chats(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
                 drawn.listed.push((head.id.clone(), rect, delete.rect));
                 continue;
             }
+            if renaming.as_ref().is_some_and(|r| r.id == head.id) {
+                drawn.renaming = Some(rect);
+                if let Some(title) = rename(ui, rect, &mut renaming) {
+                    // Before the click beside it that ended this, which may open the chat.
+                    acts.insert(0, Act::Rename(head.id.clone(), title));
+                }
+                drawn.listed.push((head.id.clone(), rect, trash));
+                continue;
+            }
+            let pencil = trash.translate(Vec2::new(-trash.width(), 0.0));
             let id = ui.scope_id().with(&head.id);
-            let open = ui.interact(rect.with_max_x(trash.left()), id, Sense::click());
+            let open = ui.interact(rect.with_max_x(pencil.left()), id, Sense::click());
             let here = app.ai.chat.as_ref().is_some_and(|c| c.head.id == head.id);
             let fill = match (here, open.hovered()) {
                 (true, _) => t.layer_selected_01,
@@ -250,7 +299,7 @@ fn chats(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
             ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
             let line = Stroke::new(1.0, t.border_subtle_01);
             ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, line);
-            let inner = rect.with_max_x(trash.left()).shrink2(Vec2::new(8.0, 5.0));
+            let inner = rect.with_max_x(pencil.left()).shrink2(Vec2::new(8.0, 5.0));
             let mut row = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             row.spacing_mut().item_spacing.y = 1.0;
             let says = |text: RichText| egui::Label::new(text).truncate().selectable(false);
@@ -263,15 +312,43 @@ fn chats(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
             if open.clicked() {
                 acts.push(if here { Act::List(false) } else { Act::Open(head.id.clone()) });
             }
+            let other = carbon::icon_button_at(ui, pencil, id.with("rename"), Icon::Edit);
+            if other.hint(tr!("ai-rename-chat.hint")).clicked() {
+                let title = head.title.clone();
+                renaming = Some(Renaming { id: head.id.clone(), title, fresh: true });
+                deleting = None;
+            }
             let gone = carbon::danger_icon_button_at(ui, trash, id.with("delete"), Icon::TrashCan);
             if gone.hint(tr!("ai-delete-chat.hint")).clicked() {
                 deleting = Some(head.id.clone());
             }
             drawn.listed.push((head.id.clone(), rect, trash));
+            drawn.rename.push(pencil);
         }
     });
     app.ai.deleting = deleting;
+    app.ai.renaming = renaming;
     acts.into_iter().for_each(|act| app.ai.act(act));
+}
+
+/// The field that another name for a chat is written in, in its row: Enter or a click beside it has
+/// it, Escape leaves the old one. What is written once that is done.
+fn rename(ui: &mut Ui, row: Rect, renaming: &mut Option<Renaming>) -> Option<String> {
+    let Renaming { id, title, fresh } = renaming.as_mut()?;
+    let rect = Rect::from_center_size(row.center(), Vec2::new(row.width(), 32.0));
+    let mut at = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("chat name"));
+    let hint = tr!("ai-chat-name");
+    let field = carbon::text_field(&mut at, title, ("name of chat", &*id), hint, rect.size());
+    if std::mem::take(fresh) {
+        field.request_focus();
+        select_all(ui, field.id, title.chars().count());
+        return None;
+    }
+    if field.has_focus() && !field.lost_focus() {
+        return None;
+    }
+    let done = renaming.take()?;
+    (!ui.input(|i| i.key_pressed(egui::Key::Escape))).then_some(done.title)
 }
 
 // --- what was said and done --------------------------------------------------------------------
@@ -943,8 +1020,21 @@ pub fn input_id() -> egui::Id {
 const LINES: f32 = 9.0;
 
 fn below(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
-    ui.spacing_mut().item_spacing.y = 6.0;
-    ui.add_space(4.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let within = egui::Frame::new().inner_margin(Margin::symmetric(MARGIN as i8, 8));
+    if matches!(app.ai.link, Link::Failed(_) | Link::Connecting) {
+        within.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            connection(ui, app);
+        });
+    }
+    let asks = app.ai.chat.as_ref().and_then(|c| c.asking()).map(|did| did.tool == ASK);
+    prompt(ui, app, asks, drawn);
+}
+
+/// What there is to say of the connection: that there is none yet, or why there is none.
+fn connection(ui: &mut Ui, app: &mut App) {
     // Said only where it has a name: the address is in the settings of the chat.
     let server = app.settings.ai.server.as_ref().map(|s| s.name.trim());
     let to = server.filter(|name| !name.is_empty()).map(str::to_owned);
@@ -978,9 +1068,6 @@ fn below(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
         }
         _ => {}
     }
-    let asks = app.ai.chat.as_ref().and_then(|c| c.asking()).map(|did| did.tool == ASK);
-    prompt(ui, app, asks, drawn);
-    ui.add_space(MARGIN);
 }
 
 /// What the user is asked before: a menu beside the model, which says it while it is closed too.
@@ -1023,19 +1110,16 @@ fn says_what_it_asks(set: &AiSettings) -> &'static str {
 
 /// How large the button is that sends what is written.
 const SEND: f32 = 32.0;
+/// How tall the field is while it has one line.
+const FIELD: f32 = 40.0;
 
-/// Carbon's prompt line: what is written, and under it in the same field the model and the button
-/// that sends it. While something is written there it floats a little.
+/// Carbon's prompt line, as it has it in a chat at the side of a window and with actions of its own:
+/// a strip as wide as the panel, square and with a line over it, in which what is written has the
+/// first row, and the model, what is asked before and the button that sends it have the one below.
+/// It has rounded corners and a line around it only in a chat that is as wide as a page.
 fn prompt(ui: &mut Ui, app: &mut App, asks: Option<bool>, drawn: &mut Drawn) {
     let t = carbon::of(ui);
-    let focus = ui.memory(|m| m.has_focus(input_id()));
-    let colour = if focus { t.ai_drop_shadow } else { Color32::TRANSPARENT };
-    let shadow = egui::Shadow { offset: [0, 4], blur: 8, spread: 0, color: colour };
-    let frame = egui::Frame::new()
-        .fill(t.chat_prompt_background)
-        .corner_radius(carbon::AI_ROUND)
-        .shadow(shadow)
-        .inner_margin(Margin::same(4));
+    let frame = egui::Frame::new().fill(t.chat_prompt_background).inner_margin(Margin::same(8));
     // A click beside the text is one into it.
     let id = ui.scope_id().with("prompt");
     let last = ui.data(|d| d.get_temp(id)).unwrap_or(Rect::NOTHING);
@@ -1044,7 +1128,7 @@ fn prompt(ui: &mut Ui, app: &mut App, asks: Option<bool>, drawn: &mut Drawn) {
     }
     let shown = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.spacing_mut().item_spacing.y = 8.0;
         pointed_at(ui, app, drawn);
         let enter = write(ui, app, asks, drawn);
         ui.horizontal(|ui| {
@@ -1067,9 +1151,8 @@ fn prompt(ui: &mut Ui, app: &mut App, asks: Option<bool>, drawn: &mut Drawn) {
         });
     });
     let rect = shown.response.rect;
-    let (wide, ink) = if focus { (2.0, t.focus) } else { (1.0, t.border_strong_01) };
-    let line = Stroke::new(wide, ink);
-    ui.painter().rect_stroke(rect, carbon::AI_ROUND, line, egui::StrokeKind::Inside);
+    let line = Stroke::new(1.0, t.border_subtle_00);
+    ui.painter().hline(rect.x_range(), rect.top() + 0.5, line);
     ui.data_mut(|d| d.insert_temp(id, rect));
     drawn.prompt = Some(rect);
 }
@@ -1119,9 +1202,15 @@ fn pointed_at(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
 fn write(ui: &mut Ui, app: &mut App, asks: Option<bool>, drawn: &mut Drawn) -> bool {
     let t = carbon::of(ui);
     let id = input_id();
-    if std::mem::take(&mut app.ai.focus) {
+    let asked = std::mem::take(&mut app.ai.focus);
+    if asked {
         ui.memory_mut(|m| m.request_focus(id));
     }
+    // Who gets there with the keyboard sees where they are; a click says it by itself.
+    let was = ui.data(|d| d.get_temp(id.with("by keyboard"))).unwrap_or(false);
+    let (tab, press) = ui.input(|i| (i.key_pressed(egui::Key::Tab), i.pointer.any_pressed()));
+    let by_keyboard = (was || tab) && !press && !asked;
+    ui.data_mut(|d| d.insert_temp(id.with("by keyboard"), by_keyboard));
     // Enter sends, and Shift+Enter is another line.
     let enter = ui.memory(|m| m.has_focus(id)) && ui.input_mut(entered);
     let hint = match asks {
@@ -1129,23 +1218,31 @@ fn write(ui: &mut Ui, app: &mut App, asks: Option<bool>, drawn: &mut Drawn) -> b
         Some(false) => tr!("ai-write-instead"),
         None => tr!("ai-write"),
     };
-    let frame = egui::Frame::new().inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 4 });
+    // One line of it is as tall as a field.
+    let row = ui.text_style_height(&egui::TextStyle::Body);
+    let around = ((FIELD - row) / 2.0).max(4.0).round() as i8;
+    let frame = egui::Frame::new().inner_margin(Margin::symmetric(8, around));
     let shown = frame.show(ui, |ui| {
         ui.visuals_mut().text_edit_bg_color = Some(Color32::TRANSPARENT);
         ui.visuals_mut().extreme_bg_color = t.chat_prompt_background;
-        let row = ui.text_style_height(&egui::TextStyle::Body);
+        // It would have the first line as tall as a button.
+        ui.spacing_mut().interact_size.y = row;
         let area = egui::ScrollArea::vertical().id_salt("written").max_height(LINES * row);
         area.auto_shrink([false, true]).show(ui, |ui| {
             egui::TextEdit::multiline(&mut app.ai.input)
                 .id(id)
                 .frame(egui::Frame::NONE)
                 .hint_text(RichText::new(hint).color(t.text_placeholder))
-                .desired_rows(2)
+                .desired_rows(1)
                 .desired_width(f32::INFINITY)
                 .show(ui)
                 .response
         })
     });
+    if by_keyboard && ui.memory(|m| m.has_focus(id)) {
+        let ring = Stroke::new(2.0, t.focus);
+        ui.painter().rect_stroke(shown.response.rect, 4.0, ring, egui::StrokeKind::Inside);
+    }
     drawn.input = Some(shown.response.rect);
     enter
 }
@@ -1164,7 +1261,8 @@ fn send(ui: &mut Ui, app: &mut App, asks: Option<bool>, enter: bool, drawn: &mut
         }
         stop
     } else {
-        let send = sends(ui, Icon::Send, tr!("ai-send"), t.interactive, can);
+        let icon = if can { Icon::SendFilled } else { Icon::Send };
+        let send = sends(ui, icon, tr!("ai-send"), t.interactive, can);
         let send = send.hint(tr!("ai-send.hint"));
         if (can && send.clicked()) || (enter && can) {
             app.ai.act(Act::Say);
@@ -1184,10 +1282,10 @@ fn sends(ui: &mut Ui, icon: Icon, name: &str, ink: Color32, can: bool) -> egui::
         (true, _, true) => t.background_hover,
         _ => Color32::TRANSPARENT,
     };
-    ui.painter().rect_filled(rect, 4.0, fill);
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
     if response.has_focus() {
         let ring = Stroke::new(2.0, t.focus);
-        ui.painter().rect_stroke(rect, 4.0, ring, egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, CornerRadius::ZERO, ring, egui::StrokeKind::Inside);
     }
     let at = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
     let ink = if can { ink } else { t.icon_disabled };

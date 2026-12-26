@@ -180,7 +180,9 @@ pub static TOOLS: &[Tool] = &[
         always: true,
         about: "Writes into the knowledge base, which you are told of in every chat: only what the \
                 user asked you to remember, or agreed to have kept. The user is shown the text and \
-                allows it. Add to the file that is about the same, if there is one.",
+                allows it. Add to the file that is about the same, if there is one. Say for which files \
+                or signals it holds, with their names between backticks, as `n_mot`: by those the viewer \
+                finds it when such a file is open.",
         input: || {
             Fields::none()
                 .need("file", text("Its name by what it is about, as signals.md"))

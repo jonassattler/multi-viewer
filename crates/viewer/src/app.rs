@@ -40,7 +40,8 @@ use crate::names::{Aliases, Named};
 use crate::pane::PaneState;
 use crate::plot_settings;
 use crate::post::{self, MadeOf, Order, Post, ScriptKind};
-use crate::settings::{Settings, Side};
+use crate::settings::Settings;
+use crate::sides::{Side, CHAT, FILES, INFO};
 use crate::style::{LineStyle, Styled};
 use crate::tab::Tab;
 use crate::tr;
@@ -263,8 +264,10 @@ pub enum Action {
     ShowMap(Option<i64>),
     /// And in what colours, if it has none of its own.
     ColourMap(crate::geo::maps::Colours),
-    /// Open a panel at the right, or none.
-    ShowSide(Side),
+    /// Collapse the panel with the details of what is selected to its bar, or open it.
+    CollapseInfo(bool),
+    /// Open the AI Chat, or close it.
+    ShowChat(bool),
     /// Set what the plots show of the time.
     SetWindow([f64; 2]),
 }
@@ -317,8 +320,8 @@ pub struct App {
     pub maps: Maps,
     /// Where the right panel drew a series' parts last frame.
     pub inspector: crate::inspector::Drawn,
-    /// Where the rail beside it drew its buttons.
-    pub rail: crate::rail::Drawn,
+    /// How it, the files and the AI Chat share the window.
+    pub sides: crate::sides::Sides,
     /// The AI: its connection and the chat with it.
     pub ai: crate::ai::Ai,
     /// What it counted of what is selected.
@@ -420,7 +423,7 @@ impl App {
             map: MapState::default(),
             maps: Maps::default(),
             inspector: crate::inspector::Drawn::default(),
-            rail: crate::rail::Drawn::default(),
+            sides: crate::sides::Sides::default(),
             ai: crate::ai::Ai::default(),
             counted: crate::inspector::Counted::default(),
             chrome: crate::chrome::Last::default(),
@@ -1445,7 +1448,12 @@ impl App {
             Action::CopyMap => self.copy_map(self.pixels_per_point),
             Action::SaveMap => self.save_map(self.pixels_per_point),
             Action::ExportMap => self.open_export(Of::Map),
-            Action::ShowSide(side) => self.settings.side = side,
+            Action::CollapseInfo(yes) => {
+                if let Some(yes) = self.sides.collapse(yes, self.settings.chat_open) {
+                    self.settings.info_collapsed = yes;
+                }
+            }
+            Action::ShowChat(yes) => self.settings.chat_open = yes,
             Action::SetWindow([from, to]) => {
                 if from.is_finite() && to.is_finite() && from < to {
                     self.pane.x_view = Some([from, to]);
@@ -1579,49 +1587,44 @@ impl App {
             .frame(frame(16.0, 0.0))
             .exact_size(24.0)
             .show(ui, |ui| crate::chrome::status_bar(ui, self));
-        // The three start at the same height with a line as tall as one another's, HEAD_H.
-        // Neither side panel may take the plots' room: the plots keep a third of the width.
-        let width = ui.available_rect_before_wrap().width();
-        let side_max = (width / 3.0).max(200.0);
-        egui::Panel::left("files")
+        // They all start at the same height with a line as tall as one another's, HEAD_H.
+        let (collapsed, chat) = (self.settings.info_collapsed, self.settings.chat_open);
+        self.sides.share(ui, collapsed, chat);
+        let sides = self.sides;
+        // Each is as wide as it was left when it is open again.
+        let panel = |panel: egui::Panel, side: &Side, most: f32| {
+            panel.resizable(true).default_size(side.first).min_size(side.least).max_size(most)
+        };
+        let files = panel(egui::Panel::left(FILES.id), &FILES, sides.files_most())
             .frame(frame(crate::tree::MARGIN, 8.0))
-            .resizable(true)
-            .default_size(320.0)
-            .min_size(200.0)
-            .max_size(side_max)
             .show(ui, |ui| crate::tree::show(ui, self));
-        egui::Panel::right("rail")
-            .frame(frame(0.0, 8.0))
-            .resizable(false)
-            .exact_size(crate::rail::WIDTH)
-            .show(ui, |ui| crate::rail::show(ui, self));
+        let files = files.response.rect.width();
         self.inspector = crate::inspector::Drawn::default();
         self.ai.last = crate::ai::pane::Drawn::default();
-        // Each is as wide as it was left when it is open again.
-        match self.settings.side {
-            Side::None => {}
-            // Both draw the line at their left themselves: that of what is an AI's is another one, and
-            // what is in them is not to move by it.
-            Side::Info => {
-                egui::Panel::right("info")
-                    .frame(frame(crate::inspector::MARGIN, crate::inspector::FOOT))
-                    .show_separator_line(false)
-                    .resizable(true)
-                    .default_size(340.0)
-                    .min_size(220.0)
-                    .max_size(side_max)
-                    .show(ui, |ui| crate::inspector::show(ui, self));
-            }
-            Side::Chat => {
-                egui::Panel::right("chat")
-                    .frame(frame(crate::ai::pane::MARGIN, 0.0))
-                    .show_separator_line(false)
-                    .resizable(true)
-                    .default_size(400.0)
-                    .min_size(280.0)
-                    .max_size(side_max.max(280.0))
-                    .show(ui, |ui| crate::ai::pane::show(ui, self));
-            }
+        // The chat is of the whole window, and at its edge, under the button that opens it. It and the
+        // details draw the line at their left themselves: that of what is an AI's is another one, and
+        // what is in them is not to move by it.
+        let mut talk = 0.0;
+        if chat {
+            let shown = panel(egui::Panel::right(CHAT.id), &CHAT, sides.chat_most(files))
+                .frame(frame(crate::ai::pane::MARGIN, 0.0))
+                .show_separator_line(false)
+                .show(ui, |ui| crate::ai::pane::show(ui, self));
+            talk = shown.response.rect.width();
+        }
+        if sides.collapsed(collapsed) {
+            // Of an id of its own: the panel is as wide as it was once it is open again.
+            egui::Panel::right("info collapsed")
+                .frame(frame(0.0, 8.0))
+                .show_separator_line(false)
+                .resizable(false)
+                .exact_size(crate::inspector::COLLAPSED_W)
+                .show(ui, |ui| crate::inspector::collapsed(ui, self));
+        } else {
+            panel(egui::Panel::right(INFO.id), &INFO, sides.info_most(files, talk))
+                .frame(frame(crate::inspector::MARGIN, crate::inspector::FOOT))
+                .show_separator_line(false)
+                .show(ui, |ui| crate::inspector::show(ui, self));
         }
         egui::CentralPanel::default().frame(frame(crate::pane::MARGIN, 8.0)).show(ui, |ui| {
             match self.tab {

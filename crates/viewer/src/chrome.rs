@@ -1,4 +1,4 @@
-//! What is around the three panels: the header at the top -- Carbon's UI shell header, Gray
+//! What is around the panels: the header at the top -- Carbon's UI shell header, Gray
 //! 100 in either theme, which is the window's title bar too -- the window's edges, the status
 //! line at the bottom, and the badges that tell file formats apart.
 
@@ -21,7 +21,7 @@ use crate::units;
 use crate::watermark::{self, Watermark};
 
 /// The header: the product's name, Open…, Recent and Options at the left, the tabs in the middle,
-/// the window's own buttons at the right. The window has no title bar but this: dragged by what is
+/// the AI Chat and the window's own buttons at the right. The window has no title bar but this: dragged by what is
 /// free of it, it moves the window, and a double click there maximises it, as a window manager has
 /// it.
 pub fn top_bar(ui: &mut Ui, app: &mut App) {
@@ -76,16 +76,54 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
         });
     });
     app.chrome.window_buttons = buttons;
-    app.chrome.tabs = tabs(ui, app, bar.with_min_x(left).with_max_x(buttons[0].left()), bar);
+    let free = bar.with_min_x(left).with_max_x(buttons[0].left() - APART);
+    let chat = chat_button(ui, app, free);
+    app.chrome.chat = Some(chat);
+    app.chrome.tabs = tabs(ui, app, free.with_max_x(chat.left()), bar);
+}
+
+/// What is left free between the parts of the header, to drag the window by.
+const APART: f32 = 8.0;
+
+/// How wide the tabs are all together, with their names, and what is free beside them.
+fn tabs_named(ui: &Ui) -> f32 {
+    let widths = Tab::ALL.map(|tab| carbon::header_tab_width(ui, Some(tab.label())));
+    widths.iter().sum::<f32>() + 2.0 * APART
+}
+
+/// What opens the AI Chat, and closes it, at the right end of what is `free`: over the panel that it
+/// opens. It has its name where the tabs have theirs beside it. What goes on in the chat is seen on it
+/// while that is closed. Where it is.
+fn chat_button(ui: &mut Ui, app: &mut App, free: Rect) -> Rect {
+    let name = tr!("ai-title");
+    let wide = carbon::header_tab_width(ui, Some(name));
+    let named = tabs_named(ui) + wide <= free.width();
+    let width = if named { wide } else { carbon::header_tab_width(ui, None) };
+    let rect = free.with_min_x((free.right() - width).round());
+    let open = app.settings.chat_open;
+    let waits = app.ai.at_work().filter(|_| !open);
+    // The header is dark in either theme.
+    let t = carbon::tokens(true);
+    let dot = waits.map(|waits| if waits { t.support_warning } else { t.support_info });
+    let response = carbon::header_toggle(ui, rect, Icon::AiLaunch, (name, named), open, dot);
+    let hint = match (open, waits) {
+        (true, _) => tr!("ai-close.hint"),
+        (_, Some(true)) => tr!("chrome-chat-waits"),
+        (_, Some(false)) => tr!("chrome-chat-works"),
+        _ => tr!("chrome-chat"),
+    };
+    let hint = if named || open { hint.to_owned() } else { format!("{name}: {hint}") };
+    if response.hint(hint).clicked() {
+        app.act(Action::ShowChat(!open));
+    }
+    rect
 }
 
 /// The tabs, which say what the middle of the window shows: in the middle of the `bar`, or as near
 /// to it as `free` has the room for them; without their names where it has not.
 fn tabs(ui: &mut Ui, app: &mut App, free: Rect, bar: Rect) -> [Rect; Tab::ALL.len()] {
     let widths = Tab::ALL.map(|tab| carbon::header_tab_width(ui, Some(tab.label())));
-    /// What is left free beside them, to drag the window by.
-    const APART: f32 = 8.0;
-    let named = widths.iter().sum::<f32>() + 2.0 * APART <= free.width();
+    let named = tabs_named(ui) <= free.width();
     let widths = if named { widths } else { [carbon::header_tab_width(ui, None); Tab::ALL.len()] };
     let all: f32 = widths.iter().sum();
     let most = (free.right() - APART - all).max(free.left());
@@ -139,14 +177,24 @@ fn resize_at(window: Rect, p: egui::Pos2) -> Option<egui::ResizeDirection> {
     })
 }
 
+/// Whether the window has a line around it: not where it fills the screen.
+fn has_edges(ui: &Ui) -> bool {
+    !ui.input(|i| {
+        let v = i.viewport();
+        v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false)
+    })
+}
+
+/// What of `rect` is within that line, which is drawn over everything else.
+pub fn within_edges(ui: &Ui, rect: Rect) -> Rect {
+    let window = ui.ctx().content_rect();
+    rect.intersect(if has_edges(ui) { window.shrink(1.0) } else { window })
+}
+
 /// The window's edges, which a window manager would draw and resize it by: a line around it,
 /// and a strip that takes the press. Drawn last, so that the strip is over the panels.
 pub fn window_edges(ui: &mut Ui, app: &mut App) {
-    let fixed = ui.input(|i| {
-        let v = i.viewport();
-        v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false)
-    });
-    if fixed {
+    if !has_edges(ui) {
         return;
     }
     let window = ui.ctx().content_rect();
@@ -452,6 +500,8 @@ pub struct Last {
     pub options: Option<egui::Rect>,
     /// The tabs in its middle: Time Series and Geospatial.
     pub tabs: [Rect; Tab::ALL.len()],
+    /// What opens the AI Chat and closes it.
+    pub chat: Option<Rect>,
     /// Minimise, maximise and close, at the header's right.
     pub window_buttons: [Rect; 3],
     /// What files held over the window can be dropped on, while there are any.
@@ -495,6 +545,7 @@ impl Default for Last {
         Last {
             options: None,
             tabs: [Rect::NOTHING; Tab::ALL.len()],
+            chat: None,
             window_buttons: [Rect::NOTHING; 3],
             drop: None,
             locale_item: None,

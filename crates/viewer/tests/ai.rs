@@ -17,10 +17,13 @@ use multi_viewer::i18n::{Decimal, Lang, Pick};
 use multi_viewer::layout::GroupMode;
 use multi_viewer::names::Named;
 use multi_viewer::post::{self, MadeOf, PostSettings, Span};
-use multi_viewer::settings::{Settings, Side};
+use multi_viewer::settings::Settings;
 use multi_viewer::tab::Tab;
 use serde_json::{json, Value};
 use tsmodel::SeriesId;
+
+/// What the question for the name of a chat has in it.
+const ASKS_NAME: &str = "This is from the viewer";
 
 struct Rig {
     ctx: egui::Context,
@@ -61,8 +64,10 @@ impl Rig {
         let post = PostSettings { python, folder: folder.join("scripts").display().to_string() };
         let ai =
             AiSettings { folder: folder.join("llm").display().to_string(), ..Default::default() };
-        app.set_settings(Settings { post, ai, side: Side::Chat, ..Settings::default() });
+        app.set_settings(Settings { post, ai, chat_open: true, ..Settings::default() });
         let fake = Fake::new().unwrap();
+        // A chat is called by how it begins, unless a test says what the model calls it.
+        fake.aside(ASKS_NAME, Answer::error(500, "no name comes to mind"));
         let mut rig = Rig { ctx: egui::Context::default(), app, folder, fake, api, time: 0.0 };
         rig.settle();
         rig
@@ -164,6 +169,33 @@ impl Rig {
             Stage::Done => Ok(serde_json::from_str(text).unwrap_or_else(|_| json!(text))),
             _ => Err(format!("{stage:?}: {text}")),
         }
+    }
+
+    /// What the model calls every chat that it is asked to name from now on, and how long it takes
+    /// for each piece of that.
+    fn names(&self, name: &str, pause: Duration) {
+        let answer = Answer::reply(self.api, name, &[]).slowly(pause);
+        self.fake.aside(ASKS_NAME, answer);
+    }
+
+    /// Frames until something is so.
+    fn until(&mut self, what: &str, is: impl Fn(&Rig) -> bool) {
+        let start = Instant::now();
+        while !is(self) {
+            self.frame_with(Vec::new());
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// What the open chat is called.
+    fn title(&self) -> &str {
+        self.app.ai.chat.as_ref().map_or("", |c| &c.head.title)
+    }
+
+    /// What the chats are called that are kept, the last one first.
+    fn titles(&self) -> Vec<String> {
+        store::chats(&self.app.settings.ai.folder()).into_iter().map(|head| head.title).collect()
     }
 
     /// The texts of the messages the model was sent last, in the form of either API.
@@ -473,6 +505,202 @@ fn a_chat_is_kept_and_goes_on_later() {
         assert!(store::chats(&rig.app.settings.ai.folder()).is_empty(), "{id}");
         assert!(rig.app.ai.chat.is_none());
     }
+}
+
+#[test]
+fn a_chat_is_called_what_the_model_finds_for_it() {
+    for api in Api::ALL {
+        let mut rig = Rig::new("named", api);
+        let file = rig.open("rpc3/int16_sine_ramp.rsp");
+        rig.names("\"Where the ramp is largest.\"", Duration::ZERO);
+        rig.model(&[("I look.", &[("get_state", json!({}))]), ("At its **end**.", &[])]);
+        rig.app.act(Action::AskAi(vec![MadeOf::Series(SeriesKey { file, series: SeriesId(0) })]));
+        rig.settle();
+        rig.say("Where is this largest?");
+        assert_eq!(rig.title(), "Where the ramp is largest");
+        assert_eq!(rig.titles(), ["Where the ramp is largest"]);
+        assert_eq!(rig.entries().len(), 4, "{:?}", rig.entries());
+
+        // It is asked for once the answer is there. That goes on from what was sent before, and what
+        // is said next goes on from it: a server that remembers only the last request it had would
+        // read all of the chat again otherwise.
+        let messages = |body: &Value| body["messages"].as_array().unwrap().clone();
+        let mut named = rig.fake.asked_aside();
+        assert_eq!(named.len(), 1);
+        let mut named = named.remove(0).body;
+        let asks = messages(&named).pop().unwrap().to_string();
+        assert!(asks.contains(ASKS_NAME), "{asks}");
+        let asked = rig.fake.asked();
+        assert_eq!(asked.len(), 2);
+        // Once is enough.
+        rig.names("Something else", Duration::ZERO);
+        rig.model(&[("Yes.", &[])]);
+        rig.say("Sure?");
+        assert!(rig.fake.asked_aside().is_empty());
+        assert_eq!((rig.title(), rig.titles().len()), ("Where the ramp is largest", 1));
+        let mut chat = rig.fake.asked().remove(0).body;
+        assert!(messages(&named).starts_with(&messages(&asked[1].body)));
+        assert!(messages(&chat).starts_with(&messages(&named)));
+        assert_eq!(messages(&chat).len(), messages(&named).len() + 2);
+        for body in [&mut named, &mut chat] {
+            body.as_object_mut().unwrap().remove("messages");
+        }
+        assert_eq!(named, chat, "all else is the same, too");
+    }
+}
+
+#[test]
+fn a_chat_without_a_name_is_called_by_how_it_begins() {
+    let mut rig = Rig::new("unnamed", Api::OpenAi);
+    rig.model(&[("Hello.", &[])]);
+    rig.say("\n Good morning \nHow are you?");
+    assert_eq!((rig.title(), rig.titles()), ("Good morning", vec!["Good morning".to_owned()]));
+    assert_eq!(rig.entries().len(), 2, "nobody is told of it: {:?}", rig.entries());
+    // An answer is no name.
+    rig.names(&"I am fine, and what can I do for you? ".repeat(5), Duration::ZERO);
+    rig.model(&[("Fine.", &[])]);
+    rig.say("How are you?");
+    assert_eq!(rig.title(), "Good morning");
+    // It is not asked for ever, and the chat knows nothing of it.
+    assert_eq!(rig.fake.asked_aside().len(), 2);
+    rig.model(&[("Fine, still.", &[])]);
+    rig.say("And now?");
+    assert!(!rig.sent().contains(ASKS_NAME) && rig.fake.asked_aside().is_empty());
+    // One that is opened later may still get one, and is asked for no name before it has an answer.
+    let id = rig.app.ai.chat.as_ref().unwrap().head.id.clone();
+    rig.act(Act::New);
+    rig.act(Act::Open(id));
+    rig.names("Greeting", Duration::ZERO);
+    rig.fake.answers([Answer::error(400, "too odd")]);
+    rig.say("What is open?");
+    assert!(rig.fake.asked_aside().is_empty() && rig.title() == "Good morning");
+    rig.model(&[("Nothing.", &[])]);
+    rig.say("What is open?");
+    assert_eq!((rig.title(), rig.titles()), ("Greeting", vec!["Greeting".to_owned()]));
+}
+
+#[test]
+fn a_chat_that_is_deleted_in_the_midst_of_an_answer_stays_deleted() {
+    let mut rig = Rig::new("deleted at work", Api::OpenAi);
+    for _ in 0..20 {
+        rig.fake.answers([Answer::reply(rig.api, "Long", &[]).slowly(Duration::from_millis(50))]);
+        rig.app.ai.input = "Go".into();
+        rig.app.ai.act(Act::Say);
+        rig.until("it is at work", |rig| rig.app.ai.at_work().is_some());
+        let id = rig.app.ai.chat.as_ref().unwrap().head.id.clone();
+        rig.act(Act::Delete(id));
+        assert!(rig.titles().is_empty());
+    }
+}
+
+#[test]
+fn a_name_may_come_when_the_chat_is_somewhere_else() {
+    let mut rig = Rig::new("late name", Api::Anthropic);
+    let pause = Duration::from_millis(60);
+    let ask = |rig: &mut Rig, answer: &str| {
+        rig.model(&[(answer, &[])]);
+        rig.app.ai.input = "What is open?".into();
+        rig.app.ai.act(Act::Say);
+        rig.until("it is asked for a name", |rig| {
+            let said = matches!(rig.entries().last(), Some(Entry::Said(said)) if said == answer);
+            said && rig.app.ai.at_work().is_none()
+        });
+    };
+    // The chat is closed before its name is there.
+    rig.names("Files that are open", pause);
+    ask(&mut rig, "Nothing.");
+    assert_eq!(rig.title(), "What is open?");
+    rig.act(Act::New);
+    assert_eq!(rig.titles(), ["Files that are open"]);
+
+    // It is deleted.
+    rig.act(Act::List(true));
+    let id = rig.app.ai.last.listed[0].0.clone();
+    rig.act(Act::Open(id));
+    rig.act(Act::New);
+    ask(&mut rig, "Still nothing.");
+    let id = rig.app.ai.chat.as_ref().unwrap().head.id.clone();
+    rig.until("it is kept", |rig| rig.titles().len() == 2);
+    rig.act(Act::Delete(id));
+    assert_eq!(rig.titles(), ["Files that are open"], "it does not come back");
+
+    // The user goes on at once: what they say is there, and is answered after the name has come.
+    rig.act(Act::New);
+    ask(&mut rig, "Nothing yet.");
+    rig.model(&[("Nothing now.", &[])]);
+    rig.app.ai.input = "And now?".into();
+    rig.app.ai.act(Act::Say);
+    rig.frame_with(Vec::new());
+    assert!(matches!(rig.entries().last(), Some(Entry::User { text, .. }) if text == "And now?"));
+    assert_eq!((rig.app.ai.at_work(), rig.title()), (Some(false), "What is open?"));
+    rig.settle();
+    assert_eq!(rig.title(), "Files that are open");
+    assert_eq!(rig.entries().last(), Some(&Entry::Said("Nothing now.".into())));
+    assert_eq!(rig.entries().len(), 4, "{:?}", rig.entries());
+}
+
+#[test]
+fn the_user_calls_a_chat_what_they_like() {
+    let mut rig = Rig::new("renamed", Api::OpenAi);
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for text in ["First", "Second"] {
+        rig.act(Act::New);
+        rig.model(&[("Hello.", &[])]);
+        rig.say(text);
+    }
+    rig.act(Act::List(true));
+    let row = |rig: &Rig, title: &str| {
+        let all = rig.app.ai.chats.as_ref().unwrap();
+        all.iter().position(|head| head.title == title).unwrap_or_else(|| panic!("no {title}"))
+    };
+    // What is written takes the place of what it was called.
+    let first = row(&rig, "First");
+    rig.click(rig.app.ai.last.rename[first].center());
+    assert!(rig.app.ai.last.renaming.is_some() && rig.app.ai.last.rename.len() == 1);
+    rig.frame_with(vec![Event::Text("Mine".into())]);
+    rig.frame_with(vec![key(egui::Key::Enter)]);
+    rig.settle();
+    assert!(rig.app.ai.last.renaming.is_none());
+    assert_eq!(row(&rig, "Mine"), first, "it stays where it is in the list");
+    let mut titles = rig.titles();
+    titles.sort();
+    assert_eq!(titles, ["Mine", "Second"]);
+
+    // Escape leaves it, and so does an empty one.
+    let second = row(&rig, "Second");
+    rig.click(rig.app.ai.last.rename[second].center());
+    rig.frame_with(vec![Event::Text("Not this".into())]);
+    rig.frame_with(vec![key(egui::Key::Escape)]);
+    rig.settle();
+    assert!(rig.app.ai.last.renaming.is_none() && rig.app.ai.chats.is_some());
+    rig.click(rig.app.ai.last.rename[second].center());
+    rig.frame_with(vec![key(egui::Key::Backspace)]);
+    rig.frame_with(vec![key(egui::Key::Enter)]);
+    rig.settle();
+    assert_eq!(row(&rig, "Second"), second);
+
+    // A click on a chat beside the field has what is written, too, and opens that chat.
+    rig.click(rig.app.ai.last.rename[second].center());
+    rig.frame_with(vec![Event::Text("Also mine".into())]);
+    rig.click(rig.app.ai.last.renaming.unwrap().center() + Vec2::new(0.0, 48.0));
+    rig.settle();
+    assert_eq!((rig.app.ai.chats.is_none(), rig.title()), (true, "Mine"));
+    assert!(rig.titles().contains(&"Also mine".to_owned()));
+
+    // The model finds no better one, however much is said.
+    rig.names("What the model likes", Duration::ZERO);
+    rig.fake.asked_aside();
+    rig.model(&[("Hello again.", &[])]);
+    rig.say("Hello");
+    assert!(rig.fake.asked_aside().is_empty());
+    assert_eq!(rig.title(), "Mine");
+    assert!(rig.titles().contains(&"Mine".to_owned()), "{:?}", rig.titles());
 }
 
 #[test]
@@ -806,6 +1034,25 @@ fn a_script_is_told_apart_from_what_it_cannot_do() {
         assert!(why.contains(says), "{says}: {why}");
     }
     assert!(rig.app.post.results.is_empty() && rig.plots().is_empty(), "nothing is half done");
+}
+
+#[test]
+fn several_of_something_are_a_list_or_a_text() {
+    let Some(mut rig) = with_examples("several", Api::OpenAi) else { return };
+    let file = rig.open("geo/decimal_degrees.mf4");
+    let speed = id(rig.find(file, "VehicleSpeed"));
+    let mut run = |figures: Value| {
+        rig.call(
+            "run_script",
+            json!({"script": "kpi/Standard Tools/statistics", "on": [speed], "settings": {"figures": figures}}),
+        )
+    };
+    // The script wants a text with commas in it, and a model may write a list.
+    let kpis = run(json!(["max", "max_at"])).unwrap();
+    assert_eq!(kpis["of_name"], "VehicleSpeed", "{kpis}");
+    assert!(kpis["rows"].to_string().contains("50.4"), "{kpis}");
+    let why = run(json!(["max", "nothing"])).unwrap_err();
+    assert!(why.contains("nothing is no figure here"), "{why}");
 }
 
 #[test]
@@ -1676,6 +1923,55 @@ fn what_is_to_be_remembered_is_shown_and_asked_for() {
     assert_eq!(found["knowledge"], json!(["signals.md: - `n_mot` is the speed of the engine"]));
 }
 
+#[test]
+fn what_is_known_of_the_open_files_comes_with_the_question() {
+    for api in Api::ALL {
+        let mut rig = Rig::new("given", api);
+        let folder = rig.folder.join("llm/knowledge/drives");
+        std::fs::create_dir_all(&folder).unwrap();
+        // Too long to be told whole when the chat begins.
+        let long = "Nothing of note.\n".repeat(200);
+        let speed = format!("# Speeds\n\n{long}\n`VehicleSpeed` is smoothed over 5 s first.\n");
+        std::fs::write(folder.join("speeds.md"), &speed).unwrap();
+        std::fs::write(folder.join("pumps.md"), format!("# Pumps\n\n{long}\n")).unwrap();
+        std::fs::write(rig.folder.join("llm/knowledge/oil.md"), format!("# Oil\n\n{long}"))
+            .unwrap();
+        let notes = |rig: &Rig| -> Vec<String> {
+            let all = rig.entries().iter().filter_map(|e| match e {
+                Entry::Note(note) => Some(note.text.clone()),
+                _ => None,
+            });
+            all.collect()
+        };
+        // What it is sent after that is said.
+        let sent = |rig: &mut Rig, text: &str| {
+            rig.model(&[("So it is.", &[])]);
+            rig.say(text);
+            rig.fake.asked().last().unwrap().body.to_string()
+        };
+        let times = |sent: &str| sent.matches("<knowledge file=").count();
+        // There is nothing open that it could be about.
+        let hello = sent(&mut rig, "Hello");
+        assert!(!hello.contains("smoothed over 5 s") && notes(&rig).is_empty());
+        // The one that names a series, and after it the other in its folder.
+        rig.open("geo/decimal_degrees.mf4");
+        let first = sent(&mut rig, "How fast was it?");
+        assert!(first.contains("`VehicleSpeed` is smoothed over 5 s first."));
+        assert!(
+            first.contains("drives/pumps.md\\\">") && !first.contains("oil.md\\\">"),
+            "{first}"
+        );
+        assert_eq!(notes(&rig), ["From the knowledge base: drives/speeds.md, drives/pumps.md"]);
+        assert_eq!(times(&first), 2);
+        // Once is enough, unless it is another one now.
+        assert_eq!((times(&sent(&mut rig, "And now?")), notes(&rig).len()), (2, 1));
+        std::fs::write(folder.join("speeds.md"), "`VehicleSpeed` is in miles").unwrap();
+        let changed = sent(&mut rig, "And now?");
+        assert_eq!((times(&changed), notes(&rig).len()), (3, 2));
+        assert!(changed.contains("is in miles"));
+    }
+}
+
 // --- pictures, what is pointed at, and old settings ----------------------------------------------
 
 impl Rig {
@@ -1763,17 +2059,88 @@ fn a_model_that_only_reads_is_not_told_to_look() {
 }
 
 #[test]
+fn what_is_written_is_in_a_strip_across_the_foot_of_the_chat() {
+    let mut rig = Rig::new("strip", Api::OpenAi);
+    let strip = |rig: &Rig| rig.app.ai.last.prompt.unwrap();
+    let close = rig.app.ai.last.close.unwrap();
+    let one = strip(&rig);
+    assert_eq!((one.right(), one.width()), (close.right(), 400.0), "from edge to edge");
+    // The status line is under it, and nothing else.
+    assert_eq!(one.bottom(), 900.0 - 24.0);
+    // It grows upwards with what is written, but not over all that was said.
+    let tall = |rig: &mut Rig, lines: usize| {
+        rig.app.ai.input = vec!["a line"; lines].join("\n");
+        rig.settle();
+        let now = strip(rig);
+        assert!((now.left() - one.left()).abs() < 0.5 && (now.right() - one.right()).abs() < 0.5);
+        assert_eq!(now.bottom(), one.bottom());
+        now.height()
+    };
+    let [first, second, third] = [1, 2, 3].map(|lines| tall(&mut rig, lines));
+    // A field of 40 and a row of 32, with 8 around and between them, as in Carbon's.
+    assert!((first - 96.0).abs() < 0.5 && first == one.height(), "{first}");
+    assert!(second > first + 10.0 && (third - second - (second - first)).abs() < 1.0);
+    let [many, more] = [20, 60].map(|lines| tall(&mut rig, lines));
+    assert!(many == more && many < 300.0, "{many} {more}");
+}
+
+#[test]
+fn the_field_has_a_ring_for_who_gets_there_with_the_keyboard() {
+    let mut rig = Rig::new("ring", Api::OpenAi);
+    // Whether a line as wide as Carbon's focus is around the field in the next frame.
+    let ring = |rig: &mut Rig, events: Vec<Event>| {
+        rig.time += 1.0 / 60.0;
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0)));
+        let time = Some(rig.time);
+        let input = RawInput { screen_rect, time, focused: true, events, ..RawInput::default() };
+        let app = &mut rig.app;
+        let mut output = rig.ctx.run_ui(input, |ui| app.draw(ui));
+        let shapes = std::mem::take(&mut output.shapes);
+        output.drop_without_applying_deltas();
+        let field = rig.app.ai.last.input.unwrap();
+        shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.rect == field && r.stroke.width == 2.0,
+            _ => false,
+        })
+    };
+    let typed = |rig: &mut Rig| {
+        let before = rig.app.ai.input.len();
+        rig.frame_with(vec![Event::Text("a".into())]);
+        rig.app.ai.input.len() > before
+    };
+    let field = rig.app.ai.last.input.unwrap().center();
+    rig.click(field);
+    assert!(typed(&mut rig) && !ring(&mut rig, Vec::new()), "a click shows it by itself");
+    let tab = |pressed| Event::Key {
+        key: egui::Key::Tab,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    // Away from it and once round everything else.
+    let round = (0..300).any(|_| {
+        ring(&mut rig, vec![tab(true)]);
+        ring(&mut rig, vec![tab(false)]);
+        ring(&mut rig, Vec::new())
+    });
+    assert!(round && typed(&mut rig), "it is shown where the writing goes");
+    rig.click(field);
+    assert!(typed(&mut rig) && !ring(&mut rig, Vec::new()));
+}
+
+#[test]
 fn the_user_points_at_something_and_asks() {
     let mut rig = Rig::new("points", Api::OpenAi);
     let file = rig.open("geo/decimal_degrees.mf4");
     let speed = rig.find(file, "VehicleSpeed");
     rig.app.act(Action::Plot(speed));
-    rig.app.act(Action::ShowSide(Side::None));
+    rig.app.act(Action::ShowChat(false));
     rig.settle();
     // From a plot; what the other menus do is the same.
     let plot = rig.app.pane.last.items[0].rows[0].column.center();
     rig.pick(plot, "Ask AI About This", |app| app.pane.last.menu.clone());
-    assert_eq!((rig.app.settings.side, rig.app.ai.about.len()), (Side::Chat, 1));
+    assert_eq!((rig.app.settings.chat_open, rig.app.ai.about.len()), (true, 1));
     rig.app.act(Action::AskAi(vec![MadeOf::File(file), speed.into()]));
     rig.settle();
     assert_eq!(rig.app.ai.last.about.len(), 2, "nothing twice");

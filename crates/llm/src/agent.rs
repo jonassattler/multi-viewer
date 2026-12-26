@@ -47,6 +47,8 @@ pub enum Event {
     Summarising,
     /// The model knows only this of what was said before.
     Summarised(String),
+    /// What came of [`Agent::aside`].
+    Aside(String),
     /// It is a person's turn.
     Finished(Finish),
 }
@@ -89,8 +91,18 @@ struct Running {
     from: Receiver<Said>,
     /// What of its text has come.
     text: String,
-    /// It is not for the person, but what the chat goes on with.
-    summary: Option<Summing>,
+    to: To,
+}
+
+/// What a reply is to.
+#[derive(Clone)]
+enum To {
+    /// The person.
+    Chat,
+    /// It is not for them, but what the chat goes on with.
+    Summary(Summing),
+    /// [`Agent::aside`]: what the history was before that, and what is taken of the reply.
+    Aside(Arc<History>, fn(&Reply) -> Option<String>),
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +142,8 @@ pub struct Agent {
     summed_up: bool,
     /// All the person said, in their words. The last of it is what is being answered.
     said: Vec<String>,
+    /// What they said while something was asked aside, with the last of it in their words.
+    meanwhile: Option<(Vec<Part>, String)>,
 }
 
 /// What a chat begins with that goes on after it was summed up.
@@ -216,6 +230,7 @@ impl Agent {
             unfit: 0,
             summed_up: false,
             said: Vec::new(),
+            meanwhile: None,
         }
     }
 
@@ -225,15 +240,24 @@ impl Agent {
     }
 
     pub fn state(&self) -> State {
-        match self.at {
+        match &self.at {
             At::Idle => State::Idle,
+            At::Replying(_) if self.is_aside() && self.meanwhile.is_none() => State::Idle,
             At::Replying(_) => State::Replying,
             At::Calling(_) => State::Calling,
         }
     }
 
+    /// Whether something is asked aside.
+    pub fn is_aside(&self) -> bool {
+        matches!(&self.at, At::Replying(Running { to: To::Aside(..), .. }))
+    }
+
     pub fn history(&self) -> &History {
-        &self.history
+        match &self.at {
+            At::Replying(Running { to: To::Aside(before, _), .. }) => before,
+            _ => &self.history,
+        }
     }
 
     pub fn model(&self) -> &Model {
@@ -255,12 +279,54 @@ impl Agent {
 
     /// What a person says: the model replies to it. `last` is what of it they wrote themselves.
     pub fn say(&mut self, parts: &[Part], last: &str) {
+        if self.is_aside() && self.meanwhile.is_none() {
+            self.meanwhile = Some((parts.to_vec(), last.to_owned()));
+            return;
+        }
         self.stop();
         Arc::make_mut(&mut self.history).say(parts);
         self.said.push(last.trim().to_owned());
         self.rounds = 0;
         self.summed_up = false;
         self.next();
+    }
+
+    /// Ask the model something that is no matter of the person's, as what the chat could be called.
+    /// `take` says what of the reply is the answer, which is told by [`Event::Aside`]. It is still
+    /// the person's turn meanwhile; what they say is said after it.
+    ///
+    /// Question and answer stay in the history, unlike anything else that is not for the person. Many
+    /// a server at home has only the last chat in mind, and only as long as each request goes on from
+    /// the one before: after a question that is then left out, or one in a history of its own, it
+    /// reads all of the chat again, for half a minute. If there is no answer they are left out all
+    /// the same.
+    pub fn aside(&mut self, question: &str, take: fn(&Reply) -> Option<String>) {
+        if !matches!(self.at, At::Idle) || self.history.is_empty() {
+            return;
+        }
+        let before = self.history.clone();
+        Arc::make_mut(&mut self.history).say(&[Part::Text(question.to_owned())]);
+        self.run(self.history.clone(), To::Aside(before, take));
+    }
+
+    /// Nothing is asked aside any more, and there is no answer.
+    fn unask(&mut self) {
+        if !self.is_aside() {
+            return;
+        }
+        if let At::Replying(running) = std::mem::replace(&mut self.at, At::Idle) {
+            running.stopper.stop();
+            if let To::Aside(before, _) = running.to {
+                self.history = before;
+            }
+        }
+    }
+
+    /// What the person said while something was asked aside is said now.
+    fn after_aside(&mut self) {
+        if let Some((parts, last)) = self.meanwhile.take() {
+            self.say(&parts, &last);
+        }
     }
 
     /// Have it try again after something failed, or go on after many rounds.
@@ -300,15 +366,20 @@ impl Agent {
 
     /// Stop whatever it is at. What it wrote until then stays said.
     pub fn stop(&mut self) {
-        match std::mem::replace(&mut self.at, At::Idle) {
-            At::Idle => return,
-            At::Replying(running) => {
+        self.unask();
+        match (std::mem::replace(&mut self.at, At::Idle), self.meanwhile.take()) {
+            (At::Idle, None) => return,
+            (At::Idle, Some((parts, last))) => {
+                Arc::make_mut(&mut self.history).say(&parts);
+                self.said.push(last.trim().to_owned());
+            }
+            (At::Replying(running), _) => {
                 running.stopper.stop();
-                if running.summary.is_none() {
+                if matches!(running.to, To::Chat) {
                     Arc::make_mut(&mut self.history).cut_short(&running.text);
                 }
             }
-            calling @ At::Calling(_) => {
+            (calling @ At::Calling(_), _) => {
                 self.at = calling;
                 self.returned();
             }
@@ -322,7 +393,7 @@ impl Agent {
         if full && !self.summed_up {
             self.sum_up(false);
         } else {
-            self.run(self.history.clone(), None);
+            self.run(self.history.clone(), To::Chat);
         }
     }
 
@@ -339,11 +410,11 @@ impl Agent {
         let mut history = History::new(self.history.api(), SUM_UP, &[]);
         history.say(&[Part::Text(format!("<chat>\n{all}\n</chat>\n\n{NOW}{once_more}"))]);
         self.events.push_back(Event::Summarising);
-        self.run(Arc::new(history), Some(Summing { of, again }));
+        self.run(Arc::new(history), To::Summary(Summing { of, again }));
     }
 
-    fn run(&mut self, history: Arc<History>, summary: Option<Summing>) {
-        let (to, from) = channel();
+    fn run(&mut self, history: Arc<History>, to: To) {
+        let (says, from) = channel();
         let stopper = Stopper::default();
         let job = Job {
             provider: self.provider.clone(),
@@ -351,12 +422,15 @@ impl Agent {
             history,
             wait: self.limits.wait,
             stopper: stopper.clone(),
-            to,
+            to: says,
             wake: self.wake.clone(),
         };
-        self.at = At::Replying(Running { stopper, from, text: String::new(), summary });
+        self.at = At::Replying(Running { stopper, from, text: String::new(), to });
         let thread = std::thread::Builder::new().name("llm".to_owned());
         if let Err(e) = thread.spawn(move || job.run()) {
+            if self.is_aside() {
+                return self.unask();
+            }
             self.at = At::Idle;
             let error = Error::Broken(format!("no thread for it: {e}"));
             self.events.push_back(Event::Finished(Finish::Failed(error)));
@@ -372,42 +446,65 @@ impl Agent {
                     if let Delta::Text(text) = &delta {
                         running.text.push_str(text);
                     }
-                    if running.summary.is_none() {
+                    if matches!(running.to, To::Chat) {
                         self.events.push_back(Event::Delta(delta));
                     }
                 }
                 Said::Again => {
                     running.text.clear();
-                    if running.summary.is_none() {
+                    if matches!(running.to, To::Chat) {
                         self.events.push_back(Event::Again);
                     }
+                }
+                // Nobody waits for that.
+                Said::Retrying(..) if matches!(running.to, To::Aside(..)) => {
+                    self.unask();
+                    self.after_aside();
                 }
                 Said::Retrying(why, seconds) => {
                     self.events.push_back(Event::Retrying(why, seconds));
                 }
                 Said::Done(done) => {
-                    let summary = running.summary;
+                    let to = running.to.clone();
                     self.at = At::Idle;
                     match done {
-                        Ok(reply) => match summary {
-                            None => self.replied(reply),
-                            Some(asked) if is_summary(&reply, asked.of) => {
+                        Ok(reply) => match to {
+                            To::Chat => self.replied(reply),
+                            To::Aside(before, take) => {
+                                let whole = reply.calls.is_empty() && reply.stop == Stop::Done;
+                                match take(&reply).filter(|_| whole) {
+                                    Some(answer) => {
+                                        Arc::make_mut(&mut self.history).reply(&reply);
+                                        self.usage = reply.usage;
+                                        self.events.push_back(Event::Aside(answer));
+                                    }
+                                    None => self.history = before,
+                                }
+                                self.after_aside();
+                            }
+                            To::Summary(asked) if is_summary(&reply, asked.of) => {
                                 self.summed(reply.text.trim());
                             }
-                            Some(asked) if !asked.again => self.sum_up(true),
+                            To::Summary(asked) if !asked.again => self.sum_up(true),
                             // It goes on with the end of the chat as it was, rather than with
                             // nothing.
-                            Some(_) => {
+                            To::Summary(_) => {
                                 let end = self.history.transcript(self.room(0.2));
                                 self.summed(&format!(
                                     "There is no summary. The chat ended so:\n{end}"
                                 ));
                             }
                         },
-                        Err(Error::TooLong(_)) if summary.is_none() && !self.summed_up => {
-                            self.sum_up(false);
-                        }
-                        Err(e) => self.events.push_back(Event::Finished(Finish::Failed(e))),
+                        Err(e) => match to {
+                            To::Aside(before, _) => {
+                                self.history = before;
+                                self.after_aside();
+                            }
+                            To::Chat if matches!(e, Error::TooLong(_)) && !self.summed_up => {
+                                self.sum_up(false);
+                            }
+                            _ => self.events.push_back(Event::Finished(Finish::Failed(e))),
+                        },
                     }
                 }
             }

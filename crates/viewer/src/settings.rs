@@ -131,15 +131,15 @@ impl LineWidths {
     }
 }
 
-/// What the panel at the right of the window is, which its rail opens.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Side {
-    /// None is open.
-    None,
-    /// What is selected, and what is set of it.
+/// What was at the right of the window while that was one panel for both the details and the chat.
+/// Read from older settings alone, and no `Option` there: RON would take its `None` for that one's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum OneSide {
+    /// The settings are not from then.
     #[default]
+    Unsaid,
+    None,
     Info,
-    /// The chat with the AI.
     Chat,
 }
 
@@ -186,11 +186,13 @@ pub struct Settings {
     pub relative_percent: bool,
     /// The files that were opened last, the last one first.
     pub recent: Vec<Recent>,
-    /// The panel that is open at the right.
-    pub side: Side,
-    /// What there was before that: whether it is none. Read from older settings alone.
-    #[serde(skip_serializing)]
+    /// Whether the panel with the details of what is selected is collapsed to its bar.
     pub info_collapsed: bool,
+    /// Whether the AI Chat is open, beside that.
+    pub chat_open: bool,
+    /// What there was in between: one panel that was either of them.
+    #[serde(skip_serializing)]
+    pub side: OneSide,
     /// How much of the height the map has over the plots, of 1.
     pub map_share: f32,
     /// The map under the paths, by its number in the library of maps.
@@ -234,8 +236,9 @@ impl Default for Settings {
             legend: Legend::default(),
             relative_percent: false,
             recent: Vec::new(),
-            side: Side::default(),
             info_collapsed: false,
+            chat_open: false,
+            side: OneSide::default(),
             map_share: crate::geo::map::SHARE,
             map: None,
             map_colours: crate::geo::maps::Colours::default(),
@@ -259,9 +262,12 @@ impl Settings {
         if self.version < 1 && self.palette == "safe" {
             self.palette = DEFAULT_PALETTE.to_owned();
         }
-        // There was one panel at the right, which was open or not.
-        if std::mem::take(&mut self.info_collapsed) && self.version < 2 {
-            self.side = Side::None;
+        // There was one panel at the right for the details and the chat. Those it was not open for
+        // are there again beside the chat.
+        let side = std::mem::take(&mut self.side);
+        if self.version == 2 {
+            self.info_collapsed = side == OneSide::None;
+            self.chat_open = side == OneSide::Chat;
         }
         self.version = VERSION;
         self
@@ -276,7 +282,7 @@ impl Settings {
 }
 
 /// What [`Settings::updated`] makes of older settings.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// Carbon's categorical palette ([`crate::carbon::CATEGORICAL`]).
 pub const DEFAULT_PALETTE: &str = "carbon";
@@ -326,15 +332,23 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_that_was_closed_before_there_were_two_stays_closed() {
-        let of = |text: &str| ron::from_str::<Settings>(text).unwrap().updated();
-        assert_eq!(of("(version: 1, info_collapsed: true)").side, Side::None);
-        assert_eq!(of("(version: 1, info_collapsed: false)").side, Side::Info);
-        assert_eq!(of("(version: 2, side: Chat)").side, Side::Chat);
-        // It is not said twice: what was opened since stays open.
-        let text = ron::to_string(&of("(version: 1, info_collapsed: true)")).unwrap();
-        assert!(!text.contains("info_collapsed"));
-        assert_eq!(of("(version: 2, side: Info, info_collapsed: true)").side, Side::Info);
+    fn the_panels_at_the_right_are_open_as_they_were_in_older_settings() {
+        let read = |text: &str| ron::from_str::<Settings>(text).unwrap().updated();
+        let of = |text: &str| (read(text).info_collapsed, read(text).chat_open);
+        // From before there was a chat.
+        assert_eq!(of("(version: 1, info_collapsed: true)"), (true, false));
+        assert_eq!(of("(version: 1, info_collapsed: false)"), (false, false));
+        // While both were one panel.
+        assert_eq!(of("(version: 2, side: None)"), (true, false));
+        assert_eq!(of("(version: 2, side: r#None)"), (true, false), "as RON writes it");
+        assert_eq!(of("(version: 2, side: Info)"), (false, false));
+        assert_eq!(of("(version: 2, side: Chat)"), (false, true));
+        assert_eq!(of("(version: 2)"), (false, false));
+        // And now: both are kept, and what there was in between is not.
+        let both = Settings { info_collapsed: true, chat_open: true, ..Settings::default() };
+        let text = ron::to_string(&both).unwrap();
+        assert_eq!(of(&text), (true, true));
+        assert!(!text.contains("side:"), "{text}");
     }
 
     #[test]

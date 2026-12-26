@@ -305,7 +305,7 @@ impl Bar {
 }
 
 /// Have all of a text field's text selected: what is typed takes its place.
-fn select_all(ui: &Ui, id: Id, len: usize) {
+pub(crate) fn select_all(ui: &Ui, id: Id, len: usize) {
     use egui::text::{CCursor, CCursorRange};
     let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(len))));

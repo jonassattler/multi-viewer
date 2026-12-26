@@ -2,7 +2,7 @@
 //!
 //! - [`app`]: state, actions and the frame;
 //! - [`tree`]: the left panel, [`pane`]: the plots, [`inspector`]: the details at the right,
-//!   [`rail`]: what opens those or the chat;
+//!   [`sides`]: how those and the chat share the window;
 //! - [`ai`]: the assistant: the chat with it, and the tools it has;
 //! - [`geo`]: where series were recorded: the map over the plots, and what asks for it;
 //! - [`slider`]: the range slider the timeline is, and those of the map;
@@ -53,11 +53,11 @@ mod pixels;
 pub mod plot_header;
 pub mod plot_settings;
 pub mod post;
-pub mod rail;
 mod same;
 pub mod search;
 pub mod self_test;
 pub mod settings;
+pub mod sides;
 pub mod slider;
 pub mod style;
 pub mod tab;

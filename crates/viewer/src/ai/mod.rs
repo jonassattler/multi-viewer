@@ -6,6 +6,8 @@
 //! - [`chat`]: what goes on in one, [`prompt`]: what the model is told first;
 //! - [`tools`]: what it can do;
 //! - [`store`]: the folder of its files: what it is to know, chats, drafts of scripts;
+//! - [`knowledge`]: what of that is about what is open;
+//! - [`title`]: what a chat is called;
 //! - [`label`]: what an AI had a part in, and how that is said.
 //!
 //! What the panel asks for is an [`Act`], done at the start of the next frame, as the actions of the
@@ -13,6 +15,7 @@
 
 pub mod chat;
 pub mod key;
+mod knowledge;
 pub mod label;
 pub mod markdown;
 pub mod own;
@@ -22,6 +25,7 @@ pub mod run;
 pub mod settings;
 pub mod setup;
 pub mod store;
+pub mod title;
 pub mod tools;
 pub mod undo;
 
@@ -33,11 +37,10 @@ pub use settings::AiSettings;
 
 use crate::app::App;
 use crate::post::MadeOf;
-use crate::settings::Side;
 use crate::tr;
 use chat::{Chat, Decision, ASK};
 use settings::{Key, Server};
-use store::{Head, Kept};
+use store::{By, Head, Kept};
 
 /// The day it is, as it is written in what the AI makes: `2026-12-23`, by UTC.
 pub fn today() -> String {
@@ -105,6 +108,8 @@ pub enum Act {
     /// List the chats, or no longer.
     List(bool),
     Open(String),
+    /// Call one something else.
+    Rename(String, String),
     Delete(String),
     /// Ask for the models again.
     Connect,
@@ -126,6 +131,15 @@ pub struct Saving {
     /// The folder in that of its kind, or none.
     pub folder: String,
     pub wrong: Option<String>,
+}
+
+/// A chat of the list that is given another name.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Renaming {
+    pub id: String,
+    /// What is written, and whether that is what it was called: the user is to write next then.
+    pub title: String,
+    pub fresh: bool,
 }
 
 #[derive(Default)]
@@ -161,6 +175,9 @@ pub struct Ai {
     stamp: u64,
     /// The chat of the list that is asked about before it is deleted.
     pub(crate) deleting: Option<String>,
+    pub(crate) renaming: Option<Renaming>,
+    /// The chats that the user left while the model was asked what they could be called.
+    left: Vec<Chat>,
     /// How tall the entries of the chat are, and of what that is so.
     pub(crate) heights: Vec<(f32, u64)>,
     /// Where the panel drew its widgets last frame, for the tests.
@@ -180,7 +197,8 @@ impl Ai {
 
     /// Whether anything is still to come: a reply, a tool, or a connection.
     pub fn busy(&self) -> bool {
-        let asks = self.at_work() == Some(false) || self.link == Link::Connecting;
+        let named = self.chat.iter().chain(&self.left).any(Chat::seeks_name);
+        let asks = named || self.at_work() == Some(false) || self.link == Link::Connecting;
         asks || !self.acts.is_empty() || self.setup.as_ref().is_some_and(|s| s.tries())
     }
 
@@ -242,7 +260,7 @@ fn sentence(text: &str) -> String {
 impl App {
     /// Have the chat open, to say something about this.
     pub(crate) fn ask_ai(&mut self, about: Vec<MadeOf>) {
-        self.settings.side = Side::Chat;
+        self.settings.chat_open = true;
         self.ai.chats = None;
         self.ai.focus = true;
         for of in about {
@@ -267,6 +285,14 @@ impl App {
         for act in std::mem::take(&mut self.ai.acts) {
             self.ai_apply(act, ctx);
         }
+        for mut chat in std::mem::take(&mut self.ai.left) {
+            chat.work(self);
+            match chat.seeks_name() {
+                true => self.ai.left.push(chat),
+                false if chat.head.provisional => {}
+                false => self.ai_call(&chat.head.id, &chat.head.title, By::Model),
+            }
+        }
         let Some(mut chat) = self.ai.chat.take() else { return };
         if chat.work(self) {
             ctx.request_repaint();
@@ -282,6 +308,18 @@ impl App {
         self.ai.chat = Some(chat);
     }
 
+    /// Call a chat something else, wherever its name is: in the chat, in the list and in its file.
+    fn ai_call(&mut self, id: &str, title: &str, by: By) {
+        let open = self.ai.chat.iter_mut().map(|chat| &mut chat.head);
+        for head in open.chain(self.ai.chats.iter_mut().flatten()).filter(|head| head.id == id) {
+            head.call(title, by);
+        }
+        let called = store::call(&self.settings.ai.folder(), id, title, by);
+        if let (Err(why), By::User) = (called, by) {
+            self.notify(tr!("ai-chat-not-renamed", why = why), true);
+        }
+    }
+
     /// The viewer is closed: what goes on is stopped, and kept as far as it came. No job would be
     /// waited for any more.
     pub fn ai_exit(&mut self) {
@@ -291,7 +329,9 @@ impl App {
             chat.work(self);
         }
         if self.settings.ai.keep_chats && !chat.entries.is_empty() {
-            let _ = store::save(&self.settings.ai.folder(), &chat.head, &chat.kept());
+            let folder = self.settings.ai.folder();
+            store::keep(&folder, chat.head.clone(), chat.kept());
+            let _ = store::write(&folder, &chat.head.id);
         }
         self.ai.chat = Some(chat);
     }
@@ -300,9 +340,10 @@ impl App {
         if !self.settings.ai.keep_chats {
             return;
         }
-        let (folder, head, kept) = (self.settings.ai.folder(), chat.head.clone(), chat.kept());
+        let (folder, id) = (self.settings.ai.folder(), chat.head.id.clone());
+        store::keep(&folder, chat.head.clone(), chat.kept());
         self.jobs.spawn_quietly(move |send| {
-            if let Err(why) = store::save(&folder, &head, &kept) {
+            if let Err(why) = store::write(&folder, &id) {
                 send(crate::files::Msg::Ai(Done::Failed(tr!("ai-chat-not-kept", why = why))));
             }
         });
@@ -379,7 +420,10 @@ impl App {
                 }
             }
             Act::New => self.ai_leave(None),
-            Act::List(false) => self.ai.chats = None,
+            Act::List(false) => {
+                self.ai.chats = None;
+                self.ai.renaming = None;
+            }
             Act::List(true) => {
                 self.ai.chats = Some(Vec::new());
                 self.ai_list();
@@ -391,6 +435,7 @@ impl App {
                     send(crate::files::Msg::Ai(Done::Opened(read)));
                 });
             }
+            Act::Rename(id, title) => self.ai_call(&id, &title, By::User),
             Act::Delete(id) => {
                 if self.ai.chat.as_ref().is_some_and(|c| c.head.id == id) {
                     // It would be written again otherwise.
@@ -438,6 +483,9 @@ impl App {
             if chat.to_keep() {
                 chat.head.changed = now();
                 self.ai_keep(&chat);
+            }
+            if chat.seeks_name() {
+                self.ai.left.push(chat);
             }
         }
         self.ai.heights.clear();

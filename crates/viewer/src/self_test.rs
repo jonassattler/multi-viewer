@@ -44,7 +44,7 @@ use crate::i18n::{self, Decimal, Lang, Locale, Pick};
 use crate::layout::{Dragged, GroupMode};
 use crate::names::{FilePart, Legend, Named, SeriesPart};
 use crate::pane::rows_of;
-use crate::settings::{LineMode, Side, Theme};
+use crate::settings::{LineMode, Theme};
 use crate::style::{self, Interp, LineStyle, Marks};
 use crate::tab::Tab;
 use crate::tr;
@@ -4499,6 +4499,96 @@ fn right_panel_keeps(walk: &mut Walk) {
     walk.settle();
 }
 
+/// The AI Chat beside the details, which are a panel of their own: in a window with the room for both,
+/// and in one without it, where the details give way until they are opened all the same.
+fn chat_beside(walk: &mut Walk) {
+    let left = PointerButton::Primary;
+    let before = walk.size;
+    let toggle = |walk: &mut Walk| {
+        if let Some(button) = walk.app.chrome.chat {
+            walk.click(button.center(), left);
+        }
+        walk.settle();
+    };
+    let collapse = |walk: &mut Walk| {
+        if let Some(button) = walk.app.inspector.collapse {
+            walk.click(button.center(), left);
+        }
+        walk.settle();
+    };
+    // The details, the chat's first line, and how wide the plots are.
+    let there = |walk: &Walk| {
+        let open = walk.app.inspector.title.is_some();
+        (open, walk.app.ai.last.close.is_some(), walk.app.pane.last.stack.width())
+    };
+    // Whatever the panels were left at, they do not all fit into the first.
+    for (width, room) in [(1000.0, false), (1920.0, true)] {
+        walk.size = Vec2::new(width, SIZE.y);
+        walk.settle();
+        let alone = there(walk);
+        toggle(walk);
+        let both = there(walk);
+        walk.check(
+            (alone.0, alone.1) == (true, false) && (both.0, both.1) == (room, true),
+            &format!("{width} px: the AI Chat opens, and the details are open beside it: {room}"),
+        );
+        walk.check(
+            both.2 >= width / 3.0 - 60.0 && walk.app.ai.last.over < 0.5,
+            &format!("…and the plots have {:.0} px of it", both.2),
+        );
+        let [close, info] = [walk.app.ai.last.close, walk.app.inspector.head];
+        walk.check(
+            close.zip(info).is_some_and(|(close, info)| {
+                info.right() < close.left() && close.right() >= width - 0.5
+            }),
+            "…and is at the edge of the window, at the right of the details",
+        );
+        if !room {
+            collapse(walk);
+            walk.check(there(walk).0 && there(walk).1, "…which open beside it all the same");
+            // The least window there may be, with everything open in it.
+            let was = walk.size;
+            walk.size = Vec2::new(800.0, 500.0);
+            walk.settle();
+            let least = there(walk);
+            walk.check(
+                least.0 && least.1 && least.2 > 0.0,
+                &format!("…also in the least window: {:.0} px for the plots", least.2),
+            );
+            walk.size = was;
+            walk.settle();
+            collapse(walk);
+            walk.check(!there(walk).0, "…and are collapsed again");
+        } else if let Some(head) = info {
+            // Its edge is dragged as far as it goes, and to where it is at first, 400 px: narrow windows
+            // left it narrow.
+            let edge = Pos2::new(head.right() + crate::inspector::MARGIN, 500.0);
+            walk.drag(edge, Pos2::new(700.0, 500.0));
+            walk.settle();
+            let far = there(walk);
+            let chat = walk.app.ai.last.close.map_or(0.0, |c| c.right())
+                - walk.app.inspector.head.map_or(0.0, |h| h.right() + crate::inspector::MARGIN);
+            walk.check(
+                far.0 && far.2 < both.2 && far.2 >= width / 3.0 - 60.0 && chat > 400.0,
+                &format!("…and is {chat:.0} px wide at most: {:.0} px for the plots", far.2),
+            );
+            walk.drag(Pos2::new(width - chat, 500.0), Pos2::new(width - 400.0, 500.0));
+            walk.settle();
+        }
+        if let Some(close) = walk.app.ai.last.close {
+            walk.click(close.center(), left);
+        }
+        walk.settle();
+        let after = there(walk);
+        walk.check(
+            (after.0, after.1) == (true, false) && !walk.app.settings.info_collapsed,
+            "…and once it is closed the details are as they were",
+        );
+    }
+    walk.size = before;
+    walk.settle();
+}
+
 /// The AI chat, with a server that says what it is given to: asked for the first time, a series
 /// plotted by it, and that undone.
 fn ai_chat(walk: &mut Walk, series: SeriesKey) {
@@ -4515,13 +4605,13 @@ fn ai_chat(walk: &mut Walk, series: SeriesKey) {
     own.ai = crate::ai::AiSettings { folder: folder.display().to_string(), ..Default::default() };
     walk.app.set_settings(own);
     walk.settle();
-    let button = |walk: &Walk, of| walk.app.rail.buttons.iter().find(|(s, _)| *s == of).copied();
-    if let Some((_, button)) = button(walk, Side::Chat) {
+    chat_beside(walk);
+    if let Some(button) = walk.app.chrome.chat {
         walk.click(button.center(), left);
     }
     let form = walk.app.ai.last.setup.clone();
     walk.check(
-        walk.app.settings.side == Side::Chat && form.is_some() && walk.app.ai.link == Link::Unset,
+        walk.app.settings.chat_open && form.is_some() && walk.app.ai.link == Link::Unset,
         "the AI Chat opens, and asks for a server before it does anything",
     );
     let Ok(fake) = Fake::new() else {
@@ -4542,6 +4632,7 @@ fn ai_chat(walk: &mut Walk, series: SeriesKey) {
 
     walk.act(Action::RemoveAll);
     let id = format!("{}:{}", series.file, series.series.0);
+    fake.aside("This is from the viewer", Answer::reply(api, "One series, plotted", &[]));
     fake.answers([
         Answer::reply(api, "", &[("plot", json!({"series": [id]}))]),
         Answer::reply(api, "It is **plotted**.", &[]),
@@ -4563,20 +4654,37 @@ fn ai_chat(walk: &mut Walk, series: SeriesKey) {
         walk.click(undo.center(), left);
     }
     walk.check(undo.is_some() && walk.app.pane.model.is_empty(), "…and Undo takes it back");
+
+    let title = |walk: &Walk| walk.app.ai.chat.as_ref().map(|c| c.head.title.clone());
+    let named = title(walk);
+    if let Some(chats) = walk.app.ai.last.chats {
+        walk.click(chats.center(), left);
+    }
+    walk.settle();
+    let pencil = walk.app.ai.last.rename.first().copied();
+    if let Some(pencil) = pencil {
+        walk.click(pencil.center(), left);
+    }
+    walk.frame(vec![Event::Text("Mine".into())]);
+    walk.frame(vec![key(egui::Key::Enter)]);
+    walk.settle();
+    walk.check(
+        named.as_deref() == Some("One series, plotted") && title(walk).as_deref() == Some("Mine"),
+        &format!("the chat is named by the model, {named:?}, and then by the user"),
+    );
+    walk.app.ai.act(crate::ai::Act::List(false));
     walk.app.ai.act(crate::ai::Act::New);
     walk.app.set_settings(before);
     walk.settle();
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// The right panel: closed and opened; Shift, Offset and Scale set back one by one; and
+/// The right panel: collapsed and opened; Shift, Offset and Scale set back one by one; and
 /// `bare`, which has no unit, not converted until it is given one in the Issues.
 fn right_panel_sets(walk: &mut Walk, key: SeriesKey, bare: SeriesKey) {
     let left = PointerButton::Primary;
     let stack = walk.app.pane.last.stack;
-    let button =
-        |walk: &Walk| walk.app.rail.buttons.iter().find(|(s, _)| *s == Side::Info).copied();
-    let there = button(walk);
+    let there = walk.app.inspector.collapse;
     // The first line of each panel, the plots' being its bar.
     let heads = |walk: &Walk| {
         let bar = walk.app.pane.last.bar[0];
@@ -4585,24 +4693,23 @@ fn right_panel_sets(walk: &mut Walk, key: SeriesKey, bare: SeriesKey) {
     };
     for open in [false, true] {
         let first = heads(walk);
-        let same = first.iter().flatten().all(|h| Some(*h) == first[0]);
         walk.check(
-            same && first.iter().flatten().count() == if open { 2 } else { 3 },
-            &format!("the first lines of the panels are one line: {first:?}"),
+            first[0].is_some() && first.iter().all(|h| *h == first[0]),
+            &format!("the first lines of the three panels are one line: {first:?}"),
         );
-        if let Some((_, button)) = there {
+        if let Some(button) = walk.app.inspector.collapse {
             walk.click(button.center(), left);
         }
         walk.settle();
         walk.check(
-            there.is_some() && button(walk) == there,
-            "…and the button of the right one stays where it is",
+            there.is_some() && walk.app.inspector.collapse == there,
+            "…and the button that collapses the right one stays where it is",
         );
         let now = walk.app.pane.last.stack;
         let wider = now.width() > stack.width() + 100.0;
         walk.check(
-            (walk.app.settings.side == Side::Info) == open && wider != open,
-            &format!("its button {} the right panel", if open { "opens" } else { "closes" }),
+            walk.app.settings.info_collapsed != open && wider != open,
+            &format!("its button {} the right panel", if open { "opens" } else { "collapses" }),
         );
     }
 

@@ -3,6 +3,7 @@
 
 use llm::{Api, History, ToolSpec};
 
+use super::knowledge::Given;
 use super::store;
 use super::tools::{self, read, Rule};
 use crate::app::App;
@@ -19,8 +20,8 @@ const LANGUAGE: &str = "\n- The viewer is in {language}: its tabs, buttons and s
                         in German with Sie and Ihnen, never with du or dir. A script that you write has its names and \
                         descriptions in English, and in TRANSLATIONS in {language} as well.";
 
-/// The history that a chat begins with.
-pub fn begin(app: &App, api: Api) -> Result<History, String> {
+/// The history that a chat begins with, and what is in it of the knowledge base.
+pub fn begin(app: &App, api: Api) -> Result<(History, Given), String> {
     let folder = app.settings.ai.folder();
     store::prepare(&folder)?;
     let rules = store::rules(&folder)?;
@@ -30,17 +31,17 @@ pub fn begin(app: &App, api: Api) -> Result<History, String> {
     let built = tools::all().filter(|t| on(t.name)).map(tools::Tool::spec);
     let own = app.ai.own.all.iter().filter(|t| on(&t.name)).map(super::own::Own::spec);
     let tools: Vec<ToolSpec> = built.chain(own).collect();
-    Ok(History::new(api, text(app), &tools))
+    let (known, whole) = store::knowledge_told(&folder);
+    Ok((History::new(api, text(app, &known), &tools), Given::at_first(&whole)))
 }
 
 /// What the model is told. The buttons in it have the names that the user sees.
-fn text(app: &App) -> String {
+fn text(app: &App, known: &str) -> String {
     let language = i18n::current().lang;
     let speaks = match language == Lang::ENGLISH {
         true => String::new(),
         false => LANGUAGE.replace("{language}", language.is().english),
     };
-    let known = store::knowledge_told(&app.settings.ai.folder());
     PROMPT
         .replace("{date}", &super::today())
         .replace("{language}", &speaks)
@@ -51,7 +52,7 @@ fn text(app: &App) -> String {
         .replace("{options}", tr!("chrome-options"))
         .replace("{python}", &python(app))
         .replace("{scripts}", &i18n::in_english(|| read::scripts_in_short(app)))
-        .replace("{knowledge}", &known)
+        .replace("{knowledge}", known)
         .trim()
         .to_owned()
 }

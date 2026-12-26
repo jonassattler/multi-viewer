@@ -190,7 +190,11 @@ pub fn about(ui: &mut Ui, app: &App, id: FileId, acts: &mut Vec<Action>) {
         if ui.add(carbon::Button::ghost(name).size(carbon::Size::Sm)).hint(hint).clicked() {
             match saved {
                 true => acts.push(Action::ReviewScript(mark.script.clone())),
-                false => acts.extend(key.map(|key| Action::Select(Selection::Series(key)))),
+                // It is among the details, which may be collapsed beside the chat.
+                false => {
+                    acts.extend(key.map(|key| Action::Select(Selection::Series(key))));
+                    acts.push(Action::CollapseInfo(false));
+                }
             }
             ui.close();
         }

@@ -60,15 +60,9 @@ chrome-status-kpis =
             [one] 1 KPI result
            *[other] {$n} KPI results
         }
-chrome-rail-info = Info: the details of what is selected
-chrome-rail-chat = AI Chat: ask about the data, and have the viewer worked
-chrome-rail-close = Close this panel
-chrome-rail-waits =
-        {$hint}
-        It waits for you
-chrome-rail-works =
-        {$hint}
-        It is at work
+chrome-chat = Ask about the data, and have the viewer worked
+chrome-chat-waits = It waits for you
+chrome-chat-works = It is at work
 chrome-tab-time-series = Time Series
     .hint = The plots
 chrome-tab-map = Geospatial
