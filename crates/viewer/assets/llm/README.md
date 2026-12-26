@@ -59,7 +59,7 @@ It is read when a chat begins, but for `"ask"` and `"allow"`, which count at onc
 
 ## Tools of your own
 
-A Python file in `tools/`. It runs in a process of its own, with the Python that is set in Options > Post Processing, whenever the AI calls it:
+A Python file in `tools/`. It runs in a process of its own, with the Python that is set in Options > Post Processing Settings, whenever the AI calls it:
 
 ```python
 """Looks up a part number in our list. Returns its name and its supplier."""

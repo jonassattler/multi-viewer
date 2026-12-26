@@ -1529,8 +1529,8 @@ fn geospatial(walk: &mut Walk, dir: &Path) {
     walk.check(walk.app.geo.shown().is_empty(), "closed files leave no path");
 }
 
-/// Options ▸ Maps by clicks: a map is copied, shown under a path, renamed and deleted while it is
-/// shown; one is used where it is; and all are cleared, but for the files they came from.
+/// Options ▸ Geospatial Settings by clicks: a map is copied, shown under a path, renamed and deleted
+/// while it is shown; one is used where it is; and all are cleared, but for the files they came from.
 fn maps(walk: &mut Walk, dir: &Path) {
     let left = PointerButton::Primary;
     let before = walk.app.notices.len();
@@ -1577,8 +1577,25 @@ fn maps(walk: &mut Walk, dir: &Path) {
     walk.check(
         dialog.as_ref().and_then(|g| g.rect).is_some_and(|r| window.contains_rect(r))
             && dialog.is_some_and(|g| g.rows.is_empty() && g.add.is_some()),
-        "Options > Maps opens its dialog, which lists none",
+        "Options > Geospatial Settings opens its dialog, which lists none",
     );
+    // The other page: roads are merged, or not, and that is kept.
+    let page = |walk: &mut Walk, n: usize| {
+        let at = geom(walk).pages.get(n).copied();
+        click(walk, at);
+    };
+    page(walk, 1);
+    let merge = geom(walk).merge;
+    let is = |walk: &Walk| walk.app.settings.merge_roads;
+    let was = is(walk);
+    click(walk, merge.map(|r| r.with_max_x(r.left() + 16.0)));
+    let off = is(walk);
+    click(walk, merge.map(|r| r.with_max_x(r.left() + 16.0)));
+    walk.check(
+        merge.is_some() && geom(walk).add.is_none() && [was, off, is(walk)] == [true, false, true],
+        "Map Settings has the merging of roads, which is on, and is switched off and on",
+    );
+    page(walk, 0);
     let town = dir.join("made_up.mbtiles");
     walk.act(Action::AddMap(town.clone(), true));
     let size = |path: &Path| std::fs::metadata(path).map_or(0, |m| m.len());
@@ -2556,6 +2573,21 @@ fn about_menu(walk: &mut Walk) {
     walk.settle();
 }
 
+/// Where an entry of the menu of scripts is, which is opened down to it: in that itself, or in the
+/// folder of the Standard Tools.
+fn in_menu(walk: &mut Walk, name: &str) -> Option<Pos2> {
+    let at = |walk: &Walk, name: &str| {
+        let items = &walk.app.post.last.items;
+        items.iter().find(|(text, _)| text == name).map(|(_, rect)| *rect)
+    };
+    if at(walk, name).is_none() {
+        let folder = at(walk, tr!("post-standard"))?;
+        walk.frame(vec![Event::PointerMoved(folder.center())]);
+        walk.settle();
+    }
+    at(walk, name).map(|rect| rect.center())
+}
+
 /// A series processed with a script, by clicks: the dialog that names the Python and the
 /// folder, the examples written there from the menu of the series' icon, the result listed and
 /// plotted, its settings, a result of the result, and the ×.
@@ -2578,7 +2610,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.click(item.center(), left);
     }
     let opened = walk.app.post.draft.is_some() && !egui::Popup::is_any_open(&walk.ctx);
-    walk.check(opened, "Options › Post Processing opens its dialog and closes the menu");
+    walk.check(opened, "Options › Post Processing Settings opens its dialog and closes the menu");
     for (text, python_field) in [(folder.display().to_string(), false), (python.clone(), true)] {
         let Some(g) = walk.app.post.last.dialog.clone() else { continue };
         walk.click(if python_field { g.python } else { g.folder }.center(), left);
@@ -2625,17 +2657,12 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
             let row = walk.app.tree.drawn.rows.iter().find(|(of, _)| *of == key.into());
             let Some((_, row)) = row.copied() else { return false };
             walk.click(row.center(), left);
-            // The lines of the one before stay for as long as a second click may follow.
-            for _ in 0..30 {
-                walk.frame(vec![]);
-            }
             let adds = walk.app.post.last.adds.clone();
             let Some((_, add)) = adds.first() else { return false };
             walk.click(add.center(), left);
         }
-        let items = walk.app.post.last.items.clone();
-        let Some((_, r)) = items.iter().find(|(text, _)| text == item) else { return false };
-        walk.click(r.center(), left);
+        let Some(at) = in_menu(walk, item) else { return false };
+        walk.click(at, left);
         true
     };
     let finish = |walk: &mut Walk| {
@@ -2654,6 +2681,9 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.frame(vec![key(egui::Key::Escape)]);
         return finish(walk);
     }
+    let folder_is = walk.app.post.last.items.iter().any(|(name, _)| name == tr!("post-standard"));
+    walk.check(folder_is, "the menu under a series has their folder, though there is no other");
+    in_menu(walk, &called(walk, "timeseries/Standard Tools/clean"));
     let names: Vec<String> = walk.app.post.scripts().iter().map(|s| s.name.to_string()).collect();
     let is_script = |(name, _): &&(&str, &str)| name.ends_with(".py") && !name.contains("/_");
     let scripts = crate::post::STANDARD.iter().filter(is_script).count();
@@ -2817,7 +2847,11 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let ran = from_chip(
         walk,
         source,
-        &[tr!("chrome-post"), &called(walk, "timeseries/Standard Tools/clean")],
+        &[
+            tr!("chrome-post"),
+            tr!("post-standard"),
+            &called(walk, "timeseries/Standard Tools/clean"),
+        ],
     );
     let made = walk.app.post.results.last().map(|d| d.key()).unwrap_or(source);
     walk.check(
@@ -2940,11 +2974,8 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     if let Some((_, rect)) = adds.get(1) {
         walk.click(rect.center(), left);
     }
-    let items = walk.app.post.last.items.clone();
-    if let Some((_, rect)) =
-        items.iter().find(|(name, _)| *name == called(walk, "analysis/Standard Tools/spectrum"))
-    {
-        walk.click(rect.center(), left);
+    if let Some(at) = in_menu(walk, &called(walk, "analysis/Standard Tools/spectrum")) {
+        walk.click(at, left);
     }
     let made = |walk: &Walk, n: usize| {
         let d = walk.app.post.results.get(n)?;
@@ -2968,12 +2999,18 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         &format!("…and a spectrum picked there is plotted, with its name in its color: {says:?}"),
     );
 
-    // The dialog of Start Postprocessing: nothing is made before Add.
+    // The dialog of Detailed Post Processing: nothing is made before Add.
     walk.act(Action::DeriveDialog(source.into(), None));
     let script = |walk: &Walk, key: &str| {
         let geom = walk.app.post.last.derive.as_ref()?;
         geom.list.scripts.iter().find(|(of, _)| of == key).map(|(_, rect)| rect.center())
     };
+    // Of its kind alone, for it to be in sight: there are more scripts than the list has room for.
+    let kinds = walk.app.post.last.derive.as_ref().map(|geom| geom.list.kinds.clone());
+    let mut kinds = kinds.into_iter().flatten();
+    if let Some((_, rect, _)) = kinds.find(|(k, ..)| *k == crate::post::ScriptKind::Analysis) {
+        walk.click(rect.center(), left);
+    }
     if let Some(at) = script(walk, "analysis/Standard Tools/histogram") {
         walk.click(at, left);
     }
@@ -2984,7 +3021,7 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let histogram = made(walk, 1);
     walk.check(
         before == 1 && histogram.is_some(),
-        "Start Postprocessing makes a histogram once Add is pressed, and not before",
+        "Detailed Post Processing makes a histogram once Add is pressed, and not before",
     );
     let Some(histogram) = histogram else { return };
 
@@ -3057,11 +3094,8 @@ fn kpis(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     if let Some((_, rect)) = adds.first() {
         walk.click(rect.center(), left);
     }
-    let items = walk.app.post.last.items.clone();
-    if let Some((_, rect)) =
-        items.iter().find(|(name, _)| *name == called(walk, "kpi/Standard Tools/statistics"))
-    {
-        walk.click(rect.center(), left);
+    if let Some(at) = in_menu(walk, &called(walk, "kpi/Standard Tools/statistics")) {
+        walk.click(at, left);
     }
     // The other one is in a unit that does not convert into that of the first.
     walk.act(Action::AddResult(other.into(), "kpi/Standard Tools/statistics".into()));

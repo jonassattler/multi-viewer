@@ -402,13 +402,15 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         if open_units {
             ui.close();
         }
-        let maps_item = carbon::menu_item(ui, tr!("chrome-maps")).hint(tr!("chrome-maps.hint"));
+        let maps_item =
+            carbon::menu_item(ui, tr!("chrome-geo-settings")).hint(tr!("chrome-geo-settings.hint"));
         last.maps_item = Some(maps_item.rect);
         open_maps = maps_item.clicked();
         if open_maps {
             ui.close();
         }
-        let post_item = carbon::menu_item(ui, tr!("chrome-post")).hint(tr!("chrome-post.hint"));
+        let post_item = carbon::menu_item(ui, tr!("chrome-post-settings"))
+            .hint(tr!("chrome-post-settings.hint"));
         last.post_item = Some(post_item.rect);
         open_post = post_item.clicked();
         if open_post {

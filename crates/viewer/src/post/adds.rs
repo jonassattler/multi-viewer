@@ -3,11 +3,10 @@
 //!
 //! Where the lines of the row that was selected before are above it, the list is scrolled by as much
 //! as they were, so that what is clicked stays under the pointer. Where it cannot be scrolled so far
-//! the row moves up, but only once a second click would not be on it any more.
+//! the row moves up at once. A second click right after the first is meant for it all the same, and
+//! not for what is under the pointer by then.
 
-use std::time::Duration;
-
-use egui::{vec2, CornerRadius, Id, Rect, Sense, Ui, Vec2};
+use egui::{vec2, CornerRadius, Id, Pos2, Rect, Sense, Ui, Vec2};
 
 use super::ui::script_menu;
 use super::{MadeOf, ScriptKind};
@@ -16,9 +15,8 @@ use crate::carbon::{self, Hint, Icon};
 use crate::tr;
 use crate::tree::{Row, MARK_W, ROW_H};
 
-/// How long after a click a second one may still be meant for the same row, a little more than egui
-/// has it: until then the row stays where it is.
-const TWICE: f64 = 0.35;
+/// How near to the first click a second one is to be, to either side.
+const BY: f32 = 6.0;
 
 /// What is around the icon and the name of what can be added.
 const PAD: f32 = 2.0;
@@ -39,12 +37,21 @@ struct Open {
 #[derive(Clone, Debug, Default)]
 pub struct Adds {
     open: Option<Open>,
-    /// What was selected and has none yet, and when it gets them.
-    next: Option<(MadeOf, f64)>,
-    /// When all of what was opened is to be in sight.
-    reveal: Option<f64>,
+    /// Whether all of what was opened is to be brought into sight.
+    reveal: bool,
+    /// What went from under the pointer when it was clicked.
+    left: Option<Left>,
     /// Whether the pointer is on the row or on one of its lines.
     lit: bool,
+}
+
+/// Where a row was clicked that is not there any more, and until when a second click there is meant
+/// for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Left {
+    of: MadeOf,
+    at: Pos2,
+    until: f64,
 }
 
 /// What is in a line of the list.
@@ -140,29 +147,54 @@ impl Adds {
             let row = row.or_else(|| row_of(of))?;
             Some(Open { of, row, lines: lines_of(ui, app, &rows[row], wide) })
         });
-        self.change(was, is, seen, ui.input(|i| i.time))
+        let (to, moves) = self.change(was, is, seen);
+        if moves {
+            self.leaves(ui);
+        }
+        to
     }
 
-    /// Have the lines of another row, now or in a while.
-    fn change(&mut self, was: Option<Open>, is: Option<Open>, seen: Seen, now: f64) -> Option<f32> {
-        let next = is.as_ref().map(|open| open.of);
-        if was.as_ref().map(|open| open.of) == next {
-            (self.open, self.next) = (is, None);
-            return None;
+    /// Have the lines of another row, and say how far the list is to be scrolled for that, and whether
+    /// the row is somewhere else even so.
+    fn change(&mut self, was: Option<Open>, is: Option<Open>, seen: Seen) -> (Option<f32>, bool) {
+        if was.as_ref().map(|open| open.of) == is.as_ref().map(|open| open.of) {
+            self.open = is;
+            return (None, false);
         }
         // Of what is above it so much goes.
         let above = was.as_ref().filter(|was| is.as_ref().is_some_and(|is| was.row < is.row));
         let gone = above.map_or(0, |was| was.lines.len()) as f32 * ROW_H;
-        if let Some(of) = next.filter(|_| gone > seen.offset) {
-            let at = self.next.filter(|(which, _)| *which == of).map_or(now + TWICE, |(_, at)| at);
-            if now < at {
-                (self.open, self.next) = (was, Some((of, at)));
-                return None;
-            }
+        self.reveal = is.is_some();
+        self.open = is;
+        ((gone > 0.0).then_some((seen.offset - gone).max(0.0)), gone > seen.offset)
+    }
+
+    /// The row that is open goes from where the pointer is: for as long as a second click may follow,
+    /// it is still there for that.
+    fn leaves(&mut self, ui: &Ui) {
+        let delay = ui.options(|o| o.input_options.max_double_click_delay);
+        let at = ui.input(|i| i.pointer.latest_pos());
+        let left = self.open.as_ref().zip(at);
+        let until = ui.input(|i| i.time) + delay;
+        self.left = left.map(|(open, at)| Left { of: open.of, at, until });
+    }
+
+    /// What was clicked twice, though it is somewhere else by now. To be asked over the rows once these
+    /// are drawn: what is under the pointer then is not what was meant.
+    pub fn twice(&mut self, ui: &Ui) -> Option<MadeOf> {
+        let left = self.left?;
+        let there = Rect::from_center_size(left.at, Vec2::splat(2.0 * BY));
+        let (now, at) = ui.input(|i| (i.time, i.pointer.latest_pos()));
+        if now > left.until || !at.is_some_and(|at| there.contains(at)) {
+            self.left = None;
+            return None;
         }
-        self.reveal = is.is_some().then_some(now + TWICE);
-        (self.open, self.next) = (is, None);
-        (gone > 0.0).then_some((seen.offset - gone).max(0.0))
+        let response = ui.interact(there, Id::unique("clicked and gone"), Sense::click());
+        let twice = response.double_clicked();
+        if twice {
+            self.left = None;
+        }
+        twice.then_some(left.of)
     }
 
     /// How many lines the list has with so many rows.
@@ -196,21 +228,19 @@ impl Adds {
         if egui::Popup::is_any_open(ui.ctx()) || ui.input(|i| i.pointer.any_down()) {
             return None;
         }
-        let now = ui.input(|i| i.time);
-        let next = [self.next.map(|(_, at)| at), self.reveal].into_iter().flatten();
-        if let Some(at) = next.reduce(f64::min).filter(|at| *at > now) {
-            ui.ctx().request_repaint_after(Duration::from_secs_f64(at - now));
-        }
-        if self.reveal? > now {
+        if !std::mem::take(&mut self.reveal) {
             return None;
         }
-        self.reveal = None;
         let open = self.open.as_ref()?;
         let row = open.row as f32 * ROW_H;
         // Not where the row itself is out of sight: it was selected in a plot.
         let bottom = row + (1 + open.lines.len()) as f32 * ROW_H;
         let sees = row >= seen.offset - ROW_H && row < seen.offset + seen.tall;
-        (sees && bottom > seen.offset + seen.tall).then_some(bottom - seen.tall)
+        let to = (sees && bottom > seen.offset + seen.tall).then_some(bottom - seen.tall);
+        if to.is_some() && self.left.is_none() {
+            self.leaves(ui);
+        }
+        to
     }
 
     /// Draw one of the lines, in line with what was made from the same.
@@ -331,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_clicked_stays_where_it_is_as_long_as_it_may_be_clicked_twice() {
+    fn what_is_clicked_is_open_at_once_and_stays_where_it_can() {
         for from in [0.0, 10.0, 1.5 * ROW_H, 9.0 * ROW_H] {
             let none = || open(7, 0);
             for (a, b) in [
@@ -345,20 +375,15 @@ mod tests {
                 let row = b.as_ref().unwrap().row;
                 let before = top(&adds, row, from);
                 let seen = Seen { offset: from, tall: 200.0 };
-                let mut offset = from;
-                for now in [1.0, 1.0 + TWICE / 2.0] {
-                    let was = adds.open.clone();
-                    offset = adds.change(was, b.clone(), seen, now).unwrap_or(offset);
-                    assert_eq!(top(&adds, row, offset), before, "{a:?} from {from}");
-                }
-                // It is open by then, wherever it can stay, and everywhere a little later.
+                let (to, moves) = adds.change(a.clone(), b.clone(), seen);
+                assert_eq!(adds.open, b, "{a:?} from {from}");
+                // What the list cannot be scrolled by the row moves, and that is said.
                 let stays = row == 3 || a.is_none() || from >= 2.0 * ROW_H;
-                assert_eq!(adds.open == b, stays);
-                let was = adds.open.clone();
-                offset = adds.change(was, b.clone(), seen, 1.1 + TWICE).unwrap_or(offset);
-                assert_eq!((&adds.open, adds.next), (&b, None));
-                let moved = before - top(&adds, row, offset);
+                let moved = before - top(&adds, row, to.unwrap_or(from));
                 assert_eq!(moved, if stays { 0.0 } else { 2.0 * ROW_H - from });
+                assert_eq!(moves, !stays);
+                // Nothing comes after that.
+                assert_eq!(adds.change(b.clone(), b.clone(), seen), (None, false));
             }
         }
     }

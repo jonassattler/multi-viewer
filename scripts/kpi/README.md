@@ -34,7 +34,7 @@ def process(series):
 | `INPUT = "file"` | The whole file, the `dataset` of the other scripts |
 
 Such a script is offered under the row of a series, of a group or of a file. In the *KPIs* tab click
-that; everywhere else a right click has *Start Postprocessing*.
+that; everywhere else a right click has *Detailed Post Processing*.
 
 Of a group there is what `dataset.groups` has of it, and this:
 

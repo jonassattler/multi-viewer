@@ -1078,6 +1078,15 @@ pub fn paint_chevron(painter: &Painter, centre: Pos2, turn: f32, colour: Color32
     painter.line(vec![at(-4.5, -2.25), at(0.0, 2.25), at(4.5, -2.25)], Stroke::new(1.5, colour));
 }
 
+/// The caret of a tree view, pointing down at `turn` 0 and turned clockwise by `turn` radians: that of
+/// [`Icon::CaretDown`], which cannot be turned.
+pub fn paint_caret(painter: &Painter, centre: Pos2, turn: f32, colour: Color32) {
+    let (sin, cos) = turn.sin_cos();
+    let at = |x: f32, y: f32| centre + vec2(x * cos - y * sin, x * sin + y * cos);
+    let corners = vec![at(-4.0, -2.5), at(4.0, -2.5), at(0.0, 2.5)];
+    painter.add(Shape::convex_polygon(corners, colour, Stroke::NONE));
+}
+
 /// How a column of a table is sorted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sorting {

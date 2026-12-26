@@ -42,9 +42,9 @@ another `NAME`; it finds the `_shared.py` that it imports if you copy that as we
 
 ## Setting it up
 
-Choose the Python that runs the scripts, and this folder, under *Options ▸ Post Processing*. That
-Python needs numpy; whatever else your scripts import, install there. The Standard Tools need numpy
-only.
+Choose the Python that runs the scripts, and this folder, under *Options ▸ Post Processing Settings*.
+That Python needs numpy; whatever else your scripts import, install there. The Standard Tools need
+numpy only.
 
 ## A first script
 
@@ -64,8 +64,8 @@ def process(series, seconds):
 ```
 
 Save it and click a series: under it is what can be made of it in the tab that is open, and the new
-script is in the menu of *Time Series*. *Start Postprocessing*, in the same menu and with a right click
-on a series, shows all scripts that take it, and has their settings and an alias set before anything
+script is in the menu of *Time Series*. *Detailed Post Processing*, in the same menu and with a right
+click on a series, shows all scripts that take it, and has their settings and an alias set before anything
 is made. It finds them by what is said in them, too, so a good description is worth its while.
 
 ## What a script declares
@@ -83,7 +83,7 @@ is made. It finds them by what is said in them, too, so a good description is wo
 
 What a script with `AI_GENERATED` makes has an AI label wherever it is shown, and so has what is made
 of that. Once you have checked the script, switch *AI-Generated* off under *Options ▸ Post
-Processing*, or delete the line. Its results stay as they are.
+Processing Settings*, or delete the line. Its results stay as they are.
 
 Write `NAME`, `INPUT`, `ATTACH`, `SETTINGS` and `TRANSLATIONS` as plain values. Where they are calculated the script has
 to be imported before it can be listed, and with it everything that it imports.
@@ -304,8 +304,8 @@ def process(series, pieces):
 
 ## After a change
 
-*Reload Scripts*, in the menus of the scripts, reads the folders again, as opening such a menu does.
-Only the results of scripts that changed are made anew, or whose `_helper.py` did.
+*Reload Scripts*, under *Options ▸ Post Processing Settings*, reads the folders again, as opening a menu
+of scripts does. Only the results of scripts that changed are made anew, or whose `_helper.py` did.
 
-*Restart Python* is for what was installed or changed outside of these folders. It imports everything
-again and makes every result anew.
+*Restart Python*, in the same place, is for what was installed or changed outside of these folders. It
+imports everything again and makes every result anew.

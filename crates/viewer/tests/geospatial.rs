@@ -1997,6 +1997,58 @@ fn a_road_that_is_taken_there_and_back_is_one_with_the_marks_on_it() {
         assert!((at.y - line).abs() < 0.1, "at {t}: {at} is not on {line}");
         assert!((at.x - there(&run, t).x).abs() < 1.5);
     }
+    // Where that is switched off each is where it was recorded.
+    run.act(Action::MergeRoads(false));
+    for t in [45.0, 145.0] {
+        let (at, t) = mark(&mut run, t);
+        assert!(at.distance(there(&run, t)) < 1.5, "at {t}: {at} {}", there(&run, t));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_road_is_one_line_wherever_it_is_seen_or_nowhere() {
+    // There and back, as far apart as lanes and what a receiver is off by: from 2 to 9 metres, the
+    // most of it at the beginning and at the end of the road.
+    let way = |k: f64| {
+        let s = 1.0 - (2.0 * k - 1.0).abs();
+        let apart = 5.5 + 3.5 * (s * std::f64::consts::TAU).cos();
+        [800.0 * s, if k < 0.5 { 0.0 } else { apart }]
+    };
+    let path = over_ground("lanes", way);
+    let mut run = Run::new();
+    let file = run.app.open(path.clone());
+    run.settle();
+    let clock = run.series(file, None, "clock");
+    run.map_of(clock);
+    let of = run.place(clock, Kind::LatLon);
+    run.act(Action::AddToMap(vec![clock]));
+    let track = run.app.geo.track(&of).unwrap().clone();
+    let pane = run.app.map.last.pane.unwrap();
+    let turns = track.at(100.0).unwrap();
+    let mut were = Vec::new();
+    for _ in 0..14 {
+        let turns = run.app.map.on_screen(turns).unwrap();
+        // How far the marks of the way back are from the way there, on the screen.
+        let mut lines = Vec::new();
+        for i in 0..=40 {
+            let t = 104.0 + 92.0 * f64::from(i) / 40.0;
+            let at = track.at(t).unwrap();
+            let [is, there] = [at, [at[0], 54.0]].map(|at| run.app.map.on_screen(at).unwrap());
+            // Where it turns round the two lines go from one to the other.
+            if pane.shrink(30.0).contains(is) && is.distance(turns) > 70.0 {
+                lines.push((is.y + run.app.map.moved(&of, t).y - there.y, is.y - there.y));
+            }
+        }
+        assert!(lines.len() > 2, "{lines:?}");
+        let one = lines.iter().all(|(is, _)| is.abs() < 1.0);
+        let two = lines.iter().all(|(is, was)| (is - was).abs() < 0.01);
+        assert!(one || two, "{lines:?}");
+        were.push(one);
+        run.wheel(pane.center(), 1.0);
+    }
+    assert!(were[0] && !were[13], "one from far off, two from near by: {were:?}");
+    assert_eq!(were.windows(2).filter(|w| w[0] != w[1]).count(), 1, "{were:?}");
     std::fs::remove_file(path).unwrap();
 }
 

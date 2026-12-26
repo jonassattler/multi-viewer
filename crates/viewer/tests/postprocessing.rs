@@ -5,13 +5,14 @@
 //! usual one. Without either they are skipped, and say so.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Pos2, RawInput, Rect, Vec2};
 use multi_viewer::ai::{label, AiSettings};
 use multi_viewer::app::{Action, App, Selection, SeriesData, Transform};
-use multi_viewer::export::{Look, Studio};
+use multi_viewer::carbon;
+use multi_viewer::export::{Board, Look, Studio};
 use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::geo::{guess::guess, Kind};
 use multi_viewer::i18n::{Lang, Pick};
@@ -100,6 +101,17 @@ impl Rig {
         self.frame_with(vec![egui::Event::PointerMoved(at)]);
         self.frame();
         self.frame();
+    }
+
+    fn click(&mut self, at: Pos2) {
+        self.hover(at);
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            let modifiers = egui::Modifiers::NONE;
+            let event = egui::Event::PointerButton { pos: at, button, pressed, modifiers };
+            self.frame_with(vec![event]);
+        }
+        self.settle();
     }
 
     fn frame_with(&mut self, events: Vec<egui::Event>) {
@@ -1733,6 +1745,86 @@ fn highlights_are_on_the_path_of_their_series_where_it_was_at_the_time() {
     assert_eq!(rig.app.map.last.highlights.len(), 3);
 }
 
+const THREE_TIMES: &str = r#"
+NAME = "Three times"
+
+def process(series):
+    return [{"x": (30.0, 50.0), "label": "There"}, {"x": (130.0, 150.0), "label": "Back"}]
+"#;
+
+#[test]
+fn highlights_on_the_map_are_over_all_of_it_and_on_their_side_of_the_road() {
+    let scripts = [("highlights/three.py", THREE_TIMES)];
+    let Some(mut rig) = Rig::new("three times", &scripts) else { return };
+    // A road to the east that is driven there, back, and there once more, 100 s each: what is
+    // highlighted of the first time has all of the third one on it.
+    let time: Vec<f64> = (0..3000).map(|i| f64::from(i) * 0.1).collect();
+    let far = |t: f64| 1.0 - ((t / 100.0).rem_euclid(2.0) - 1.0).abs();
+    let across = 111_194.9 * 54f64.to_radians().cos();
+    let lon: Vec<f64> = time.iter().map(|t| 8.0 + 800.0 * far(*t) / across).collect();
+    let lat: Vec<f64> = time.iter().map(|t| 54.0 + (t / 7.0).sin() / 111_194.9).collect();
+    let mut file = hdf5_pure::FileBuilder::new();
+    for (name, values) in
+        [("time", &time), ("latitude", &lat), ("longitude", &lon), ("clock", &time)]
+    {
+        file.create_dataset(name).with_f64_data(values);
+    }
+    let path = rig.folder.join("road.h5");
+    std::fs::write(&path, file.finish().unwrap()).unwrap();
+    let file = rig.app.open(path);
+    rig.settle();
+    let ds = rig.app.dataset(file).unwrap().clone();
+    let clock = ds.series.iter().find(|s| s.name == "clock").unwrap();
+    let (key, base) = (SeriesKey { file, series: clock.id }, clock.time_base);
+    let found = guess(&ds, base, Kind::LatLon, |s| s.unit.clone());
+    rig.act(Action::SetPosition(file, base, found, true));
+    rig.act(Action::Plot(key));
+    rig.act(Action::ShowTab(Tab::Geospatial));
+    rig.run(key, "highlights/three");
+
+    // How many rows of the picture above and below the road are in a colour, in the column where it
+    // was at a time.
+    let of = rig.app.path_of(key).unwrap();
+    let ink = carbon::tokens(rig.app.dark).post_highlight;
+    let ground = carbon::tokens(rig.app.dark).background;
+    let seen = |rig: &mut Rig, t: f64, ink: egui::Color32| -> [usize; 2] {
+        rig.app.export.board = Arc::new(Mutex::new(Board::Own(None)));
+        rig.act(Action::CopyMap);
+        let board = rig.app.export.board.lock().unwrap();
+        let Board::Own(Some(([w, h], bytes))) = &*board else { panic!("nothing was copied") };
+        let track = rig.app.geo.track(&of).unwrap();
+        let at = rig.app.map.on_screen(track.at(t).unwrap()).unwrap() + rig.app.map.moved(&of, t);
+        let pane = rig.app.map.last.pane.unwrap();
+        let part = (at - pane.min) / pane.size();
+        let (x, y) = ((part.x * *w as f32) as usize, (part.y * *h as f32) as usize);
+        let is = |y: &usize| {
+            let pixel = &bytes[4 * (y * w + x)..][..3];
+            pixel.iter().zip([ink.r(), ink.g(), ink.b()]).all(|(a, b)| a.abs_diff(b) < 6)
+        };
+        let near = 60 * h / pane.height() as usize;
+        [(y - near..y).filter(is).count(), (y..y + near).filter(is).count()]
+    };
+    // The path alone: around it, and over the line of the other times.
+    let [above, below] = seen(&mut rig, 40.0, ink);
+    assert!(above > 1 && below > 1, "{above} above and {below} below");
+    assert_eq!(seen(&mut rig, 90.0, ink), [0, 0], "nothing is highlighted there");
+
+    // With a series beside it: around that, which is right of the way it went.
+    rig.act(Action::AddToMap(vec![key]));
+    let [above, below] = seen(&mut rig, 45.0, ink);
+    assert!(below > above && below > 1, "there: {above} above and {below} below");
+    let [above, below] = seen(&mut rig, 135.0, ink);
+    assert!(above > below && above > 1, "back: {above} above and {below} below");
+
+    // Where the plots show another time it is faint, as the path is.
+    rig.app.pane.x_view = Some([210.0, 290.0]);
+    rig.app.pane.x_follow = false;
+    rig.settle();
+    assert_eq!(seen(&mut rig, 45.0, ink), [0, 0]);
+    let [_, below] = seen(&mut rig, 45.0, ground.lerp_to_gamma(ink, 0.35));
+    assert!(below > 1, "{below}");
+}
+
 #[test]
 fn a_picture_has_the_highlights_if_it_is_to_have_them() {
     let scripts = [("sine.py", SINE), ("highlights/marks.py", MARKS)];
@@ -1844,16 +1936,6 @@ fn the_menu_of_scripts_has_their_folders() {
     rig.act(Action::ReloadScripts);
     let key = rig.series(0);
     rig.act(Action::Select(Selection::Series(key)));
-    let click = |rig: &mut Rig, at: Pos2| {
-        rig.hover(at);
-        for pressed in [true, false] {
-            let button = egui::PointerButton::Primary;
-            let modifiers = egui::Modifiers::NONE;
-            let event = egui::Event::PointerButton { pos: at, button, pressed, modifiers };
-            rig.frame_with(vec![event]);
-        }
-        rig.settle();
-    };
     let items = |rig: &Rig| -> Vec<String> {
         rig.app.post.last.items.iter().map(|(name, _)| name.clone()).collect()
     };
@@ -1863,7 +1945,7 @@ fn the_menu_of_scripts_has_their_folders() {
     };
     // Right below it, as it is selected.
     let (_, add) = rig.app.post.last.adds[0];
-    click(&mut rig, add.center());
+    rig.click(add.center());
     let shown = items(&rig);
     assert!(shown.starts_with(&["Double".into(), "axles".into()]), "{shown:?}");
     let folder = at(&rig, "axles");
@@ -1877,10 +1959,57 @@ fn the_menu_of_scripts_has_their_folders() {
     let folder = at(&rig, "front");
     rig.hover(folder);
     let triple = at(&rig, "Triple");
-    click(&mut rig, triple);
+    rig.click(triple);
     let made = rig.app.post.results.last().expect("a result");
     assert_eq!(made.script, "timeseries/axles/front/triple");
     assert!(!egui::Popup::is_any_open(&rig.ctx), "all of the menus are closed");
+}
+
+#[test]
+fn a_folder_is_in_the_menu_though_there_is_nothing_beside_it() {
+    let Some(mut rig) = Rig::new("only standard", &[]) else { return };
+    rig.act(Action::AddStandard);
+    let key = rig.series(0);
+    rig.act(Action::Select(Selection::Series(key)));
+    let items = |rig: &Rig| -> Vec<String> {
+        rig.app.post.last.items.iter().map(|(name, _)| name.clone()).collect()
+    };
+    let (_, add) = rig.app.post.last.adds[0];
+    rig.click(add.center());
+    // What is there to set the scripts up is in one dialog.
+    let last = ["Detailed Post Processing", "Open Scripts Folder", "Post Processing Settings…"];
+    assert_eq!(items(&rig), [&["Standard Tools"], &last[..]].concat());
+    let at = |rig: &Rig, name: &str| {
+        let all = &rig.app.post.last.items;
+        all.iter().find(|(n, _)| n == name).map(|(_, r)| r.center()).expect("an item")
+    };
+    let folder = at(&rig, "Standard Tools");
+    rig.hover(folder);
+    assert!(items(&rig).contains(&"Clean".to_owned()), "{:?}", items(&rig));
+
+    let settings = at(&rig, "Post Processing Settings…");
+    rig.click(settings);
+    let dialog = |rig: &Rig| rig.app.post.last.dialog.clone().expect("the dialog");
+    // Python starts again, and the scripts are read again.
+    let made = rig.run(key, "timeseries/Standard Tools/clean");
+    let count = |rig: &Rig| rig.app.post.counted().scripts;
+    let before = count(&rig);
+    rig.click(dialog(&rig).restart.center());
+    assert!(count(&rig) > before && rig.result(made).failure.is_none(), "everything is made anew");
+    std::fs::write(rig.folder.join("timeseries/double.py"), DOUBLE).unwrap();
+    let there = |rig: &Rig| {
+        let listed = dialog(rig).list.scripts.iter().any(|(key, _)| key == "timeseries/double");
+        [listed, rig.app.post.script("timeseries/double").is_some()]
+    };
+    assert_eq!(there(&rig), [false; 2]);
+    rig.click(dialog(&rig).reload.center());
+    assert_eq!(there(&rig), [true; 2]);
+    // Not of a folder that is only written there: that is not in force.
+    rig.app.post.draft.as_mut().unwrap().folder = "/nowhere".to_owned();
+    std::fs::remove_file(rig.folder.join("timeseries/double.py")).unwrap();
+    rig.settle();
+    rig.click(dialog(&rig).reload.center());
+    assert!(rig.app.post.script("timeseries/double").is_some());
 }
 
 #[test]

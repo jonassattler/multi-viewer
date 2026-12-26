@@ -1,4 +1,4 @@
-//! What *Start Postprocessing* opens: which scripts take a series, what each does, and its settings,
+//! What *Detailed Post Processing* opens: which scripts take a series, what each does, and its settings,
 //! range and alias, all set before anything is made.
 
 use egui::{vec2, CornerRadius, Rect, RichText, Sense, Ui, UiBuilder, Vec2};

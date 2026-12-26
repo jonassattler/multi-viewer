@@ -31,7 +31,7 @@ use tsmodel::{Pass, Stay, Track};
 
 use super::bands::{self, Band, Bands, Ground};
 use super::earth::Earth;
-use super::highlights::{self, around_bands};
+use super::highlights;
 use super::line::{Line, OnMap};
 use super::{dialog, length_unit, path_menu, Kind, PathKey, PathState};
 use crate::app::{Action, App, Selection};
@@ -165,6 +165,12 @@ impl MapState {
     /// Where on the screen an x and a y are, on the map that is shown.
     pub fn on_screen(&self, place: [f64; 2]) -> Option<Pos2> {
         self.at(self.last.kind?, self.last.pane?, place)
+    }
+
+    /// By how much a path is drawn somewhere else at a time of it, for a road to be one line: see
+    /// [`super::aside`].
+    pub fn moved(&self, path: &PathKey, time: f64) -> Vec2 {
+        self.bands.moved(path, time)
     }
 
     /// Where on the screen an x and a y are, on a map that is in `pane`.
@@ -1236,9 +1242,10 @@ impl MapState {
     /// Mark what is highlighted, and say what the pointer is on of that.
     fn highlights(&mut self, ui: &Ui, app: &App, pane: Rect, kind: Kind, shown: &[Shown]) {
         let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
-        self.last.highlights = highlights::paint(&p, app.dark, pane, shown, |path, place, time| {
-            Some(self.at(kind, pane, place)? + self.bands.moved(path, time))
-        });
+        self.last.highlights =
+            highlights::paint(&p, app.dark, pane, shown, 1.0, |path, place, time| {
+                Some(self.at(kind, pane, place)? + self.bands.moved(path, time))
+            });
         let at = ui.input(|i| i.pointer.latest_pos().filter(|_| !i.pointer.any_down()));
         let on = |at: &Pos2| ui.ctx().layer_id_at(*at).is_none_or(|l| l == ui.layer_id());
         let at = at.filter(|at| ui.is_enabled() && pane.contains(*at) && on(at));
@@ -1942,11 +1949,10 @@ impl Map {
             pane.left_bottom() + Vec2::new(across as f32, -up as f32)
         };
         bands.make(shown, sees, place.per, |_, _| 0.25 / place.per, |_, _| [place.per; 2], |at| at);
-        let ground = Ground::on_screen(t, false);
-        let under_them = p.add(egui::Shape::Noop);
+        let ground = Ground::on_screen(t, false, app.settings.merge_roads);
         bands.paint(&p, shown, &ground, on_screen, |at| at);
         let of: Vec<&Line> = lines.lines.iter().collect();
-        p.set(under_them, around_bands(shown, &of, bands, on_screen, |at| at, &ground));
+        highlights::paint_stretches(&p, shown, &of, bands, &ground, on_screen, |at| at);
         self.told = Told::paint(&p, t, pane, spots, under, |[x, y]| {
             let [x, y] = [x, y].map(|v| about(v, 1.0 / place.per));
             let unit = if metres { " m" } else { "" };
@@ -2102,9 +2108,9 @@ pub(super) fn plane_lines(shown: &[Shown], area: [f64; 4], per: f64) -> Vec<Line
     shown.iter().map(|s| Line::new(&s.track, area, 0.25 / per, &map)).collect()
 }
 
-/// Those lines on a figure, so many times as wide as on the screen: what is highlighted, over that
-/// all of each, faint, and over those of every path what the plots show. Not those of paths with
-/// series beside them, which are painted with these.
+/// Those lines on a figure, so many times as wide as on the screen: all of each, faint, and over
+/// those of every path what the plots show. Not those of paths with series beside them, which are
+/// painted with these, nor what is highlighted, which is over all of that.
 pub(super) fn draw_lines(
     figure: &mut Figure,
     shown: &[Shown],
@@ -2124,10 +2130,6 @@ pub(super) fn draw_lines(
         }
     };
     let alone = || shown.iter().zip(lines).filter(|(s, _)| !s.is_banded());
-    let around = Stroke::new(highlights::width(wider), t.post_highlight);
-    for stretch in alone().flat_map(|(s, line)| highlights::stretches(s, line, |at| at)) {
-        add(&stretch, around);
-    }
     for (s, line) in alone() {
         add(&line.at, faint(s, t.background, wider));
     }

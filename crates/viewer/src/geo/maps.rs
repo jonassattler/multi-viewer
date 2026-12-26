@@ -1,5 +1,6 @@
 //! The maps that can be under the paths: those the user has, in a library that `basemap` keeps,
-//! which of them is shown, and the dialog of Options ▸ Maps that adds them and takes them away.
+//! which of them is shown, and the dialog of Options ▸ Geospatial Settings that adds them, takes them
+//! away, and says how the paths are drawn over them.
 //!
 //! What takes time is done by jobs, one at a time, and each ends with the list as it is then. A
 //! map is closed before it is deleted: on Windows it could not be, otherwise.
@@ -349,9 +350,20 @@ pub(super) fn switcher(ui: &mut Ui, app: &mut App, bar: Rect) -> Lists {
 
 // --- the dialog ----------------------------------------------------------------------------
 
-/// The dialog of Options ▸ Maps while it is open.
+/// What is seen of the dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    /// The maps that can be under the paths.
+    #[default]
+    Maps,
+    /// How the paths are drawn over them.
+    Settings,
+}
+
+/// The dialog of Options ▸ Geospatial Settings while it is open.
 #[derive(Default)]
 pub struct Dialog {
+    pub page: Page,
     /// The map that is given another name, what is written of that, and whether the field for it
     /// is there only now.
     naming: Option<(i64, String, bool)>,
@@ -365,6 +377,10 @@ pub struct Dialog {
 #[derive(Clone, Debug, Default)]
 pub struct Geom {
     pub rect: Option<Rect>,
+    /// What shows the maps, and what the settings.
+    pub pages: Vec<Rect>,
+    /// Whether roads that are driven more than once are drawn as one.
+    pub merge: Option<Rect>,
     pub none: Option<Rect>,
     pub rows: Vec<RowGeom>,
     /// What picks the colours of vector maps.
@@ -392,10 +408,11 @@ const MODAL_W: f32 = 640.0;
 /// The × at the right of a map.
 const REMOVE_W: f32 = 24.0;
 /// How much of the window's height the dialog needs beside its list, and what that has of it.
-const REST_H: f32 = 496.0;
+const REST_H: f32 = 544.0;
 const LIST_H: std::ops::RangeInclusive<f32> = 80.0..=320.0;
 
-/// Options ▸ Maps, if it is open: a dialog over everything else. What is done in it is done.
+/// Options ▸ Geospatial Settings, if it is open: a dialog over everything else. What is done in it
+/// is done.
 pub fn dialog(ctx: &Context, app: &mut App) {
     app.maps.last = None;
     let Some(mut dialog) = app.maps.dialog.take() else { return };
@@ -404,7 +421,16 @@ pub fn dialog(ctx: &Context, app: &mut App) {
     // Escape leaves the field first.
     let naming = dialog.naming.is_some();
     let modal = carbon::modal(ctx, "maps", MODAL_W, |ui| {
-        carbon::modal_body(ui, tr!("chrome-maps"), |ui| contents(ui, app, &mut dialog, &mut geom));
+        carbon::modal_body(ui, tr!("chrome-geo-settings"), |ui| {
+            let pages =
+                [(Page::Maps, tr!("map-page-maps")), (Page::Settings, tr!("map-page-settings"))];
+            geom.pages = carbon::tabs(ui, &mut dialog.page, &pages);
+            ui.add_space(4.0);
+            match dialog.page {
+                Page::Maps => contents(ui, app, &mut dialog, &mut geom),
+                Page::Settings => settings(ui, app, &mut geom),
+            }
+        });
         let [close] =
             carbon::button_row(ui, MODAL_W, [(Button::primary(tr!("common-close")), true)]);
         geom.close = Some(close.rect);
@@ -424,6 +450,17 @@ pub fn dialog(ctx: &Context, app: &mut App) {
 
 fn small(text: impl Into<String>) -> RichText {
     RichText::new(text).size(carbon::LABEL)
+}
+
+/// How the paths are drawn.
+fn settings(ui: &mut Ui, app: &mut App, geom: &mut Geom) {
+    let mut merge = app.settings.merge_roads;
+    let tick = carbon::checkbox(ui, &mut merge, tr!("map-merge"));
+    geom.merge = Some(tick.rect);
+    if tick.changed() {
+        app.act(Action::MergeRoads(merge));
+    }
+    carbon::helper(ui, tr!("map-merge-about"));
 }
 
 fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {

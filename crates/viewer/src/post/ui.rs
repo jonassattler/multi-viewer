@@ -1,5 +1,5 @@
 //! What is seen of post processing but for the rows of the tree: the menu of the scripts that take a
-//! series, the menu of a result's settings, and the dialog of Options ▸ Post Processing.
+//! series, the menu of a result's settings, and the dialog of Options ▸ Post Processing Settings.
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -62,6 +62,9 @@ pub struct Last {
 pub struct Geom {
     pub python: Rect,
     pub folder: Rect,
+    /// What starts the Python that is in force again, and what reads the scripts again.
+    pub restart: Rect,
+    pub reload: Rect,
     /// The scripts in the folder.
     pub list: browse::Drawn,
     /// What is seen of the one that is picked: its options or its text.
@@ -228,9 +231,7 @@ pub fn script_menu(
                 let mut listed = Scripts { app, source, all, items: &mut items, acts };
                 for of_kind in scripts.chunk_by(|a, b| a.kind == b.kind) {
                     kind_heading(ui, of_kind[0].kind);
-                    // Where there is nothing but the Standard Tools, their folder says nothing.
-                    let deep = usize::from(of_kind.iter().all(|s| s.is_standard()));
-                    listed.show(ui, of_kind, deep);
+                    listed.show(ui, of_kind, 0);
                 }
             });
         }
@@ -252,19 +253,6 @@ pub fn script_menu(
     };
     if item(ui, tr!("post-start")).hint(tr!("post-start.hint")).clicked() {
         acts.push(Action::DeriveDialog(source, only));
-        ui.close();
-    }
-    let reading = matches!(registry, Registry::Loading);
-    if ui
-        .add_enabled_ui(!reading, |ui| item(ui, tr!("info-reload")))
-        .inner
-        .hint(tr!("post-reload.hint"))
-        .clicked()
-    {
-        acts.push(Action::ReloadScripts);
-    }
-    if item(ui, tr!("post-restart")).hint(tr!("post-restart.hint")).clicked() {
-        acts.push(Action::RestartPython);
         ui.close();
     }
     // Where the folder was there before they were, or some of them were deleted.
@@ -828,7 +816,7 @@ pub fn field(
 
 // --- the dialog ------------------------------------------------------------------------------
 
-/// The dialog of Options ▸ Post Processing while it is open: what is written in it, none of
+/// The dialog of Options ▸ Post Processing Settings while it is open: what is written in it, none of
 /// it in force until it is applied, and which Python that names.
 pub struct Draft {
     pub python: String,
@@ -1003,12 +991,12 @@ const BUTTON_W: f32 = 120.0;
 /// The scripts, and what is seen of the one that is picked: how tall at the least and at the most,
 /// and how much of the window's height the rest of the dialog needs.
 const BODY_H: std::ops::RangeInclusive<f32> = 160.0..=400.0;
-const REST_H: f32 = 480.0;
+const REST_H: f32 = 504.0;
 /// Of that, what is said of the folder: only in a window that is at least so tall.
 const WHAT_H: f32 = 44.0;
 const ROOMY: f32 = 720.0;
 
-/// Options ▸ Post Processing, if it is open: a dialog over everything else.
+/// Options ▸ Post Processing Settings, if it is open: a dialog over everything else.
 pub fn dialog(ctx: &egui::Context, app: &mut App) {
     app.post.last.dialog = None;
     let Some(mut draft) = app.post.draft.take() else { return };
@@ -1017,6 +1005,8 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     let mut geom = Geom {
         python: Rect::NOTHING,
         folder: Rect::NOTHING,
+        restart: Rect::NOTHING,
+        reload: Rect::NOTHING,
         list: browse::Drawn::default(),
         pages: Vec::new(),
         options: Vec::new(),
@@ -1027,7 +1017,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     };
     let width = MODAL_W.min(ctx.content_rect().width() - 32.0);
     let modal = carbon::modal(ctx, "post processing", width, |ui| {
-        carbon::modal_body(ui, tr!("chrome-post"), |ui| {
+        carbon::modal_body(ui, tr!("chrome-post-settings"), |ui| {
             let field_w = ui.available_width() - 2.0 * (BUTTON_W + 1.0);
             let line = |ui: &mut Ui, text: &mut String, id: &str, hint: &str, names: [&str; 2]| {
                 ui.horizontal(|ui| {
@@ -1052,7 +1042,17 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             if environment {
                 app.act(Action::PickPost(Pick::Environment));
             }
-            says_python(ui, draft.answer.as_ref());
+            // What is done with the Python and the scripts that are in force: at once, and not with
+            // what is written here.
+            let in_force = draft.settings() == app.settings.post;
+            let ((), restart) = beside(ui, tr!("post-restart"), in_force, |ui| {
+                says_python(ui, draft.answer.as_ref());
+            });
+            geom.restart = restart.rect;
+            let restart = restart.hint(tr!("post-restart.hint"));
+            if restart.hint_disabled(tr!("post-not-in-force")).clicked() {
+                app.act(Action::RestartPython);
+            }
 
             ui.add_space(8.0);
             ui.label(carbon::key(ui, tr!("post-folder")));
@@ -1088,7 +1088,18 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
                 draft.look();
             }
             ui.add_space(8.0);
-            ui.label(carbon::key(ui, tr!("post-in-folder")));
+            let reading = matches!(app.post.registry, Registry::Loading);
+            let ((), reload) = beside(ui, tr!("info-reload"), in_force && !reading, |ui| {
+                ui.label(carbon::key(ui, tr!("post-in-folder")));
+            });
+            geom.reload = reload.rect;
+            let why = if in_force { tr!("post-reading") } else { tr!("post-not-in-force") };
+            let reload = reload.hint(tr!("post-reload.hint")).hint_disabled(why);
+            if reload.clicked() {
+                // What is listed is read from the files by itself.
+                draft.listed = None;
+                app.act(Action::ReloadScripts);
+            }
             let height = window - if roomy { REST_H } else { REST_H - WHAT_H };
             let height = height.clamp(*BODY_H.start(), *BODY_H.end());
             scripts(ui, app, &mut draft, height, &mut geom);
@@ -1128,6 +1139,30 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             app.post.draft = Some(draft);
         }
     }
+}
+
+/// Something with a button at its right, in one line.
+fn beside<R>(
+    ui: &mut Ui,
+    button: &str,
+    can: bool,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> (R, egui::Response) {
+    let button = Button::ghost(button).size(Size::Xs);
+    let wide = button.least_width(ui);
+    ui.horizontal(|ui| {
+        let room = vec2(ui.available_width() - wide - 8.0, 24.0);
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        let out = ui.allocate_ui_with_layout(room, layout, |ui| {
+            ui.set_min_size(room);
+            contents(ui)
+        });
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let left = ui.available_width() - wide;
+        ui.add_space(left.max(0.0));
+        (out.inner, ui.add_enabled(can, button.width(wide)))
+    })
+    .inner
 }
 
 /// The scripts of the folder with the search over them, and what there is to see of the one that is

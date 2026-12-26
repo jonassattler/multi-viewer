@@ -166,7 +166,7 @@ pub enum Action {
     SetAlias(Named, String),
     /// Ask for the alias of a file or a series.
     AliasDialog(Named),
-    /// Open the dialog of *Start Postprocessing*, with only scripts of a kind listed at first.
+    /// Open the dialog of *Detailed Post Processing*, with only scripts of a kind listed at first.
     DeriveDialog(MadeOf, Option<ScriptKind>),
     /// What a series' Plot Options set.
     SetStyle(SeriesKey, LineStyle),
@@ -216,7 +216,7 @@ pub enum Action {
     AddStandard,
     /// Show the scripts folder in the file manager.
     OpenScripts,
-    /// Options ▸ Post Processing.
+    /// Options ▸ Post Processing Settings.
     PostDialog,
     /// The same with this script shown, by its key.
     ReviewScript(String),
@@ -253,8 +253,8 @@ pub enum Action {
     CopyMap,
     SaveMap,
     ExportMap,
-    /// Options ▸ Maps: open it, ask for the file of a map to copy or to use where it is, add that,
-    /// and rename, delete and show the maps there are.
+    /// Options ▸ Geospatial Settings: open it, ask for the file of a map to copy or to use where it
+    /// is, add that, and rename, delete and show the maps there are.
     MapsDialog,
     PickMap(bool),
     AddMap(PathBuf, bool),
@@ -264,6 +264,8 @@ pub enum Action {
     ShowMap(Option<i64>),
     /// And in what colours, if it has none of its own.
     ColourMap(crate::geo::maps::Colours),
+    /// Whether roads that are driven more than once are drawn as one.
+    MergeRoads(bool),
     /// Collapse the panel with the details of what is selected to its bar, or open it.
     CollapseInfo(bool),
     /// Open the AI Chat, or close it.
@@ -1468,6 +1470,7 @@ impl App {
             Action::ClearMaps => self.remove_maps(None),
             Action::ShowMap(id) => self.settings.map = id,
             Action::ColourMap(colours) => self.settings.map_colours = colours,
+            Action::MergeRoads(merge) => self.settings.merge_roads = merge,
             Action::WantScripts => self.want_scripts(),
             Action::AddResult(source, script) => {
                 self.apply(Action::AddOrder(Order::new(source, &script)));
@@ -1718,10 +1721,10 @@ impl App {
         if self.about {
             self.about = crate::about::window(ui.ctx(), &mut self.chrome.about);
         }
-        // Options ▸ Post Processing: which Python runs the scripts, and where they are.
+        // Options ▸ Post Processing Settings: which Python runs the scripts, and where they are.
         post::ui::dialog(ui.ctx(), self);
         post::derive::dialog(ui.ctx(), self);
-        // Options ▸ Maps: what can be under the paths.
+        // Options ▸ Geospatial Settings: what can be under the paths.
         crate::geo::maps::dialog(ui.ctx(), self);
         // Set Alias, of a file or a series in the left panel.
         crate::tree::alias_dialog(ui.ctx(), self);

@@ -88,6 +88,9 @@ pub struct Chart {
     whole: Vec2,
     tiles: Option<basemap::Map>,
     colours: maps::Colours,
+    /// Whether roads that are driven more than once may be drawn as one, and whether they were.
+    merge: bool,
+    together: bool,
     metres: bool,
 }
 
@@ -152,6 +155,8 @@ impl map::MapState {
             whole: whole.size(),
             tiles,
             colours: app.settings.map_colours,
+            merge: app.settings.merge_roads,
+            together: self.bands.together(),
             metres,
         })
     }
@@ -388,8 +393,9 @@ impl Laid<'_> {
     pub(crate) fn paint(&self, p: &Painter, kit: &mut Kit) {
         let t = carbon::tokens(self.look.dark);
         let on_map = self.on_map;
-        let ground =
-            Ground { wider: self.look.wider, outlines: true, ..Ground::on_screen(t, on_map) };
+        let on_screen = Ground::on_screen(t, on_map, self.chart.merge);
+        let ground = Ground { wider: self.look.wider, outlines: true, ..on_screen };
+        kit.bands.as_in(self.chart.together);
         let inside = p.with_clip_rect(self.pane);
         // What is in the corners already, for the legend to keep clear of.
         let mut corners = [None; 4];
@@ -408,14 +414,11 @@ impl Laid<'_> {
                 let (per, fine) = (place.per(), 0.25 / place.per());
                 kit.bands.make(&self.shown, sees, per, |_, _| fine, |_, _| [per; 2], |at| at);
                 let at = |place| self.place(place);
-                let under_them = inside.add(egui::Shape::Noop);
                 kit.bands.paint(&inside, &self.shown, &ground, at, |at| at);
                 let lines = map::plane_lines(&self.shown, sees, per);
                 let of: Vec<&Line> = lines.iter().collect();
-                let bands = &kit.bands;
-                let around =
-                    highlights::around_bands(&self.shown, &of, bands, at, |at| at, &ground);
-                inside.set(under_them, around);
+                let bands = &mut kit.bands;
+                highlights::paint_stretches(&inside, &self.shown, &of, bands, &ground, at, |at| at);
             }
         }
         map::paint_ends(&inside, &self.shown, t.background, |path, place, time| {
@@ -426,6 +429,7 @@ impl Laid<'_> {
             self.look.dark,
             self.pane,
             &self.shown,
+            self.look.wider,
             |path, place, time| Some(self.place(place) + kit.bands.moved(path, time)),
         );
         let labels: Vec<Rect> = marked.iter().filter_map(|marked| marked.label).collect();

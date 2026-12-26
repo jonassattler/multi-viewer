@@ -465,9 +465,9 @@ pub struct Post {
     pub open: Option<FileId>,
     /// Whether KPIs are made of all that is like what they are asked of.
     pub to_all: bool,
-    /// The dialog of Options ▸ Post Processing, while it is open.
+    /// The dialog of Options ▸ Post Processing Settings, while it is open.
     pub draft: Option<ui::Draft>,
-    /// The dialog of *Start Postprocessing*, while it is open.
+    /// The dialog of *Detailed Post Processing*, while it is open.
     pub derive: Option<derive::Derive>,
     /// The script the right panel shows.
     pub source: source::Source,
@@ -537,7 +537,7 @@ impl Post {
 
 // --- settings ------------------------------------------------------------------------------
 
-/// Options ▸ Post Processing. Both are empty for the platform's usual ones.
+/// Options ▸ Post Processing Settings. Both are empty for the platform's usual ones.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PostSettings {

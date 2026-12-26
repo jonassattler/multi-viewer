@@ -1,6 +1,7 @@
 //! Highlights on a map ([`crate::highlights`]): a point is a ring on the path its series was
 //! recorded on, a moment a short bar across that, and a stretch of time is around the path for as
-//! long as it lasted. Those attached to time are on every path.
+//! long as it lasted. They are over every path, and faint where the plots do not show that time.
+//! Those attached to time are on every path.
 //!
 //! Each has its label beside it, away from the way the path goes there, and off every other. One
 //! that finds no room for it has none, and says what it is under the pointer.
@@ -11,9 +12,9 @@ use std::collections::HashSet;
 use egui::{Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use tsmodel::{Stay, Track};
 
-use super::bands::{Bands, Ground, CASING};
+use super::bands::{parts, right_of_line, Bands, Ground, CASING, FAINT};
 use super::line::Line;
-use super::map::{Shown, BRIGHT_W};
+use super::map::{self, Shown, BRIGHT_W};
 use super::PathKey;
 use crate::carbon;
 use crate::files::FileId;
@@ -22,9 +23,11 @@ use crate::post::Span;
 
 /// How wide what is around a stretch of a path is.
 const AROUND: f32 = BRIGHT_W + 2.0 * (CASING + 3.0);
-/// The ring of a point, how far a bar goes to either side of the path, and how wide both are.
+/// The ring of a point, how far a bar goes to either side of the path, or past the series that are
+/// beside that, and how wide both are.
 const RING: f32 = 5.5;
 const BAR: f32 = 7.0;
+const PAST: f32 = 4.0;
 const WIDE: f32 = 2.0;
 /// From the middle of a mark to its label.
 const AWAY: f32 = 11.0;
@@ -42,64 +45,63 @@ pub struct Drawn {
     pub label: Option<Rect>,
 }
 
-/// The stretches of a path that are highlighted, as its line has them on a map, on which `to_map`
-/// says where a place is.
-pub(super) fn stretches<'a>(
-    s: &'a Shown,
-    line: &'a Line,
-    to_map: impl Fn([f64; 2]) -> [f64; 2] + 'a,
-) -> impl Iterator<Item = Vec<[f64; 2]>> + 'a {
-    spans(s).map(move |times| line.between(times, |t| s.track.at(t).map(&to_map)))
-}
-
-fn spans(s: &Shown) -> impl Iterator<Item = [f64; 2]> + '_ {
+/// From when to when what is highlighted of a path was, but for what is only a moment.
+pub(super) fn spans(s: &Shown) -> impl Iterator<Item = [f64; 2]> + '_ {
     s.groups.iter().flat_map(|group| group.each()).filter_map(|(.., span)| match span {
         Span::From(a, b) => Some([a, b]),
         Span::At(_) => None,
     })
 }
 
-/// How wide what is around a stretch is, so many times as wide as on the screen.
-pub(super) fn width(wider: f32) -> f32 {
-    AROUND * wider
-}
-
-/// What is around the stretches of the paths with series beside them, which are moved as those
-/// are. It is to be under the bands, and is known once these are painted: they say how far.
-pub(super) fn around_bands(
+/// What is around the stretches of all paths, over everything there is on the map: where one was
+/// under a path that comes by later nobody would see it. Those of paths with series beside them are
+/// around these as well. `place` is where on the screen something on the map is, and `to_map` where
+/// on that a place is.
+pub(super) fn paint_stretches(
+    p: &Painter,
     shown: &[Shown],
     lines: &[&Line],
-    bands: &Bands,
+    bands: &mut Bands,
+    ground: &Ground,
     place: impl Fn([f64; 2]) -> Pos2,
     to_map: impl Fn([f64; 2]) -> [f64; 2],
-    ground: &Ground,
-) -> Shape {
-    let stroke = Stroke::new(width(ground.wider), ground.highlight);
-    let mut out = Vec::new();
-    for (s, line) in shown.iter().zip(lines).filter(|(s, _)| s.is_banded()) {
-        for times in spans(s) {
-            let there = line.timed_between(times, |t| s.track.at(t).map(&to_map));
-            for run in there.split(|(at, _)| at[0].is_nan()).filter(|run| run.len() > 1) {
-                let at = run.iter().map(|&(at, time)| place(at) + bands.moved(&s.key, time));
-                let at: Vec<Pos2> = at.collect();
-                let ends = [at[0], at[at.len() - 1]];
-                out.push(Shape::line(at, stroke));
-                out.extend(
-                    ends.map(|at| Shape::circle_filled(at, stroke.width / 2.0, stroke.color)),
-                );
+) {
+    let alone = || shown.iter().zip(lines).filter(|(s, _)| !s.is_banded());
+    // First where the plots do not show it.
+    for now in [false, true] {
+        let around = Stroke::new(AROUND * ground.wider, ground.highlight_where(now));
+        for (s, line) in alone() {
+            let own = match now {
+                true => Stroke::new(BRIGHT_W * ground.wider, s.colour),
+                false => map::faint(s, ground.colour, ground.wider),
+            };
+            for (times, _, shows) in spans(s).flat_map(|span| parts(span, s.window)) {
+                if shows != now {
+                    continue;
+                }
+                let there = line.between(times, |t| s.track.at(t).map(&to_map));
+                let runs = there.split(|at| at[0].is_nan()).filter(|run| run.len() > 1);
+                let runs: Vec<Vec<Pos2>> =
+                    runs.map(|run| run.iter().map(|at| place(*at)).collect()).collect();
+                for stroke in [around, own] {
+                    let mut line = runs.iter().map(|at| Shape::line(at.clone(), stroke)).collect();
+                    basemap::round_off(&mut line, stroke);
+                    p.extend(line);
+                }
             }
         }
     }
-    Shape::Vec(out)
+    bands.frame(p, shown, ground, place, to_map);
 }
 
-/// Mark them all, and label those there is room for. `at` is where a path was at a time, at a
-/// place of it.
+/// Mark them all, and label those there is room for. The paths are so many times as wide as on
+/// the screen, and `at` is where one was at a time, at a place of it.
 pub(super) fn paint(
     p: &Painter,
     dark: bool,
     pane: Rect,
     shown: &[Shown],
+    wider: f32,
     at: impl Fn(&PathKey, [f64; 2], f64) -> Option<Pos2>,
 ) -> Vec<Drawn> {
     let t = carbon::tokens(dark);
@@ -108,8 +110,12 @@ pub(super) fn paint(
     let mut says: Vec<(Vec2, Cow<str>)> = Vec::new();
     // Of those that are at one place only the first can be seen.
     let mut had = HashSet::new();
-    let ink = t.post_highlight;
     for s in shown {
+        // To the left and to the right of the way it goes.
+        let reach = match s.bands.len() {
+            0 => [BAR; 2],
+            n => [PAST + 1.0, right_of_line(n) * wider + PAST],
+        };
         let place = |time: f64| at(&s.key, s.track.at(time)?, time);
         let all = s.groups.iter().flat_map(|group| group.each().map(move |each| (group, each)));
         for (group, (of, h, span)) in all {
@@ -125,14 +131,18 @@ pub(super) fn paint(
                 continue;
             }
             let way = way(&s.track, time, at, place);
+            let ink = match (s.window[0]..=s.window[1]).contains(&time) {
+                true => t.post_highlight,
+                false => t.background.lerp_to_gamma(t.post_highlight, FAINT),
+            };
             if !stretch {
                 if h.y.is_some() {
                     p.circle(at, RING, t.background, Stroke::new(WIDE, ink));
                     p.circle_filled(at, 2.0, s.colour);
                 } else {
-                    let to = way.rot90() * BAR;
+                    let left = way.rot90();
                     let ends =
-                        |more: f32| [at - to * (1.0 + more / BAR), at + to * (1.0 + more / BAR)];
+                        |more: f32| [at + left * (reach[0] + more), at - left * (reach[1] + more)];
                     p.line_segment(ends(CASING), Stroke::new(WIDE + 2.0 * CASING, t.background));
                     p.line_segment(ends(0.0), Stroke::new(WIDE, ink));
                 }

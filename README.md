@@ -85,7 +85,7 @@ window bring its own, as KDE Plasma does.
 SmartScreen warns the first time: *More info*, then *Run anyway*.
 
 Post processing, and with it analyses and highlights, needs a Python with numpy, chosen under
-*Options ▸ Post Processing*. So does the AI, for scripts and calculations of its own.
+*Options ▸ Post Processing Settings*. So does the AI, for scripts and calculations of its own.
 
 ## Using it
 
@@ -152,13 +152,22 @@ on it in the list on the left, or by dragging it there from either. It is drawn 
 recorded on, to the right of the way it went, in the colours of its values, and its plot has a small
 map before its name. Where many of its samples are in one place it has the colour of the one that is
 the farthest from its mean, so that nothing out of the ordinary is lost. Where a path crosses itself,
-what was later is over what was before. A road that was taken there and back is one line with the
-series of either way on its own side, though a receiver has the two some metres apart: what is closer
-together on the screen than it is wide is moved to have its place, less and less the nearer the map
-is. A lap is right on the last one, and another path beside it. A series has a slider of its own in
-these colours, and a red cross below that which takes it off the map. The button below the slider of a
-path adds and removes such series, those that are plotted first, sets their colour maps, and gives the
-path another colour.
+what was later is over what was before.
+
+A road that was taken there and back is one line with the series of either way on its own side, though
+a receiver has the two some metres apart. A lap is right on the last one, and another path beside it.
+That is so for all of the map or for nothing on it: where most of what goes along one another is closer
+together on the screen than it is wide, all of it is drawn as one road, and once the map is zoomed so
+near that it is not, every line is where it was recorded. *Map Settings*, under *Options ▸ Geospatial
+Settings*, switches it off altogether.
+
+What is highlighted is over everything else on the map: around a stretch of a path, or around its line
+and the series beside it, on the side of the road that these are on. It is faint where the plots do not
+show it.
+
+A series has a slider of its own in these colours, and a red cross below that which takes it off the
+map. The button below the slider of a path adds and removes such series, those that are plotted first,
+sets their colour maps, and gives the path another colour.
 
 The map is moved and zoomed with the same mouse buttons as a plot, always both ways at once, and
 by spreading two fingers on a touchpad. Latitudes and longitudes are on a map as the web has it
@@ -184,16 +193,16 @@ the series stand for. *Export Map* can show all of every path, too, whatever the
 them. Whom the map under the paths is of is said on every picture.
 
 Under the paths there can be a map of yours: [where to get one](#getting-a-map) is said below.
-*Options ▸ Maps* adds one from an MBTiles file, and the list at the top right of the map picks
-which one is shown. *Add a Copy* puts it into the viewer's own folder, *Use in Place* leaves a
+*Options ▸ Geospatial Settings* adds one from an MBTiles file, and the list at the top right of the map
+picks which one is shown. *Add a Copy* puts it into the viewer's own folder, *Use in Place* leaves a
 large one where it is. *Clear All* deletes the copies, and never the files they came from. Nothing
 of a map is loaded from the network, and who made one is named on it, as most of them ask for.
 
 The tiles of a map are PNG, JPEG or WebP pictures, or vector tiles in the
 [Shortbread](https://shortbread-tiles.org/) schema, as Geofabrik and VersaTiles have them. Vector
 tiles are sharp however near they are, and light or dark: like the viewer, or as it is picked
-under *Options ▸ Maps*. The names of places, streets and water are written over them, and the
-numbers of roads, but not over a path. A name is as it is written there, and in English or German
+under *Options ▸ Geospatial Settings*. The names of places, streets and water are written over them, and
+the numbers of roads, but not over a path. A name is as it is written there, and in English or German
 where the viewer has no letters for that.
 
 ### Analysis
@@ -220,12 +229,14 @@ Drag what a script made to have it anywhere in the list: before or after another
 series, a group or a file. That changes where it is listed, and not what it is made from. *Move Back
 to Its Source*, with a right click, undoes it.
 
-*Start Postprocessing*, in these menus and with a right click on a series, has all scripts that take
+*Detailed Post Processing*, in these menus and with a right click on a series, has all scripts that take
 the series, with their settings and an alias set before anything is made. Its search looks through
 names, folders, descriptions and settings, finds what is written a little wrong too, and lists the
 best first; the arrow keys go through what it found and Enter takes it. Under it are the kinds of
-scripts: pick one or several to see only these. *Options ▸ Post Processing* has the same list of all
-scripts, with what there is to set of each.
+scripts: pick one or several to see only these. A click closes a folder and opens it again, as the
+left and the right arrow key do. *Options ▸ Post Processing Settings* has the same list of all scripts,
+with what there is to set of each. It is also where the scripts are read again and Python is started
+again.
 
 *Range* says what times an analysis or highlights are made of: the *Whole Series*; the *Time Window*, which are the
 times the *Time Series* tab shows, and it is made again when those change; or a *Fixed Range*, which
@@ -308,7 +319,7 @@ on a file, a series, a plot or a KPI, points at that.
   in the list, on plots, in tables and in pictures. A click on it says which model it was and
   when. Where nearly all of something is by an AI, it is lit in blue from below as well: the chat,
   the source of a script, the row of a table. The label is a line in the script. Once you have
-  checked a script, *AI-Generated* under *Options ▸ Post Processing* takes it out, and the light
+  checked a script, *AI-Generated* under *Options ▸ Post Processing Settings* takes it out, and the light
   goes with it.
 - **It goes by what you write down.** Its knowledge base is a folder of Markdown files, yours and
   those it writes when you tell it to remember something: what names and abbreviations mean, what is
@@ -381,9 +392,9 @@ an alpha version.
 toolbox writes what a project shows as pictures. Whether you may do that with a map that is not
 yours is for its owner to say; OpenStreetMap's own servers do not allow it.
 
-Then *Options ▸ Maps ▸ Add a Copy…* takes the file. Others are refused with the reason: `.pmtiles`,
-`.versatiles` and `.osm.pbf` files are no MBTiles, and vector tiles in other schemas, such as
-OpenMapTiles or Protomaps, cannot be drawn.
+Then *Add a Copy…* under *Options ▸ Geospatial Settings* takes the file. Others are refused with the
+reason: `.pmtiles`, `.versatiles` and `.osm.pbf` files are no MBTiles, and vector tiles in other
+schemas, such as OpenMapTiles or Protomaps, cannot be drawn.
 
 The first two are made of [OpenStreetMap](https://www.openstreetmap.org/copyright)'s data, which is
 free to use if its contributors are named: that is what the line at the upper left of the map is for,

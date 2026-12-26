@@ -565,22 +565,27 @@ impl View {
     /// The same, round at its ends and where it turns sharply. Its colour is to be one that
     /// nothing is seen through: there it is over itself.
     pub fn round_line(&self, on_world: &[[f64; 2]], stroke: Stroke) -> Vec<Shape> {
-        /// The cosine of how far it turns where that is not seen.
-        const SHARP: f32 = 0.6;
         let mut out = self.line(on_world, stroke);
-        let dot = |at: Pos2| Shape::circle_filled(at, stroke.width / 2.0, stroke.color);
-        let mut dots = Vec::new();
-        for shape in &out {
-            let Shape::Path(path) = shape else { continue };
-            dots.extend([path.points.first(), path.points.last()].into_iter().flatten().copied());
-            dots.extend(path.points.windows(3).filter_map(|w| {
-                let (a, b) = ((w[1] - w[0]).normalized(), (w[2] - w[1]).normalized());
-                (a.dot(b) < SHARP).then_some(w[1])
-            }));
-        }
-        out.extend(dots.into_iter().map(dot));
+        round_off(&mut out, stroke);
         out
     }
+}
+
+/// Have lines be round at their ends and where they turn sharply.
+pub fn round_off(lines: &mut Vec<Shape>, stroke: Stroke) {
+    /// The cosine of how far one turns where that is not seen.
+    const SHARP: f32 = 0.6;
+    let dot = |at: Pos2| Shape::circle_filled(at, stroke.width / 2.0, stroke.color);
+    let mut dots = Vec::new();
+    for shape in &*lines {
+        let Shape::Path(path) = shape else { continue };
+        dots.extend([path.points.first(), path.points.last()].into_iter().flatten().copied());
+        dots.extend(path.points.windows(3).filter_map(|w| {
+            let (a, b) = ((w[1] - w[0]).normalized(), (w[2] - w[1]).normalized());
+            (a.dot(b) < SHARP).then_some(w[1])
+        }));
+    }
+    lines.extend(dots.into_iter().map(dot));
 }
 
 #[cfg(test)]

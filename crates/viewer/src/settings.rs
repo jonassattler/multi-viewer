@@ -199,6 +199,9 @@ pub struct Settings {
     pub map: Option<i64>,
     /// And in what colours, if it has none of its own.
     pub map_colours: crate::geo::maps::Colours,
+    /// Geospatial Settings: a road that is driven more than once is drawn as one, with the series of
+    /// each time beside it, wherever all of it is near enough to itself for that.
+    pub merge_roads: bool,
     /// What is over the whole application, from the Watermarking dialog.
     pub watermark: crate::watermark::Watermark,
     /// The Units menu: which quantities convert to which units.
@@ -240,6 +243,7 @@ impl Default for Settings {
             chat_open: false,
             side: OneSide::default(),
             map_share: crate::geo::map::SHARE,
+            merge_roads: true,
             map: None,
             map_colours: crate::geo::maps::Colours::default(),
             watermark: crate::watermark::Watermark::default(),
@@ -300,6 +304,7 @@ mod tests {
         let python = r"C:\Users\me\.venv".to_owned();
         let s = Settings {
             antialias: false,
+            merge_roads: false,
             palette: "tol muted".into(),
             lines: LineWidths { one: 2.25, mapped: 4.0 },
             post: crate::post::PostSettings { python, folder: "/home/me/my scripts".into() },
@@ -311,6 +316,7 @@ mod tests {
         assert_eq!(old.palette, DEFAULT_PALETTE);
         assert!(!old.antialias);
         assert!(old.auto_fit_other, "Auto Fit Other is on unless turned off");
+        assert!(old.merge_roads, "and so is the merging of roads");
         // A settings file from before the Units menu gains one with nothing converting.
         assert_eq!(old.units, crate::units::UnitsSettings::default());
         // ...and one from before the Controls dialog the keys there were.

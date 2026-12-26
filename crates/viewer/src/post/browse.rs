@@ -1,15 +1,17 @@
 //! The list of scripts in both dialogs: a search over all that a script says of itself, the kinds to
 //! show under it, and the scripts, by their kinds and folders or, while something is searched for,
-//! the best first.
+//! the best first. These are Carbon's tree view: a folder is closed and opened by a click or with the
+//! arrow keys, and stays so for the next dialog.
 
+use std::collections::HashSet;
+use std::f32::consts::FRAC_PI_2;
 use std::ops::Range;
 
-use egui::{vec2, Color32, CornerRadius, Id, Key, Modifiers, Rect, Sense, Ui, Vec2};
+use egui::{vec2, Color32, CornerRadius, EventFilter, Id, Key, Modifiers, Rect, Sense, Ui, Vec2};
 
 use super::{Kind, Script, ScriptKind};
-use crate::carbon::{self, Hint, Icon};
+use crate::carbon::{self, Hint};
 use crate::i18n::Spoken;
-use crate::names::Name;
 use crate::search::Pattern;
 use crate::tr;
 
@@ -25,7 +27,12 @@ pub struct Browse {
     fresh: bool,
     /// Whether what is picked is to be scrolled into sight.
     reveal: bool,
+    /// The folders whose scripts are not listed.
+    closed: HashSet<Folder>,
 }
+
+/// A folder, by the kind of the scripts in it and the folders that lead to it, itself the last.
+pub type Folder = (ScriptKind, Vec<String>);
 
 /// Where it drew its widgets.
 #[derive(Clone, Debug)]
@@ -34,7 +41,8 @@ pub struct Drawn {
     /// What takes the kinds away again, and the kinds, each with whether it can be picked.
     pub all: Rect,
     pub kinds: Vec<(ScriptKind, Rect, bool)>,
-    /// The scripts in sight, by their keys.
+    /// The folders, and the scripts in those that are open, by their keys.
+    pub folders: Vec<(Folder, Rect)>,
     pub scripts: Vec<(String, Rect)>,
     /// Whether what was searched for is nowhere, and what is like it is listed.
     pub near: bool,
@@ -46,6 +54,7 @@ impl Default for Drawn {
             search: Rect::NOTHING,
             all: Rect::NOTHING,
             kinds: Vec::new(),
+            folders: Vec::new(),
             scripts: Vec::new(),
             near: false,
         }
@@ -64,16 +73,62 @@ pub struct Did {
 /// How wide the list is beside what is said of the script that is picked.
 pub const LIST_W: f32 = 256.0;
 const SEARCH_H: f32 = 32.0;
+/// Carbon's tree view: how high a line is, what is left and right of what is in it, how much further
+/// in what is in a folder is than the folder, how far from the caret of that its name begins, which is
+/// where the names of the scripts beside it do, and how wide the mark of what is picked is.
 const ROW_H: f32 = 32.0;
+const PAD: f32 = 16.0;
+const DEEPER: f32 = 16.0;
+const CARET: f32 = 24.0;
+const MARK: f32 = 4.0;
+/// How long a caret takes to turn, in seconds.
+const TURN: f32 = 0.11;
 /// With what was found under the name.
 const FOUND_H: f32 = 44.0;
-/// How much further in what is in a folder is than the folder.
-const DEEPER: f32 = 16.0;
+/// What is above a category but for the first, and how much of its colour is in its ground.
+const ABOVE: f32 = 8.0;
+const TINT: f32 = 0.16;
 
 /// A script that is listed, and where in it was found what is searched for.
 struct Found<'a> {
     script: &'a Script,
     hit: Option<Hit>,
+}
+
+/// A line of the list: a category, or a folder or a script under it.
+enum Line<'a> {
+    Kind(ScriptKind),
+    /// `holds`, whether what is picked is in it and not seen, as it is closed.
+    Folder {
+        is: Folder,
+        open: bool,
+        holds: bool,
+    },
+    Script {
+        script: &'a Script,
+        hit: Option<&'a Hit>,
+        /// In how many folders it is.
+        deep: usize,
+    },
+}
+
+impl Line<'_> {
+    /// Of what can have the keys.
+    fn id(&self) -> Option<Id> {
+        match self {
+            Line::Kind(_) => None,
+            Line::Folder { is, .. } => Some(Id::unique(("listed folder", is))),
+            Line::Script { script, .. } => Some(Id::unique(("listed script", &script.key))),
+        }
+    }
+
+    fn deep(&self) -> usize {
+        match self {
+            Line::Kind(_) => 0,
+            Line::Folder { is: (_, to), .. } => to.len() - 1,
+            Line::Script { deep, .. } => *deep,
+        }
+    }
 }
 
 impl Browse {
@@ -84,6 +139,20 @@ impl Browse {
             picked: None,
             fresh: true,
             reveal: false,
+            closed: HashSet::new(),
+        }
+    }
+
+    /// Whether one of the folders a script is in is closed.
+    fn hides(&self, script: &Script) -> bool {
+        let folders = script.folders();
+        (1..=folders.len()).any(|n| self.closed.contains(&folder_of(script.kind, &folders[..n])))
+    }
+
+    /// Open or close a folder.
+    fn toggle(&mut self, folder: Folder) {
+        if !self.closed.remove(&folder) {
+            self.closed.insert(folder);
         }
     }
 
@@ -117,6 +186,7 @@ impl Browse {
         drawn.search = field.rect;
         if std::mem::take(&mut self.fresh) {
             field.request_focus();
+            self.closed = ui.data(|d| d.get_temp(closed_id())).unwrap_or_default();
         }
         did.entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let (found, _) = found(scripts, &self.search);
@@ -132,21 +202,19 @@ impl Browse {
         did
     }
 
-    /// Go to the next script of the list, or the one before.
+    /// Go to the next script of the list, or the one before, past those in closed folders.
     fn step(&mut self, scripts: &[&Script], by: i32) -> bool {
-        let listed: Vec<&Script> = found(scripts, &self.search)
-            .0
-            .into_iter()
-            .map(|f| f.script)
-            .filter(|s| self.shows(s.kind))
-            .collect();
-        let at = listed.iter().position(|s| self.picked.as_ref() == Some(&s.key));
+        let (mut listed, _) = found(scripts, &self.search);
+        listed.retain(|f| self.shows(f.script.kind));
+        let at = listed.iter().position(|f| self.picked.as_ref() == Some(&f.script.key));
+        let seen = |f: &&Found| f.hit.is_some() || !self.hides(f.script);
         let to = match at {
-            Some(at) => at.saturating_add_signed(by as isize).min(listed.len().saturating_sub(1)),
-            None => 0,
+            Some(at) if by < 0 => listed[..at].iter().rev().find(seen),
+            Some(at) => listed[at + 1..].iter().find(seen),
+            None => listed.iter().find(seen),
         };
-        let Some(to) = listed.get(to).filter(|_| Some(to) != at) else { return false };
-        self.pick(&to.key);
+        let Some(to) = to.map(|f| f.script.key.clone()) else { return false };
+        self.pick(to);
         true
     }
 
@@ -205,6 +273,18 @@ impl Browse {
             self.picked = Some(first.script.key.clone());
             did.picked = true;
         }
+        // What is to be in sight is not in a closed folder.
+        let picked = found.iter().find(|f| self.picked.as_ref() == Some(&f.script.key));
+        if let Some(f) = picked.filter(|f| self.reveal && f.hit.is_none()) {
+            let folders = f.script.folders();
+            let leads = |(kind, to): &Folder| {
+                *kind == f.script.kind && to.iter().zip(&folders).all(|(a, b)| a == b)
+            };
+            self.closed.retain(|closed| !(closed.1.len() <= folders.len() && leads(closed)));
+        }
+        let lines = self.lines(&found);
+        let mut toggled = keys(ui, &lines);
+        let stop = self.stop(ui, &lines);
         let area = egui::ScrollArea::vertical().auto_shrink(false).id_salt("scripts");
         area.show(ui, |ui| {
             if near {
@@ -213,44 +293,102 @@ impl Browse {
                 carbon::helper(ui, text);
                 ui.add_space(4.0);
             }
-            let mut above = None;
-            let mut within: Vec<&str> = Vec::new();
-            for Found { script, hit } in &found {
-                let deep = if hit.is_some() {
-                    0
-                } else {
-                    if above.replace(script.kind) != Some(script.kind) {
+            for (i, line) in lines.iter().enumerate() {
+                let stop = stop == Some(i);
+                match line {
+                    Line::Kind(kind) => {
                         // Not over the first one: it is under the kinds already.
-                        ui.add_space(if drawn.scripts.is_empty() { 0.0 } else { 8.0 });
-                        super::ui::kind_heading(ui, script.kind);
-                        within.clear();
+                        ui.add_space(if i == 0 { 0.0 } else { ABOVE });
+                        heading(ui, *kind);
                     }
-                    let folders = script.folders();
-                    let same = within.iter().zip(&folders).take_while(|(a, b)| a == b).count();
-                    for (deep, name) in folders.iter().enumerate().skip(same) {
-                        folder(ui, name, deep);
+                    Line::Folder { is, open, holds } => {
+                        let row = folder(ui, is, *open, *holds, stop);
+                        drawn.folders.push((is.clone(), row.rect));
+                        if row.clicked() {
+                            toggled = Some(is.clone());
+                        }
                     }
-                    within = folders;
-                    within.len()
-                };
-                let picked = self.picked.as_ref() == Some(&script.key);
-                let row = row(ui, script, hit.as_ref(), deep, picked);
-                drawn.scripts.push((script.key.clone(), row.rect));
-                if picked && std::mem::take(&mut self.reveal) {
-                    row.scroll_to_me(None);
-                }
-                if row.clicked() && !picked {
-                    self.picked = Some(script.key.clone());
-                    did.picked = true;
-                }
-                did.entered |= row.double_clicked();
-                if let Some(error) = &script.error {
-                    let file = super::file_of(&script.key);
-                    row.hint(tr!("post-unusable", file = file, why = error.text));
+                    Line::Script { script, hit, deep } => {
+                        let picked = self.picked.as_ref() == Some(&script.key);
+                        let row = row(ui, script, *hit, *deep, picked, stop);
+                        drawn.scripts.push((script.key.clone(), row.rect));
+                        if picked && std::mem::take(&mut self.reveal) {
+                            row.scroll_to_me(None);
+                        }
+                        if row.clicked() && !picked {
+                            self.picked = Some(script.key.clone());
+                            did.picked = true;
+                        }
+                        did.entered |= row.double_clicked();
+                    }
                 }
             }
         });
+        if let Some(folder) = toggled {
+            self.toggle(folder);
+            ui.data_mut(|d| d.insert_temp(closed_id(), self.closed.clone()));
+            ui.ctx().request_repaint();
+        }
         did
+    }
+
+    /// What was found as it is listed: under its kinds and folders, but for what is in closed ones,
+    /// or just so while something is searched for.
+    fn lines<'a>(&self, found: &'a [Found<'a>]) -> Vec<Line<'a>> {
+        let picked = found.iter().find(|f| self.picked.as_ref() == Some(&f.script.key));
+        let picked = picked.map(|f| (f.script.kind, f.script.folders()));
+        let mut lines = Vec::new();
+        let mut above = None;
+        let mut within: Vec<&str> = Vec::new();
+        for Found { script, hit } in found {
+            let hit = hit.as_ref();
+            if hit.is_some() {
+                lines.push(Line::Script { script, hit, deep: 0 });
+                continue;
+            }
+            if above.replace(script.kind) != Some(script.kind) {
+                lines.push(Line::Kind(script.kind));
+                within.clear();
+            }
+            let folders = script.folders();
+            let same = within.iter().zip(&folders).take_while(|(a, b)| a == b).count();
+            for deep in same..folders.len() {
+                // Nothing of one that is in a closed one.
+                let mut around = (1..=deep).map(|n| folder_of(script.kind, &folders[..n]));
+                if around.any(|of| self.closed.contains(&of)) {
+                    break;
+                }
+                let to = &folders[..=deep];
+                let is = folder_of(script.kind, to);
+                let open = !self.closed.contains(&is);
+                let within = |(kind, folders): &(ScriptKind, Vec<&str>)| {
+                    *kind == script.kind && folders.starts_with(to)
+                };
+                let holds = !open && picked.as_ref().is_some_and(within);
+                lines.push(Line::Folder { is, open, holds });
+            }
+            if !self.hides(script) {
+                lines.push(Line::Script { script, hit, deep: folders.len() });
+            }
+            within = folders;
+        }
+        lines
+    }
+
+    /// Which line the tab key comes to: the one that has the keys, else what is picked, or the folder
+    /// that is in, else the first.
+    fn stop(&self, ui: &Ui, lines: &[Line]) -> Option<usize> {
+        let has = ui.memory(|m| m.focused());
+        let of = |is: &dyn Fn(&Line) -> bool| lines.iter().position(is);
+        of(&|line| has.is_some() && line.id() == has)
+            .or_else(|| {
+                of(&|line| match line {
+                    Line::Kind(_) => false,
+                    Line::Folder { holds, .. } => *holds,
+                    Line::Script { script, .. } => self.picked.as_ref() == Some(&script.key),
+                })
+            })
+            .or_else(|| of(&|line| line.id().is_some()))
     }
 
     /// That there is nothing to list, and what there would be otherwise.
@@ -278,6 +416,15 @@ impl Browse {
     }
 }
 
+fn folder_of(kind: ScriptKind, folders: &[&str]) -> Folder {
+    (kind, folders.iter().map(|name| (*name).to_owned()).collect())
+}
+
+/// Where the folders that are closed are kept for the next dialog.
+fn closed_id() -> Id {
+    Id::unique("closed folders of scripts")
+}
+
 fn listed(names: &[&str]) -> String {
     match names {
         [] => String::new(),
@@ -286,15 +433,77 @@ fn listed(names: &[&str]) -> String {
     }
 }
 
-/// A script: its name and, while something is searched for, where that is.
-fn row(ui: &mut Ui, s: &Script, hit: Option<&Hit>, deep: usize, picked: bool) -> egui::Response {
+/// What the arrow keys do where a line of the list has them, which is what they do in Carbon's: up and
+/// down go to the line before and after it. Right opens a folder, and goes into one that is open. Left
+/// closes that, and goes to the folder that anything else is in. The folder that is to be opened or
+/// closed.
+fn keys(ui: &Ui, lines: &[Line]) -> Option<Folder> {
+    let has = ui.memory(|m| m.focused())?;
+    let at = lines.iter().position(|line| line.id() == Some(has))?;
+    let filter = EventFilter { horizontal_arrows: true, vertical_arrows: true, ..<_>::default() };
+    ui.memory_mut(|m| m.set_focus_lock_filter(has, filter));
+    let pressed = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+    let after = || lines[at + 1..].iter().find_map(Line::id);
+    let to = if pressed(Key::ArrowDown) {
+        after()
+    } else if pressed(Key::ArrowUp) {
+        lines[..at].iter().rev().find_map(Line::id)
+    } else if pressed(Key::ArrowRight) {
+        match &lines[at] {
+            Line::Folder { is, open: false, .. } => return Some(is.clone()),
+            Line::Folder { .. } => after(),
+            _ => None,
+        }
+    } else if pressed(Key::ArrowLeft) {
+        match &lines[at] {
+            Line::Folder { is, open: true, .. } => return Some(is.clone()),
+            line => {
+                let around = |above: &&Line| above.deep() < line.deep();
+                lines[..at].iter().rev().find(around).and_then(Line::id)
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(to) = to {
+        ui.memory_mut(|m| m.request_focus(to));
+    }
+    None
+}
+
+/// What is above the scripts of a category: its name on a ground of its colour, which no line of the
+/// tree has, and its icon.
+fn heading(ui: &mut Ui, kind: ScriptKind) {
     let t = carbon::of(ui);
-    let high = if hit.is_some() { FOUND_H } else { ROW_H };
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), high), Sense::hover());
-    let id = Id::unique(("listed script", &s.key));
-    let response = ui.interact(rect, id, Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, kind.title()));
     if !ui.is_rect_visible(rect) {
-        return response;
+        return;
+    }
+    let ground = t.layer_01.lerp_to_gamma(kind.colour(t), TINT);
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, ground);
+    let icon = egui::pos2(rect.left() + PAD + 8.0, rect.center().y);
+    let icon = Rect::from_center_size(icon, Vec2::splat(16.0));
+    carbon::paint_icon(ui.painter(), icon, kind.icon(), kind.ink_on(ground));
+    let whole = 0..kind.title().len();
+    let at = egui::pos2(rect.left() + PAD + CARET, rect.center().y);
+    marked(ui, at, rect.right() - PAD, carbon::BODY, kind.title(), &[whole], t.text_primary);
+}
+
+/// A line of the tree that something is picked with, and its ground. The tab key only comes to the one
+/// it is to `stop` at: from there on it is the arrow keys.
+fn line(ui: &mut Ui, id: Id, high: f32, picked: bool, stop: bool) -> egui::Response {
+    let t = carbon::of(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), high), Sense::hover());
+    let response = ui.interact(rect, id, if stop { Sense::click() } else { Sense::CLICK });
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    if response.clicked() {
+        response.request_focus();
+    } else if response.clicked_elsewhere() {
+        response.surrender_focus();
     }
     let ground = match (picked, response.hovered()) {
         (true, true) => t.layer_selected_hover_01,
@@ -304,43 +513,77 @@ fn row(ui: &mut Ui, s: &Script, hit: Option<&Hit>, deep: usize, picked: bool) ->
     };
     ui.painter().rect_filled(rect, CornerRadius::ZERO, ground);
     if picked {
-        let mark = rect.with_max_x(rect.left() + 3.0);
-        ui.painter().rect_filled(mark, CornerRadius::ZERO, s.kind.colour(t));
+        let mark = rect.with_max_x(rect.left() + MARK);
+        ui.painter().rect_filled(mark, CornerRadius::ZERO, t.border_interactive);
     }
-    let ink = match (s.error.is_some(), picked) {
-        (true, _) => t.text_disabled,
-        (false, true) => t.text_primary,
-        (false, false) => t.text_secondary,
-    };
-    let mut left = rect.left() + 16.0 + deep as f32 * DEEPER;
-    let right = rect.right() - 12.0;
-    let line = if hit.is_some() { rect.with_max_y(rect.top() + 26.0) } else { rect };
-    if hit.is_some() {
-        // They are not under their kinds then.
-        let at = Rect::from_center_size(egui::pos2(left + 8.0, line.center().y), Vec2::splat(16.0));
-        carbon::paint_icon(ui.painter(), at, s.kind.icon(), s.kind.colour(t));
-        left = at.right() + 8.0;
-    }
-    if s.ai.is_some() {
-        let at = egui::pos2(left + carbon::AI_MINI / 2.0, line.center().y);
-        let at = Rect::from_center_size(at, Vec2::splat(carbon::AI_MINI));
-        carbon::paint_ai_label(ui.painter(), t, at, false);
-        left += carbon::AI_MINI + 8.0;
-    }
-    let none = Vec::new();
-    let ranges = hit.map_or(&none, |hit| &hit.name);
-    let at = egui::pos2(left, line.center().y);
-    marked(ui, at, right, carbon::BODY, &s.title, ranges, ink);
-    if let Some(hit) = hit {
-        let ink = if picked { t.text_secondary } else { t.text_helper };
-        let at = egui::pos2(left, rect.bottom() - 14.0);
-        marked(ui, at, right, carbon::LABEL, &hit.says, &hit.in_that, ink);
+    if response.has_focus() {
+        carbon::focus_ring(ui.painter(), t, rect, false);
     }
     response
 }
 
+/// A script: its name and, while something is searched for, where that is.
+fn row(
+    ui: &mut Ui,
+    s: &Script,
+    hit: Option<&Hit>,
+    deep: usize,
+    picked: bool,
+    stop: bool,
+) -> egui::Response {
+    let t = carbon::of(ui);
+    let high = if hit.is_some() { FOUND_H } else { ROW_H };
+    let response = line(ui, Id::unique(("listed script", &s.key)), high, picked, stop);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::TreeItem, s.error.is_none(), picked, &*s.title)
+    });
+    let rect = response.rect;
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let ink = match (s.error.is_some(), picked || response.hovered()) {
+        (true, _) => t.text_disabled,
+        (false, true) => t.text_primary,
+        (false, false) => t.text_secondary,
+    };
+    // In line with the names of the folders beside it.
+    let left = rect.left() + PAD + deep as f32 * DEEPER + CARET;
+    let mut right = rect.right() - PAD;
+    let line = if hit.is_some() { rect.with_max_y(rect.top() + 26.0) } else { rect };
+    if hit.is_some() {
+        // They are not under their kinds then.
+        let at = egui::pos2(left - CARET + 8.0, line.center().y);
+        let at = Rect::from_center_size(at, Vec2::splat(16.0));
+        carbon::paint_icon(ui.painter(), at, s.kind.icon(), s.kind.colour(t));
+    }
+    if s.ai.is_some() {
+        // At the end, for all names to begin in line.
+        let at = egui::pos2(right - carbon::AI_MINI / 2.0, line.center().y);
+        let at = Rect::from_center_size(at, Vec2::splat(carbon::AI_MINI));
+        carbon::paint_ai_label(ui.painter(), t, at, false);
+        right = at.left() - 8.0;
+    }
+    let none = Vec::new();
+    let ranges = hit.map_or(&none, |hit| &hit.name);
+    let at = egui::pos2(left, line.center().y);
+    let cut = marked(ui, at, right, carbon::BODY, &s.title, ranges, ink);
+    if let Some(hit) = hit {
+        let ink = if picked { t.text_secondary } else { t.text_helper };
+        let at = egui::pos2(left, rect.bottom() - 14.0);
+        marked(ui, at, rect.right() - PAD, carbon::LABEL, &hit.says, &hit.in_that, ink);
+    }
+    match &s.error {
+        Some(error) => {
+            let file = super::file_of(&s.key);
+            response.hint(tr!("post-unusable", file = file, why = error.text))
+        }
+        None if cut => response.hint(s.title.to_string()),
+        None => response,
+    }
+}
+
 /// A text in one line whose middle is at a height, up to a right edge, with some of it marked as
-/// what was searched for.
+/// what was searched for. Whether there was no room for all of it.
 fn marked(
     ui: &Ui,
     at: egui::Pos2,
@@ -349,7 +592,7 @@ fn marked(
     text: &str,
     ranges: &[Range<usize>],
     ink: Color32,
-) {
+) -> bool {
     let t = carbon::of(ui);
     let mut job = egui::text::LayoutJob::default();
     let plain = egui::TextFormat::simple(carbon::sans(size), ink);
@@ -364,22 +607,38 @@ fn marked(
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - at.x).max(0.0));
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     let at = egui::pos2(at.x, at.y - galley.size().y / 2.0);
+    let cut = galley.elided;
     ui.painter().galley(at, galley, ink);
+    cut
 }
 
-/// The line of a folder over the scripts in it.
-fn folder(ui: &mut Ui, name: &str, deep: usize) {
+/// The line of a folder over what is in it, which opens and closes it: there is nothing else to be done
+/// with one. While it is closed over what is picked it is marked as that.
+fn folder(ui: &mut Ui, folder: &Folder, open: bool, holds: bool, stop: bool) -> egui::Response {
     let t = carbon::of(ui);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    let left = rect.left() + 16.0 + deep as f32 * DEEPER;
-    let icon = egui::pos2(left + 8.0, rect.center().y);
-    let icon = Rect::from_center_size(icon, Vec2::splat(16.0));
-    carbon::paint_icon(ui.painter(), icon, Icon::Folder, t.icon_secondary);
-    let font = carbon::sans(carbon::LABEL);
-    let name = Name::plain(name).fitted(ui.ctx(), &font, rect.right() - 16.0 - icon.right() - 8.0);
-    let galley = ui.fonts_mut(|f| f.layout_job(name.job(&font, t.text_secondary)));
-    let left = icon.right() + 8.0;
-    carbon::paint_centred(ui.painter(), left, icon.center().y, galley, 0.0, t.text_secondary);
+    let (_, to) = folder;
+    let id = Id::unique(("listed folder", folder));
+    let response = line(ui, id, ROW_H, holds, stop);
+    let name = to.last().map_or("", String::as_str);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, holds, name));
+    ui.ctx().accesskit_node_builder(id, |node| node.set_expanded(open));
+    let turn = ui.ctx().animate_bool_with_time(id, open, TURN);
+    let rect = response.rect;
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let [ink, caret] = match holds || response.hovered() {
+        true => [t.text_primary, t.icon_primary],
+        false => [t.text_secondary, t.icon_secondary],
+    };
+    let left = rect.left() + PAD + (to.len() - 1) as f32 * DEEPER;
+    let at = egui::pos2(left + 8.0, rect.center().y);
+    carbon::paint_caret(ui.painter(), at, (turn - 1.0) * FRAC_PI_2, caret);
+    let at = egui::pos2(left + CARET, rect.center().y);
+    match marked(ui, at, rect.right() - PAD, carbon::BODY, name, &[], ink) {
+        true => response.hint(name),
+        false => response,
+    }
 }
 
 // --- the search --------------------------------------------------------------------------------
@@ -715,6 +974,30 @@ mod tests {
         let long = "…by the mean of the window of samples around it.".to_owned();
         assert_eq!(of(1, "mean"), (vec![], long, some(&["mean"])));
         assert_eq!(of(2, "eng"), (vec![], "engine".into(), some(&["eng"])));
+    }
+
+    #[test]
+    fn a_folder_that_is_closed_over_what_is_picked_says_so() {
+        let all = all();
+        let (found, _) = found(&all.iter().collect::<Vec<_>>(), "");
+        let mut browse = Browse::new(&[]);
+        browse.pick("analysis/engine/orders");
+        let of = |browse: &Browse| {
+            let lines = browse.lines(&found);
+            let folder = lines.iter().find_map(|line| match line {
+                Line::Folder { is, open, holds } => Some((is.1.clone(), *open, *holds)),
+                _ => None,
+            });
+            let kinds = lines.iter().filter(|line| matches!(line, Line::Kind(_))).count();
+            (folder.unwrap(), kinds, lines.len())
+        };
+        let engine = vec!["engine".to_owned()];
+        // Three kinds, one folder and five scripts, and one of these less.
+        assert_eq!(of(&browse), ((engine.clone(), true, false), 3, 9));
+        browse.toggle((ScriptKind::Analysis, engine.clone()));
+        assert_eq!(of(&browse), ((engine.clone(), false, true), 3, 8));
+        browse.pick("analysis/spectrum");
+        assert_eq!(of(&browse), ((engine, false, false), 3, 8));
     }
 
     #[test]

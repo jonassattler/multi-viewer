@@ -205,6 +205,8 @@ pub struct TreeState {
     /// How far the list is to be scrolled in the next frame, how wide its rows are, and how far it
     /// was scrolled.
     scroll_to: Option<f32>,
+    /// What was clicked twice, where the first click has moved it: see [`Adds::twice`].
+    twice: Option<MadeOf>,
     drawn_wide: Option<f32>,
     seen: Seen,
     /// What the pointer is on, or on what can be added to it.
@@ -843,6 +845,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     if let Some(offset) = app.tree.scroll_to.take() {
         area = area.vertical_scroll_offset(offset);
     }
+    let mut twice = app.tree.twice.take();
     let shown = area.show_rows(ui, ROW_H, adds.total(rows.len()), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for line in range {
@@ -852,12 +855,19 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 At::Row(row) => {
                     // What is said of a row is above it: right under it is what can be added.
                     carbon::say_above(ui.ctx(), true);
-                    draw_row(ui, app, &rows[row], rect);
+                    let of = rows[row].of();
+                    let again = of.is_some() && twice.take_if(|twice| Some(*twice) == of).is_some();
+                    draw_row(ui, app, &rows[row], rect, again);
                     carbon::say_above(ui.ctx(), false);
                     seen.push((row, rect));
                 }
                 At::Adds(line) => adds.show(ui, app, &rows, line, rect, &mut added),
             }
+        }
+        // The row does what a second click does when it is drawn next.
+        if let Some(of) = adds.twice(ui) {
+            app.tree.twice = Some(of);
+            ui.ctx().request_repaint();
         }
     });
     let inner = shown.inner_rect;
@@ -1196,18 +1206,21 @@ pub fn row_id(of: MadeOf) -> egui::Id {
     egui::Id::unique(("tree row", of))
 }
 
-fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, rect: Rect) {
+/// Draw one of the rows. It may have been clicked `twice` though it was not under the pointer any
+/// more: see [`Adds::twice`].
+fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, rect: Rect, twice: bool) {
     let id = row.of().map_or_else(|| ui.next_auto_id(), row_id);
     let response = ui.interact(rect, id, Sense::click_and_drag());
+    let twice = twice || response.double_clicked();
     match row {
         Row::File { file, shown, total, open } => {
-            file_row(ui, app, rect, &response, *file, *shown, *total, *open)
+            file_row(ui, app, rect, (&response, twice), *file, *shown, *total, *open)
         }
         Row::Group { file, group, depth, shown, open } => {
-            group_row(ui, app, rect, &response, *file, *group, *depth, *shown, *open)
+            group_row(ui, app, rect, (&response, twice), *file, *group, *depth, *shown, *open)
         }
         Row::Series { key, depth, hits } => {
-            series_row(ui, app, rect, &response, *key, *depth, hits)
+            series_row(ui, app, rect, (&response, twice), *key, *depth, hits)
         }
         Row::Empty { searching, .. } => {
             let text = if *searching { tr!("tree-nothing-found") } else { tr!("tree-file-empty") };
@@ -1227,7 +1240,7 @@ fn file_row(
     ui: &mut Ui,
     app: &mut App,
     rect: Rect,
-    response: &egui::Response,
+    (response, twice): (&egui::Response, bool),
     id: FileId,
     shown: usize,
     total: usize,
@@ -1348,7 +1361,7 @@ fn file_row(
         app.tree.toggle(Node::File(id), open);
         return;
     }
-    if response.double_clicked() && has_children {
+    if twice && has_children {
         app.tree.toggle(Node::File(id), open);
     } else if response.clicked() {
         app.act(Action::Select(Selection::File(id)));
@@ -1399,7 +1412,7 @@ fn group_row(
     ui: &mut Ui,
     app: &mut App,
     rect: Rect,
-    response: &egui::Response,
+    (response, twice): (&egui::Response, bool),
     file: FileId,
     group: GroupId,
     depth: usize,
@@ -1451,7 +1464,7 @@ fn group_row(
         app.tree.toggle(Node::Group(file, group), open);
         return;
     }
-    if response.double_clicked() {
+    if twice {
         app.tree.toggle(Node::Group(file, group), open);
     } else if response.clicked() {
         app.act(Action::Select(Selection::Group(file, group)));
@@ -1488,7 +1501,7 @@ fn series_row(
     ui: &mut Ui,
     app: &mut App,
     rect: Rect,
-    response: &egui::Response,
+    (response, twice): (&egui::Response, bool),
     key: SeriesKey,
     depth: usize,
     hits: &[Range<usize>],
@@ -1686,7 +1699,7 @@ fn series_row(
         text_colour,
     );
 
-    if response.double_clicked() && plottable {
+    if twice && plottable {
         app.act(toggle());
     } else if response.clicked() {
         app.act(Action::Select(Selection::Series(key)));

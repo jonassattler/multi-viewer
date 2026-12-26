@@ -328,9 +328,6 @@ fn kpis_are_added_under_a_row_and_nothing_is_ticked() {
     for (of, script) in [(odd.into(), "Range"), (run, "Whole"), (MadeOf::File(rig.file), "Whole")] {
         let (_, at) = rig.tree(of);
         rig.click(at);
-        // The row stays under the pointer for as long as it may be clicked twice.
-        rig.time += 0.5;
-        rig.frames(2);
         let adds = rig.app.post.last.adds.clone();
         assert_eq!(adds.iter().map(|a| a.0).collect::<Vec<_>>(), [ScriptKind::Kpi], "{of:?}");
         rig.click(adds[0].1.center());

@@ -1,5 +1,5 @@
 //! The text of a script as the app shows it, to be read and copied but not written: in the
-//! dialog of Options ▸ Post Processing, and in the details of what a script made.
+//! dialog of Options ▸ Post Processing Settings, and in the details of what a script made.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

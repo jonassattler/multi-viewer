@@ -66,7 +66,7 @@ post-python-ended-early = {$shown} ended at once
 post-python-odd = {$shown} did not answer as Python does: {$e}
 post-source-unread = {$path} cannot be read: {$e}
 post-source-long = it is longer than {$most}
-post-start = Start Postprocessing
+post-start = Detailed Post Processing
     .hint = What the scripts can make of it, with their settings and an alias set first
 post-none = There are no scripts in {$folders} or {$last} of the folder yet.
 post-none-fits = No script takes this: INPUT in a script says what it takes.
@@ -84,8 +84,9 @@ post-reload =
 post-restart = Restart Python
     .hint = For what was installed or changed outside the scripts folder. Everything is made anew
 post-open-folder = Open Scripts Folder
-post-dialog = Python and Folder…
-    .hint = Options › Post Processing: which Python runs the scripts, and where they are
+post-dialog = Post Processing Settings…
+    .hint = Which Python runs the scripts, and where they are. Reload the scripts and restart Python
+post-not-in-force = Apply the Python and the folder first
 post-menu-by-ai =
         {$text}
         An AI wrote this script

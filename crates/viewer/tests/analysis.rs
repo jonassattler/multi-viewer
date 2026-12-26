@@ -406,23 +406,36 @@ fn what_is_clicked_in_the_list_stays_there() {
     let tall = at(&rig, b).y - second.y;
     assert!(tall > 0.0);
     assert_eq!(adds(&rig), Some(first.y + tall));
-    // The next one is further down by now. It does not go from under the pointer as long as a second
-    // click may follow, and that plots it.
+    // The next one is further down by now. A click on it has what is under it there at once, and it
+    // where it was before, as the one above has none any more.
     let there = at(&rig, b);
     rig.hover(there);
-    for _ in 0..2 {
-        for pressed in [true, false] {
-            rig.button(there, PointerButton::Primary, pressed);
-        }
-        assert_eq!((at(&rig, b), rig.app.selection), (there, Selection::Series(b)));
+    for pressed in [true, false] {
+        rig.button(there, PointerButton::Primary, pressed);
     }
-    assert!(rig.app.pane.model.contains(b) && !rig.app.pane.model.contains(a));
-    // Then it is where it was, with the same under it, and the one above has none.
-    rig.time += 0.5;
-    rig.frames(3);
+    rig.frames(1);
     assert_eq!((at(&rig, a), at(&rig, b)), (first, second));
-    assert_eq!(adds(&rig), Some(second.y + tall));
-    // Back up nothing has to wait.
+    assert_eq!((adds(&rig), rig.app.selection), (Some(second.y + tall), Selection::Series(b)));
+    // It is not under the pointer any more, but a second click right after that is still for it, and
+    // plots it. What is there by now has nothing of it.
+    for pressed in [true, false] {
+        rig.button(there, PointerButton::Primary, pressed);
+    }
+    rig.frames(2);
+    assert_eq!(rig.app.selection, Selection::Series(b));
+    assert!(rig.app.pane.model.contains(b) && !rig.app.pane.model.contains(a));
+    assert_eq!(rig.app.pane.model.items.len(), 1);
+    assert!(!egui::Popup::is_any_open(&rig.ctx), "nor is it one on what can be added");
+    // A while later a click is for what is under the pointer.
+    rig.click(first);
+    rig.click(at(&rig, b));
+    rig.time += 1.0;
+    rig.frames(2);
+    let c = rig.series(2);
+    let under = at(&rig, c);
+    rig.click(under);
+    assert_eq!(rig.app.selection, Selection::Series(c));
+    // It is the same back up.
     rig.click(first);
     assert_eq!((at(&rig, a), adds(&rig)), (first, Some(first.y + tall)));
 }
@@ -585,13 +598,13 @@ fn the_times_of_an_analysis_are_set_with_a_slider() {
 }
 
 #[test]
-fn start_postprocessing_sets_everything_before_anything_is_made() {
+fn detailed_post_processing_sets_everything_before_anything_is_made() {
     let Some(mut rig) = Rig::new("menu") else { return };
     rig.act(Action::ShowTab(Tab::TimeSeries));
     let key = rig.series(0);
     let (tick, _) = rig.row(key);
     rig.click_right(tick.right_center() + Vec2::new(40.0, 0.0));
-    let open = rig.app.tree.drawn.menu.iter().find(|(name, _)| name == "Start Postprocessing");
+    let open = rig.app.tree.drawn.menu.iter().find(|(name, _)| name == "Detailed Post Processing");
     let open = open.expect("an item of the menu").1.center();
     rig.click(open);
     let geom = rig.app.post.last.derive.clone().expect("the dialog");
@@ -698,6 +711,113 @@ fn scripts_are_filtered_by_kind_and_picked_with_the_keys() {
     let can: Vec<ScriptKind> =
         list(&rig).kinds.iter().filter(|(.., can)| *can).map(|(kind, ..)| *kind).collect();
     assert_eq!(can, [Kpi]);
+}
+
+#[test]
+fn the_folders_of_scripts_are_closed_and_opened_in_both_dialogs() {
+    use ScriptKind::{Analysis, TimeSeries};
+    let Some(mut rig) = Rig::new("folders") else { return };
+    let key = rig.series(0);
+    rig.act(Action::DeriveDialog(key.into(), None));
+    let list = |rig: &Rig| rig.app.post.last.derive.clone().expect("the dialog").list;
+    let picked = |rig: &Rig| rig.app.post.derive.as_ref().unwrap().browse.picked.clone().unwrap();
+    let there = |rig: &Rig, key: &str| list(rig).scripts.iter().any(|(of, _)| of == key);
+    let folder = |rig: &Rig, kind: ScriptKind| {
+        let folders = list(rig).folders;
+        let of = folders.iter().find(|((of, path), _)| *of == kind && path == &["Standard Tools"]);
+        of.unwrap_or_else(|| panic!("{folders:?}")).1.center()
+    };
+    let [clean, count, spectrum] =
+        ["timeseries/Standard Tools/clean", "analysis/count", "analysis/Standard Tools/spectrum"];
+    assert!(there(&rig, clean) && there(&rig, count) && there(&rig, spectrum));
+    // The folder of one kind, and not that of the same name of another. It is in sight with this,
+    // once the list is scrolled there.
+    rig.app.post.derive.as_mut().unwrap().browse.pick(spectrum);
+    rig.frames(20);
+    let at = folder(&rig, Analysis);
+    rig.click(at);
+    assert!(there(&rig, clean) && there(&rig, count) && !there(&rig, spectrum));
+    // The arrow keys go past what is in it.
+    rig.app.post.derive.as_mut().unwrap().browse.pick(count);
+    rig.click(list(&rig).search.center());
+    rig.key(egui::Key::ArrowDown);
+    assert!(there(&rig, &picked(&rig)) && picked(&rig) != count, "{}", picked(&rig));
+    // A search finds what is in it all the same.
+    rig.frame_with(vec![Event::Text("spectrum".to_owned())], Modifiers::NONE);
+    rig.frames(3);
+    assert!(there(&rig, spectrum));
+    rig.app.post.derive.as_mut().unwrap().browse.search.clear();
+    rig.frames(2);
+    assert!(!there(&rig, spectrum));
+
+    // It is closed in the other dialog too. What is picked there is seen, which opens it.
+    rig.key(egui::Key::Escape);
+    rig.act(Action::PostDialog);
+    rig.settle();
+    let listed = |rig: &Rig| rig.app.post.last.dialog.clone().expect("the dialog").list;
+    let has = |rig: &Rig| listed(rig).scripts.iter().any(|(of, _)| of == spectrum);
+    assert!(!listed(&rig).scripts.is_empty() && !has(&rig));
+    rig.app.post.draft.as_mut().unwrap().browse.pick(spectrum);
+    rig.frames(3);
+    assert!(has(&rig));
+    // And a click opens one again.
+    rig.app.post.draft.as_mut().unwrap().browse.kinds = vec![TimeSeries];
+    rig.frames(3);
+    let of = |rig: &Rig| listed(rig).folders[0].1.center();
+    let shows = |rig: &Rig| listed(rig).scripts.iter().any(|(key, _)| key == clean);
+    assert!(shows(&rig));
+    for open in [false, true] {
+        let at = of(&rig);
+        rig.click(at);
+        assert_eq!(shows(&rig), open);
+    }
+}
+
+#[test]
+fn the_tree_of_scripts_is_gone_through_with_the_arrow_keys() {
+    use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter};
+    let Some(mut rig) = Rig::new("tree keys") else { return };
+    let key = rig.series(0);
+    rig.act(Action::DeriveDialog(key.into(), Some(ScriptKind::Analysis)));
+    let list = |rig: &Rig| rig.app.post.last.derive.clone().expect("the dialog").list;
+    let picked = |rig: &Rig| rig.app.post.derive.as_ref().unwrap().browse.picked.clone().unwrap();
+    let keys = |rig: &Rig| rig.ctx.memory(|m| m.focused());
+    let all = list(&rig).scripts;
+    let within: Vec<_> =
+        all.iter().filter(|(key, _)| key.starts_with("analysis/Standard Tools/")).collect();
+    let [(first, _), (second, at), ..] = within[..] else { panic!("{all:?}") };
+    rig.click(at.center());
+    let on_second = keys(&rig);
+    assert!(picked(&rig) == *second && on_second.is_some());
+    // They go from line to line, and pick nothing by that.
+    rig.key(ArrowUp);
+    let on_first = keys(&rig);
+    assert!(picked(&rig) == *second && on_first.is_some() && on_first != on_second);
+    // To the left is the folder it is in, and that is closed by it. It has nothing around it.
+    rig.key(ArrowLeft);
+    let on_folder = keys(&rig);
+    assert!(![None, on_first, on_second].contains(&on_folder));
+    assert_eq!(list(&rig).scripts.len(), all.len());
+    rig.key(ArrowLeft);
+    assert_eq!(list(&rig).scripts.len(), all.len() - within.len());
+    rig.key(ArrowLeft);
+    assert_eq!((keys(&rig), picked(&rig)), (on_folder, second.clone()));
+    // To the right it is opened, and gone into.
+    rig.key(ArrowRight);
+    assert_eq!((keys(&rig), list(&rig).scripts.len()), (on_folder, all.len()));
+    rig.key(ArrowRight);
+    assert_eq!(keys(&rig), on_first);
+    rig.key(ArrowRight);
+    assert_eq!(keys(&rig), on_first, "there is nothing in a script");
+    rig.key(Enter);
+    assert_eq!(picked(&rig), *first);
+    assert!(rig.app.post.derive.is_some(), "it is only picked");
+    rig.key(ArrowDown);
+    assert_eq!((keys(&rig), picked(&rig)), (on_second, first.clone()));
+    // A click beside it takes the keys away again.
+    let field = rig.app.post.last.derive.clone().unwrap().source;
+    rig.click(field.center());
+    assert_eq!(keys(&rig), None);
 }
 
 #[test]
