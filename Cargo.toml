@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/tsmodel", "crates/rpc3", "crates/mdf", "crates/dbc", "crates/tsio", "crates/basemap", "crates/llm", "crates/viewer"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Jonas Sattler"]
