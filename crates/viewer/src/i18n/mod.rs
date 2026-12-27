@@ -46,7 +46,7 @@ macro_rules! language {
             english: $english,
             files: language!(@files $code,
                 "ai", "analysis", "chrome", "common", "export", "info", "kpi", "map", "options",
-                "plots", "post", "tree", "units"
+                "plots", "post", "toast", "tree", "units"
             ),
         }
     };

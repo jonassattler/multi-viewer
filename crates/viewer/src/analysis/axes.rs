@@ -80,7 +80,7 @@ impl App {
 
     /// Whether a series is a line, whose samples can be marked and pointed at one by one.
     pub fn is_line(&self, key: SeriesKey) -> bool {
-        self.analysis_of(key).is_none_or(|a| a.shape == Shape::Line)
+        self.analysis_of(key).is_none_or(|a| matches!(a.shape, Shape::Line | Shape::Points))
     }
 
     /// A unit as the Units menu has it shown, and what a value in it is multiplied by. The values

@@ -670,13 +670,13 @@ impl Layer {
 }
 
 fn bytes_of(tile: &Tile) -> usize {
-    tile.picture.pixels.len() * size_of::<Color32>()
+    size_of_val(tile.picture.pixels())
 }
 
 /// Whether a picture is light or dark. None if there is nothing on it.
 fn looks_of(picture: &ColorImage) -> Option<Theme> {
     // There is no need to look at all of it.
-    let some = picture.pixels.iter().step_by(37).filter(|pixel| pixel.a() > 127);
+    let some = picture.pixels().iter().step_by(37).filter(|pixel| pixel.a() > 127);
     let (sum, many) = some.fold((0.0, 0), |(sum, many), pixel| {
         let [r, g, b, _] = pixel.to_array().map(f64::from);
         (sum + 0.299 * r + 0.587 * g + 0.114 * b, many + 1)
@@ -784,7 +784,7 @@ mod tests {
             let (sight, made) = layer.still(&run.ctx, &v, per, Theme::Light, patience);
             let made = made.expect("a picture");
             assert_eq!(sight, Sight::Map);
-            assert_eq!(made.size, [ROOM.x, ROOM.y].map(|side| (side * per) as usize));
+            assert_eq!(made.resolution(), [ROOM.x, ROOM.y].map(|side| (side * per) as usize));
             // Every place is of the colour of the tile it is on, but right at the edge of that.
             let zoom = layer.painted[0].id.zoom;
             let many = f64::from(1u32 << zoom);
@@ -812,7 +812,7 @@ mod tests {
         assert_eq!(looks_of(&of(70)), Some(Theme::Dark));
         // What is not there is neither, whatever its colour.
         let mut half = of(235);
-        half.pixels[..2048].fill(Color32::TRANSPARENT);
+        half.pixels_mut()[..2048].fill(Color32::TRANSPARENT);
         assert_eq!(looks_of(&half), Some(Theme::Light));
         assert_eq!(looks_of(&ColorImage::filled([64, 64], Color32::TRANSPARENT)), None);
     }
@@ -973,8 +973,8 @@ mod tests {
     /// How many pixels the tiles are wide that were painted last.
     fn sides(run: &Run) -> HashSet<usize> {
         let of = |p: &Painted| match &run.layer.tiles[&p.id].slot {
-            Slot::Ready(Ready { seen: Seen::OnScreen(tile), .. }) => tile.size()[0],
-            Slot::Ready(Ready { seen: Seen::InPicture(tile), .. }) => tile.size[0],
+            Slot::Ready(Ready { seen: Seen::OnScreen(tile), .. }) => tile.resolution()[0],
+            Slot::Ready(Ready { seen: Seen::InPicture(tile), .. }) => tile.resolution()[0],
             Slot::None => 0,
         };
         run.layer.painted.iter().map(of).collect()

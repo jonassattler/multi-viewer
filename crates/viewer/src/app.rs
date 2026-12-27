@@ -171,6 +171,8 @@ pub enum Action {
     DeriveDialog(MadeOf, Option<ScriptKind>),
     /// The same for several at once, of one kind.
     DeriveDialogFor(Vec<MadeOf>, Option<ScriptKind>),
+    /// The same with a script picked, by its key.
+    DeriveDialogWith(MadeOf, String),
     /// What a series' Plot Options set.
     SetStyle(SeriesKey, LineStyle),
     /// The colour a series or highlights are drawn in, or another than they have.
@@ -283,6 +285,8 @@ pub enum Action {
 pub struct Notice {
     pub text: String,
     pub error: bool,
+    /// When its card goes, in egui's time. None before it was seen, see [`crate::toasts`].
+    pub until: Option<f64>,
 }
 
 /// Drop `garbage` -- plots, a file's cache: hundreds of MB, whose freeing takes
@@ -402,6 +406,8 @@ pub struct App {
     pub dark: bool,
     pub pixels_per_point: f32,
     pub notices: Vec<Notice>,
+    /// The cards that say them, and what is being done.
+    pub toasts: crate::toasts::Toasts,
     pub options: tsio::OpenOptions,
     /// Bumped whenever a file or its dataset changes: the tree lists anew.
     pub generation: u64,
@@ -477,6 +483,7 @@ impl App {
             dark: true,
             pixels_per_point: 1.0,
             notices: Vec::new(),
+            toasts: Default::default(),
             options: tsio::OpenOptions::default(),
             generation: 1,
             actions: Vec::new(),
@@ -837,7 +844,7 @@ impl App {
         if error {
             eprintln!("multi-viewer: {text}");
         }
-        self.notices.push(Notice { text, error });
+        self.notices.push(Notice { text, error, until: None });
         if self.notices.len() > 50 {
             self.notices.remove(0);
         }
@@ -1473,6 +1480,12 @@ impl App {
                 let kinds: Vec<ScriptKind> = kind.into_iter().collect();
                 self.post.derive = post::derive::Derive::of(sources, &kinds);
             }
+            Action::DeriveDialogWith(source, script) => {
+                self.apply(Action::DeriveDialogFor(vec![source], None));
+                if let Some(derive) = &mut self.post.derive {
+                    derive.browse.pick(script);
+                }
+            }
             Action::AliasDialog(what) => {
                 let alias = self.aliases.of(what).unwrap_or_default().to_owned();
                 self.alias_draft = Some(crate::tree::AliasDraft::new(what, alias));
@@ -1691,10 +1704,6 @@ impl App {
             .exact_size(crate::carbon::header::HEIGHT)
             .show_separator_line(false)
             .show(ui, |ui| crate::chrome::top_bar(ui, self));
-        egui::Panel::bottom("status")
-            .frame(frame(16.0, 0.0))
-            .exact_size(24.0)
-            .show(ui, |ui| crate::chrome::status_bar(ui, self));
         // They all start at the same height with a line as tall as one another's, HEAD_H.
         let (collapsed, chat) = (self.settings.info_collapsed, self.settings.chat_open);
         self.sides.share(ui, collapsed, chat);
@@ -1851,6 +1860,7 @@ impl App {
             self.chrome.watermark = Some(geom);
         }
         crate::chrome::window_edges(ui, self);
+        crate::toasts::show(ui, self);
         // Wherever in the window files are dropped, they are opened: all of it says so.
         self.chrome.drop = crate::pane::file_drop(ui, ui.ctx().content_rect());
         let mark = self.watermark_draft.as_ref().unwrap_or(&self.settings.watermark);

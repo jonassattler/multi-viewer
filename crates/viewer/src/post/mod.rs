@@ -15,9 +15,11 @@
 pub mod adds;
 pub mod asked;
 pub mod browse;
+pub mod chosen;
 pub mod derive;
 pub mod derived;
 mod extent;
+mod listing;
 pub mod made;
 pub mod place;
 pub mod python;
@@ -34,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tsmodel::SeriesId;
+use tsmodel::{DType, SeriesId, SeriesInfo};
 
 use crate::carbon::{self, Icon, Tokens};
 use crate::colourmap::contrast;
@@ -133,11 +135,65 @@ pub enum Input {
     Analysis,
     /// A series or an analysis.
     Any,
-    /// A group of a file, or all of it, which only KPIs and highlights can be of.
+    /// A group of a file, or all of it.
     Group,
     File,
     /// Either of these.
     GroupOrFile,
+    /// A series, a group or a file.
+    AnyOfFile,
+}
+
+/// What the values of a series are for a script, which says which of these it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueKind {
+    Numbers,
+    Complex,
+    Text,
+    Records,
+    Bytes,
+}
+
+impl ValueKind {
+    pub const ALL: [ValueKind; 5] = [
+        ValueKind::Numbers,
+        ValueKind::Complex,
+        ValueKind::Text,
+        ValueKind::Records,
+        ValueKind::Bytes,
+    ];
+
+    pub fn of(dtype: DType) -> ValueKind {
+        match dtype {
+            DType::C32 | DType::C64 => ValueKind::Complex,
+            DType::Str => ValueKind::Text,
+            DType::Record => ValueKind::Records,
+            DType::Bytes => ValueKind::Bytes,
+            _ => ValueKind::Numbers,
+        }
+    }
+
+    /// What a script calls it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            ValueKind::Numbers => "numbers",
+            ValueKind::Complex => "complex",
+            ValueKind::Text => "text",
+            ValueKind::Records => "records",
+            ValueKind::Bytes => "bytes",
+        }
+    }
+
+    /// What it is called to the user.
+    pub fn title(self) -> &'static str {
+        match self {
+            ValueKind::Numbers => tr!("post-holds-numbers"),
+            ValueKind::Complex => tr!("post-holds-complex"),
+            ValueKind::Text => tr!("post-holds-text"),
+            ValueKind::Records => tr!("post-holds-records"),
+            ValueKind::Bytes => tr!("post-holds-bytes"),
+        }
+    }
 }
 
 /// What a setting of a script can be set to.
@@ -151,6 +207,8 @@ pub enum Kind {
     Choice(Vec<Spoken>),
     /// Another series of the file, at first the one this search finds.
     Channel(String),
+    /// Several series, in an order, as [`chosen`] has them.
+    Channels,
 }
 
 /// A series as the value of a setting: which it is, and its name for whoever reads it.
@@ -174,10 +232,12 @@ pub struct Setting {
     pub description: Spoken,
     pub kind: Kind,
     pub default: Value,
+    /// What the values of a series can be that it is set to: what the script takes.
+    pub holds: Vec<ValueKind>,
 }
 
 impl Setting {
-    fn from_json(value: &Value, words: &Translations) -> Option<Setting> {
+    fn from_json(value: &Value, words: &Translations, holds: &[ValueKind]) -> Option<Setting> {
         let name = value.get("name")?.as_str()?.to_owned();
         let kind = match value.get("kind")?.as_str()? {
             "bool" => Kind::Bool,
@@ -191,6 +251,7 @@ impl Setting {
                 Kind::Choice(choices.map(of).collect())
             }
             "channel" => Kind::Channel(value.get("find")?.as_str()?.to_owned()),
+            "channels" => Kind::Channels,
             _ => return None,
         };
         Some(Setting {
@@ -198,8 +259,14 @@ impl Setting {
             description: words.of(String::new(), &["settings", &name, "description"]),
             kind,
             default: value.get("default")?.clone(),
+            holds: holds.to_vec(),
             name,
         })
+    }
+
+    /// Whether it can be set to this series.
+    pub fn fits(&self, series: &SeriesInfo) -> bool {
+        self.holds.contains(&ValueKind::of(series.dtype))
     }
 
     /// Whether it can be set to this: what it was set to may not fit it any more once the
@@ -214,6 +281,7 @@ impl Setting {
                 value.as_str().is_some_and(|v| choices.iter().any(|c| c.original() == v))
             }
             Kind::Channel(_) => channel_of(value).is_some(),
+            Kind::Channels => chosen::list_of(value).is_some(),
         }
     }
 
@@ -248,14 +316,19 @@ fn spoken(name: &str) -> String {
 /// What settings are set to, where that is not their default.
 pub type Changed = BTreeMap<String, Value>;
 
-/// A value of a setting as it is read: a text without its quotes, a series by its name.
+/// A value of a setting as it is read: a text without its quotes, a series by its name, and several
+/// by their aliases where they have some.
 pub fn said(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         Value::Null => "none".to_owned(),
-        v => match v.get("name").and_then(Value::as_str) {
-            Some(channel) => channel.to_owned(),
-            None => v.to_string(),
+        v => match (v.get("name").and_then(Value::as_str), chosen::list_of(v)) {
+            (Some(channel), _) => channel.to_owned(),
+            (None, Some(all)) => {
+                let all: Vec<&str> = all.iter().map(chosen::Listed::called).collect();
+                all.join(", ")
+            }
+            (None, None) => v.to_string(),
         },
     }
 }
@@ -293,6 +366,8 @@ pub struct Script {
     /// All it has in other languages, of what it returns as well.
     pub words: Translations,
     pub input: Input,
+    /// What the values of the series are that it takes, or some of those in the group or the file.
+    pub holds: Vec<ValueKind>,
     /// Whether what it highlights is to be seen in whatever is plotted over the same time.
     pub attach: bool,
     /// Whether it wants the whole file, to look for what it needs in it.
@@ -315,6 +390,15 @@ impl Script {
         let is = |k: &str| value.get(k).and_then(Value::as_bool).unwrap_or_default();
         let words = Translations::from_json(value.get("translations"));
         let title = words.of(text("name").unwrap_or_else(|| key.clone()), &["name"]);
+        let holds = match value.get("takes").and_then(Value::as_array) {
+            Some(takes) => {
+                let named = |of: &ValueKind| takes.iter().any(|v| v == of.name());
+                ValueKind::ALL.into_iter().filter(named).collect()
+            }
+            // One that cannot be used says so wherever it might be looked for.
+            None if value.get("error").is_some() => ValueKind::ALL.to_vec(),
+            None => vec![ValueKind::Numbers],
+        };
         Some(Script {
             kind: ScriptKind::of_folder(bare(&key).split('/').next()?)?,
             input: match value.get("input").and_then(Value::as_str) {
@@ -323,6 +407,7 @@ impl Script {
                 Some("group") => Input::Group,
                 Some("file") => Input::File,
                 Some("group or file") => Input::GroupOrFile,
+                Some("series, group or file") => Input::AnyOfFile,
                 _ => Input::Series,
             },
             attach: is("attach"),
@@ -335,8 +420,9 @@ impl Script {
                 .of(text("description").map(quoted).unwrap_or_default(), &["description"]),
             notes: words.of(text("notes").unwrap_or_default(), &["notes"]),
             settings: settings
-                .map(|s| s.iter().filter_map(|s| Setting::from_json(s, &words)).collect())
+                .map(|s| s.iter().filter_map(|s| Setting::from_json(s, &words, &holds)).collect())
                 .unwrap_or_default(),
+            holds,
             words,
             error: text("error").map(|error| Failure {
                 text: quoted(error),
@@ -358,6 +444,7 @@ impl Script {
         match self.input {
             Input::Any => matches!(given, Input::Series | Input::Analysis),
             Input::GroupOrFile => matches!(given, Input::Group | Input::File),
+            Input::AnyOfFile => matches!(given, Input::Series | Input::Group | Input::File),
             one => one == given,
         }
     }
@@ -651,20 +738,26 @@ pub const STANDARD_TOOLS: &str = "Standard Tools";
 
 /// The scripts that come with the viewer, and what is said of writing one: what is in the folder
 /// `scripts` of the repository.
-pub const STANDARD: [(&str, &str); 33] = [
+pub const STANDARD: [(&str, &str); 39] = [
     standard!("README.md"),
+    standard!("EXPRESSIONS.md"),
     standard!("timeseries/README.md"),
     standard!("timeseries/Standard Tools/_shared.py"),
+    standard!("timeseries/Standard Tools/_times.py"),
     standard!("timeseries/Standard Tools/clean.py"),
     standard!("timeseries/Standard Tools/derivative.py"),
+    standard!("timeseries/Standard Tools/expression.py"),
     standard!("timeseries/Standard Tools/formula.py"),
     standard!("timeseries/Standard Tools/frequency_filter.py"),
+    standard!("timeseries/Standard Tools/hdf5_extract_compound.py"),
     standard!("timeseries/Standard Tools/integral.py"),
     standard!("timeseries/Standard Tools/moving_window.py"),
     standard!("timeseries/Standard Tools/resample.py"),
     standard!("analysis/README.md"),
     standard!("analysis/Standard Tools/_shared.py"),
+    standard!("analysis/Standard Tools/_times.py"),
     standard!("analysis/Standard Tools/correlation.py"),
+    standard!("analysis/Standard Tools/expression.py"),
     standard!("analysis/Standard Tools/histogram.py"),
     standard!("analysis/Standard Tools/over_another.py"),
     standard!("analysis/Standard Tools/spectrogram.py"),
@@ -776,6 +869,7 @@ mod tests {
         .unwrap();
         assert_eq!((s.key.as_str(), s.name.as_str()), ("timeseries/smooth", "Smooth"));
         assert_eq!((s.kind, s.version.as_str(), &s.error), (ScriptKind::TimeSeries, "1", &None));
+        assert_eq!(s.holds, [ValueKind::Numbers], "what it says nothing of is as it always was");
         let [window, ends, mean, by] = &s.settings[..] else { panic!("{:?}", s.settings) };
         assert!(
             window.takes(&json!(5)) && !window.takes(&json!(5.5)) && !window.takes(&json!("5"))
@@ -808,6 +902,24 @@ mod tests {
         assert_eq!(takes("group"), [false, false, true, false]);
         assert_eq!(takes("file"), [false, false, false, true]);
         assert_eq!(takes("group or file"), [false, false, true, true]);
+    }
+
+    #[test]
+    fn a_script_takes_the_values_it_says() {
+        let holds = |more: Value| {
+            let mut s = json!({"key": "timeseries/a"});
+            s.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            Script::from_json(&s).unwrap().holds
+        };
+        assert_eq!(holds(json!({"takes": ["text"]})), [ValueKind::Text]);
+        assert_eq!(
+            holds(json!({"takes": ["bytes", "numbers"]})),
+            [ValueKind::Numbers, ValueKind::Bytes]
+        );
+        assert_eq!(holds(json!({"error": "SyntaxError"})), ValueKind::ALL);
+        let of = [DType::Bool, DType::F32, DType::C64, DType::Str, DType::Record, DType::Bytes];
+        let of = of.map(|dtype| ValueKind::of(dtype).name());
+        assert_eq!(of, ["numbers", "numbers", "complex", "text", "records", "bytes"]);
     }
 
     #[test]
@@ -847,7 +959,7 @@ mod tests {
     #[test]
     fn every_standard_tool_comes_with_the_viewer() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
-        let mut there = vec!["README.md".to_owned()];
+        let mut there = vec!["EXPRESSIONS.md".to_owned(), "README.md".to_owned()];
         for kind in ScriptKind::ALL.map(ScriptKind::folder) {
             there.push(format!("{kind}/README.md"));
             for entry in std::fs::read_dir(root.join(kind).join(STANDARD_TOOLS)).unwrap() {

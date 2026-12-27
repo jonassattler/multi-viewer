@@ -109,7 +109,7 @@ impl Maps {
         }
     }
 
-    /// What is being done, for the status line.
+    /// What is being done, for the card that says so.
     pub fn says(&self) -> Option<String> {
         Some(match self.doing.as_ref()? {
             Doing::Adding(name, Some(progress)) => {

@@ -62,6 +62,7 @@ pub mod slider;
 pub mod style;
 pub mod tab;
 pub mod text;
+pub mod toasts;
 pub mod tree;
 pub mod units;
 pub mod watermark;

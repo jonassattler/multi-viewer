@@ -113,7 +113,27 @@ fn run(
     options: eframe::NativeOptions,
     make: impl FnOnce(&eframe::CreationContext<'_>) -> app::App,
 ) -> eframe::Result {
-    eframe::run_native("multi-viewer", options, Box::new(|cc| Ok(Box::new(make(cc)))))
+    eframe::run_native(
+        "multi-viewer",
+        options,
+        Box::new(|cc| {
+            #[cfg(windows)]
+            bare(cc);
+            Ok(Box::new(make(cc)))
+        }),
+    )
+}
+
+/// Have Windows leave the window as it is drawn: without the shadow, for which it keeps a line at
+/// the top that is not drawn on, without a line around it, and with the corners it has. Windows 10
+/// knows only the first, and does none of the others.
+#[cfg(windows)]
+fn bare(cc: &eframe::CreationContext<'_>) {
+    use winit::platform::windows::{CornerPreference, WindowExtWindows};
+    let Some(window) = cc.winit_window() else { return };
+    window.set_undecorated_shadow(false);
+    window.set_corner_preference(CornerPreference::DoNotRound);
+    window.set_border_color(None);
 }
 
 /// Show the window until it is closed, and in it what `make` makes: on Wayland where there is one,

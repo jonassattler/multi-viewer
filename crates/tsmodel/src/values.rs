@@ -7,6 +7,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use crate::bitmap::Bitmap;
+use crate::records::Records;
 
 /// The type of one sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -30,17 +31,20 @@ pub enum DType {
     Str,
     /// Raw bytes, fixed or variable length per sample (CAN payloads, MIME samples, …).
     Bytes,
+    /// Several values with names, and others within them: see [`crate::records`].
+    Record,
 }
 
 impl DType {
     /// Has a natural mapping to one real number per sample.
     pub fn is_numeric(self) -> bool {
-        !matches!(self, DType::C32 | DType::C64 | DType::Str | DType::Bytes)
+        !matches!(self, DType::C32 | DType::C64 | DType::Str | DType::Bytes | DType::Record)
     }
 
-    /// Can be drawn as a line (numeric, or complex drawn as magnitude).
+    /// Can be drawn as a line. A complex number is two numbers, and nothing says which of them,
+    /// or what of both, is meant: a script has to say it.
     pub fn is_plottable(self) -> bool {
-        self.is_numeric() || matches!(self, DType::C32 | DType::C64)
+        self.is_numeric()
     }
 
     pub fn is_integer(self) -> bool {
@@ -74,6 +78,7 @@ impl DType {
             DType::C64 => "complex128",
             DType::Str => "string",
             DType::Bytes => "bytes",
+            DType::Record => "compound",
         }
     }
 }
@@ -157,6 +162,7 @@ pub enum Data {
     /// UTF-8 strings (guaranteed valid by [`Data::push_str`] / constructors).
     Str(VarArray),
     Bytes(VarArray),
+    Record(Records),
 }
 
 /// Run `$body` with `$v` bound to the inner Vec of every fixed-width variant.
@@ -178,6 +184,7 @@ macro_rules! fixed_dispatch {
             Data::C64($v) => $body,
             Data::Str($var) => $varbody,
             Data::Bytes($var) => $varbody,
+            Data::Record($var) => $varbody,
         }
     };
 }
@@ -200,6 +207,7 @@ impl Data {
             DType::C64 => Data::C64(Vec::new()),
             DType::Str => Data::Str(VarArray::default()),
             DType::Bytes => Data::Bytes(VarArray::default()),
+            DType::Record => Data::Record(Records::default()),
         }
     }
 
@@ -236,6 +244,7 @@ impl Data {
             Data::C64(_) => DType::C64,
             Data::Str(_) => DType::Str,
             Data::Bytes(_) => DType::Bytes,
+            Data::Record(_) => DType::Record,
         }
     }
 
@@ -264,10 +273,41 @@ impl Data {
             Data::C64(v) => Data::C64(v[start..end].to_vec()),
             Data::Str(a) => Data::Str(a.slice(start, end)),
             Data::Bytes(a) => Data::Bytes(a.slice(start, end)),
+            Data::Record(r) => Data::Record(r.slice(start, end)),
         }
     }
 
-    /// Sample i as f64; None for text and bytes. Complex numbers give their magnitude.
+    /// The samples at `which`, in that order.
+    pub fn pick(&self, which: &[usize]) -> Data {
+        fn of<T: Copy>(v: &[T], which: &[usize]) -> Vec<T> {
+            which.iter().map(|&i| v[i]).collect()
+        }
+        let var = |a: &VarArray| {
+            let mut out = VarArray::with_capacity(which.len(), 0);
+            which.iter().for_each(|&i| out.push(a.get(i)));
+            out
+        };
+        match self {
+            Data::Bool(v) => Data::Bool(of(v, which)),
+            Data::I8(v) => Data::I8(of(v, which)),
+            Data::I16(v) => Data::I16(of(v, which)),
+            Data::I32(v) => Data::I32(of(v, which)),
+            Data::I64(v) => Data::I64(of(v, which)),
+            Data::U8(v) => Data::U8(of(v, which)),
+            Data::U16(v) => Data::U16(of(v, which)),
+            Data::U32(v) => Data::U32(of(v, which)),
+            Data::U64(v) => Data::U64(of(v, which)),
+            Data::F32(v) => Data::F32(of(v, which)),
+            Data::F64(v) => Data::F64(of(v, which)),
+            Data::C32(v) => Data::C32(of(v, which)),
+            Data::C64(v) => Data::C64(of(v, which)),
+            Data::Str(a) => Data::Str(var(a)),
+            Data::Bytes(a) => Data::Bytes(var(a)),
+            Data::Record(r) => Data::Record(r.pick(which)),
+        }
+    }
+
+    /// Sample i as f64; None for what is not one number, such as text and complex numbers.
     pub fn get_f64(&self, i: usize) -> Option<f64> {
         Some(match self {
             Data::Bool(v) => v[i] as u8 as f64,
@@ -281,13 +321,13 @@ impl Data {
             Data::U64(v) => v[i] as f64,
             Data::F32(v) => v[i] as f64,
             Data::F64(v) => v[i],
-            Data::C32(v) => (v[i][0] as f64).hypot(v[i][1] as f64),
-            Data::C64(v) => v[i][0].hypot(v[i][1]),
-            Data::Str(_) | Data::Bytes(_) => return None,
+            Data::C32(_) | Data::C64(_) | Data::Str(_) | Data::Bytes(_) | Data::Record(_) => {
+                return None
+            }
         })
     }
 
-    /// The whole column as f64 (see [`Data::get_f64`]); None for text and bytes.
+    /// The whole column as f64; None where [`Data::get_f64`] is.
     pub fn to_f64(&self) -> Option<Vec<f64>> {
         fn conv<T: Copy>(v: &[T], f: impl Fn(T) -> f64) -> Vec<f64> {
             v.iter().map(|&x| f(x)).collect()
@@ -304,9 +344,9 @@ impl Data {
             Data::U64(v) => conv(v, |x| x as f64),
             Data::F32(v) => conv(v, |x| x as f64),
             Data::F64(v) => v.clone(),
-            Data::C32(v) => conv(v, |x| (x[0] as f64).hypot(x[1] as f64)),
-            Data::C64(v) => conv(v, |x| x[0].hypot(x[1])),
-            Data::Str(_) | Data::Bytes(_) => return None,
+            Data::C32(_) | Data::C64(_) | Data::Str(_) | Data::Bytes(_) | Data::Record(_) => {
+                return None
+            }
         })
     }
 
@@ -330,6 +370,7 @@ impl Data {
             Data::Bytes(a) => {
                 a.get(i).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
             }
+            Data::Record(r) => r.format(i),
         }
     }
 
@@ -400,7 +441,20 @@ impl Values {
         )
     }
 
-    /// The column as f64 for plotting, invalid samples as NaN; None for text and bytes.
+    /// Which samples have a value: not those that are invalid, or no number.
+    pub fn known(&self) -> Vec<usize> {
+        let number = |i: &usize| self.data.get_f64(*i).is_none_or(|v| !v.is_nan());
+        (0..self.len()).filter(|&i| self.is_valid(i)).filter(number).collect()
+    }
+
+    /// The samples at `which`, in that order.
+    pub fn pick(&self, which: &[usize]) -> Values {
+        let valid =
+            |v: &Bitmap| Bitmap::from_bools(&which.iter().map(|&i| v.get(i)).collect::<Vec<_>>());
+        Values::new(self.data.pick(which), self.validity.as_ref().map(valid))
+    }
+
+    /// The column as f64 for plotting, invalid samples as NaN; None for what is not one number.
     pub fn to_f64(&self) -> Option<Vec<f64>> {
         let mut out = self.data.to_f64()?;
         if let Some(valid) = &self.validity {
@@ -425,7 +479,7 @@ impl Values {
         self.data.byte_size() + self.validity.as_ref().map_or(0, Bitmap::byte_size)
     }
 
-    /// Summary statistics over valid, finite samples; None for text and bytes.
+    /// Summary statistics over valid, finite samples; None for what is not one number.
     pub fn stats(&self) -> Option<Stats> {
         if !self.dtype().is_plottable() {
             return None;
@@ -476,6 +530,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn samples_with_a_value_are_picked() {
+        let valid = Bitmap::from_bools(&[true, false, true, true]);
+        let v = Values::new(Data::F64(vec![1.0, 2.0, f64::NAN, 4.0]), Some(valid.clone()));
+        assert_eq!(v.known(), [0, 3]);
+        assert_eq!(v.pick(&v.known()), Values::from(Data::F64(vec![1.0, 4.0])));
+        assert_eq!(v.pick(&[1, 3]).validity, Some(Bitmap::from_bools(&[false, true])));
+        let text = Values::new(Data::strings(["a", "b", "", "d"]), Some(valid));
+        assert_eq!(text.known(), [0, 2, 3], "an empty text is one");
+        assert_eq!(text.pick(&[3, 0]).data, Data::strings(["d", "a"]));
+    }
+
+    #[test]
     fn var_array() {
         let d = Data::strings(["a", "", "héllo"]);
         assert_eq!(d.len(), 3);
@@ -522,11 +588,12 @@ mod tests {
     }
 
     #[test]
-    fn complex_plots_as_magnitude() {
+    fn a_complex_number_is_not_one_number() {
         let d = Data::C64(vec![[3.0, 4.0]]);
-        assert_eq!(d.to_f64(), Some(vec![5.0]));
+        assert_eq!((d.to_f64(), d.get_f64(0)), (None, None));
         assert_eq!(d.format(0), "3+4i");
-        assert!(DType::C64.is_plottable() && !DType::C64.is_numeric());
+        assert!(!DType::C64.is_plottable() && !DType::C64.is_numeric());
+        assert!(Values::from(d).stats().is_none());
     }
 
     #[test]

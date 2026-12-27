@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
+use tsmodel::records::{Kind, Layout};
 use tsmodel::{
-    Dataset, DatasetHandle, F64s, GroupId, Item, MetaValue, Metadata, SeriesId, SeriesInfo,
-    TimeData, Unit,
+    Data, Dataset, DatasetHandle, F64s, GroupId, Item, MetaValue, Metadata, SeriesId, SeriesInfo,
+    TimeData, Unit, Values, VarArray,
 };
 
 use super::made::{time_unit, unit_text, Analysis, Shape};
-use super::python::{Reply, Viewer};
+use super::python::{Reply, Sent, Viewer};
+use super::ValueKind;
 use crate::names::Name;
 use crate::search::Pattern;
 
@@ -67,6 +69,7 @@ impl File {
             ("alias", json!(alias)),
             ("unit", json!(self.unit(s))),
             ("is_number", json!(s.dtype.is_plottable())),
+            ("holds", json!(ValueKind::of(s.dtype).name())),
             ("is_time", json!(s.is_master)),
         ];
         told.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
@@ -84,6 +87,22 @@ impl File {
         put("groups", json!(groups_of(ds, s.group)));
         put("time_unit", json!(ds.time_base(s.time_base).map(time_unit).unwrap_or_default()));
         out
+    }
+
+    /// What there is to say of something that was made of a group or of all of the file: where it is
+    /// from.
+    pub fn told_of(&self, ds: &Dataset, group: Option<GroupId>) -> Map<String, Value> {
+        let told = json!({
+            "kind": "series",
+            "is_time": false,
+            "file": self.name,
+            "start_time": ds.start_time_ns.map(|ns| ns as f64 * 1e-9),
+            "comment": "",
+            "groups": groups_of(ds, group),
+            "metadata": {},
+        });
+        let Value::Object(told) = told else { unreachable!("made as an object") };
+        told
     }
 
     /// Everything the file says of one of its things, what is kept in it and only read when it is
@@ -157,18 +176,79 @@ impl File {
     }
 }
 
+/// What a value is, and those within it, as `record_type()` of `host.py` reads it.
+fn layout_json(layout: &Layout) -> Value {
+    match &layout.kind {
+        Kind::Record(fields) => {
+            let field = |f: &tsmodel::records::Field| json!([f.name, f.at, layout_json(&f.of)]);
+            let fields: Vec<Value> = fields.iter().map(field).collect();
+            json!({"fields": fields, "size": layout.size})
+        }
+        Kind::Array(sizes, of) => json!({"array": sizes, "of": layout_json(of)}),
+        Kind::Elsewhere(what) => json!({"elsewhere": what}),
+        _ => json!(layout.numpy()),
+    }
+}
+
+/// Values that are no numbers: what is said of them, and the arrays that `unpacked()` of `host.py`
+/// makes them of again.
+fn others(values: &Values) -> Option<(Value, Vec<Sent>)> {
+    let n = values.len();
+    let var = |of: &VarArray| {
+        let ends = of.iter().scan(0, |end, one| {
+            *end += one.len() as u64;
+            Some(*end)
+        });
+        let ends = Sent::Other("<u8", n, ends.flat_map(u64::to_le_bytes).collect());
+        let bytes: Vec<u8> = of.iter().flatten().copied().collect();
+        vec![ends, Sent::Other("|u1", bytes.len(), bytes)]
+    };
+    let (mut what, mut arrays) = match &values.data {
+        Data::Str(texts) => (json!({}), var(texts)),
+        Data::Bytes(all) => (json!({}), var(all)),
+        Data::Record(all) => {
+            let bytes = all.as_bytes().to_vec();
+            (
+                json!({"layout": layout_json(all.layout())}),
+                vec![Sent::Other("|u1", bytes.len(), bytes)],
+            )
+        }
+        Data::C32(all) => {
+            let bytes = all.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            (json!({}), vec![Sent::Other("<c8", n, bytes)])
+        }
+        Data::C64(all) => {
+            let bytes = all.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            (json!({}), vec![Sent::Other("<c16", n, bytes)])
+        }
+        _ => return None,
+    };
+    what["type"] = json!(ValueKind::of(values.dtype()).name());
+    what["gaps"] = json!(values.validity.is_some());
+    if values.validity.is_some() {
+        let there = (0..n).map(|i| u8::from(values.is_valid(i))).collect();
+        arrays.push(Sent::Other("|b1", n, there));
+    }
+    Some((what, arrays))
+}
+
 /// The samples of a series: its values, and its time as it is kept.
 fn samples(handle: &DatasetHandle, id: SeriesId) -> Result<Reply, String> {
     let said = |e: tsmodel::Error| e.to_string();
     let values = handle.series(id).map_err(said)?;
-    let numbers = F64s::of(&values);
-    let numbers = numbers.ok_or_else(|| format!("{} values are no numbers", values.dtype()))?;
-    let mut reply = Reply { arrays: vec![numbers], ..Reply::default() };
+    let mut reply = Reply::default();
+    if let Some(numbers) = F64s::of(&values) {
+        reply.arrays.push(Sent::Numbers(numbers));
+    } else {
+        let (what, arrays) = others(&values).expect("what is no number is one of these");
+        reply.header.insert("values".into(), what);
+        reply.arrays = arrays;
+    }
     match handle.time_of(id).map_err(said)? {
         TimeData::Uniform { start, step, .. } => {
             reply.header.insert("time".into(), json!({"start": start, "step": step}));
         }
-        TimeData::Explicit(t) => reply.arrays.push(t),
+        TimeData::Explicit(t) => reply.arrays.push(Sent::Numbers(t)),
     }
     Ok(reply)
 }
@@ -199,7 +279,7 @@ impl Asked {
         put(
             "kind",
             json!(match &analysis.shape {
-                Shape::Line => "line",
+                Shape::Line | Shape::Points => "line",
                 Shape::Bins { .. } => "histogram",
                 Shape::Grid { .. } => "heat map",
             }),
@@ -219,13 +299,13 @@ impl Asked {
         match self.analysis.as_deref().map(|a| &a.shape) {
             Some(Shape::Bins { edges }) => {
                 reply.arrays.truncate(1);
-                reply.arrays.push(edges.clone());
+                reply.arrays.push(Sent::Numbers(edges.clone()));
             }
             Some(Shape::Grid { x, y, .. }) => {
                 reply.arrays.truncate(1);
-                reply.arrays.extend([x.clone(), y.clone()]);
+                reply.arrays.extend([x.clone(), y.clone()].map(Sent::Numbers));
             }
-            Some(Shape::Line) | None => {}
+            Some(Shape::Line | Shape::Points) | None => {}
         }
         Ok(reply)
     }

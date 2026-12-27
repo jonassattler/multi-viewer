@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::browse::{self, Browse};
 use super::ui::{field, field_name, none_of, range_field, sentence, to_all, FIELD_W};
-use super::{Changed, MadeOf, Order, Range, Registry, Script, ScriptKind};
+use super::{Changed, Kind, MadeOf, Order, Range, Registry, Script, ScriptKind};
 use crate::app::{Action, App};
 use crate::carbon::{self, Button, Hint, Severity};
 use crate::names::Name;
@@ -86,6 +86,12 @@ impl Derive {
         self.of.clone_from(&self.browse.picked);
     }
 
+    /// Whether every entry of its lists of series has one.
+    fn finished(&self, script: &Script) -> bool {
+        let mut lists = script.settings.iter().filter(|s| s.kind == Kind::Channels);
+        lists.all(|s| s.takes(self.settings.get(&s.name).unwrap_or(&s.default)))
+    }
+
     fn order(&self) -> Option<Order> {
         Some(Order {
             source: self.source,
@@ -139,7 +145,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
         });
         let can = draft.browse.picked.as_ref().is_some_and(|key| {
             let script = app_ref.post.script(key);
-            script.is_some_and(|script| script.error.is_none())
+            script.is_some_and(|script| script.error.is_none() && draft.finished(script))
         });
         let [cancel, add] = carbon::button_row(
             ui,
@@ -243,7 +249,7 @@ fn scripts(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom, acts: &m
     }
     let all = app.scripts_for(draft.source);
     if all.is_empty() {
-        ui.label(none_of(app, None));
+        ui.label(none_of(app, draft.source, None));
         ui.add_space(8.0);
         let add = ui.add(Button::secondary(tr!("post-add-standard")));
         geom.list.scripts.push((tr!("post-add-standard").to_owned(), add.rect));
@@ -288,7 +294,23 @@ fn script(ui: &mut Ui, app: &App, draft: &mut Derive, geom: &mut Geom) {
             geom.to_all = Some(tick.rect);
             tick.hint(hint);
         }
+        notes(ui, s);
     });
+}
+
+/// What the script says of itself besides what it does, such as how an expression is written.
+fn notes(ui: &mut Ui, s: &Script) {
+    if s.notes.is_empty() {
+        return;
+    }
+    let t = carbon::of(ui);
+    ui.add_space(12.0);
+    ui.label(RichText::new(tr!("post-notes")).font(carbon::semibold(carbon::BODY)));
+    for paragraph in s.notes.split("\n\n") {
+        let text = RichText::new(paragraph).color(t.text_secondary);
+        ui.add(egui::Label::new(text).wrap());
+        ui.add_space(4.0);
+    }
 }
 
 /// What a script is called and what it does; whether it can be used.
@@ -330,7 +352,8 @@ pub(super) fn alias_field(ui: &mut Ui, alias: &mut String) -> Rect {
 
 /// Keep what a setting is set to, unless that is its default.
 fn set(settings: &mut Changed, name: &str, value: Value, default: &Value) {
-    if value == *default {
+    // An empty list of series is not what there is at first.
+    if value == *default && !value.is_array() {
         settings.remove(name);
     } else {
         settings.insert(name.to_owned(), value);

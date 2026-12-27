@@ -856,6 +856,10 @@ pub(crate) fn lines_of(scene: &Scene, min: Pos2) -> Vec<Shape> {
         for run in &line.runs {
             out.push(Shape::line(run.iter().map(at).collect(), stroke.clone()));
         }
+        // Those of a scatter; one that is dense is a picture instead.
+        for point in &line.markers {
+            out.push(Shape::circle_filled(at(point), line.marker_radius as f32, ink));
+        }
     }
     out
 }
@@ -874,6 +878,9 @@ impl Placed<'_> {
             self.row.looks.iter().zip(&self.row.recipe.lines).zip(lines)
         {
             let LineLook { style, colours, marked, .. } = of;
+            if figure::is_scatter(recipe.over.as_ref().map(|over| &*over.analysis)) {
+                continue;
+            }
             let Some(samples) = recipe.samples() else { continue };
             let at = figure::marked(figure, *line, samples, style.marks, width, *marked);
             let ink = colours[usize::from(look.dark)];

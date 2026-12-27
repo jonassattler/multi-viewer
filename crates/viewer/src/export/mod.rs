@@ -355,7 +355,7 @@ pub struct Export {
     pub window: Option<ui::Window>,
     /// What series are called in pictures, for those that were given another name.
     pub names: HashMap<SeriesKey, String>,
-    /// What is being done besides previews, for the status bar.
+    /// What is being done besides previews, for the card that says so.
     pub doing: Option<String>,
     /// What that is a picture of: a plot, the map, a table, or a tab.
     noun: &'static str,

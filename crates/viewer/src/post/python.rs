@@ -2,8 +2,9 @@
 //! one script to the next, since starting Python and importing numpy takes longer than most
 //! scripts do.
 //!
-//! A message, either way, is a line of JSON and then arrays of float64, little endian, of the
-//! lengths its `"arrays"` lists. Between a request and its answer the process says what it is at,
+//! A message, either way, is a line of JSON and then arrays, as its `"arrays"` lists them: of
+//! float64, little endian, where that is a length, and what the viewer sends also of others of
+//! numpy's types, where it is `["<u8", 12]`. Between a request and its answer the process says what it is at,
 //! and asks for what the script wants to know of the file: a [`Viewer`] hears the one and answers
 //! the other. What the process writes to stderr -- all that a script prints -- is read as it
 //! comes, and its last lines are kept for the errors they explain.
@@ -49,20 +50,45 @@ pub struct Message {
     pub arrays: Vec<Vec<f64>>,
 }
 
-/// Write a message: its header, with the lengths of its arrays, and the arrays.
+/// An array that the viewer sends.
+#[derive(Clone, Debug)]
+pub enum Sent {
+    Numbers(F64s),
+    /// Of what numpy calls so, how many, and all their bytes.
+    Other(&'static str, usize, Vec<u8>),
+}
+
+impl Sent {
+    /// How the header of a message lists it.
+    fn told(&self) -> Value {
+        match self {
+            Sent::Numbers(all) => json!(all.len()),
+            Sent::Other(kind, n, _) => json!([kind, n]),
+        }
+    }
+}
+
+/// Write a message: its header, with what its arrays are, and the arrays.
 pub fn write_message(
     w: &mut impl Write,
     header: &Map<String, Value>,
-    arrays: &[&[f64]],
+    arrays: &[Sent],
 ) -> io::Result<()> {
     let mut header = header.clone();
-    header.insert("arrays".into(), arrays.iter().map(|a| a.len()).collect::<Vec<_>>().into());
+    header.insert("arrays".into(), arrays.iter().map(Sent::told).collect());
     let mut line = serde_json::to_vec(&header).map_err(io::Error::other)?;
     line.push(b'\n');
     w.write_all(&line)?;
     let mut bytes = Vec::with_capacity(8 * CHUNK);
     for array in arrays {
-        for chunk in array.chunks(CHUNK) {
+        let numbers = match array {
+            Sent::Numbers(all) => all,
+            Sent::Other(_, _, all) => {
+                w.write_all(all)?;
+                continue;
+            }
+        };
+        for chunk in numbers.chunks(CHUNK) {
             bytes.clear();
             bytes.extend(chunk.iter().flat_map(|v| v.to_le_bytes()));
             w.write_all(&bytes)?;
@@ -190,7 +216,7 @@ impl Doing {
 #[derive(Default)]
 pub struct Reply {
     pub header: Map<String, Value>,
-    pub arrays: Vec<F64s>,
+    pub arrays: Vec<Sent>,
 }
 
 /// Who answers what the process asks while it is at a request.
@@ -292,7 +318,6 @@ fn converse(
         match reply {
             Ok(Reply { mut header, arrays }) => {
                 header.insert("ok".into(), json!(true));
-                let arrays: Vec<&[f64]> = arrays.iter().map(|a| &a[..]).collect();
                 write_message(&mut running.stdin, &header, &arrays)?;
             }
             Err(why) => {
@@ -692,7 +717,8 @@ mod tests {
         let values: Vec<f64> = (0..200_000).map(|i| f64::from(i) * 0.5).collect();
         let special = [f64::NAN, f64::INFINITY, -0.0];
         let first = header(json!({"op": "process", "script": "x"}));
-        write_message(&mut bytes, &first, &[&values, &special]).unwrap();
+        let sent = [&values[..], &special].map(|v| Sent::Numbers(v.to_vec().into()));
+        write_message(&mut bytes, &first, &sent).unwrap();
         write_message(&mut bytes, &header(json!({"op": "describe"})), &[]).unwrap();
         let mut reader = io::Cursor::new(bytes);
         let first = read_message(&mut reader).unwrap().unwrap();
@@ -710,7 +736,7 @@ mod tests {
     #[test]
     fn a_message_cut_short_is_an_error() {
         let mut bytes = Vec::new();
-        write_message(&mut bytes, &Map::new(), &[&[1.0, 2.0]]).unwrap();
+        write_message(&mut bytes, &Map::new(), &[Sent::Numbers(vec![1.0, 2.0].into())]).unwrap();
         bytes.truncate(bytes.len() - 3);
         assert!(read_message(&mut io::Cursor::new(bytes)).is_err());
         assert!(read_message(&mut io::Cursor::new(b"not json\n".to_vec())).is_err());

@@ -208,7 +208,7 @@ impl Gone {
             let colour = role.map_or(t.text_primary, |role| role.colour(t));
             let format = TextFormat::simple(font.clone(), colour);
             let byte_range = egui::text::ByteIndex(range.start)..egui::text::ByteIndex(range.end);
-            LayoutSection { leading_space: 0.0, byte_range, format }
+            LayoutSection::new(byte_range, format)
         };
         let mut sections: Vec<LayoutSection> =
             self.pieces.iter().map(|(range, role)| section(range.clone(), *role)).collect();

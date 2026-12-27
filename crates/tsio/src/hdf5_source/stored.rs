@@ -248,7 +248,7 @@ impl Stored {
             let items: Vec<(usize, &Part)> = batch.iter().enumerate().collect();
             tsmodel::parallel(&items, |&(i, part)| {
                 let values = self
-                    .part(files, &parts.at, part, axis, &range, codec.dtype(), depth)
+                    .part(files, &parts.at, part, axis, &range, &codec, depth)
                     .map_err(|e| within(part, e));
                 done.lock().unwrap_or_else(PoisonError::into_inner).push((i, values));
             });
@@ -263,7 +263,7 @@ impl Stored {
         Ok(out.finish())
     }
 
-    /// What one part has of `range`, as values of type `to`.
+    /// What one part has of `range`, as values of the type `to`.
     #[allow(clippy::too_many_arguments)]
     fn part(
         &self,
@@ -272,7 +272,7 @@ impl Stored {
         part: &Part,
         axis: usize,
         range: &Range<u64>,
-        to: DType,
+        to: &Codec,
         depth: usize,
     ) -> Result<Option<Fitted>> {
         let target = part.places(&self.shape)?;
@@ -325,7 +325,13 @@ impl Stored {
                 }
             }
         }
-        let values = convert(values.unwrap_or_else(|| Data::empty(to)), to)?;
+        let values = convert(values.unwrap_or_else(|| Data::empty(to.dtype())), to.dtype())?;
+        if let (Data::Record(values), Codec::Record(packed)) = (&values, to) {
+            if !values.is_empty() && *values.layout() != packed.layout {
+                let (from, to) = (values.layout(), &packed.layout);
+                return Err(Error::Unsupported(format!("its values are {from}, and not {to}")));
+            }
+        }
         if values.len() as u64 != last - first {
             return Err(Error::format("it holds less than its size says"));
         }
@@ -436,6 +442,7 @@ fn append(out: &mut Data, from: &Data, range: Range<usize>) {
         |a, b| a.extend_from_slice(&b[range]),
         match (out, from) {
             (Data::Str(a), Data::Str(b)) | (Data::Bytes(a), Data::Bytes(b)) => var(a, b),
+            (Data::Record(a), Data::Record(b)) => a.append(b, range),
             _ => unreachable!("every piece of a dataset is of its type"),
         }
     )
@@ -456,6 +463,9 @@ enum Canvas {
 impl Canvas {
     /// `n` times the one value of `fill`.
     fn new(fill: &Data, n: usize) -> Canvas {
+        if let Data::Record(one) = fill {
+            return Canvas::Fixed(Data::Record(one.pick(&vec![0; n])));
+        }
         let mut out = Data::empty(fill.dtype());
         both!(&mut out, fill, |a, b| a.resize(n, b[0]), {
             let fill = fill.bytes_at(0).or(fill.str_at(0).map(str::as_bytes)).unwrap_or_default();
@@ -469,6 +479,12 @@ impl Canvas {
         let places = part.places.iter();
         let places = places.map(|p| (p.0 as usize, p.1 as usize, p.2 as usize));
         match self {
+            Canvas::Fixed(Data::Record(out)) => {
+                let Data::Record(values) = &part.values else {
+                    unreachable!("a part is converted first")
+                };
+                places.for_each(|(at, n, first)| out.put(at, values, first..first + n));
+            }
             Canvas::Fixed(out) => both!(
                 out,
                 &part.values,
@@ -562,7 +578,9 @@ fn numbers<T: Number>(data: &Data) -> Option<Vec<T>> {
         Data::U64(v) => each!(v, of_int, i128),
         Data::F32(v) => each!(v, of_float, f64),
         Data::F64(v) => each!(v, of_float, f64),
-        Data::C32(_) | Data::C64(_) | Data::Str(_) | Data::Bytes(_) => return None,
+        Data::C32(_) | Data::C64(_) | Data::Str(_) | Data::Bytes(_) | Data::Record(_) => {
+            return None
+        }
     })
 }
 

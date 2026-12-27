@@ -1,7 +1,7 @@
 # Time series scripts
 
-A script in this folder makes a time series out of another. It is listed in blue, and can be plotted,
-drawn on the map and processed again like any other series.
+A script in this folder makes a time series out of another, or out of several of a group or a file. It is
+listed in blue, and can be plotted, drawn on the map and processed again like any other series.
 
 [How a script is written](../README.md) says what it declares and what it is given.
 
@@ -37,8 +37,8 @@ An array, if the result has the time and the unit of the series it was made from
 | | |
 |---|---|
 | `"values"` | The samples. Required. NaN leaves a gap in the line. |
-| `"time"` | The time of each sample, which may not go back. Needed if there are more or fewer samples than before. |
-| `"unit"` | The unit of the values. Left out or `None`, it is the unit of the series it was made from: return that where `series.unit` is `""`, and the result has no unit either. |
+| `"time"` | The time of each sample, which may not go back. Needed if there are more or fewer samples than before, and always if the script is run on a group or a file: these have no time of their own. |
+| `"unit"` | The unit of the values. Left out or `None`, it is the unit of the series it was made from: return that where `series.unit` is `""`, and the result has no unit either. Of a group or a file it is none. |
 | `"time_unit"` | The unit of the time, `"s"` or `"ms"` for example. Left out, it is that of the series. Only with a `"time"`. |
 | `"alias"` | Another name for the result, shown in italics before its own. An alias typed in the viewer is used instead. |
 
@@ -50,8 +50,10 @@ Any other key is an error. Values over anything but a time belong in [`analysis`
 |---|---|
 | `clean.py` | Takes out outliers or what is beyond two limits, and fills the holes: from the samples around them, with the limit, or not at all |
 | `derivative.py` | How fast the series rises or falls, smoothed if one wants, per second, minute or hour |
-| `formula.py` | `x * [Torque] * 2 * pi / 60 / 1000`: reckons with the series and with others of the file |
+| `expression.py` | [Python over several series](../EXPRESSIONS.md) of a group or a file: `np.hypot(ax, ay)`, `series[0] * series["Engine/Torque"]` |
+| `formula.py` | `x * [Torque] * 2 * pi / 60 / 1000`: reckons with one series, and with others of the file by their names |
 | `frequency_filter.py` | Low pass, high pass, band pass and band stop, which move nothing in time |
+| `hdf5_extract_compound.py` | One field of a [compound](../README.md#values-that-are-no-numbers) as a series: `["a", "b"]` or `a.b`, with a number for a place in an array, and `r` and `i` of a complex number. Without a path it says which fields there are. |
 | `integral.py` | With the unit that follows; of all values, of their size, or of those above or below 0 |
 | `moving_window.py` | The mean, median, RMS, standard deviation, highest or lowest value around each sample |
 | `resample.py` | Samples evenly apart: values at these times, or the mean, highest or lowest of each interval |

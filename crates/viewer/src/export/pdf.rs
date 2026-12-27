@@ -227,8 +227,8 @@ pub fn write(sheet: &Sheet) -> Vec<u8> {
         pdf.ext_graphics(*id).stroking_alpha(alpha).non_stroking_alpha(alpha);
     }
     for (image, [id, mask]) in images.iter().zip(&pictures) {
-        let [w, h] = image.size.map(|side| side as i32);
-        let pixels = image.pixels.iter().map(|p| p.to_srgba_unmultiplied());
+        let [w, h] = image.resolution().map(|side| side as i32);
+        let pixels = image.pixels().iter().map(|p| p.to_srgba_unmultiplied());
         let colours: Vec<u8> = pixels.clone().flat_map(|[r, g, b, _]| [r, g, b]).collect();
         let clear: Vec<u8> = pixels.map(|[.., a]| a).collect();
         let (colours, clear) = (deflated(&colours), deflated(&clear));

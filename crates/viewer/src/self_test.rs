@@ -22,7 +22,9 @@
 //! series get an alias, which legends say as Plot settings and the Export window have it; and
 //! that Recent opens a file again; and that Options ▸ About shows the licences to their end; and
 //! that the Geospatial tab asks where series were recorded, draws their paths on a map with what
-//! the plots show of them, and moves the plots by sliders along those.
+//! the plots show of them, and moves the plots by sliders along those; and that what went wrong is on
+//! cards that go again; and that the time of a series is counted by an index; and that several series
+//! are chosen for an expression over a group.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -48,7 +50,7 @@ use crate::settings::{LineMode, Theme};
 use crate::style::{self, Interp, LineStyle, Marks};
 use crate::tab::Tab;
 use crate::tr;
-use crate::tree::Row;
+use crate::tree::{Node, Row};
 use crate::units::{self, UnitConvert};
 
 /// The test files, seen from the repository's root. Not from `CARGO_MANIFEST_DIR`, which would
@@ -264,6 +266,19 @@ impl Walk {
 
     fn act(&mut self, action: Action) {
         self.app.act(action);
+        self.settle();
+    }
+
+    /// What is there so many seconds later.
+    fn wait(&mut self, seconds: f64) {
+        let time = self.ctx.input(|i| i.time) + seconds;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(time),
+            ..RawInput::default()
+        };
+        let app = &mut self.app;
+        self.ctx.run_ui(input, |ui| app.draw(ui)).drop_without_applying_deltas();
         self.settle();
     }
 
@@ -599,6 +614,7 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
             let tb = ds.time_base(ds.series(k.series).unwrap().time_base).unwrap();
             match tb.kind {
                 TimeKind::Uniform { .. } => "uniform".into(),
+                TimeKind::Counted { .. } => "counted".into(),
                 TimeKind::Series(_) => "a time series".into(),
                 TimeKind::Source => "time stamps".into(),
             }
@@ -1247,6 +1263,8 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
         aliases(&mut walk, a);
         legends(&mut walk, [a, b]);
     }
+    counted_time(&mut walk, dir.join("parquet/index_with_gaps.parquet"));
+    cards(&mut walk);
     recent_files(&mut walk, ["hdf5/virtual_latest.h5", "hdf5/virtual.h5"].map(|f| dir.join(f)));
 
     // --- the watermark ------------------------------------------------------------------------
@@ -2759,9 +2777,9 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     let names: Vec<String> = walk.app.post.scripts().iter().map(|s| s.name.to_string()).collect();
     let is_script = |(name, _): &&(&str, &str)| name.ends_with(".py") && !name.contains("/_");
     let scripts = crate::post::STANDARD.iter().filter(is_script).count();
-    // One takes a group, one a file, and one either.
+    // One takes a group, one a file, one either, and one only compounds.
     let of_it = walk.app.scripts_for(source);
-    let all = of_it.len() == names.len() - 3;
+    let all = of_it.len() == names.len() - 4;
     let mut series = of_it.iter().filter(|s| s.kind == crate::post::ScriptKind::TimeSeries);
     let listed = series.all(|s| walk.app.post.last.items.iter().any(|(i, _)| i == &*s.name));
     walk.check(
@@ -3016,6 +3034,7 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     }
     analyses(walk, source, other);
     kpis(walk, source, other);
+    expressions(walk);
     finish(walk);
 }
 
@@ -3142,6 +3161,111 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
     walk.act(Action::RemoveAll);
     walk.click(plots.center(), left);
     walk.check(walk.app.tab == Tab::TimeSeries, "…and the Time Series tab is back");
+}
+
+/// An expression over a group: its menu asks for the series, which have a number, an alias and a name
+/// each, and are moved, called something and taken out; and what it makes of them is a series.
+fn expressions(walk: &mut Walk) {
+    let left = PointerButton::Primary;
+    let group = walk.app.files.iter().find_map(|f| {
+        let groups = &walk.app.dataset(f.id)?.groups;
+        Some((f.id, groups.iter().find(|g| g.name == "run_1")?.id))
+    });
+    let Some((file, group)) = group else { return walk.check(false, "a file has runs") };
+    // With the other files closed in the list it is in sight.
+    let others: Vec<FileId> =
+        walk.app.files.iter().map(|f| f.id).filter(|id| *id != file).collect();
+    others.iter().for_each(|id| walk.app.tree.toggle(Node::File(*id), true));
+    walk.act(Action::Select(Selection::Group(file, group)));
+    let adds: Vec<_> = walk.app.post.last.adds.clone();
+    if let Some((_, rect)) = adds.first() {
+        walk.click(rect.center(), left);
+    }
+    let script = "timeseries/Standard Tools/expression";
+    if let Some(at) = in_menu(walk, &called(walk, script)) {
+        walk.click(at, left);
+    }
+    let kinds: Vec<_> = adds.iter().map(|(kind, _)| kind.folder()).collect();
+    let before = walk.app.post.results.len();
+    walk.check(
+        walk.app.post.derive.is_some() && before == 0,
+        &format!("a group has scripts too ({kinds:?}), and an expression asks for its series"),
+    );
+    let click = |walk: &mut Walk, name: &str| {
+        let geom = walk.app.post.last.derive.as_ref();
+        let at = geom.and_then(|g| g.options.iter().find(|(is, _)| is == name).map(|(_, r)| *r));
+        match at {
+            Some(rect) => walk.click(rect.center(), left),
+            None => {
+                let has = geom.map(|g| g.options.iter().map(|(is, _)| is).collect::<Vec<_>>());
+                walk.check(false, &format!("the dialog has {name}: {has:?}"))
+            }
+        }
+    };
+    click(walk, "add");
+    let add = walk.app.post.last.derive.as_ref().map(|geom| geom.add);
+    if let Some(add) = add {
+        walk.click(add.center(), left);
+    }
+    walk.check(
+        walk.app.post.derive.is_some(),
+        "…an entry is empty at first, and nothing is made of it without a series",
+    );
+    for (i, name) in ["speed_1", "Engine/slow", "Engine/temperature"].iter().enumerate() {
+        if i > 0 {
+            click(walk, "add");
+        }
+        click(walk, &format!("series {i}"));
+        click(walk, name);
+    }
+    let rows: Vec<String> = walk.written().into_iter().map(|(text, _)| text).collect();
+    let has = |text: &str| rows.iter().any(|row| row == text);
+    walk.check(
+        ["[0]", "[1]", "[2]", "speed_1", "Engine/temperature"].iter().all(|text| has(text)),
+        "…each of them has a row with its number and its name",
+    );
+    // The one with other times is taken out, the last one is dragged to the top and called something.
+    click(walk, "take 1");
+    let grips = walk.app.post.last.derive.as_ref().map(|geom| {
+        let grip = |name: &str| geom.options.iter().find(|(is, _)| is == name).map(|(_, r)| *r);
+        (grip("grip 1"), grip("grip 0"))
+    });
+    if let Some((Some(from), Some(to))) = grips {
+        walk.drag(from.center(), to.center_top() + vec2(0.0, 2.0));
+    }
+    click(walk, "alias 0");
+    walk.frame(vec![Event::Text("oil".to_owned())]);
+    if let Some(geom) = walk.app.post.last.derive.clone() {
+        walk.click(geom.source.center(), left);
+    }
+    let geom = walk.app.post.last.derive.clone();
+    let field = geom.and_then(|g| g.fields.into_iter().find(|(name, _)| name == "expression"));
+    if let Some((_, rect)) = field {
+        walk.click(rect.right_center() - vec2(30.0, 0.0), left);
+        let all = Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        let held = Event::ModifiersChanged;
+        walk.frame(vec![held(Modifiers::COMMAND), all, held(Modifiers::NONE)]);
+        walk.frame(vec![Event::Text("oil + series['speed_1']".to_owned())]);
+    }
+    walk.settle();
+    if let Some(geom) = walk.app.post.last.derive.clone() {
+        walk.click(geom.add.center(), left);
+    }
+    let made = walk.app.post.results.last().map(|d| (d.key(), d.failure.clone(), d.label()));
+    let drawn = made.as_ref().is_some_and(|(key, ..)| walk.app.pane.line_of(*key).is_some());
+    walk.check(
+        drawn && made.as_ref().is_some_and(|(_, failure, _)| failure.is_none()),
+        &format!("…and what is made of them is plotted: {:?}", made.as_ref().map(|m| &m.2)),
+    );
+    if let Some((key, ..)) = made {
+        walk.act(Action::RemoveResult(key.file));
+    }
 }
 
 /// The KPIs tab, with the Standard Tools: a table of two rows, made relative to one of them and
@@ -3915,7 +4039,7 @@ fn copies(walk: &mut Walk, [a, b, c]: [SeriesKey; 3], dir: &Path) {
     );
     walk.check(
         walk.app.notices.last().is_some_and(|n| !n.error && n.text.contains(" × ")),
-        "…and the status bar says so",
+        "…and a card says so",
     );
 
     // Ctrl+C: what the pointer is over, a group as a whole.
@@ -4325,7 +4449,7 @@ fn inverted_tree(walk: &mut Walk, hdf5: FileId) {
     let picked = walk.app.tree.picked.as_ref().map_or(0, |picked| picked.below.len());
     let adds = walk.app.post.last.adds.len();
     walk.check(
-        picked == 3 && adds == 1 && walk.app.selection == Selection::None,
+        picked == 3 && adds == 2 && walk.app.selection == Selection::None,
         &format!("it is selected, with what can be added to its file under it: {picked}, {adds}"),
     );
     walk.click(at, PointerButton::Secondary);
@@ -4590,6 +4714,80 @@ fn recent_files(walk: &mut Walk, paths: [PathBuf; 2]) {
     walk.check(walk.app.settings.recent.is_empty(), "Clear List empties the list");
     walk.frame(vec![key(egui::Key::Escape)]);
     walk.settle();
+}
+
+/// The time of a series set in its details to what an index says that leaves samples out.
+fn counted_time(walk: &mut Walk, path: PathBuf) {
+    let left = PointerButton::Primary;
+    let file = walk.app.open(path);
+    walk.settle();
+    let key =
+        (0..9).filter_map(|n| walk.series(file, n)).find(|k| walk.app.legend(*k).text() == "slow");
+    let Some(key) = key else { return walk.check(false, "the file with an index has a series") };
+    // The Issues are below all that is known of a series.
+    let size = std::mem::replace(&mut walk.size, vec2(SIZE.x, 1300.0));
+    walk.act(Action::Plot(key));
+    walk.act(Action::Select(Selection::Series(key)));
+    let ways = walk.app.inspector.time.from;
+    if let Some(way) = ways[1] {
+        walk.click(way.left_center() + vec2(8.0, 0.0), left);
+    }
+    walk.check(
+        ways.iter().all(Option::is_some) && walk.app.inspector.time.index.is_some(),
+        "an unclear time is set in one of three ways, one of them by what counts the samples",
+    );
+    if let Some(apply) = walk.app.inspector.time.apply {
+        walk.click(apply.center(), left);
+    }
+    let times = match walk.app.data.get(&key) {
+        Some(SeriesData::Ready(p)) => [0, p.len() - 1].map(|i| p.x_at(i)),
+        _ => [f64::NAN; 2],
+    };
+    walk.check(times == [0.003, 0.193], &format!("…its index times a step is its time: {times:?}"));
+    walk.size = size;
+    walk.act(Action::CloseFile(file));
+}
+
+/// The cards at the bottom left: they come, count what is said again, are dismissed, and go by
+/// themselves, but not under the pointer.
+fn cards(walk: &mut Walk) {
+    let left = PointerButton::Primary;
+    walk.wait(20.0);
+    walk.check(walk.app.toasts.last.cards.is_empty(), "nothing is said for ever");
+    let long =
+        "'/a/group/of/a/file/x' cannot be read: ".to_owned() + &"it is wrong with it ".repeat(9);
+    walk.app.notify("One thing", false);
+    for _ in 0..3 {
+        walk.app.notify(long.clone(), true);
+    }
+    walk.settle();
+    let all = Rect::from_min_size(Pos2::ZERO, walk.size);
+    let there = walk.app.toasts.last.cards.clone();
+    let apart = there.windows(2).all(|two| two[0].rect.bottom() < two[1].rect.top());
+    walk.check(
+        there.len() == 2
+            && there[1].times == 3
+            && apart
+            && there.iter().all(|c| all.contains_rect(c.rect)),
+        &format!("what is said is on cards below one another: {there:?}"),
+    );
+    if let Some(card) = there.first() {
+        walk.click(card.close.center(), left);
+    }
+    let there = walk.app.toasts.last.cards.clone();
+    walk.check(there.len() == 1 && there[0].error, "…that are dismissed with their ×");
+    // Under the pointer they stay, however long.
+    if let Some(card) = there.first() {
+        walk.frame(vec![Event::PointerMoved(card.rect.center())]);
+    }
+    walk.wait(30.0);
+    let stays = walk.app.toasts.last.cards.len() == 1;
+    walk.frame(vec![Event::PointerMoved(walk.size.to_pos2() / 2.0)]);
+    walk.wait(30.0);
+    walk.check(
+        stays && walk.app.toasts.last.cards.is_empty(),
+        "…or go after a while, once the pointer is not on them",
+    );
 }
 
 /// The right panel as wide as it was whatever is selected, at its usual width and at its least;

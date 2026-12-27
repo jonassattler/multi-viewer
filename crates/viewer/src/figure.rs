@@ -634,7 +634,9 @@ impl<'a> Samples<'a> {
     pub fn plotted(app: &'a App, key: SeriesKey, offsets: &HashMap<FileId, f64>) -> Option<Self> {
         let Some(SeriesData::Ready(of)) = app.data.get(&key) else { return None };
         let by = match app.over(key) {
-            Some(over) if over.analysis.shape != Shape::Line => return None,
+            Some(over) if !matches!(over.analysis.shape, Shape::Line | Shape::Points) => {
+                return None
+            }
             over => over.map_or(1.0, |o| o.x),
         };
         let transform = app.transform(key);
@@ -765,7 +767,9 @@ impl LineRecipe {
     pub fn samples(&self) -> Option<Samples<'_>> {
         let LineRecipe { prepared, transform, factor, shift, over, .. } = self;
         let by = match over {
-            Some(over) if over.analysis.shape != Shape::Line => return None,
+            Some(over) if !matches!(over.analysis.shape, Shape::Line | Shape::Points) => {
+                return None
+            }
             over => over.as_ref().map_or(1.0, |o| o.x),
         };
         Some(Samples { of: prepared, transform: *transform, factor: *factor, shift: *shift, by })
@@ -793,6 +797,11 @@ impl LineRecipe {
             Some(Shape::Grid { x, y: rows, .. }) => {
                 let rows = along(rows, over.map_or(1.0, |o| o.y), 0.0);
                 f.add_grid(&along(x, by, self.shift), &rows, y, &self.label)
+            }
+            Some(Shape::Points) => {
+                let x: Vec<f64> =
+                    (0..y.len()).map(|i| self.prepared.x_at(i) * by + self.shift).collect();
+                f.add_points(&x, y, &self.label)
             }
             // One whose x turns back is a path: no line over an axis can.
             Some(Shape::Line) if !self.prepared.in_order() => {
@@ -1196,6 +1205,9 @@ pub(crate) fn paint_marks(
     let painter = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
     for (key, line) in fig.lines.clone() {
         let style = app.style(key);
+        if is_scatter(app.analysis_of(key).map(|a| &**a)) {
+            continue;
+        }
         let Some(samples) = Samples::plotted(app, key, offsets) else { continue };
         let was = was.contains_key(&key);
         let figure = &mut fig.view.figure;
@@ -1213,6 +1225,11 @@ pub(crate) fn paint_marks(
         }
         fig.marked.insert(key, at.len());
     }
+}
+
+/// Whether something is drawn as points, each of which plotcore marks by itself.
+pub(crate) fn is_scatter(analysis: Option<&Analysis>) -> bool {
+    analysis.is_some_and(|a| a.shape == Shape::Points)
 }
 
 /// A line of a scene, and not the edge around it.

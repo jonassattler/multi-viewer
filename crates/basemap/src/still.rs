@@ -39,7 +39,7 @@ pub(crate) fn of(room: Rect, pixels_per_point: f32, pieces: &[Piece]) -> ColorIm
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let rows = high.div_ceil(cores).max(16);
     std::thread::scope(|threads| {
-        for (n, pixels) in out.pixels.chunks_mut(rows * wide).enumerate() {
+        for (n, pixels) in out.pixels_mut().chunks_mut(rows * wide).enumerate() {
             let laid = &laid;
             threads.spawn(move || {
                 for (row, line) in pixels.chunks_mut(wide).enumerate() {
@@ -68,7 +68,7 @@ fn lay<'a>(piece: &Piece<'a>, room: Rect, per: f32, [wide, high]: [usize; 2]) ->
         [(from.floor().max(0.0) as usize).min(most), (to.ceil().max(0.0) as usize).min(most)]
     };
     // How many of its pixels are beside one another in one of the picture.
-    let [w, h] = piece.image.size.map(|side| side as f32);
+    let [w, h] = piece.image.resolution().map(|side| side as f32);
     let seen = piece.part.size() * Vec2::new(w, h);
     let small = (seen.x / across.length()).max(seen.y / below.length());
     Some(Laid {
@@ -113,7 +113,7 @@ impl Laid<'_> {
 
     /// The colour at a place on it, between those of the four pixels around that.
     fn seen(&self, at: Vec2) -> [f32; 4] {
-        let [w, h] = self.image.size;
+        let [w, h] = self.image.resolution();
         let at = self.part.min.to_vec2() + at * self.part.size();
         let on = |part: f32, side: usize| {
             let at = (part * side as f32 - 0.5).clamp(0.0, (side - 1) as f32);
@@ -121,7 +121,7 @@ impl Laid<'_> {
             (first, (first + 1).min(side - 1), at - first as f32)
         };
         let ((x0, x1, right), (y0, y1, down)) = (on(at.x, w), on(at.y, h));
-        let of = |x: usize, y: usize| self.image.pixels[y * w + x].to_array().map(f32::from);
+        let of = |x: usize, y: usize| self.image.pixels()[y * w + x].to_array().map(f32::from);
         let mix = |a: [f32; 4], b: [f32; 4], part: f32| {
             std::array::from_fn(|i| a[i] + (b[i] - a[i]) * part)
         };
@@ -150,7 +150,7 @@ mod tests {
         let image = grey([8, 4], |x, y| (x * 20 + y * 3) as u8);
         let room = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(4.0, 2.0));
         let piece = Piece { image: &image, part: WHOLE, corners: corners(room) };
-        assert_eq!(of(room, 2.0, &[piece]).pixels, image.pixels);
+        assert_eq!(of(room, 2.0, &[piece]).pixels(), image.pixels());
         // A part of it is where that is, and beside it there is nothing.
         let part = Rect::from_min_max(Pos2::new(0.5, 0.0), Pos2::new(1.0, 1.0));
         let left = room.with_max_x(room.center().x);
@@ -166,7 +166,7 @@ mod tests {
         let image = grey([64, 64], |x, _| if x % 2 == 0 { 0 } else { 200 });
         let room = Rect::from_min_size(Pos2::ZERO, Vec2::splat(16.0));
         let small = of(room, 1.0, &[Piece { image: &image, part: WHOLE, corners: corners(room) }]);
-        assert!(small.pixels.iter().all(|c| c.r().abs_diff(100) <= 2), "{:?}", small.pixels[0]);
+        assert!(small.pixels().iter().all(|c| c.r().abs_diff(100) <= 2), "{:?}", small.pixels()[0]);
     }
 
     #[test]
@@ -185,8 +185,8 @@ mod tests {
                 corners: [place(x, y), place(x + 1, y), place(x + 1, y + 1), place(x, y + 1)],
             });
             let all = of(room, 1.5, &pieces.collect::<Vec<_>>());
-            assert_eq!(all.size, [90, 90]);
-            let odd = all.pixels.iter().filter(|c| **c != Color32::from_gray(77)).count();
+            assert_eq!(all.resolution(), [90, 90]);
+            let odd = all.pixels().iter().filter(|c| **c != Color32::from_gray(77)).count();
             assert_eq!(odd, 0, "{degrees}°");
         }
     }

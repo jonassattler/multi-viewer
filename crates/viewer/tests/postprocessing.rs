@@ -17,6 +17,7 @@ use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::geo::{guess::guess, Kind};
 use multi_viewer::i18n::{Lang, Pick};
 use multi_viewer::layout::GroupMode;
+use multi_viewer::names::Named;
 use multi_viewer::post::{
     self, Derived, Input, MadeOf, PostSettings, Range, Registry, ScriptKind, Shape, Span,
 };
@@ -128,6 +129,25 @@ impl Rig {
         self.ctx.run_ui(input, |ui| app.draw(ui)).drop_without_applying_deltas();
     }
 
+    /// All that is written in the window.
+    fn written(&mut self) -> Vec<String> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(all) => all.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let input = RawInput { screen_rect: Some(screen), ..RawInput::default() };
+        let app = &mut self.app;
+        let out = self.ctx.run_ui(input, |ui| app.draw(ui));
+        let mut all = Vec::new();
+        out.shapes.iter().for_each(|clipped| texts(&clipped.shape, &mut all));
+        out.drop_without_applying_deltas();
+        all
+    }
+
     fn settle(&mut self) {
         let start = Instant::now();
         self.frame();
@@ -153,6 +173,20 @@ impl Rig {
 
     fn series(&self, n: u32) -> SeriesKey {
         SeriesKey { file: self.file, series: SeriesId(n) }
+    }
+
+    /// Open another of the files that are made for the tests, which is the file from then on.
+    fn open(&mut self, name: &str) {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/generated");
+        self.file = self.app.open(data.join(name));
+        self.settle();
+    }
+
+    /// The series of the file that is called so.
+    fn named(&self, name: &str) -> SeriesKey {
+        let ds = self.app.dataset(self.file).unwrap();
+        let s = ds.series.iter().find(|s| s.name == name);
+        SeriesKey { file: self.file, series: s.unwrap_or_else(|| panic!("no {name}")).id }
     }
 
     /// Process a series with a script; the result's id.
@@ -242,8 +276,10 @@ fn every_standard_tool_of_a_time_series_makes_one() {
         [
             "Clean",
             "Derivative",
+            "Expression",
             "Formula",
             "Frequency filter",
+            "HDF5 extract compound",
             "Integral",
             "Moving window",
             "Resample"
@@ -318,6 +354,199 @@ fn every_standard_tool_of_a_time_series_makes_one() {
     assert_eq!(rig.samples(formula), Err(none.into()));
     let filter = rig.run(key, "timeseries/Standard Tools/frequency_filter");
     assert_eq!(rig.samples(filter).unwrap().1, time);
+}
+
+/// What the tools that take a series are called, but for their folder.
+fn offered(rig: &Rig, key: SeriesKey) -> Vec<String> {
+    let all = rig.app.scripts_for(key);
+    all.iter().map(|s| s.key.rsplit('/').next().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn a_field_of_a_compound_is_made_a_series() {
+    let Some(mut rig) = Rig::new("compound", &post::STANDARD) else { return };
+    rig.open("hdf5/compounds.h5");
+    let tool = "timeseries/Standard Tools/hdf5_extract_compound";
+    let n = 30;
+    let (_, time) = rig.given(rig.named("value"));
+    // Neither a compound nor a complex number can be plotted, and nothing else takes one but what
+    // takes anything.
+    for name in ["nested", "complex"] {
+        let key = rig.named(name);
+        let takes = ["expression", "hdf5_extract_compound", "expression"];
+        assert_eq!(offered(&rig, key), takes, "{name}");
+        rig.act(Action::Select(Selection::Series(key)));
+        rig.act(Action::Plot(key));
+        assert!(rig.app.pane.line_of(key).is_none(), "{name}");
+        let is = if name == "nested" { "compound" } else { "complex128" };
+        assert!(rig.written().iter().any(|text| text == is), "the panel says that it is {is}");
+    }
+    assert!(!offered(&rig, rig.named("value")).contains(&"hdf5_extract_compound".to_owned()));
+
+    let field = |rig: &mut Rig, of: &str, path: &str| {
+        let id = rig.run(rig.named(of), tool);
+        rig.set(id, "path", json!(path));
+        let made = rig.samples(id);
+        assert!(made.as_ref().map_or(true, |(_, t)| *t == time), "{path}");
+        made.map(|(values, _)| values)
+    };
+    let of = |f: fn(f64) -> f64| (0..n).map(|i| f(f64::from(i))).collect::<Vec<f64>>();
+    // As a list of names, and with dots.
+    for path in [r#"["a", "b", "c"]"#, "a.b.c", "('a', 'b', 'c')", " a . b . c "] {
+        assert_eq!(field(&mut rig, "nested", path).unwrap(), of(|i| i * 0.25), "{path}");
+    }
+    assert_eq!(field(&mut rig, "nested", "a.n").unwrap(), of(|i| i));
+    assert_eq!(field(&mut rig, "nested", "ok").unwrap(), of(|i| f64::from(i % 2.0 == 0.0)));
+    // Out of a file in which one half of them is put together from another dataset, and the rest is
+    // what stands for nothing.
+    let half = of(|i| if (10.0..20.0).contains(&i) { 0.0 } else { i - 5.0 });
+    assert_eq!(field(&mut rig, "virtual", "a.b.d").unwrap(), half);
+    // Numbers of every size and order, and one of an array.
+    for (path, f) in [
+        ("half", (|i| i * 0.5) as fn(f64) -> f64),
+        ("single", |i| i * 1.5),
+        ("double", |i| i / 3.0),
+        ("long", |i| i - 0.5),
+        ("count", |i| i * 1000.0),
+        ("z.i", |i| i * -2.0),
+        ("small.imag", |i| i),
+        ("gear", |i| [-1.0, 0.0, 4.0][i as usize % 3]),
+    ] {
+        assert_eq!(field(&mut rig, "mixed", path).unwrap(), of(f), "{path}");
+    }
+    for (path, f) in [
+        ("list.1", (|i| i + 100.0) as fn(f64) -> f64),
+        (r#"["grid", 1, 2]"#, |i| i * 5.0),
+        ("points.1.x", |i| i + 0.5),
+        ("points.half.1", |i| -i),
+    ] {
+        assert_eq!(field(&mut rig, "arrays", path).unwrap(), of(f), "{path}");
+    }
+    assert_eq!(field(&mut rig, "complex", r#"["i"]"#).unwrap(), of(|i| i * 4.0));
+    assert_eq!(field(&mut rig, "elsewhere", "value").unwrap(), of(|i| i * 2.0));
+
+    // What is not there is answered with what is.
+    let there = "There are: a.b.c (float64), a.b.d (int16), a.n (uint8), ok (bool)";
+    for (path, says) in [
+        ("", "the path is empty: say which field is meant."),
+        ("a.x", "a has no 'x'."),
+        ("speed", "the compound has no 'speed'."),
+        ("a.b", "a.b is a compound of its own, and no number."),
+        ("a.n.0", "a.n has no '0'."),
+    ] {
+        let said = field(&mut rig, "nested", path).unwrap_err();
+        assert_eq!(said, format!("ValueError: {says} {there}"));
+    }
+    let said = field(&mut rig, "mixed", "tag").unwrap_err();
+    assert!(said.contains("tag is a text, and no number. There are: tag (text), half ("), "{said}");
+    let said = field(&mut rig, "arrays", "grid.1").unwrap_err();
+    assert_eq!(said, "ValueError: grid.1 is an array: add a number from 0 to 2 to the path");
+    let said = field(&mut rig, "arrays", "list.3").unwrap_err();
+    assert!(said.contains("list has no '3'. There are: list (int32[3]), grid ("), "{said}");
+    let said = field(&mut rig, "elsewhere", "of").unwrap_err();
+    assert!(said.contains("of (reference, which is not read)"), "{said}");
+
+    // It is a series like any other, in the unit it is given.
+    let id = rig.run(rig.named("nested"), tool);
+    rig.set(id, "path", json!("a.b.c"));
+    rig.set(id, "unit", json!("km/h"));
+    let key = rig.result(id).key();
+    assert_eq!(rig.app.unit_of(key).label(), "km/h");
+    assert!(offered(&rig, key).contains(&"moving_window".to_owned()));
+    rig.act(Action::Plot(key));
+    assert!(rig.app.pane.line_of(key).is_some());
+}
+
+/// What a user writes for a series of texts: what is not in the viewer.
+const STATES: &str = r#"
+import numpy as np
+
+NAME = "Number of the state"
+TAKES = "text"
+SETTINGS = {"states": "idle, drive"}
+
+def process(series, states):
+    known = [state.strip() for state in states.split(",")]
+    number = {state: float(i) for i, state in enumerate(known)}
+    return {"values": [number.get(state, np.nan) for state in series.values], "unit": "1"}
+"#;
+
+const WHERE: &str = r#"
+import numpy as np
+
+NAME = "Where it is"
+TAKES = ["text", "numbers"]
+SETTINGS = {"state": "drive", "wrong": False}
+
+def process(series, state, wrong):
+    if not series.is_number:
+        assert series.holds == "text" and series.values.dtype == object
+    there = series.values == state
+    found = [{"x": t, "label": state} for t in series.time[there]]
+    return found if not wrong else [{"x": 1.0, "y": 1.0}]
+"#;
+
+#[test]
+fn texts_are_what_the_user_s_own_scripts_make_of_them() {
+    let scripts = [("states.py", STATES), ("highlights/where.py", WHERE), ("double.py", DOUBLE)];
+    let Some(mut rig) = Rig::new("texts", &scripts) else { return };
+    rig.open("hdf5/compounds.h5");
+    let key = rig.named("text");
+    assert_eq!(offered(&rig, key), ["states", "where"]);
+    assert_eq!(offered(&rig, rig.named("value")), ["double", "where"]);
+    // Numbers of them, which are plotted.
+    let id = rig.run(key, "states");
+    let (values, time) = rig.samples(id).unwrap();
+    assert_eq!((values[0], values[1], values[2].is_nan()), (0.0, 1.0, true));
+    assert_eq!(time[..3], [0.0, 0.5, 1.0]);
+    // What was made of them is of numbers, and its script is told so.
+    assert_eq!(offered(&rig, rig.result(id).key()), ["double", "where"]);
+    let of_it = rig.run(rig.result(id).key(), "highlights/where");
+    assert_eq!(rig.result(of_it).failure, None);
+
+    // A text has no plot for its highlights: they are on that of any other series over time, and
+    // cannot be taken from there.
+    let other = rig.named("value");
+    rig.act(Action::Plot(other));
+    let marks = rig.run(key, "highlights/where");
+    assert_eq!(rig.result(marks).highlights().len(), 10);
+    assert!(rig.result(marks).attached());
+    assert!(!rig.labels(other).is_empty());
+    rig.act(Action::AttachHighlights(marks, false));
+    assert!(rig.result(marks).attached());
+    // Nor is it at a value of one of these.
+    rig.set(marks, "wrong", json!(true));
+    let said = &rig.result(marks).failure.as_ref().unwrap().text;
+    assert!(said.contains("has a 'y'"), "{said}");
+}
+
+#[test]
+fn what_no_script_takes_is_said_with_how_one_would() {
+    let Some(mut rig) = Rig::new("takes none", &[("double.py", DOUBLE)]) else { return };
+    rig.open("hdf5/compounds.h5");
+    let key = rig.named("text");
+    assert!(offered(&rig, key).is_empty());
+    rig.act(Action::DeriveDialog(key.into(), None));
+    let written = rig.written();
+    let says = "No script here takes texts. One that does says so with TAKES = \"text\".";
+    assert!(written.iter().any(|line| line == says), "{written:?}");
+    // What a script says it takes is checked.
+    for (takes, right) in [
+        ("'text'", true),
+        ("['records', 'bytes']", true),
+        ("'anything'", true),
+        ("'words'", false),
+        ("[]", false),
+        ("3", false),
+    ] {
+        let text = format!("TAKES = {takes}\n{DOUBLE}");
+        std::fs::write(rig.folder.join("timeseries/double.py"), text).unwrap();
+        rig.app.want_scripts();
+        rig.settle();
+        let error = rig.app.post.scripts()[0].error.clone();
+        assert_eq!(error.is_none(), right, "{takes}: {error:?}");
+        assert!(error.is_none_or(|e| e.text.starts_with("TAKES must be one of 'numbers', ")));
+    }
 }
 
 #[test]
@@ -917,9 +1146,9 @@ fn what_a_script_says_of_itself_is_checked() {
         (
             "analysis/a.py",
             of("INPUT = 'files'"),
-            "INPUT must be one of 'series', 'analysis', 'any'",
+            "INPUT must be one of 'series', 'group', 'file', 'group or file', 'series, group or file'",
         ),
-        ("timeseries/b.py", of("INPUT = 'any'"), "a time series is made of a time series"),
+        ("timeseries/b.py", of("INPUT = 'any'"), "a time series script cannot be of what an analysis"),
         ("analysis/c.py", of("ATTACH = 'time'"), "only for highlights"),
         ("highlights/d.py", of("ATTACH = 'x'"), "ATTACH = \"time\" is all there is"),
         ("analysis/e.py", of("SETTINGS = {'dataset': 1}"), "'dataset' is the file"),
@@ -964,7 +1193,7 @@ fn every_standard_tool_says_in_german_all_that_it_says() {
     let Some(mut rig) = Rig::new("german examples", &post::STANDARD) else { return };
     speak(&mut rig, Lang::GERMAN);
     let scripts = rig.app.post.scripts().to_vec();
-    assert_eq!(scripts.len(), 24);
+    assert_eq!(scripts.len(), 27);
     for s in &scripts {
         let mut all = vec![&s.title, &s.description];
         all.extend((!s.notes.is_empty()).then_some(&s.notes));
@@ -1149,7 +1378,8 @@ fn kpis_are_of_a_series_a_group_or_a_file() {
         ("kpi/old.py", old),
     ];
     let Some(mut rig) = Rig::new("kpi of", &all) else { return };
-    for (key, says) in [("kpi/wrong", "'series', 'group', 'file'"), ("kpi/old", "INPUT = \"file\"")]
+    for (key, says) in
+        [("kpi/wrong", "cannot be of what an analysis made"), ("kpi/old", "INPUT = \"file\"")]
     {
         let error = &rig.app.post.script(key).unwrap().error.as_ref().expect(key).text;
         assert!(error.contains(says), "{key}: {error}");
@@ -1213,7 +1443,7 @@ fn written_in(page: &str) -> Vec<(String, String)> {
 fn every_script_in_the_guide_runs() {
     let pages = post::STANDARD.iter().filter(|(name, _)| name.ends_with(".md"));
     let written: Vec<(String, String)> = pages.flat_map(|(_, page)| written_in(page)).collect();
-    assert_eq!(written.len(), 16);
+    assert_eq!(written.len(), 18);
     let all: Vec<(&str, &str)> = written.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
     let Some(mut rig) = Rig::new("guide", &all) else { return };
     // A file with several series that have something to do with one another.
@@ -1954,6 +2184,388 @@ fn the_gaps_of_a_group_or_a_file_are_found_at_once() {
     }
 }
 
+/// A file with two groups that have a series of the same name each, at other times, and one beside
+/// them.
+fn two_runs(rig: &mut Rig) -> [MadeOf; 3] {
+    let time = |n: u32, step: f64| -> Vec<f64> { (0..n).map(|i| f64::from(i) * step).collect() };
+    let mut file = hdf5_pure::FileBuilder::new();
+    for (name, time, by) in [("run_1", time(11, 1.0), 1.0), ("run_2", time(21, 0.5), 2.0)] {
+        let mut group = file.create_group(name);
+        group.create_dataset("time").with_f64_data(&time);
+        let of = |f: &dyn Fn(f64) -> f64| time.iter().map(|t| f(*t)).collect::<Vec<f64>>();
+        group.create_dataset("speed").with_f64_data(&of(&|t| by * t));
+        group.create_dataset("torque").with_f64_data(&of(&|t| 100.0 - by * t));
+        file.add_group(group.finish());
+    }
+    let path = rig.folder.join("two runs.h5");
+    std::fs::write(&path, file.finish().unwrap()).unwrap();
+    rig.file = rig.app.open(path);
+    rig.settle();
+    let ds = rig.app.dataset(rig.file).unwrap().clone();
+    let group = |name: &str| ds.groups.iter().find(|g| g.name == name).expect(name).id;
+    let [a, b] = ["run_1", "run_2"].map(|name| MadeOf::Group(rig.file, group(name)));
+    [a, b, MadeOf::File(rig.file)]
+}
+
+impl Rig {
+    /// A series of the file by the names of its group and its own.
+    fn within(&self, group: &str, name: &str) -> SeriesKey {
+        let ds = self.app.dataset(self.file).unwrap();
+        let id = ds.groups.iter().find(|g| g.name == group).expect(group).id;
+        let s = ds.series.iter().find(|s| s.group == Some(id) && s.name == name).expect(name);
+        SeriesKey { file: self.file, series: s.id }
+    }
+
+    /// Where the dialog of a script, or the menu of a result's settings, drew what has this name.
+    fn drawn(&self, name: &str) -> Pos2 {
+        let last = &self.app.post.last;
+        let options = last.derive.as_ref().map_or(&last.options, |geom| &geom.options);
+        let at = options.iter().find(|(drawn, _)| drawn == name);
+        at.unwrap_or_else(|| panic!("no {name}: {options:?}")).1.center()
+    }
+
+    fn click_on(&mut self, name: &str) {
+        self.click(self.drawn(name));
+    }
+
+    /// An entry of a list with this series, which is `name` in the list to choose from.
+    fn choose(&mut self, i: usize, name: &str) {
+        self.click_on(&format!("series {i}"));
+        self.click_on(name);
+    }
+
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.hover(from);
+        self.frame_with(vec![button(from, true)]);
+        for k in 1..=4 {
+            self.frame_with(vec![egui::Event::PointerMoved(from + (to - from) * k as f32 / 4.0)]);
+        }
+        self.frame_with(vec![button(to, false)]);
+        self.settle();
+    }
+
+    /// What a list of series in the dialog has: the alias and the name of each, or none.
+    fn entries(&self, of: &serde_json::Value) -> Vec<(String, Option<String>)> {
+        let one = |one: &post::chosen::Entry| {
+            (one.alias().to_owned(), one.listed().map(|one| one.name.clone()))
+        };
+        post::chosen::entries(of).iter().map(one).collect()
+    }
+
+    fn write(&mut self, text: &str) {
+        self.frame_with(vec![egui::Event::Text(text.to_owned())]);
+        self.frame();
+    }
+}
+
+const EXPRESSION: &str = "timeseries/Standard Tools/expression";
+
+#[test]
+fn series_of_a_group_are_chosen_for_an_expression() {
+    let Some(mut rig) = Rig::new("expression", &post::STANDARD) else { return };
+    let [run, other, file] = two_runs(&mut rig);
+    let speed = rig.within("run_1", "speed");
+    rig.act(Action::SetAlias(Named::Series(speed), "v".into()));
+
+    // Which series are meant nobody knows before they are chosen: the menu opens the dialog.
+    let script = rig.app.post.script(EXPRESSION).unwrap().clone();
+    assert!(rig.app.has_to_choose(run, &script) && rig.app.has_to_choose(file, &script));
+    assert!(!rig.app.has_to_choose(speed.into(), &script));
+    rig.act(Action::DeriveDialogWith(run, EXPRESSION.into()));
+    // There is nothing in the list at first. What is added to it is empty, and has to be filled.
+    let can_add = |rig: &mut Rig| {
+        let at = rig.app.post.last.derive.clone().unwrap().add.center();
+        rig.click(at);
+        rig.app.post.derive.is_none()
+    };
+    rig.click_on("add");
+    let written = rig.written();
+    let says = "[0] has no series: choose one, or take it out.";
+    assert!(written.iter().any(|line| line == says), "{written:?}");
+    assert!(!can_add(&mut rig), "nothing is made of an entry without a series");
+    rig.click_on("series 0");
+    // Those of the group are called by their names, those outside of it with a / before all of it.
+    let geom = rig.app.post.last.derive.clone().unwrap();
+    let names: Vec<&str> = geom.options.iter().map(|(name, _)| name.as_str()).collect();
+    let series: Vec<&str> = names
+        .into_iter()
+        .filter(|name| name.contains("speed") || name.contains("torque"))
+        .collect();
+    assert_eq!(series, ["speed", "torque", "/run_2/speed", "/run_2/torque"]);
+    rig.click_on("torque");
+    rig.click_on("add");
+    rig.click_on("series 1");
+    // One that is in the list already is not there again.
+    let geom = rig.app.post.last.derive.clone().unwrap();
+    assert!(!geom.options.iter().any(|(name, _)| name == "torque"));
+    rig.click_on("speed");
+    // The alias is that of the series, and there is none where it has none.
+    let written = rig.written();
+    for text in ["[0]", "torque", "[1]", "v", "speed"] {
+        assert!(written.iter().any(|line| line == text), "{text}: {written:?}");
+    }
+    assert!(!written.iter().any(|line| line.contains("no series")), "{written:?}");
+    // Its handle takes the second one over the first.
+    let over = rig.drawn("grip 0") - Vec2::new(0.0, 12.0);
+    rig.drag(rig.drawn("grip 1"), over);
+    rig.click_on("alias 1");
+    rig.write("m");
+    let geom = rig.app.post.last.derive.clone().unwrap();
+    let field = geom.fields.iter().find(|(name, _)| name == "expression").unwrap().1;
+    rig.click(field.right_center() - Vec2::new(30.0, 0.0));
+    let all = egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    let modified = egui::Event::ModifiersChanged(egui::Modifiers::COMMAND);
+    let not_any_more = egui::Event::ModifiersChanged(egui::Modifiers::NONE);
+    rig.frame_with(vec![modified, all, not_any_more]);
+    rig.write("series[0] * m + series['torque']");
+    rig.click(rig.app.post.last.derive.clone().unwrap().alias.right_center() - Vec2::new(9.0, 0.0));
+    rig.click(rig.app.post.last.derive.clone().unwrap().add.center());
+    let d = rig.app.post.results.last().expect("a result").clone();
+    assert_eq!((d.source, d.failure.as_ref()), (run, None));
+    let listed = post::chosen::list_of(&d.settings["series"]).unwrap();
+    let listed: Vec<_> = listed.iter().map(|one| (&*one.alias, &*one.name)).collect();
+    assert_eq!(listed, [("v", "speed"), ("m", "torque")]);
+    let (values, time) = rig.samples(d.id).unwrap();
+    let want: Vec<f64> = time.iter().map(|t| t * (100.0 - t) + 100.0 - t).collect();
+    assert!(close(&values, &want) && time.len() == 11, "{values:?}");
+    assert!(d.label().contains("v, m"), "{}", d.label());
+
+    // It is in its group, over the time of that, plotted, and a series like any other.
+    let key = d.key();
+    assert!(rig.app.pane.line_of(key).is_some());
+    assert_eq!(rig.app.root_of(key.into()), run);
+    assert_eq!(rig.app.info(key).unwrap().unit, Unit::none());
+    let base = d.dataset.time_bases[0].clone();
+    assert_eq!((base.quantity, base.unit.label()), (Quantity::Time, "s"));
+    let twice = rig.run(key, EXPRESSION);
+    rig.set(twice, "expression", json!("2 * series[0]"));
+    let doubled: Vec<f64> = want.iter().map(|v| 2.0 * v).collect();
+    assert!(close(&rig.samples(twice).unwrap().0, &doubled));
+
+    // The same of the other group is of what is called so there.
+    let order = post::Order { settings: d.settings.clone(), ..post::Order::new(run, EXPRESSION) };
+    let orders = rig.app.orders_beside(&order, vec![other]);
+    let listed = post::chosen::list_of(&orders[1].settings["series"]).unwrap();
+    let ids: Vec<_> = listed.iter().map(|one| one.series.unwrap()).collect();
+    let there = ["speed", "torque"].map(|name| rig.within("run_2", name).series);
+    assert_eq!((orders[1].source, &ids[..]), (other, &there[..]));
+
+    // It goes with its file, and not with the other group.
+    rig.act(Action::CloseFile(rig.file));
+    assert!(rig.app.post.results.is_empty());
+}
+
+/// A result keeps what it was made of while its list is not finished: an entry that was added is empty
+/// at first. Another series in an entry brings its alias with it, if it has one.
+#[test]
+fn the_list_of_a_result_is_changed_entry_by_entry() {
+    let Some(mut rig) = Rig::new("entries", &post::STANDARD) else { return };
+    let [_, _, _] = two_runs(&mut rig);
+    let speed = rig.within("run_1", "speed");
+    rig.act(Action::SetAlias(Named::Series(speed), "v".into()));
+    let id = rig.run(speed, EXPRESSION);
+    let settings = |rig: &Rig| rig.app.result(id).unwrap().settings["series"].clone();
+    let is = |rig: &Rig| rig.entries(&settings(rig));
+    let entry = |alias: &str, name: &str| (alias.to_owned(), Some(name.to_owned()));
+    assert_eq!(is(&rig), [entry("v", "run_1/speed")]);
+
+    let gear = rig.app.post.last.gears.iter().find(|(of, _)| *of == id).expect("a gear").1;
+    rig.click(gear.center());
+    let before = (settings(&rig), rig.samples(id).unwrap());
+    rig.click_on("add");
+    rig.click_on("alias 1");
+    rig.write("m");
+    rig.click_on("grip 0");
+    assert_eq!((settings(&rig), rig.samples(id).unwrap()), before, "it is not finished");
+    // It is at the end, and what adds the next one is below it.
+    let [first, second, add] = ["grip 0", "grip 1", "add"].map(|name| rig.drawn(name).y);
+    assert!(first < second && second < add, "{first}, {second}, {add}");
+    // What was written stays with a series that has no alias, and goes with one that has.
+    rig.choose(1, "run_1/torque");
+    assert_eq!(is(&rig), [entry("v", "run_1/speed"), entry("m", "run_1/torque")]);
+    rig.act(Action::SetAlias(Named::Series(rig.within("run_2", "torque")), "other".into()));
+    rig.choose(1, "run_2/torque");
+    assert_eq!(is(&rig)[1], entry("other", "run_2/torque"));
+    rig.choose(1, "run_2/speed");
+    assert_eq!(is(&rig)[1], entry("other", "run_2/speed"));
+    rig.set(id, "times", json!("shared points only"));
+    rig.set(id, "expression", json!("series[1]"));
+    let second = rig.samples(id).unwrap().0;
+
+    // Dropped where it was it stays; below the other one it is the second, and so is what is made.
+    let [first, last] = ["grip 0", "grip 1"].map(|name| rig.drawn(name));
+    rig.drag(first, first + Vec2::new(0.0, 14.0));
+    assert_eq!(is(&rig)[0], entry("v", "run_1/speed"));
+    rig.drag(first, last + Vec2::new(0.0, 12.0));
+    assert_eq!(is(&rig), [entry("other", "run_2/speed"), entry("v", "run_1/speed")]);
+    assert_ne!(rig.samples(id).unwrap().0, second);
+    // The same from the keyboard: before the first alias is the handle of the first one.
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    rig.click_on("alias 0");
+    rig.frame_with(vec![key(egui::Key::Tab, egui::Modifiers::SHIFT)]);
+    rig.settle();
+    rig.frame_with(vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)]);
+    rig.settle();
+    assert_eq!(is(&rig), [entry("v", "run_1/speed"), entry("other", "run_2/speed")]);
+    // It is still the one that is held.
+    rig.frame_with(vec![key(egui::Key::ArrowUp, egui::Modifiers::NONE)]);
+    rig.settle();
+    assert_eq!(is(&rig), [entry("other", "run_2/speed"), entry("v", "run_1/speed")]);
+    rig.click_on("take 1");
+    assert_eq!(is(&rig), [entry("other", "run_2/speed")]);
+}
+
+/// Whoever has a scripts folder from before has *Add Standard Tools* put in what is new, and what is
+/// there is not written over: so a new tool needs nothing that is new in an older file.
+#[test]
+fn the_new_tools_work_in_a_folder_from_before() {
+    let older = |(name, text): &&(&str, &str)| {
+        !name.ends_with("_times.py")
+            && !text.contains("import Channels")
+            && !name.ends_with("hdf5_extract_compound.py")
+    };
+    let older: Vec<_> = post::STANDARD.iter().filter(older).copied().collect();
+    let Some(mut rig) = Rig::new("older", &older) else { return };
+    two_runs(&mut rig);
+    assert!(rig.app.post.script(EXPRESSION).is_none());
+    rig.act(Action::AddStandard);
+    let script = rig.app.post.script(EXPRESSION).expect("it is there now");
+    assert!(script.error.is_none(), "{:?}", script.error);
+    let id = rig.run(rig.within("run_1", "speed"), EXPRESSION);
+    assert!(rig.samples(id).is_ok());
+}
+
+#[test]
+fn an_expression_is_told_apart_from_others_and_brought_to_one_time() {
+    let Some(mut rig) = Rig::new("times", &post::STANDARD) else { return };
+    let [run, _, file] = two_runs(&mut rig);
+    let (one, two) = (rig.within("run_1", "speed"), rig.within("run_2", "speed"));
+    let listed = |rig: &Rig, of: MadeOf, keys: &[(SeriesKey, &str)]| {
+        let one = |(key, alias): &(SeriesKey, &str)| {
+            let name = rig.app.qualified(of, key.series, false).unwrap();
+            let alias = (*alias).to_owned();
+            post::chosen::Listed { series: Some(key.series), name, alias }
+        };
+        post::chosen::list(&keys.iter().map(one).collect::<Vec<_>>())
+    };
+    let id = rig.run(file, EXPRESSION);
+    let nothing = "Mistake: choose at least one series for series";
+    assert!(nothing.ends_with(&rig.samples(id).unwrap_err()));
+    let both = listed(&rig, file, &[(one, ""), (two, "b")]);
+    rig.set(id, "series", both.clone());
+    rig.set(id, "expression", json!("series['run_1/speed'] + b"));
+    let error = rig.samples(id).unwrap_err();
+    let says = "[0] run_1/speed has 11 samples from 0 to 10, and [1] run_2/speed has 21";
+    assert!(error.contains(says), "{error}");
+    for (times, n) in [
+        ("shared points only", 11),
+        ("interpolate", 11),
+        ("previous value", 11),
+        ("nearest value", 11),
+        ("interpolate at all points", 21),
+    ] {
+        rig.set(id, "times", json!(times));
+        let (values, time) = rig.samples(id).unwrap();
+        let want: Vec<f64> = time.iter().map(|t| 3.0 * t).collect();
+        assert!(close(&values, &want) && time.len() == n, "{times}: {values:?}");
+    }
+    // Two are called speed, of which none is meant by that alone.
+    rig.set(id, "expression", json!("series['speed']"));
+    let error = rig.samples(id).unwrap_err();
+    let says = "'speed' can be [0] run_1/speed and [1] run_2/speed";
+    assert!(error.contains(says), "{error}");
+    // From within a group its own is that, and the other has a path that begins with a /.
+    let id = rig.run(run, EXPRESSION);
+    let both = listed(&rig, run, &[(one, ""), (two, "")]);
+    rig.set(id, "series", both);
+    rig.set(id, "times", json!("interpolate"));
+    for (expression, by) in [
+        ("series['speed']", 1.0),
+        ("series['/run_1/speed']", 1.0),
+        ("series['/run_2/speed']", 2.0),
+        ("series['run_2/speed'] - series[0]", 1.0),
+    ] {
+        rig.set(id, "expression", json!(expression));
+        let (values, time) = rig.samples(id).unwrap();
+        let want: Vec<f64> = time.iter().map(|t| by * t).collect();
+        assert!(close(&values, &want), "{expression}: {values:?}");
+    }
+    // It is made again when one of them is not what it was, also where it is of one series alone.
+    let id = rig.run(one, EXPRESSION);
+    rig.set(id, "series", listed(&rig, one.into(), &[(two, "")]));
+    assert_eq!(rig.samples(id).unwrap().1[..3], [0.0, 0.5, 1.0]);
+    let base = rig.app.info(two).unwrap().time_base;
+    let other = TimeOverride::Uniform { start: 10.0, step: 2.0 };
+    rig.act(Action::SetTime(rig.file, base, other));
+    assert_eq!(rig.samples(id).unwrap().1[..3], [10.0, 12.0, 14.0]);
+}
+
+#[test]
+fn an_analysis_of_a_file_has_an_x_of_its_own() {
+    let Some(mut rig) = Rig::new("own x", &post::STANDARD) else { return };
+    let [run, _, _] = two_runs(&mut rig);
+    rig.act(Action::ShowTab(Tab::Analysis));
+    let id = rig.run(run, "analysis/Standard Tools/expression");
+    let series = ["speed", "torque"].map(|name| {
+        let of = rig.within("run_1", name).series;
+        post::chosen::Listed { series: Some(of), name: name.into(), alias: name[..1].into() }
+    });
+    rig.set(id, "series", post::chosen::list(&series));
+    rig.set(id, "x", json!("s"));
+    // `t` is the time, whatever else is called so.
+    rig.set(id, "y", json!("series['t'] * s"));
+    rig.set(id, "x_unit", json!("km/h"));
+    let (values, over, made) = rig.analysis(id);
+    let want: Vec<f64> = over.iter().map(|v| v * (100.0 - v)).collect();
+    assert!(close(&values, &want) && over.len() == 11);
+    assert_eq!((made.shape.clone(), made.x_label.as_str()), (Shape::Line, "s"));
+    let key = rig.result(id).key();
+    assert!(rig.app.is_plotted(key));
+    // The points alone: each is marked, and no line joins them.
+    rig.set(id, "show", json!("points"));
+    assert_eq!(rig.analysis(id).2.shape, Shape::Points);
+    let marked = |rig: &Rig| {
+        let row = rig.app.analysis.row_of(&rig.app, key).expect("a plot");
+        let scene = rig.app.analysis.scene(row).expect("a scene");
+        let line = scene.lines.iter().find(|l| !l.casing).expect("points");
+        (line.markers.len(), line.runs.len())
+    };
+    assert_eq!(marked(&rig), (11, 0));
+    // So it is in a picture, where a line would be of far more ink.
+    let mut ink = |show: &str| {
+        rig.set(id, "show", json!(show));
+        rig.app.export.board = Arc::new(Mutex::new(Board::Own(None)));
+        rig.act(Action::CopyAll);
+        let board = rig.app.export.board.lock().unwrap();
+        let Board::Own(Some((_, bytes))) = &*board else { panic!("nothing was copied") };
+        let ink = rig.app.colour_in(key, rig.app.dark);
+        bytes.chunks(4).filter(|p| p[..3] == [ink.r(), ink.g(), ink.b()]).count()
+    };
+    let (line, points) = (ink("line"), ink("points"));
+    assert!(points > 11 * 4 && line > 2 * points, "{line}, {points}");
+    // Of the times that are shown it is of those of all its series.
+    rig.act(Action::SetRange(id, Range::Times([2.0, 5.0])));
+    assert_eq!(rig.analysis(id).1, [2.0, 3.0, 4.0, 5.0]);
+}
+
 /// Where each group, or the file, begins and ends: what `%` is.
 const ENDS: &str = r#"
 NAME = "Ends"
@@ -2094,15 +2706,16 @@ fn highlights_of_a_group_or_a_file_are_at_the_time_that_all_of_it_has() {
 
     // Under the row of a group or of a file is what adds them; in the KPIs tab what is of there.
     for of in [Selection::File(one), run_selected(run)] {
-        for (tab, kind) in [
-            (Tab::TimeSeries, ScriptKind::Highlight),
-            (Tab::Analysis, ScriptKind::Highlight),
-            (Tab::Kpi, ScriptKind::Kpi),
+        use ScriptKind::{Analysis, Highlight, Kpi, TimeSeries};
+        for (tab, kinds) in [
+            (Tab::TimeSeries, vec![TimeSeries, Highlight]),
+            (Tab::Analysis, vec![TimeSeries, Analysis, Highlight]),
+            (Tab::Kpi, vec![Kpi]),
         ] {
             rig.act(Action::ShowTab(tab));
             rig.act(Action::Select(of));
             let adds: Vec<_> = rig.app.post.last.adds.iter().map(|(kind, _)| *kind).collect();
-            assert_eq!(adds, [kind], "{of:?} in {tab:?}");
+            assert_eq!(adds, kinds, "{of:?} in {tab:?}");
         }
     }
 }
@@ -2166,7 +2779,7 @@ fn in_the_inverted_tree_the_top_is_the_file_and_the_bottom_the_series() {
     // At the top it is as if it were added to the file, of which each has its own.
     let at = named(&rig, "speed", 0);
     rig.click(at);
-    assert_eq!(adds(&rig), [ScriptKind::Highlight]);
+    assert_eq!(adds(&rig), [ScriptKind::TimeSeries, ScriptKind::Highlight]);
     let files = [MadeOf::File(one), MadeOf::File(two)];
     assert_eq!(add(&mut rig, ScriptKind::Highlight, "Ends"), files);
     assert!(rig.app.post.results.iter().all(|d| d.script == "highlights/file"));

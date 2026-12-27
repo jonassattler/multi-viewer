@@ -76,9 +76,6 @@ fn offered(app: &App, of: MadeOf) -> &'static [ScriptKind] {
     if !app.can_process(of) {
         return &[];
     }
-    if of.series().is_none() {
-        return if kpis { &[Kpi] } else { &[Highlight] };
-    }
     match of.series().map_or(TimeSeries, |key| app.kind_of(key)) {
         // In the KPIs tab nothing else can be added.
         TimeSeries if kpis => &[Kpi],

@@ -504,7 +504,7 @@ mod tests {
         assert_eq!(inspect(&s.path).unwrap().zooms, [0, 2]);
         let id = TileId { zoom: 2, x: 3, y: 1 };
         let tile = reader(&s.path).tile(id, PEN).unwrap().unwrap();
-        assert_eq!(tile.picture.pixels[0], sample::colour(id));
+        assert_eq!(tile.picture.pixels()[0], sample::colour(id));
     }
 
     #[test]
@@ -548,7 +548,7 @@ mod tests {
         {
             let tile = reader.tile(id, PEN).unwrap().unwrap();
             assert_eq!(
-                (tile.picture.size, tile.picture.pixels[0]),
+                (tile.picture.resolution(), tile.picture.pixels()[0]),
                 ([256, 256], sample::colour(id)),
                 "{id:?}"
             );

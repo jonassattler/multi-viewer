@@ -3,9 +3,10 @@
 The viewer starts Python with three arguments: the folder of the scripts, that of the drafts, which an
 AI wrote and nobody saved yet, and the names of the colours that highlights can have, with commas
 between them. It hands it this file on stdin and keeps it running. Messages go both ways, each a line
-of JSON followed by arrays of float64, little endian, of the lengths its "arrays" lists: the viewer's
-come on stdin after this file, this one's go to stdout. What a script prints goes to stderr, so that
-it never mixes with them.
+of JSON followed by the arrays its "arrays" lists: a length alone is one of float64, little endian,
+and ["<u8", 12] is twelve of another of numpy's types, which only the viewer sends. The viewer's come
+on stdin after this file, this one's go to stdout. What a script prints goes to stderr, so that it
+never mixes with them.
 
 The viewer asks, one at a time:
   {"op": "describe"}        every script there is: its key, kind, name, description and settings,
@@ -20,7 +21,8 @@ then this one may send notes, which nobody answers, of what it is at:
   {"note": "importing", "what": "scipy"}, {"note": "running"}, {"note": "progress", ...}
 and questions, which the viewer answers before anything else. Nothing of a file is sent that a
 script did not touch:
-  {"ask": "samples", "of": "source"} or {"ask": "samples", "series": 12}
+  {"ask": "samples", "of": "source"} or {"ask": "samples", "series": 12}: where the values are no
+                            numbers the answer says in "values" what they are, for unpacked()
   {"ask": "file"}, {"ask": "find", "pattern": "eng*"}
   {"ask": "about", "series": 12} or {"ask": "about", "group": 3}
 
@@ -37,6 +39,8 @@ import ast
 import collections
 import contextlib
 import copy
+import difflib
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -44,6 +48,7 @@ import inspect
 import json
 import keyword
 import math
+import operator
 import os
 import re
 import threading
@@ -51,7 +56,7 @@ import time
 import traceback
 import types
 
-PROTOCOL = 3
+PROTOCOL = 4
 
 # The folders of the scripts, which say what they make, and what a script of each is called.
 KINDS = {
@@ -61,7 +66,7 @@ KINDS = {
     "kpi": "a KPI script",
 }
 # What a script says of itself besides what it does.
-DECLARED = ("NAME", "SETTINGS", "INPUT", "ATTACH", "TRANSLATIONS")
+DECLARED = ("NAME", "SETTINGS", "INPUT", "TAKES", "ATTACH", "TRANSLATIONS")
 # What of a script can be said in other languages, and what of each of its settings.
 TRANSLATED = ("name", "description", "notes", "settings", "results")
 TRANSLATED_SETTING = ("name", "description", "choices")
@@ -71,10 +76,12 @@ DRAFT = "draft:"
 # The line that says that a script is by an AI, and by which. The viewer looks for it as well.
 # With it goes the empty line after it, as it does there.
 AI_LINE = re.compile(rb"^AI_GENERATED[ \t]*=[ \t]*(.*?)[ \t]*(?:\r?\n(?:\r?\n)?|\Z)", re.MULTILINE)
-INPUTS = ("series", "analysis", "any")
-# What KPIs can be of, and highlights besides.
-KPI_INPUTS = ("series", "group", "file", "group or file")
-HIGHLIGHT_INPUTS = INPUTS + ("group", "file", "group or file")
+# What a script can be of, and what of an analysis besides, if it is one of those that can.
+INPUTS = ("series", "group", "file", "group or file", "series, group or file")
+OF_ANALYSES = ("analysis", "any")
+# What the values of the series can be that a script takes; and one word for any of them.
+TAKES = ("numbers", "complex", "text", "records", "bytes")
+ANYTHING = "anything"
 # What the viewer calls the colours that highlights can have: main() is told.
 COLORS = ()
 
@@ -116,9 +123,72 @@ def read_message(stream, np):
         return None, []
     header = json.loads(line)
     arrays = []
-    for n in header.get("arrays", []):
-        arrays.append(np.frombuffer(read_exactly(stream, 8 * int(n)), dtype="<f8"))
+    for given in header.get("arrays", []):
+        kind, n = given if isinstance(given, list) else ("<f8", given)
+        kind = np.dtype(kind)
+        arrays.append(np.frombuffer(read_exactly(stream, kind.itemsize * int(n)), dtype=kind))
     return header, arrays
+
+
+def record_type(np, layout, at, left_out):
+    """The type numpy has for the fields of a compound type, as the viewer describes them, or None
+    where nothing of it is read. What is not read goes into `left_out`, by the way to it."""
+    if isinstance(layout, str):
+        return np.dtype(layout)
+    if "elsewhere" in layout:
+        left_out[at] = layout["elsewhere"]
+        return None
+    if "array" in layout:
+        inner = record_type(np, layout["of"], at, left_out)
+        return None if inner is None else np.dtype((inner, tuple(layout["array"])))
+    there = []
+    for name, start, of in layout["fields"]:
+        kind = record_type(np, of, at + (name,), left_out)
+        if kind is not None:
+            there.append((name, kind, start))
+    if not there:
+        return None
+    names, formats, offsets = zip(*there)
+    return np.dtype(
+        {
+            "names": list(names),
+            "formats": list(formats),
+            "offsets": list(offsets),
+            "itemsize": layout["size"],
+        }
+    )
+
+
+def unpacked(np, what, arrays):
+    """The values of a series that are no numbers, and what of them is not read. They are the first of
+    `arrays`, from which they are taken: complex numbers, records of fields, or texts and bytes, which
+    are Python's own, None where there is no value."""
+    left_out = {}
+    kind = what["type"]
+    if kind == "records":
+        return arrays.pop(0).view(record_type(np, what["layout"], (), left_out)), left_out
+    if kind == "complex":
+        values = arrays.pop(0)
+        if what["gaps"]:
+            values = np.where(arrays.pop(0), values, complex(math.nan, math.nan))
+        return values, left_out
+    ends, data = arrays.pop(0).tolist(), arrays.pop(0).tobytes()
+    there = arrays.pop(0) if what["gaps"] else None
+    values = np.empty(len(ends), dtype=object)
+    begin = 0
+    # The same one is there many times over, as a state is that seldom changes.
+    texts = {}
+    for i, end in enumerate(ends):
+        if there is None or there[i]:
+            value = data[begin:end]
+            if kind == "text":
+                text = texts.get(value)
+                if text is None:
+                    text = texts[value] = value.decode("utf-8", "replace")
+                value = text
+            values[i] = value
+        begin = end
+    return values, left_out
 
 
 def write_message(stream, header, arrays=()):
@@ -198,13 +268,17 @@ class Viewer:
         held = self.held.get(known)
         if held is None:
             header, arrays = self.ask("samples", **which)
-            held = (header.get("time"), arrays)
-            if sum(a.nbytes for a in arrays) > HELD:
+            size, left_out = sum(a.nbytes for a in arrays), {}
+            if "values" in header:
+                values, left_out = unpacked(self.np, header["values"], arrays)
+                arrays.insert(0, values)
+            held = (dict(even=header.get("time"), left_out=left_out, size=size), arrays)
+            if size > HELD:
                 return held
             self.held[known] = held
         self.used.add(known)
-        even, arrays = held
-        return even, [a.copy() for a in arrays]
+        told, arrays = held
+        return told, [a.copy() for a in arrays]
 
     @contextlib.contextmanager
     def run(self):
@@ -215,12 +289,39 @@ class Viewer:
             with self.lock:
                 self.running = False
             self.held = {k: v for k, v in self.held.items() if k in self.used}
-            sizes = [sum(a.nbytes for a in arrays) for _, arrays in self.held.values()]
-            if sum(sizes) > HELD:
+            if sum(told["size"] for told, _ in self.held.values()) > HELD:
                 self.held = {}
 
 
 # --- what a script gets ----------------------------------------------------------------------
+
+
+def at_times(np, time, values, times, between):
+    """What Series.at() says, for the samples of a series."""
+    if between not in ("linear", "previous", "nearest"):
+        raise ValueError('between is "linear", "previous" or "nearest", not %r' % (between,))
+    times = np.asarray(times, dtype=np.float64)
+    kind = values.dtype.kind
+    if kind == "V":
+        raise Mistake("a record is no value at another time: take one of its fields, as values['a']")
+    if kind == "O":
+        if between == "linear":
+            raise Mistake('there is nothing between two texts: between is "previous" or "nearest"')
+        known, none = np.array([v is not None for v in values], dtype=bool), None
+    else:
+        known, none = np.isfinite(values), np.nan
+    known &= np.isfinite(time)
+    time, values = time[known], values[known]
+    if len(time) == 0:
+        return np.full(times.shape, none)
+    if between == "linear":
+        return np.interp(times, time, values, left=np.nan, right=np.nan)
+    last = len(time) - 1
+    before = np.clip(np.searchsorted(time, times, side="right") - 1, 0, last)
+    if between == "nearest":
+        after = np.minimum(before + 1, last)
+        before = np.where(time[after] - times < times - time[before], after, before)
+    return np.where((times >= time[0]) & (times <= time[-1]), values[before], none)
 
 
 class Series:
@@ -241,7 +342,7 @@ class Series:
 
     def __getattr__(self, name):
         # What is not there yet.
-        if name in ("values", "time"):
+        if name in ("values", "time", "left_out"):
             self._load()
         elif not name.startswith("_") and not self._asked:
             self._asked = True
@@ -254,8 +355,8 @@ class Series:
 
     def _load(self):
         np = self._viewer.np
-        even, arrays = self._viewer.samples(self._known, **self._which)
-        values = arrays[0]
+        told, arrays = self._viewer.samples(self._known, **self._which)
+        values, even = arrays[0], told["even"]
         if even is None:
             times = arrays[1]
         else:
@@ -268,6 +369,7 @@ class Series:
                     raise Mistake("the series has no samples in this range of time")
         self.__dict__.setdefault("values", values)
         self.__dict__.setdefault("time", times)
+        self.__dict__.setdefault("left_out", {".".join(k): v for k, v in told["left_out"].items()})
 
     @property
     def x(self):
@@ -283,23 +385,8 @@ class Series:
 
     def at(self, times, between="linear"):
         """The values at other times: on the line between the samples, or those of the "previous" or
-        the "nearest" one. NaN before the first and after the last."""
-        np = self._viewer.np
-        times = np.asarray(times, dtype=np.float64)
-        known = np.isfinite(self.values) & np.isfinite(self.time)
-        time, values = self.time[known], self.values[known]
-        if len(time) == 0:
-            return np.full(times.shape, np.nan)
-        if between == "linear":
-            return np.interp(times, time, values, left=np.nan, right=np.nan)
-        if between not in ("previous", "nearest"):
-            raise ValueError('between is "linear", "previous" or "nearest", not %r' % (between,))
-        last = len(time) - 1
-        before = np.clip(np.searchsorted(time, times, side="right") - 1, 0, last)
-        if between == "nearest":
-            after = np.minimum(before + 1, last)
-            before = np.where(time[after] - times < times - time[before], after, before)
-        return np.where((times >= time[0]) & (times <= time[-1]), values[before], np.nan)
+        the "nearest" one. NaN before the first and after the last, and None for a text."""
+        return at_times(self._viewer.np, self.time, self.values, times, between)
 
     def __len__(self):
         return len(self.values)
@@ -344,6 +431,8 @@ class Analysis:
 class Group:
     """A group of a file, and in `series` and `groups` those directly in it."""
 
+    kind = "group"
+
     def __init__(self, dataset, number, told):
         self._dataset = dataset
         self._viewer = dataset._viewer
@@ -383,6 +472,8 @@ class Group:
 
 class Dataset:
     """The file a series is from, of which nothing is read before it is looked at."""
+
+    kind = "file"
 
     def __init__(self, viewer, epoch, window=None, shifts=None):
         self._viewer = viewer
@@ -445,6 +536,460 @@ class Dataset:
         return "<Dataset %r with %d series>" % (self.name, len(self.series))
 
 
+class Channels:
+    """A setting whose value is a list of series of the same file, which the user puts together. The
+    script gets them as Chosen."""
+
+
+class Chosen:
+    """Some series in an order, each with an alias if it was given one. They are found by their number,
+    by their alias, or by their name with the groups it is in, which can be left out where no other one
+    is called so."""
+
+    def __init__(self, setting, series, names, aliases, paths):
+        self._setting = setting
+        self._series = series
+        self.names = names
+        self.aliases = aliases
+        # Their names with all the groups of the file, after a /.
+        self._paths = paths
+
+    def _find(self, key):
+        """The number of the one that is meant."""
+        if not isinstance(key, str):
+            try:
+                number = operator.index(key)
+            except TypeError:
+                raise TypeError("a series is found by its number or its name, not by %r" % (key,)) from None
+            if not -len(self) <= number < len(self):
+                raise IndexError("there is no series [%d]: there are %s" % (number, self._there()))
+            return number % len(self)
+        wanted = [
+            [i for i, alias in enumerate(self.aliases) if alias == key],
+            [i for i, name in enumerate(self.names) if name == key],
+            [i for i, path in enumerate(self._paths) if path == key or path.endswith("/" + key)],
+        ]
+        found = next((some for some in wanted if some), [])
+        if len(found) == 1:
+            return found[0]
+        if not found:
+            raise KeyError("no series here is called %r: there are %s" % (key, self._there()))
+        many = " and ".join("[%d] %s" % (i, self.names[i]) for i in found)
+        raise KeyError("%r can be %s: use the number, or give one an alias of its own" % (key, many))
+
+    def _there(self):
+        def called(i):
+            alias = self.aliases[i]
+            return "[%d] %s%s" % (i, alias + " : " if alias else "", self.names[i])
+
+        return ", ".join(map(called, range(len(self)))) or "none"
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return self._series[key]
+        return self._series[self._find(key)]
+
+    def __contains__(self, key):
+        try:
+            self._find(key)
+        except LookupError:
+            return False
+        return True
+
+    def __iter__(self):
+        return iter(self._series)
+
+    def __len__(self):
+        return len(self._series)
+
+    def __repr__(self):
+        return "<Chosen %s>" % self._there()
+
+    def together(self, how="same", of=0, tolerance=0.0):
+        """The values of all of them at the same times, as Together."""
+        if not self._series:
+            raise Mistake("choose at least one series for %s" % self._setting)
+        if how not in WAYS:
+            raise ValueError("how is one of %s, not %r" % (", ".join(map(repr, WAYS)), how))
+        if not float(tolerance) >= 0.0:
+            raise ValueError("the tolerance must be 0 or more")
+        np = self._series[0]._viewer.np
+        units = [s.time_unit for s in self._series]
+        other = next((i for i, unit in enumerate(units) if unit != units[0]), None)
+        if other is not None:
+            raise Mistake(
+                "[0] %s is over %s and [%d] %s over %s: they have no time in common"
+                % (self.names[0], units[0] or "no unit", other, self.names[other], units[other] or "no unit")
+            )
+        first = self._series[0].time
+        if all(self._alike(np, first, s.time, tolerance) for s in self._series[1:]):
+            time, values = first, [s.values for s in self._series]
+        elif how == "same":
+            raise Mistake(self._differ(np, tolerance))
+        elif how == "shared":
+            time, values = self._shared(np, float(tolerance))
+        else:
+            if how == "all":
+                time = self._every(np)
+            else:
+                time = self[of].time
+            between = "linear" if how in ("all", "linear") else how
+            values = []
+            for name, s in zip(self.names, self._series):
+                try:
+                    values.append(s.values if s.time is time else s.at(time, between))
+                except Mistake as e:
+                    raise Mistake("%s: %s" % (name, e)) from None
+        return Together(self, time, values, units[0])
+
+    def _every(self, np):
+        """All points in time that any of them has, but once where two differ by a rounding alone."""
+        time = np.unique(np.concatenate([s.time[np.isfinite(s.time)] for s in self._series]))
+        if len(time) < 2:
+            return time
+        near = 1e-9 * max(abs(time[0]), abs(time[-1]))
+        return time[np.concatenate((np.diff(time) > near, [True]))]
+
+    def _alike(self, np, a, b, tolerance):
+        """Whether two series have the same times, but for what is lost when they are reckoned."""
+        if a is b:
+            return True
+        if len(a) != len(b):
+            return False
+        step = abs(a[-1] - a[0]) / (len(a) - 1) if len(a) > 1 else 0.0
+        return bool((np.abs(a - b) <= max(float(tolerance), 1e-6 * step)).all())
+
+    def _differ(self, np, tolerance):
+        first = self._series[0].time
+        i = next(i for i, s in enumerate(self._series) if not self._alike(np, first, s.time, tolerance))
+        other = self._series[i].time
+
+        def said(time):
+            if len(time) == 0:
+                return "no samples"
+            return "%d samples from %g to %g" % (len(time), time[0], time[-1])
+
+        return (
+            "the series have different times: [0] %s has %s, and [%d] %s has %s. Say how they are to be "
+            "brought together: only at the times they share, interpolated, or at the previous or the "
+            "nearest value" % (self.names[0], said(first), i, self.names[i], said(other))
+        )
+
+    def _shared(self, np, tolerance):
+        """The times of the first at which all the others have one as well, each only once."""
+        first = self._series[0].time
+        there = np.isfinite(first)
+        which = []
+
+        def nearest(times, among):
+            after = np.clip(np.searchsorted(among, times), 1, max(len(among) - 1, 1))
+            if len(among) < 2:
+                return np.zeros(len(times), dtype=int)
+            before = after - 1
+            return np.where(times - among[before] <= among[after] - times, before, after)
+
+        for s in self._series[1:]:
+            if len(s.time) == 0 or len(first) == 0:
+                there[:] = False
+                which.append(np.zeros(len(first), dtype=int))
+                continue
+            at = nearest(first, s.time)
+            step = abs(first[-1] - first[0]) / max(len(first) - 1, 1)
+            there &= np.abs(s.time[at] - first) <= max(tolerance, 1e-6 * step)
+            there &= nearest(s.time[at], first) == np.arange(len(first))
+            which.append(at)
+        if not there.any():
+            raise Mistake("the series have no point in time in common")
+        values = [s.values[at[there]] for s, at in zip(self._series[1:], which)]
+        return first[there], [self._series[0].values[there]] + values
+
+
+# How series of different times are brought together.
+WAYS = ("same", "shared", "linear", "previous", "nearest", "all")
+
+
+class Together:
+    """The values of some series at the same times, found as the series are."""
+
+    def __init__(self, chosen, time, values, time_unit):
+        self._chosen = chosen
+        self._values = values
+        self.time = time
+        self.time_unit = time_unit
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return self._values[key]
+        return self._values[self._chosen._find(key)]
+
+    def __array__(self, dtype=None, copy=None):
+        # All of them at once, as np.sum(series, axis=0) has them: a row for each.
+        return self._chosen._series[0]._viewer.np.array(self._values, dtype=dtype)
+
+    def __contains__(self, key):
+        return key in self._chosen
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+    def __repr__(self):
+        return "<Together %s>" % self._chosen._there()
+
+    def variables(self):
+        """What an expression has: `series`, `t`, and each alias that is a Python name and that no other
+        one has."""
+        out = {}
+        for i, alias in enumerate(self._chosen.aliases):
+            if not alias.isidentifier() or keyword.iskeyword(alias):
+                continue
+            if self._chosen.aliases.count(alias) == 1:
+                out[alias] = self._values[i]
+        return dict(out, series=self, t=self.time)
+
+
+# --- expressions -----------------------------------------------------------------------------
+
+# What an expression can use of numpy. Nothing of it reads or writes a file, or runs what it is given.
+OF_NUMPY = set(
+    """
+    abs absolute add all allclose amax amin angle any append arange arccos arccosh arcsin arcsinh
+    arctan arctan2 arctanh argmax argmin argsort argwhere around array array_equal atleast_1d average
+    bartlett bincount bitwise_and bitwise_or bitwise_xor blackman broadcast_to cbrt ceil clip column_stack
+    concatenate conj conjugate convolve copysign corrcoef correlate cos cosh count_nonzero cov cross
+    cumprod cumsum deg2rad degrees diff digitize divide divmod dot ediff1d einsum equal exp exp2 expand_dims
+    expm1 fabs flatnonzero flip float_power floor floor_divide fmax fmin fmod full full_like gradient
+    greater greater_equal hamming hanning heaviside histogram histogram_bin_edges hstack hypot imag inner
+    interp intersect1d invert isclose isfinite isin isinf isnan kaiser left_shift less less_equal linspace
+    log log10 log1p log2 logaddexp logaddexp2 logical_and logical_not logical_or logical_xor logspace
+    matmul max maximum mean median min minimum mod moveaxis multiply nan_to_num nanargmax nanargmin
+    nancumprod nancumsum nanmax nanmean nanmedian nanmin nanpercentile nanprod nanquantile nanstd nansum
+    nanvar negative nonzero not_equal ones ones_like outer pad percentile polyder polyfit polyint polyval
+    positive power prod ptp quantile rad2deg radians ravel real real_if_close reciprocal remainder repeat
+    reshape right_shift rint roll rot90 round searchsorted select sign signbit sin sinc sinh sort sqrt
+    square squeeze stack std subtract sum swapaxes take tan tanh tile transpose trapezoid trapz tril triu
+    true_divide trunc unique unwrap vander var vdot vstack where zeros zeros_like
+    fft.fft fft.fft2 fft.fftfreq fft.fftshift fft.hfft fft.ifft fft.ifftshift fft.ihfft fft.irfft fft.rfft
+    fft.rfftfreq
+    linalg.cond linalg.det linalg.eigh linalg.eigvals linalg.eigvalsh linalg.inv linalg.lstsq linalg.norm
+    linalg.pinv linalg.solve linalg.svd
+    """.split()
+)
+NUMPY_VALUES = {"pi", "e", "nan", "inf", "newaxis", "euler_gamma"}
+# Of a ufunc, such as np.maximum.accumulate.
+OF_UFUNCS = {"accumulate", "reduce", "outer"}
+# What an array has that an expression can use, and which of that is called.
+OF_ARRAYS = {"T", "real", "imag", "size", "shape", "ndim"}
+METHODS = set(
+    """
+    all any argmax argmin argsort astype clip conj conjugate copy cumprod cumsum diagonal dot max mean min
+    nonzero prod ravel repeat reshape round searchsorted squeeze std sum swapaxes take transpose var
+    """.split()
+)
+# These can be written without np.
+BARE = {"abs": "abs", "min": "min", "max": "max", "sum": "sum", "round": "round", "len": None}
+BETWEEN = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.MatMult: operator.matmul,
+    ast.BitAnd: operator.and_,
+    ast.BitOr: operator.or_,
+    ast.BitXor: operator.xor,
+    ast.LShift: operator.lshift,
+    ast.RShift: operator.rshift,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+}
+BEFORE = {ast.USub: operator.neg, ast.UAdd: operator.pos, ast.Invert: operator.invert}
+
+
+class Expression:
+    """A Python expression, worked out step by step: only what is listed above can be in one."""
+
+    def __init__(self, np, text, names):
+        self.np = np
+        self.text = text
+        self.names = names
+
+    def value(self):
+        # It may be written on several lines.
+        text = " ".join(self.text.split())
+        if not text:
+            raise ValueError("the expression is empty")
+        try:
+            tree = ast.parse(text, mode="eval")
+        except SyntaxError as e:
+            at = " at %r" % text[max(e.offset - 1, 0) :][:20] if e.offset else ""
+            raise ValueError("this is no expression%s: %s" % (at, e.msg)) from None
+        with self.np.errstate(all="ignore"):
+            return self.of(tree.body)
+
+    def of(self, node):
+        return getattr(self, "of_" + type(node).__name__, self.of_other)(node)
+
+    def of_other(self, node):
+        raise ValueError("%s cannot be in an expression" % ast.unparse(node))
+
+    def of_Constant(self, node):
+        if type(node.value) not in (int, float, complex, bool, str, type(None)):
+            return self.of_other(node)
+        return node.value
+
+    def of_Name(self, node):
+        if node.id in self.names:
+            return self.names[node.id]
+        if node.id in ("np", "numpy"):
+            raise ValueError("%s is not a value: write what is to be used of it, as np.sqrt" % node.id)
+        if node.id in ("True", "False", "None"):
+            return {"True": True, "False": False}.get(node.id)
+        near = "np." + node.id
+        hint = ": it is %s" % near if node.id in OF_NUMPY | NUMPY_VALUES else self.known()
+        raise ValueError("%s is not known%s" % (node.id, hint))
+
+    def known(self):
+        there = [name for name in self.names if name != "series"]
+        return ": there are series[0] and so on, %s, and np for numpy" % ", ".join(sorted(there))
+
+    def of_Tuple(self, node):
+        return tuple(self.of(part) for part in node.elts)
+
+    def of_List(self, node):
+        return [self.of(part) for part in node.elts]
+
+    def of_Slice(self, node):
+        parts = (node.lower, node.upper, node.step)
+        return slice(*[None if part is None else self.of(part) for part in parts])
+
+    # What Python before 3.9 has around an index.
+    def of_Index(self, node):
+        return self.of(node.value)
+
+    def of_Subscript(self, node):
+        of, at = self.of(node.value), self.of(node.slice)
+        try:
+            return of[at]
+        except KeyError as e:
+            raise ValueError(e.args[0] if e.args else str(e)) from None
+        except (IndexError, TypeError, ValueError) as e:
+            raise ValueError("%s: %s" % (ast.unparse(node), e)) from None
+
+    def of_BinOp(self, node):
+        a, b = self.of(node.left), self.of(node.right)
+        if type(node.op) not in BETWEEN or isinstance(a, (str, list, tuple)) or isinstance(b, (str, list, tuple)):
+            return self.of_other(node)
+        if isinstance(node.op, (ast.Pow, ast.LShift)) and type(a) is int and type(b) is int:
+            # As numbers of Python's these could be so large that nothing ever comes of them.
+            a = self.np.float64(a) if isinstance(node.op, ast.Pow) else self.np.int64(a)
+        return self.reckoned(node, BETWEEN[type(node.op)], a, b)
+
+    def reckoned(self, node, how, *given):
+        try:
+            return how(*given)
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError, IndexError) as e:
+            raise ValueError("%s: %s" % (ast.unparse(node), " ".join(str(e).split()))) from None
+
+    def of_UnaryOp(self, node):
+        value = self.of(node.operand)
+        if isinstance(node.op, ast.Not):
+            return self.reckoned(node, self.np.logical_not, value)
+        return self.reckoned(node, BEFORE[type(node.op)], value)
+
+    def of_BoolOp(self, node):
+        both = self.np.logical_and if isinstance(node.op, ast.And) else self.np.logical_or
+        out = self.of(node.values[0])
+        for part in node.values[1:]:
+            out = self.reckoned(node, both, out, self.of(part))
+        return out
+
+    def of_Compare(self, node):
+        if not all(type(op) in BETWEEN for op in node.ops):
+            return self.of_other(node)
+        values = [self.of(part) for part in [node.left] + node.comparators]
+        out = None
+        for op, a, b in zip(node.ops, values, values[1:]):
+            one = self.reckoned(node, BETWEEN[type(op)], a, b)
+            out = one if out is None else self.np.logical_and(out, one)
+        return out
+
+    def of_IfExp(self, node):
+        raise ValueError("write np.where(condition, this, that) for this if that is so, sample by sample")
+
+    def of_Attribute(self, node):
+        name = self.numpy_name(node)
+        if name is not None:
+            if name in NUMPY_VALUES:
+                return getattr(self.np, name)
+            return self.function(node, name)
+        of = self.of(node.value)
+        if node.attr in OF_ARRAYS and isinstance(of, (self.np.ndarray, self.np.generic)):
+            return getattr(of, node.attr)
+        return self.of_other(node)
+
+    def numpy_name(self, node):
+        """What of numpy is named: "fft.rfft" for np.fft.rfft; None if it is of something else."""
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if not isinstance(node, ast.Name) or node.id not in ("np", "numpy") or node.id in self.names:
+            return None
+        return ".".join(reversed(parts))
+
+    def function(self, node, name):
+        whole, _, last = name.rpartition(".")
+        if whole in OF_NUMPY and last in OF_UFUNCS:
+            of = getattr(self.np, whole, None)
+            if isinstance(of, self.np.ufunc):
+                return getattr(of, last)
+        found = self.np
+        for part in name.split(".") if name in OF_NUMPY else ():
+            found = getattr(found, part, None)
+        if found is self.np or found is None:
+            near = difflib.get_close_matches(name, OF_NUMPY, 3)
+            hint = ": is it np.%s?" % " or np.".join(near) if near else ""
+            raise ValueError("np.%s cannot be used in an expression%s" % (name, hint))
+        return found
+
+    def of_Call(self, node):
+        how = node.func
+        if isinstance(how, ast.Name) and how.id in BARE and how.id not in self.names:
+            called = len if BARE[how.id] is None else getattr(self.np, BARE[how.id])
+            if how.id in ("min", "max") and len(node.args) > 1:
+                both = self.np.minimum if how.id == "min" else self.np.maximum
+                called = lambda *given: functools.reduce(both, given)
+        elif isinstance(how, ast.Attribute) and self.numpy_name(how) is not None:
+            called = self.function(how, self.numpy_name(how))
+        elif isinstance(how, ast.Attribute):
+            of = self.of(how.value)
+            if how.attr not in METHODS or not isinstance(of, (self.np.ndarray, self.np.generic)):
+                return self.of_other(node)
+            called = getattr(of, how.attr)
+        elif isinstance(how, ast.Name) and how.id not in self.names:
+            hint = ": it is np.%s" % how.id if how.id in OF_NUMPY else ""
+            raise ValueError("%s is no function here%s" % (how.id, hint))
+        else:
+            return self.of_other(node)
+        given = [self.of(part) for part in node.args]
+        named = {part.arg: self.of(part.value) for part in node.keywords}
+        if None in named or "out" in named:
+            return self.of_other(node)
+        return self.reckoned(node, functools.partial(called, **named), *given)
+
+    def of_Starred(self, node):
+        return self.of_other(node)
+
+
 class Channel:
     """A setting whose value is another series of the same file: at first the one that a search of
     the viewer finds first."""
@@ -479,14 +1024,16 @@ def setting(name, default):
         out.update(kind="text", default=default)
     elif isinstance(default, Channel):
         out.update(kind="channel", default=None, find=default.find)
+    elif isinstance(default, Channels):
+        out.update(kind="channels", default=[])
     elif isinstance(default, (list, tuple)):
         if not default or not all(isinstance(c, str) for c in default):
             raise Mistake("SETTINGS[%r]: a list of choices must be of strings, at least one" % name)
         out.update(kind="choice", default=default[0], choices=list(default))
     else:
         raise Mistake(
-            "SETTINGS[%r] must be a bool, a number, a string, a list of strings or a Channel, "
-            "not %r" % (name, default)
+            "SETTINGS[%r] must be a bool, a number, a string, a list of strings, a Channel or "
+            "Channels(), not %r" % (name, default)
         )
     return out
 
@@ -565,17 +1112,24 @@ def declared(kind, given, signature, doc):
         raise Mistake("SETTINGS must be a dict of names and defaults")
     settings = [setting(k, v) for k, v in settings.items()]
     takes = given.get("INPUT", "series")
-    if takes != "series" and kind == "timeseries":
-        raise Mistake("a time series is made of a time series: INPUT is for the other scripts")
-    inputs = {"kpi": KPI_INPUTS, "highlights": HIGHLIGHT_INPUTS}.get(kind, INPUTS)
+    if takes in OF_ANALYSES and kind not in ("analysis", "highlights"):
+        raise Mistake("%s cannot be of what an analysis made: INPUT is another one" % KINDS[kind])
+    inputs = INPUTS + (OF_ANALYSES if kind in ("analysis", "highlights") else ())
     if takes not in inputs:
         raise Mistake("INPUT must be one of %s" % ", ".join(map(repr, inputs)))
+    values = given.get("TAKES", "numbers")
+    values = TAKES if values == ANYTHING else (values,) if isinstance(values, str) else values
+    if not isinstance(values, (list, tuple)) or not values or not all(v in TAKES for v in values):
+        raise Mistake(
+            "TAKES must be one of %s, a list of some of these, or %r"
+            % (", ".join(map(repr, TAKES)), ANYTHING)
+        )
     attach = given.get("ATTACH")
     if attach is not None and (attach != "time" or kind != "highlights"):
         raise Mistake('ATTACH = "time" is all there is, and only for highlights')
     names = list(signature.parameters)
     dataset = "dataset" in names
-    if kind in ("kpi", "highlights") and names[:1] == ["dataset"]:
+    if names[:1] == ["dataset"]:
         # It is what the script is given, and not what it wants besides.
         if takes != "file":
             raise Mistake('%s that is given the whole file needs INPUT = "file"' % KINDS[kind])
@@ -589,10 +1143,11 @@ def declared(kind, given, signature, doc):
         "name": name,
         # The first paragraph of the docstring, on one line.
         "description": " ".join((doc or "").strip().split("\n\n")[0].split()),
-        # What it says after that, such as what its settings mean.
-        "notes": " ".join(" ".join((doc or "").strip().split("\n\n")[1:]).split()),
+        # What it says after that, such as what its settings mean: each paragraph on one line.
+        "notes": "\n\n".join(" ".join(p.split()) for p in (doc or "").strip().split("\n\n")[1:]),
         "settings": settings,
         "input": takes,
+        "takes": list(values),
         "attach": attach == "time",
         "dataset": dataset,
         "translations": translations(given.get("TRANSLATIONS", {}), settings),
@@ -615,11 +1170,17 @@ def settings_in(node):
         if key is None:
             raise Unclear
         called = isinstance(value, ast.Call) and value.func
-        if getattr(called, "id", getattr(called, "attr", None)) == "Channel":
+        made = {"Channel": Channel, "Channels": Channels}.get(
+            getattr(called, "id", getattr(called, "attr", None))
+        )
+        if made is not None:
             if any(k.arg is None for k in value.keywords):
                 raise Unclear
             named = {k.arg: literal(k.value) for k in value.keywords}
-            out[literal(key)] = Channel(*[literal(a) for a in value.args], **named)
+            try:
+                out[literal(key)] = made(*[literal(a) for a in value.args], **named)
+            except TypeError as e:
+                raise Mistake("SETTINGS[%r]: %s" % (literal(key), e)) from None
         else:
             out[literal(key)] = literal(value)
     return out
@@ -814,8 +1375,9 @@ class Script:
         self.kind = kind
         self.declared = declared(kind, given, signature, module.__doc__)
 
-    def arguments(self, given, dataset):
-        """What process() is called with: what is set, as its default's type, else the default."""
+    def arguments(self, given, dataset, source, beside):
+        """What process() is called with: what is set, as its default's type, else the default.
+        `source` is what it is of, and `beside` has the series of the file at the same times."""
         out = {}
         for s in self.declared["settings"]:
             value = given.get(s["name"], s["default"])
@@ -825,6 +1387,8 @@ class Script:
                     name = s["name"].replace("_", " ")
                     raise Mistake("choose a series for %s%s" % (name, looked))
                 value = dataset._one(value["series"])
+            elif s["kind"] == "channels":
+                value = chosen(s["name"].replace("_", " "), value, source, beside)
             elif s["kind"] == "bool":
                 value = bool(value)
             elif s["kind"] == "int":
@@ -837,6 +1401,14 @@ class Script:
         if self.declared["dataset"]:
             out["dataset"] = dataset
         return out
+
+
+def chosen(setting, value, source, dataset):
+    """The series that a setting lists. One that is the source, and none of the file, says so."""
+    series = [source if v.get("source") else dataset._one(v["series"]) for v in value]
+    names = [v["name"] for v in value]
+    paths = [v.get("path") or v["name"] for v in value]
+    return Chosen(setting, series, names, [v.get("alias") or "" for v in value], paths)
 
 
 class Scripts:
@@ -990,6 +1562,9 @@ def samples(np, given, what, wants="a script returns a time series", dimensions=
     array = np.ma.asarray(given) if isinstance(given, np.ma.MaskedArray) else np.asarray(given)
     if array.dtype.kind == "c":
         raise Mistake("%s are complex: return np.abs(...) or np.real(...) of them" % what)
+    if array.dtype.names:
+        fields = ", ".join(array.dtype.names)
+        raise Mistake("%s are records: return one of their fields, of %s" % (what, fields))
     if array.dtype.kind == "O":
         # Python's own numbers that are no float, such as a Fraction, and None for no value.
         try:
@@ -1060,6 +1635,10 @@ def a_series(np, result, n):
     if result.get("time") is None:
         if "time_unit" in reply:
             raise Mistake("process() returned a 'time_unit' and no 'time'")
+        if n() is None:
+            raise Mistake(
+                "a group and a file have no time of their own: return {'values': ..., 'time': ...}"
+            )
         if len(values) != n():
             raise Mistake(
                 "process() returned %d values for a series of %d samples: values on another "
@@ -1081,7 +1660,7 @@ def a_series(np, result, n):
 
 
 EVERY = ("unit", "label", "x_unit", "x_label", "x_scale", "y_scale", "alias")
-LINE = ("x", "y") + EVERY
+LINE = ("x", "y", "style") + EVERY
 BINS = ("edges", "counts") + EVERY
 GRID = ("x", "y", "z", "y_unit", "y_label") + EVERY
 
@@ -1137,12 +1716,16 @@ def an_analysis(np, result):
             last = np.maximum.accumulate(np.where(there, np.arange(len(x)), -1))
             x, y = x[np.where(last < 0, np.argmax(there), last)], np.where(there, y, np.nan)
         shape, arrays = "line", [y, x]
+        if result.get("style") not in (None, "line", "points"):
+            raise Mistake("'style' must be 'line' or 'points', not %r" % (result["style"],))
     reply = texts(result, ("unit", "label", "x_unit", "x_label", "y_unit", "y_label", "alias"))
     for key in ("x_scale", "y_scale"):
         scale = result.get(key)
         if scale not in (None, "linear", "log"):
             raise Mistake("%r must be 'linear' or 'log', not %r" % (key, scale))
         reply[key] = scale or "linear"
+    if result.get("style") == "points":
+        shape = "points"
     return dict(reply, shape=shape), arrays
 
 
@@ -1194,9 +1777,9 @@ def a_color(np, given, what):
     return number
 
 
-def the_highlights(np, result, timed=False):
-    """What a highlight script returned: a list of points, lines and regions. Those of a group or a
-    file have to be at some time: they are `timed`."""
+def the_highlights(np, result, only_times=None):
+    """What a highlight script returned: a list of points, lines and regions. Those of what has no plot
+    of its own have to be at some time: `only_times` is what that is called."""
     wants = "a highlight script returns a list, of {'x': ...}, {'y': ...} or both"
     if result is None:
         raise Mistake("process() returned nothing: %s" % wants)
@@ -1233,10 +1816,10 @@ def the_highlights(np, result, timed=False):
                 entry[axis] = number(at, "%s: %r" % (what, axis))
         if "x" not in entry and "y" not in entry:
             raise Mistake("%s has neither 'x' nor 'y'" % what)
-        if timed and "x" not in entry:
-            raise Mistake("%s has no 'x': in a group or a file it needs a time" % what)
-        if timed and "y" in entry:
-            raise Mistake("%s has a 'y': a group or a file has only times to mark" % what)
+        if only_times and "x" not in entry:
+            raise Mistake("%s has no 'x': in %s it needs a time" % (what, only_times))
+        if only_times and "y" in entry:
+            raise Mistake("%s has a 'y': %s has only times to mark" % (what, only_times))
         if isinstance(entry.get("x"), list) != isinstance(entry.get("y"), list) and len(
             {"x", "y"} & set(entry)
         ) == 2:
@@ -1281,16 +1864,29 @@ def process(np, viewer, scripts, header):
             given = dataset.groups[told["group"]]
     else:
         given = Analysis(viewer, {"of": "source"}, token, told)
-    arguments = script.arguments(header.get("settings", {}), dataset)
+    beside = dataset
+    if kind == "series" and window is not None:
+        # In the times of the file, which each of its series may be moved against.
+        moved = [t + header["shift"] for t in window]
+        beside = Dataset(viewer, header["epoch"], moved, header["shifts"])
+    arguments = script.arguments(header.get("settings", {}), dataset, given, beside)
     viewer.note("running")
     with scripts.at_work(script):
         result = script.process(given, **arguments)
+    if kind == "series" and isinstance(result, dict) and result.get("time") is not None:
+        # The time it has already, which it goes on with as the file has it.
+        if result["time"] is given.__dict__.get("time"):
+            result = {k: v for k, v in result.items() if k != "time"}
     if script.kind == "timeseries":
-        reply, out = a_series(np, result, lambda: header["length"])
+        many = kind in ("group", "file")
+        reply, out = a_series(np, result, lambda: None if many else header["length"])
     elif script.kind == "analysis":
         reply, out = an_analysis(np, result)
     elif script.kind == "highlights":
-        reply, out = the_highlights(np, result, timed=kind in ("group", "file"))
+        only_times = "a group or a file" if kind in ("group", "file") else None
+        if kind == "series" and not told["is_number"]:
+            only_times = "a series that is not of numbers"
+        reply, out = the_highlights(np, result, only_times)
     else:
         reply, out = the_kpis(np, result)
     return dict(reply, ok=True), out
@@ -1311,7 +1907,13 @@ def built_in(viewer):
         """The names of the colours that highlights can have, in the viewer's order."""
         return list(COLORS)
 
+    def evaluate(expression, names):
+        """What a Python expression comes to that is written with these names and with np."""
+        return Expression(viewer.np, str(expression), names).value()
+
     module.Channel = Channel
+    module.Channels = Channels
+    module.evaluate = evaluate
     module.colors = colors
     module.progress = progress
     sys.modules["multi_viewer"] = module

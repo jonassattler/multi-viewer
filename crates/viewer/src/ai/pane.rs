@@ -109,7 +109,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             floats(ui, ground, drawn.prompt);
         }
     }
-    carbon::ai_outline(ui.painter(), t, crate::chrome::within_edges(ui, ground), true);
+    carbon::ai_outline(ui.painter(), t, ground, true);
     drawn.over = over.max(inside.min_rect().right() - full.right());
     app.ai.last = drawn;
     ui.advance_cursor_after_rect(full);
@@ -1255,7 +1255,7 @@ fn send(ui: &mut Ui, app: &mut App, asks: Option<bool>, enter: bool, drawn: &mut
     // While something goes on it can be stopped, unless there is something to say to it.
     let t = carbon::of(ui);
     let button = if works && !can {
-        let stop = sends(ui, Icon::Stop, tr!("chrome-status-stop"), t.icon_primary, true);
+        let stop = sends(ui, Icon::Stop, tr!("toast-stop"), t.icon_primary, true);
         if stop.clone().hint(tr!("ai-stop.hint")).clicked() {
             app.ai.act(Act::Stop);
         }

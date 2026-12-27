@@ -870,15 +870,26 @@ pub(crate) fn paint_target(p: &egui::Painter, t: &carbon::Tokens, rect: Rect) {
 
 /// What is dragged, as a Carbon popover by the pointer at `p`.
 pub(crate) fn paint_dragged(ui: &Ui, painter: &egui::Painter, drag: &Drag, p: Pos2) {
+    paint_held(ui, painter, &drag.label, drag.colour, p);
+}
+
+/// The same for anything that has a name, and maybe a colour.
+pub(crate) fn paint_held(
+    ui: &Ui,
+    painter: &egui::Painter,
+    label: &Name,
+    colour: Option<Swatch>,
+    p: Pos2,
+) {
     let t = carbon::of(ui);
-    let label = drag.label.job_on(&carbon::sans(carbon::BODY), t.text_primary, t.layer_01);
+    let label = label.job_on(&carbon::sans(carbon::BODY), t.text_primary, t.layer_01);
     let galley = ui.fonts_mut(|f| f.layout_job(label));
     let at = p + Vec2::new(14.0, 10.0);
-    let dot = if drag.colour.is_some() { 16.0 } else { 0.0 };
+    let dot = if colour.is_some() { 16.0 } else { 0.0 };
     let r = Rect::from_min_size(at, galley.size() + Vec2::new(24.0 + dot, 12.0));
     painter.add(ui.visuals().popup_shadow.as_shape(r, CornerRadius::ZERO));
     painter.rect_filled(r, CornerRadius::ZERO, t.layer_01);
-    if let Some(swatch) = drag.colour {
+    if let Some(swatch) = colour {
         swatch.dot(painter, Pos2::new(r.left() + 16.0, r.center().y), 4.0);
     }
     painter.galley(Pos2::new(r.left() + 12.0 + dot, r.top() + 6.0), galley, t.text_primary);

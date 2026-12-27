@@ -70,6 +70,12 @@ post-start = Detailed Post Processing
     .hint = What the scripts can make of it, with their settings and an alias set first
 post-none = There are no scripts in {$folders} or {$last} of the folder yet.
 post-none-fits = No script takes this: INPUT in a script says what it takes.
+post-none-takes = No script here takes {$dtype}. One that does says so with {$takes}.
+post-holds-numbers = numbers
+post-holds-complex = complex numbers
+post-holds-text = texts
+post-holds-records = compound types
+post-holds-bytes = bytes
 post-none-in = There are no scripts in {$folder} of the folder yet.
 post-to-all = Add to All
 post-to-all-series = Add to All {$n} Called {$name}
@@ -102,6 +108,20 @@ post-defaults = Reset to Defaults
 post-queue-waits = waits
 post-queue-on = on {$source}
 post-queue-more = and {$n} more
+post-listed-add = Add series
+post-listed-grip = Drag it to where it goes, or move it with ↑ and ↓
+post-listed-take = Take out of the list
+post-listed-empty-hint = This entry has no series yet
+post-listed-empty =
+        { $n ->
+            [one] {$which} has no series: choose one, or take it out.
+           *[other] {$which} have no series: choose one for each, or take them out.
+        }
+post-listed-twice = {$which}: an alias that is there twice stands for no entry.
+post-notes = Notes
+post-listed-hint = Written as series[{$i}] in the script, or by its alias or its name
+post-alias-hint = Another name for it in the script. One that is a Python name can be written by itself.
+post-alias-twice = Another entry has this alias too
 post-pick-series = Pick a series
 post-search-series = Search series
 post-search-none = No series is called that

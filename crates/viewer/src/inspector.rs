@@ -22,7 +22,7 @@ use egui::{RichText, Ui, WidgetText};
 use crate::carbon::{self, Button, Hint, Icon, Severity, Size};
 use crate::tr;
 use tsmodel::{
-    meta::format_utc_ns, Confidence, Dataset, GroupId, Item, MetaValue, Metadata, Quantity,
+    meta::format_utc_ns, Confidence, Data, Dataset, GroupId, Item, MetaValue, Metadata, Quantity,
     SeriesId, SeriesInfo, TimeBase, TimeKind, TimeOverride, UcumStatus, Values,
 };
 
@@ -39,10 +39,23 @@ use crate::units;
 /// What the time-base editor holds between frames.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimeEdit {
-    pub uniform: bool,
+    pub from: TimeFrom,
     pub start: f64,
     pub step: f64,
-    pub series: Option<tsmodel::SeriesId>,
+    /// What counts the samples; None is their number.
+    pub index: Option<SeriesId>,
+    pub series: Option<SeriesId>,
+}
+
+/// What a time that is set by hand is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeFrom {
+    /// Where it begins, and a step for every sample.
+    Start,
+    /// An index, which may leave some out, times a step.
+    Index,
+    /// The values of another series.
+    Series,
 }
 
 /// What the editor of a table's layout holds between frames.
@@ -91,6 +104,18 @@ pub struct Drawn {
     pub alias: Option<egui::Rect>,
     /// The AI label of what is selected, where that has one.
     pub ai: Option<egui::Rect>,
+    /// What sets the time.
+    pub time: TimeDrawn,
+}
+
+/// Where the parts of the editor of a time are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TimeDrawn {
+    /// Its ways: a start and a step, an index, and another series.
+    pub from: [Option<egui::Rect>; 3],
+    /// The list of what may be the index.
+    pub index: Option<egui::Rect>,
+    pub apply: Option<egui::Rect>,
 }
 
 /// What is counted over every series of a file for what is selected. Kept until something else
@@ -104,6 +129,8 @@ pub struct Counted {
     /// Of a series, how many share its time, and those that could be that time.
     sharing: usize,
     candidates: Arc<Vec<SeriesId>>,
+    /// Those of them that could count its samples.
+    indices: Arc<Vec<SeriesId>>,
 }
 
 /// Count again if what is selected, or any file, is not what it was.
@@ -128,6 +155,8 @@ fn count(app: &mut App) {
             let candidates = ds.time_candidates(s.time_base).into_iter();
             let candidates = candidates.filter(|c| *c != key.series || counted.sharing > 1);
             counted.candidates = Arc::new(candidates.collect());
+            let indices = ds.index_candidates(s.time_base).into_iter();
+            counted.indices = Arc::new(indices.filter(|c| *c != key.series).collect());
         }
         Selection::File(_) | Selection::None => {}
     }
@@ -253,7 +282,6 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     details(&mut inside, app);
     if ai {
         // The chat beside it has a line there.
-        let ground = crate::chrome::within_edges(ui, ground);
         carbon::ai_outline(ui.painter(), t, ground, !app.settings.chat_open);
     }
     app.inspector.over = inside.min_rect().right() - full.right();
@@ -1078,6 +1106,10 @@ fn preview(ui: &mut Ui, handle: &tsmodel::DatasetHandle, key: SeriesKey, s: &Ser
         });
         match read.as_ref() {
             Ok(v) => table(ui, |ui| {
+                // What a path into a compound can be made of.
+                if let Data::Record(records) = &v.data {
+                    row(ui, tr!("info-fields"), carbon::num(records.layout().to_string()));
+                }
                 for i in 0..v.len() {
                     let mut t = v.format(i);
                     if t.len() > 200 {
@@ -1137,7 +1169,7 @@ fn time_base(
         }
         let handle = app.handle_of(key.file);
         let times = handle.as_ref().and_then(|h| match &tb.kind {
-            TimeKind::Uniform { .. } => h.time(tb.id).ok(),
+            TimeKind::Uniform { .. } | TimeKind::Counted { index: None, .. } => h.time(tb.id).ok(),
             // Read already, or cheap to: only what is cached is shown.
             _ if h.is_cached(s.id) => h.time(tb.id).ok(),
             _ => None,
@@ -1151,6 +1183,14 @@ fn time_base(
                         start = text::number(*start),
                         step = text::number(*step)
                     );
+                    nrow(ui, tr!("info-time-from"), &text);
+                }
+                TimeKind::Counted { index, start, step } => {
+                    let of =
+                        index.map(|id| app.series_name(SeriesKey { file: key.file, series: id }));
+                    let of = of.map_or_else(|| tr!("info-time-row").to_owned(), |n| n.to_string());
+                    let (start, step) = (text::number(*start), text::number(*step));
+                    let text = tr!("info-time-count", start = start, index = of, step = step);
                     nrow(ui, tr!("info-time-from"), &text);
                 }
                 TimeKind::Series(id) => {
@@ -1212,80 +1252,117 @@ fn time_base(
 
 fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &TimeBase) {
     let id = ui.scope_id().with(("time editor", key.file, tb.id.0));
-    let candidates = app.counted.candidates.clone();
+    let (candidates, indices) = (app.counted.candidates.clone(), app.counted.indices.clone());
     let mut edit = ui.data_mut(|d| d.get_temp::<TimeEdit>(id)).unwrap_or_else(|| {
         let (start, step) = match tb.kind {
             TimeKind::Uniform { start, step } if tb.quantity == Quantity::Time => (start, step),
+            TimeKind::Counted { start, step, .. } => (start, step),
             _ => (0.0, 0.001),
         };
-        TimeEdit {
-            uniform: candidates.is_empty() || matches!(tb.kind, TimeKind::Uniform { .. }),
-            start,
-            step,
-            series: candidates.first().copied(),
-        }
+        let from = match tb.kind {
+            TimeKind::Counted { .. } => TimeFrom::Index,
+            TimeKind::Series(_) | TimeKind::Source if !candidates.is_empty() => TimeFrom::Series,
+            _ => TimeFrom::Start,
+        };
+        let index = match tb.kind {
+            TimeKind::Counted { index, .. } => index,
+            // What is called one is one.
+            _ => indices.first().copied().filter(|id| ds.is_called_index(*id)),
+        };
+        TimeEdit { from, start, step, index, series: candidates.first().copied() }
     });
+    let called = |id: SeriesId| app.series_name(SeriesKey { file: key.file, series: id });
+    let with_unit = |id: SeriesId| {
+        let unit = ds.series(id).map_or("", |s| s.unit.label());
+        called(id).with(&units::in_brackets(unit))
+    };
     carbon::helper(ui, tr!("info-time-applies", n = app.counted.sharing));
-    carbon::radio_value(ui, &mut edit.uniform, true, tr!("info-time-even"));
-    ui.add_enabled_ui(edit.uniform, |ui| {
+    let mut drawn = TimeDrawn::default();
+    let even = carbon::radio_value(ui, &mut edit.from, TimeFrom::Start, tr!("info-time-even"));
+    drawn.from[0] = Some(even.rect);
+    if edit.from == TimeFrom::Start {
+        table(ui, |ui| steps(ui, &mut edit));
+    }
+    let counted =
+        carbon::radio_value(ui, &mut edit.from, TimeFrom::Index, tr!("info-time-counted"));
+    drawn.from[1] = Some(counted.hint(tr!("info-time-counted.hint")).rect);
+    if edit.from == TimeFrom::Index {
         table(ui, |ui| {
-            let start = carbon::number(&mut edit.start).speed(0.01).suffix(" s").max_decimals(9);
-            cells(ui, carbon::key(ui, tr!("info-time-start")), FIELD, |ui| number(ui, start));
-            let step = carbon::number(&mut edit.step)
-                .speed(0.0001)
-                .range(1e-12..=1e9)
-                .suffix(" s")
-                .max_decimals(12);
-            cells(ui, carbon::key(ui, tr!("info-time-delta")), FIELD, |ui| number(ui, step));
-            let mut rate = 1.0 / edit.step;
-            let rate_value = carbon::number(&mut rate)
-                .speed(1.0)
-                .range(1e-9..=1e12)
-                .suffix(" Hz")
-                .max_decimals(6);
-            let (_, set) = cells(ui, carbon::key(ui, tr!("info-time-rate")), FIELD, |ui| {
-                number(ui, rate_value)
+            cells(ui, carbon::key(ui, tr!("info-time-index")), FIELD, |ui| {
+                let row = || Name::from(tr!("info-time-row"));
+                let label = edit.index.map_or_else(row, called);
+                let list = carbon::Dropdown::new(("time index", key), named(&label));
+                let list = list.width(ui.available_width().min(200.0)).font(VALUE);
+                let list = list.show(ui, |ui| {
+                    carbon::long_list(ui, indices.len() + 1, |ui, i| {
+                        let of = i.checked_sub(1).map(|i| indices[i]);
+                        let text = of.map_or_else(row, with_unit);
+                        carbon::option(ui, &mut edit.index, of, named(&text));
+                    });
+                });
+                drawn.index = Some(list.rect);
             });
-            if set.changed() && rate > 0.0 {
-                edit.step = 1.0 / rate;
-            }
+            steps(ui, &mut edit);
         });
-    });
+        carbon::helper(ui, tr!("info-time-sparse"));
+    }
     ui.add_enabled_ui(!candidates.is_empty(), |ui| {
-        carbon::radio_value(ui, &mut edit.uniform, false, tr!("info-time-series"))
-            .hint_disabled(tr!("info-time-series.disabled"));
+        let series = tr!("info-time-series");
+        let series = carbon::radio_value(ui, &mut edit.from, TimeFrom::Series, series);
+        drawn.from[2] = Some(series.hint_disabled(tr!("info-time-series.disabled")).rect);
     });
-    if !edit.uniform {
-        let called = |id: SeriesId| app.series_name(SeriesKey { file: key.file, series: id });
+    if edit.from == TimeFrom::Series {
         let label = edit.series.map_or_else(|| "—".into(), called);
         let width = ui.available_width().min(260.0);
         let list = carbon::Dropdown::new(("time series", key), named(&label)).width(width);
         let list = list.font(VALUE);
         list.show(ui, |ui| {
             carbon::long_list(ui, candidates.len(), |ui, i| {
-                let unit = ds.series(candidates[i]).map_or("", |s| s.unit.label());
-                let text = called(candidates[i]).with(&units::in_brackets(unit));
+                let text = with_unit(candidates[i]);
                 carbon::option(ui, &mut edit.series, Some(candidates[i]), named(&text));
             });
         });
     }
     ui.horizontal(|ui| {
-        let change = if edit.uniform {
-            (edit.step > 0.0 && edit.step.is_finite() && edit.start.is_finite())
-                .then_some(TimeOverride::Uniform { start: edit.start, step: edit.step })
-        } else {
-            edit.series.map(TimeOverride::Series)
-        };
-        if ui
-            .add_enabled(change.is_some(), Button::primary(tr!("common-apply")).size(Size::Xs))
-            .clicked()
-        {
-            if let Some(change) = change {
-                app.act(Action::SetTime(key.file, tb.id, change));
+        let (start, step) = (edit.start, edit.step);
+        let even = step > 0.0 && step.is_finite() && start.is_finite();
+        let change = match edit.from {
+            TimeFrom::Start => even.then_some(TimeOverride::Uniform { start, step }),
+            TimeFrom::Index => {
+                even.then_some(TimeOverride::Counted { index: edit.index, start, step })
             }
+            TimeFrom::Series => edit.series.map(TimeOverride::Series),
+        };
+        let apply = Button::primary(tr!("common-apply")).size(Size::Xs);
+        let apply = ui.add_enabled(change.is_some(), apply);
+        drawn.apply = Some(apply.rect);
+        if let Some(change) = change.filter(|_| apply.clicked()) {
+            app.act(Action::SetTime(key.file, tb.id, change));
         }
     });
+    app.inspector.time = drawn;
     ui.data_mut(|d| d.insert_temp(id, edit));
+}
+
+/// The rows for where a time begins, and how long it is from one sample to the next, or how many
+/// there are in a second.
+fn steps(ui: &mut Ui, edit: &mut TimeEdit) {
+    let start = carbon::number(&mut edit.start).speed(0.01).suffix(" s").max_decimals(9);
+    cells(ui, carbon::key(ui, tr!("info-time-start")), FIELD, |ui| number(ui, start));
+    let step = carbon::number(&mut edit.step)
+        .speed(0.0001)
+        .range(1e-12..=1e9)
+        .suffix(" s")
+        .max_decimals(12);
+    cells(ui, carbon::key(ui, tr!("info-time-delta")), FIELD, |ui| number(ui, step));
+    let mut rate = 1.0 / edit.step;
+    let rate_value =
+        carbon::number(&mut rate).speed(1.0).range(1e-9..=1e12).suffix(" Hz").max_decimals(6);
+    let (_, set) =
+        cells(ui, carbon::key(ui, tr!("info-time-rate")), FIELD, |ui| number(ui, rate_value));
+    if set.changed() && rate > 0.0 {
+        edit.step = 1.0 / rate;
+    }
 }
 
 fn metadata<'a>(ui: &mut Ui, meta: impl IntoIterator<Item = (&'a String, &'a MetaValue)>) {

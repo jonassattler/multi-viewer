@@ -1134,18 +1134,7 @@ fn select_item(ui: &mut Ui, app: &mut App, below: impl Iterator<Item = SeriesKey
 /// The series that are under a file or a group in the list, however far down, with what was made of
 /// them.
 fn listed_in(app: &App, of: MadeOf) -> Vec<SeriesKey> {
-    let inside = |key: &SeriesKey| {
-        let Some(root) = app.root_series(*key).filter(|root| root.file == of.file()) else {
-            return false;
-        };
-        match (of, app.dataset(root.file)) {
-            (MadeOf::File(_), _) => true,
-            (MadeOf::Group(_, group), Some(ds)) => {
-                ds.series(root.series).is_some_and(|s| post::asked::is_in(ds, s, group))
-            }
-            _ => false,
-        }
-    };
+    let inside = |key: &SeriesKey| of.series().is_none() && app.is_from(*key, of);
     app.tree.selectable.iter().copied().filter(inside).collect()
 }
 
@@ -1976,14 +1965,14 @@ fn alias_items(ui: &mut Ui, app: &mut App, of: Named) {
 /// What a series has in its menu besides.
 fn series_items(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     if let Some(d) = app.result(key.file).filter(|d| d.kind == ScriptKind::Highlight) {
-        let timed = app.is_over_time(d.source);
+        let can = app.can_attach(d.source);
         let (id, attached) = (d.id, d.attached());
         carbon::menu_divider(ui);
         let (mut acts, mut seen) = (Vec::new(), Vec::new());
         crate::plot_header::colour_items(ui, app, key, &mut acts, &mut seen);
         app.tree.drawn.menu.extend(seen);
         acts.into_iter().for_each(|act| app.act(act));
-        if !timed {
+        if !can {
             return;
         }
         let (name, hint) = match attached {

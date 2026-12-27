@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+use egui::{Color32, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 use multi_viewer::ai::AiSettings;
 use multi_viewer::analysis::layout::{PageId, Place, Side};
 use multi_viewer::analysis::pane::rows_of;
@@ -21,7 +21,7 @@ use multi_viewer::i18n::{Lang, Pick};
 use multi_viewer::layout::{Arrangement, Dragged, GroupMode, ItemId};
 use multi_viewer::post::place::Spot;
 use multi_viewer::post::{self, Order, PostSettings, Range, ScriptKind, Span};
-use multi_viewer::settings::Settings;
+use multi_viewer::settings::{Settings, Theme};
 use multi_viewer::tab::Tab;
 use serde_json::json;
 use tsmodel::SeriesId;
@@ -109,6 +109,21 @@ impl Rig {
 
     fn frame(&mut self) {
         self.frame_with(Vec::new(), Modifiers::NONE);
+    }
+
+    /// What the next frame draws.
+    fn shapes(&mut self) -> Vec<egui::epaint::ClippedShape> {
+        self.time += 1.0 / 60.0;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+            time: Some(self.time),
+            ..RawInput::default()
+        };
+        let app = &mut self.app;
+        let mut output = self.ctx.run_ui(input, |ui| app.draw(ui));
+        let shapes = std::mem::take(&mut output.shapes);
+        output.drop_without_applying_deltas();
+        shapes
     }
 
     fn frames(&mut self, n: usize) {
@@ -617,13 +632,19 @@ fn detailed_post_processing_sets_everything_before_anything_is_made() {
         script("kpi/Standard Tools/group_overview").is_none(),
         "it takes groups, and this is none"
     );
-    rig.click(script("analysis/count").unwrap().center());
+    // It is further down than the list is tall.
+    rig.app.post.derive.as_mut().unwrap().browse.search = "count".into();
+    rig.frames(2);
+    let geom = rig.app.post.last.derive.clone().unwrap();
+    let count = geom.list.scripts.iter().find(|(key, _)| key == "analysis/count").unwrap().1;
+    rig.click(count.center());
     let geom = rig.app.post.last.derive.clone().unwrap();
     let names: Vec<&str> = geom.fields.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["bins", "range"]);
     let count = |rig: &Rig| rig.app.post.counted().scripts;
     let before = count(&rig);
     // Its search finds others, and the first of them is picked.
+    rig.app.post.derive.as_mut().unwrap().browse.search.clear();
     rig.click(geom.list.search.center());
     rig.frame_with(vec![Event::Text("spectrum".to_owned())], Modifiers::NONE);
     rig.frames(3);
@@ -705,12 +726,12 @@ fn scripts_are_filtered_by_kind_and_picked_with_the_keys() {
     rig.act(Action::ShowTab(Tab::Kpi));
     rig.act(Action::DeriveDialog(key.into(), None));
     assert_eq!(rig.app.post.derive.as_ref().unwrap().browse.kinds, [Kpi]);
-    // Of a file there are but highlights besides: the other kinds cannot be picked.
+    // Of a file there is something of each kind: with several series of it all can be made.
     rig.key(egui::Key::Escape);
     rig.act(Action::DeriveDialog(multi_viewer::post::MadeOf::File(key.file), None));
     let can: Vec<ScriptKind> =
         list(&rig).kinds.iter().filter(|(.., can)| *can).map(|(kind, ..)| *kind).collect();
-    assert_eq!(can, [Highlight, Kpi]);
+    assert_eq!(can, [TimeSeries, Analysis, Highlight, Kpi]);
 }
 
 #[test]
@@ -1414,6 +1435,52 @@ fn how_a_group_is_arranged_is_picked_from_one_list() {
     let [[x, y, w, h], [x2, y2, w2, h2]] = there[..] else { panic!("{there:?}") };
     assert!(x + w < x2 && (y - y2).abs() < 1.0, "{there:?}");
     assert!((w - w2).abs() < 2.0 && (h - h2).abs() < 1.0, "{there:?}");
+}
+
+/// The colours of the lines in a shape within `rect`, in the order they are drawn.
+fn lines_in(shape: &egui::Shape, rect: Rect, out: &mut Vec<Color32>) {
+    match shape {
+        egui::Shape::Vec(all) => all.iter().for_each(|s| lines_in(s, rect, out)),
+        egui::Shape::Path(p) if rect.contains_rect(shape.visual_bounding_rect()) => {
+            if let (egui::epaint::ColorMode::Solid(ink), true) =
+                (&p.stroke.color, p.points.len() > 8)
+            {
+                out.push(*ink);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn the_ways_to_arrange_a_group_are_drawn_in_the_colours_of_its_plots_and_in_no_others() {
+    let Some(mut rig) = Rig::new("arrange inks") else { return };
+    let (a, b) = (rig.series(0), rig.series(1));
+    let [p, q] = [a, b].map(|key| rig.run(key, "analysis/Standard Tools/histogram"));
+    rig.act(Action::RemoveAll);
+    rig.act(Action::PlotGroup(vec![p, q], GroupMode::Separate));
+    for theme in [Theme::Dark, Theme::Light] {
+        rig.app.set_settings(Settings { theme, ..rig.app.settings.clone() });
+        rig.frames(3);
+        let own = [p, q].map(|key| rig.app.colour_of(key).expect("a colour"));
+        assert_ne!(own[0], own[1]);
+        let id = rig.item_of(p);
+        let field = rig.app.analysis.last.items.iter().find(|it| it.id == id).unwrap().mode;
+        rig.click(field.expect("the list").center());
+        let listed = rig.app.analysis.last.menu.clone();
+        assert_eq!(listed.len(), Arrangement::ALL.len());
+        // With the pointer on each of them, the one that is picked among them.
+        for (over, at) in &listed {
+            rig.hover(at.center());
+            let shapes = rig.shapes();
+            for (name, rect) in &listed {
+                let mut inks = Vec::new();
+                shapes.iter().for_each(|s| lines_in(&s.shape, *rect, &mut inks));
+                assert_eq!(inks, own, "{name} with the pointer on {over}, {theme:?}");
+            }
+        }
+        rig.key(egui::Key::Escape);
+    }
 }
 
 #[test]

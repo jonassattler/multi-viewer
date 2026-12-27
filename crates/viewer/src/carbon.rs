@@ -915,7 +915,7 @@ pub fn style(style: &mut Style, t: &Tokens) {
     v.faint_bg_color = t.layer_01;
     v.extreme_bg_color = t.field_01;
     v.text_edit_bg_color = Some(t.field_01);
-    v.code_bg_color = t.layer_01;
+    v.code.bg_color = t.layer_01;
     v.warn_fg_color = t.text_warning;
     v.error_fg_color = t.text_error;
     let shadow = Shadow { offset: [0, 2], blur: 6, spread: 0, color: t.shadow };
@@ -929,7 +929,7 @@ pub fn style(style: &mut Style, t: &Tokens) {
     v.button_frame = true;
     v.collapsing_header_frame = false;
     v.indent_has_left_vline = false;
-    v.striped = false;
+    (v.grid.striped, v.table.striped) = (false, false);
     v.text_cursor.stroke.color = t.text_primary;
 }
 
@@ -1861,6 +1861,46 @@ pub fn icon_button_at(ui: &mut Ui, rect: Rect, id: Id, icon: Icon) -> Response {
     response
 }
 
+/// A ghost button that is a row of a list, `rect`: its icon in the middle of the part `at` of that, and
+/// its text after it.
+pub fn row_button_at(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    (icon, at): (Icon, Rect),
+    text: &str,
+) -> Response {
+    let response = ui.interact(rect, id, Sense::click());
+    let enabled = ui.is_enabled();
+    if ui.is_rect_visible(rect) {
+        let t = of(ui);
+        let p = ui.painter();
+        let (fill, ink) = match (enabled, response.is_pointer_button_down_on(), response.hovered())
+        {
+            (false, ..) => (Color32::TRANSPARENT, t.text_disabled),
+            (_, true, _) => (t.background_active, t.link_primary_hover),
+            (_, _, true) => (t.background_hover, t.link_primary_hover),
+            _ => (Color32::TRANSPARENT, t.link_primary),
+        };
+        p.rect_filled(rect, CornerRadius::ZERO, fill);
+        paint_icon(p, Rect::from_center_size(at.center(), Vec2::splat(16.0)), icon, ink);
+        let galley = p.layout_no_wrap(text.to_owned(), sans(BODY), ink);
+        p.galley(Pos2::new(at.right(), rect.center().y - galley.size().y / 2.0), galley, ink);
+        if response.has_focus() {
+            focus_ring(p, t, rect, false);
+        }
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
+    response
+}
+
+/// What a row of a list is dragged by, at `rect`.
+pub fn grip_at(ui: &mut Ui, rect: Rect, id: Id) -> Response {
+    let response = ui.interact(rect, id, Sense::drag());
+    paint_icon_button(ui, rect, &response, Icon::Draggable);
+    response.on_hover_cursor(egui::CursorIcon::Grab)
+}
+
 /// The inset of a tool's icon and its name, and what is between them.
 const TOOL_PAD: f32 = 12.0;
 const TOOL_GAP: f32 = 8.0;
@@ -2318,6 +2358,9 @@ const LIST_MAX: f32 = 480.0;
 /// Right of an option's text: a gap and the checkmark of the one selected, which is where
 /// the field has its chevron.
 const LIST_MARK: f32 = 8.0 + 16.0;
+
+/// How much narrower than a dropdown the room for its text is.
+pub const DROPDOWN_REST: f32 = 2.0 * 8.0 + LIST_MARK;
 
 /// An item of a Carbon dropdown's list: secondary text that turns primary under the pointer,
 /// the selected one on `layer-selected` with a checkmark at the right. Set as the field the
@@ -2984,6 +3027,12 @@ pub fn text_field(
     name_field(ui, text, id_salt, hint, size, |text| text.into())
 }
 
+/// Carbon's outline of a field with something wrong in it, which its hint says.
+pub fn mark_invalid(ui: &Ui, rect: Rect) {
+    let stroke = Stroke::new(2.0, of(ui).support_error);
+    ui.painter().rect_stroke(rect, CornerRadius::ZERO, stroke, StrokeKind::Inside);
+}
+
 /// A [`text_field`] for a password: what is written in it is not seen.
 pub fn secret_field(
     ui: &mut Ui,
@@ -3481,6 +3530,42 @@ pub fn notification<R>(ui: &mut Ui, severity: Severity, add: impl FnOnce(&mut Ui
     shown.inner
 }
 
+/// Carbon's toast notification: [`notification`] on a card of its own, with a line around it and a
+/// shadow under it. None is for what is not done yet, which has a spinner instead of an icon.
+pub fn toast<R>(
+    ui: &mut Ui,
+    severity: Option<Severity>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let t = of(ui);
+    let (colour, ..) = severity.unwrap_or(Severity::Info).look(t);
+    // What throws it is under what is on the card, and as large, which is known only after it.
+    let under = ui.painter().add(Shape::Noop);
+    let shown = ui.scope(|ui| match severity {
+        Some(severity) => notification(ui, severity, add),
+        None => {
+            let frame = egui::Frame::new().fill(t.notification_info);
+            let frame = frame.inner_margin(Margin { left: 35, right: 8, top: 8, bottom: 8 });
+            let shown = frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                add(ui)
+            });
+            let r = shown.response.rect;
+            let bar = Rect::from_min_size(r.min, vec2(3.0, r.height()));
+            ui.painter().rect_filled(bar, 0.0, colour);
+            let ring = Rect::from_min_size(r.min + vec2(11.0, 10.0), Vec2::splat(16.0));
+            spinner(ui, 16.0).paint_at(ui, ring);
+            shown.inner
+        }
+    });
+    let rect = shown.response.rect;
+    let shadow = ui.visuals().popup_shadow.as_shape(rect, CornerRadius::ZERO);
+    ui.painter().set(under, shadow);
+    let line = Stroke::new(1.0, colour.gamma_multiply(0.4));
+    ui.painter().rect_stroke(rect, 0.0, line, StrokeKind::Inside);
+    shown
+}
+
 /// Carbon's loading indicator: a part of a ring that goes around on all of it.
 #[must_use = "add it with ui.add(…), or paint it with .paint_at(…)"]
 pub struct Spinner {
@@ -3841,10 +3926,10 @@ mod tests {
         ];
         for icon in all {
             let image = rasterise(icon.svg(), 16).expect("an icon");
-            let ink = image.pixels.iter().filter(|p| p.a() > 0).count();
+            let ink = image.pixels().iter().filter(|p| p.a() > 0).count();
             assert!(ink > 8 && ink < 256, "{icon:?}: {ink} pixels inked");
             if let Some(inner) = icon.inner() {
-                assert!(rasterise(inner, 16).is_some_and(|i| i.pixels.iter().any(|p| p.a() > 0)));
+                assert!(rasterise(inner, 16).is_some_and(|i| i.pixels().iter().any(|p| p.a() > 0)));
             }
         }
     }

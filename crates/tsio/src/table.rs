@@ -588,6 +588,7 @@ fn build_long<T: Table>(
             quantity: Quantity::Time,
             unit: Unit::from_raw("s"),
             confidence,
+            sparse: false,
             note: Some(format!("the \"{time_col}\" of the rows named {name}")),
             source: 0,
             original: None,

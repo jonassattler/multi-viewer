@@ -33,7 +33,6 @@ pub struct Found {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LeftOut {
     pub grids: usize,
-    pub tables: usize,
     pub single: usize,
     pub other: usize,
     pub loops: usize,
@@ -42,20 +41,18 @@ pub struct LeftOut {
 impl LeftOut {
     pub fn add(&mut self, more: &LeftOut) {
         self.grids += more.grids;
-        self.tables += more.tables;
         self.single += more.single;
         self.other += more.other;
         self.loops += more.loops;
     }
 
-    /// "3 with two or more dimensions, 1 table"; None where nothing was left out.
+    /// "3 datasets of several dimensions, 1 single value"; None where nothing was left out.
     pub fn describe(&self) -> Option<String> {
         let count = |n: usize, one: &str, many: &str| {
             (n > 0).then(|| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") })
         };
         let parts = [
             count(self.grids, "dataset of several dimensions", "datasets of several dimensions"),
-            count(self.tables, "table of records", "tables of records"),
             count(self.single, "single value", "single values"),
             count(self.other, "dataset of another kind", "datasets of other kinds"),
             count(self.loops, "link back to a group above it", "links back to a group above them"),
@@ -336,7 +333,6 @@ impl Walk<'_> {
             match self.look(name, &folder, data, &mut missing) {
                 Ok(Look::Series(s)) => found.push(s),
                 Ok(Look::Grid) => left_out.grids += 1,
-                Ok(Look::Table) => left_out.tables += 1,
                 Ok(Look::Single) => left_out.single += 1,
                 Ok(Look::Other) => left_out.other += 1,
                 Err((name, e)) => self.failed(id, &name, &e.to_string()),
@@ -378,7 +374,6 @@ impl Walk<'_> {
 enum Look {
     Series(Found),
     Grid,
-    Table,
     Single,
     Other,
 }
@@ -413,7 +408,6 @@ fn look(
     };
     let codec = match Codec::of(&datatype) {
         Ok(c) => c,
-        Err(decode::NoSeries::Records) => return Ok(Look::Table),
         Err(decode::NoSeries::Grid) => return Ok(Look::Grid),
         Err(decode::NoSeries::Other) => return Ok(Look::Other),
     };
@@ -553,10 +547,7 @@ mod tests {
     #[test]
     fn what_is_left_out_is_put_into_words() {
         assert_eq!(LeftOut::default().describe(), None);
-        let some = LeftOut { grids: 2, tables: 1, ..Default::default() };
-        assert_eq!(
-            some.describe().unwrap(),
-            "2 datasets of several dimensions, 1 table of records"
-        );
+        let some = LeftOut { grids: 2, single: 1, ..Default::default() };
+        assert_eq!(some.describe().unwrap(), "2 datasets of several dimensions, 1 single value");
     }
 }

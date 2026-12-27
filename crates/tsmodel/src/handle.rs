@@ -77,6 +77,9 @@ impl Source for InMemory {
 pub enum TimeOverride {
     /// x_i = start + i * step, in seconds.
     Uniform { start: f64, step: f64 },
+    /// x_i = start + n_i * step, in seconds, where n_i are the values of this series (same length,
+    /// integers), or the number of the sample. Samples without a value are left out.
+    Counted { index: Option<SeriesId>, start: f64, step: f64 },
     /// The values of this series (same length, numeric) are the x.
     Series(SeriesId),
     /// Back to what the file said.
@@ -318,6 +321,9 @@ impl DatasetHandle {
             TimeKind::Uniform { start, step } => {
                 Ok(TimeData::Uniform { start: *start, step: *step, len: tb.len })
             }
+            TimeKind::Counted { index: None, start, step } => {
+                Ok(TimeData::Uniform { start: *start, step: *step, len: tb.len })
+            }
             kind => {
                 if let Some(Entry::Time(t)) =
                     self.cache.lock().expect("cache lock").get(&Key::Time(id))
@@ -330,6 +336,11 @@ impl DatasetHandle {
                         F64s::of(&v).ok_or_else(|| {
                             Error::format(format!("time series {} is not numeric", sid.0))
                         })?
+                    }
+                    TimeKind::Counted { index: Some(sid), start, step } => {
+                        let name = ds.series(*sid).map_or("", |s| s.name.as_str());
+                        let index = self.series(*sid)?;
+                        F64s::from(counted(&index, name, *start, *step)?)
                     }
                     _ => F64s::from(self.source(tb.source)?.read_time(self, id, None)?),
                 };
@@ -375,9 +386,9 @@ impl DatasetHandle {
         let mut guard = self.dataset.write().expect("dataset lock");
         let mut ds = (**guard).clone();
         let picked = match &change {
-            TimeOverride::Series(sid) => {
+            TimeOverride::Series(sid) | TimeOverride::Counted { index: Some(sid), .. } => {
                 let s = ds.series(*sid).ok_or(Error::UnknownSeries(sid.0))?;
-                Some((*sid, s.name.clone(), s.unit.clone(), s.len, s.dtype.is_numeric()))
+                Some((s.name.clone(), s.unit.clone(), s.len, s.dtype))
             }
             _ => None,
         };
@@ -387,18 +398,38 @@ impl DatasetHandle {
                 *tb = *original;
             }
         } else {
+            let even = |start: f64, step: f64| {
+                let fine = step.is_finite() && step > 0.0 && start.is_finite();
+                fine.then_some(())
+                    .ok_or_else(|| Error::format("the step must be a positive number"))
+            };
             let original = tb.original.take().unwrap_or_else(|| Box::new(tb.clone()));
+            tb.sparse = matches!(change, TimeOverride::Counted { .. });
             match (change, picked) {
                 (TimeOverride::Uniform { start, step }, _) => {
-                    if !(step.is_finite() && step > 0.0 && start.is_finite()) {
-                        return Err(Error::format("the step must be a positive number"));
-                    }
+                    even(start, step)?;
                     tb.kind = TimeKind::Uniform { start, step };
                     tb.unit = Unit::from_raw("s");
                     tb.note = Some(format!("set by the user: start {start}, step {step}"));
                 }
-                (TimeOverride::Series(_), Some((sid, name, unit, len, numeric))) => {
-                    if len != tb.len || !numeric {
+                (TimeOverride::Counted { index, start, step }, picked) => {
+                    even(start, step)?;
+                    let by = match picked {
+                        None => "the number of the sample".to_owned(),
+                        Some((name, _, len, dtype)) if len != tb.len || !dtype.is_integer() => {
+                            return Err(Error::format(format!(
+                                "{name} cannot be the index: it needs {} integers",
+                                tb.len
+                            )));
+                        }
+                        Some((name, ..)) => name,
+                    };
+                    tb.kind = TimeKind::Counted { index, start, step };
+                    tb.unit = Unit::from_raw("s");
+                    tb.note = Some(format!("set by the user: start {start} + {by} × {step}"));
+                }
+                (TimeOverride::Series(sid), Some((name, unit, len, dtype))) => {
+                    if len != tb.len || !dtype.is_numeric() {
                         return Err(Error::format(format!(
                             "{name} cannot be the time: it needs {} numeric samples",
                             tb.len
@@ -453,6 +484,24 @@ impl Context for DatasetHandle {
     fn time(&self, id: TimeBaseId) -> Result<TimeData> {
         DatasetHandle::time(self, id)
     }
+}
+
+/// The times that an index counts. It is said where it does not: where it has no value, and where it
+/// goes back.
+fn counted(index: &Values, name: &str, start: f64, step: f64) -> Result<Vec<f64>> {
+    let mut last = f64::NEG_INFINITY;
+    let time = |i: usize| {
+        let n = index.data.get_f64(i).filter(|_| index.is_valid(i));
+        let n = n.ok_or_else(|| Error::format(format!("the index {name} is empty in row {i}")))?;
+        if n < last {
+            return Err(Error::format(format!(
+                "the index {name} goes back in row {i}: {n} after {last}"
+            )));
+        }
+        last = n;
+        Ok(start + n * step)
+    };
+    (0..index.len()).map(time).collect()
 }
 
 /// How many threads read at once: the machine's, up to eight -- reading is mostly memory

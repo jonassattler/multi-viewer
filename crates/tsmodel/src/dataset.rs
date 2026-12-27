@@ -87,12 +87,26 @@ impl Confidence {
 pub enum TimeKind {
     /// x_i = start + i * step; stored as two numbers whatever the length.
     Uniform { start: f64, step: f64 },
+    /// x_i = start + n_i * step, where n_i are the values of an integer series of the same
+    /// dataset, or the number of the sample if there is none.
+    Counted { index: Option<SeriesId>, start: f64, step: f64 },
     /// The values of a numeric series of the same dataset (an MDF master channel, a
     /// Parquet time column).
     Series(SeriesId),
     /// Read through the source's `read_time` (timestamps that are not a series of their own,
     /// such as a decoded CAN message's frame times).
     Source,
+}
+
+impl TimeKind {
+    /// The series whose values it is made of, if it is made of one.
+    pub fn series(&self) -> Option<SeriesId> {
+        match self {
+            TimeKind::Series(id) => Some(*id),
+            TimeKind::Counted { index, .. } => *index,
+            TimeKind::Uniform { .. } | TimeKind::Source => None,
+        }
+    }
 }
 
 /// An x axis shared by every series that points at it: stored once, however many use it.
@@ -105,6 +119,9 @@ pub struct TimeBase {
     pub quantity: Quantity,
     pub unit: Unit,
     pub confidence: Confidence,
+    /// Whether a sample without a value is only left out: a line then goes on to the next that has
+    /// one, instead of having a gap there.
+    pub sparse: bool,
     /// Why the reader decided as it did, for the info panel.
     pub note: Option<String>,
     /// Which source reads it (see [`SeriesInfo::source`]).
@@ -123,6 +140,7 @@ impl TimeBase {
             quantity: Quantity::Time,
             unit: Unit::from_raw("s"),
             confidence: Confidence::Certain,
+            sparse: false,
             note: None,
             source: 0,
             original: None,
@@ -139,6 +157,7 @@ impl TimeBase {
             quantity: Quantity::Index,
             unit: Unit::none(),
             confidence: Confidence::Unknown,
+            sparse: false,
             note: Some(note.to_owned()),
             source: 0,
             original: None,
@@ -347,6 +366,24 @@ impl Dataset {
             .collect()
     }
 
+    /// Series that could count the samples of `tb`: those of [`Dataset::time_candidates`] that are
+    /// integers, one that is called an index first.
+    pub fn index_candidates(&self, tb: TimeBaseId) -> Vec<SeriesId> {
+        let of = |id: &SeriesId| self.series(*id);
+        let mut all = self.time_candidates(tb);
+        all.retain(|id| of(id).is_some_and(|s| s.dtype.is_integer()));
+        all.sort_by_key(|id| !self.is_called_index(*id));
+        all
+    }
+
+    /// Whether a series is called an index, as pandas does it for one that has no name.
+    pub fn is_called_index(&self, id: SeriesId) -> bool {
+        let name = |s: &SeriesInfo| {
+            ["index", "__index_level_0__"].iter().any(|n| s.name.eq_ignore_ascii_case(n))
+        };
+        self.series(id).is_some_and(name)
+    }
+
     /// Sanity checks every reader's output must pass; used by tests of all formats.
     pub fn validate(&self) -> Result<(), String> {
         for (i, s) in self.series.iter().enumerate() {
@@ -376,7 +413,7 @@ impl Dataset {
             if t.id.0 as usize != i {
                 return Err(format!("time base {i} has id {}", t.id.0));
             }
-            if let TimeKind::Series(sid) = t.kind {
+            if let Some(sid) = t.kind.series() {
                 let s = self.series(sid).ok_or("time base names a missing series")?;
                 if s.len != t.len {
                     return Err(format!("time series {} length differs from {}", s.name, t.name));

@@ -70,6 +70,12 @@ post-start = Detailliertes Post Processing
     .hint = Was die Skripte daraus erstellen können; Einstellungen und ein Alias werden vorher festgelegt
 post-none = In den Unterordnern {$folders} und {$last} gibt es noch keine Skripte.
 post-none-fits = Kein Skript ist hierfür geeignet: INPUT in einem Skript gibt an, wofür es bestimmt ist.
+post-none-takes = Hier verarbeitet kein Skript {$dtype}. Eines, das es kann, gibt es mit {$takes} an.
+post-holds-numbers = Zahlen
+post-holds-complex = komplexe Zahlen
+post-holds-text = Texte
+post-holds-records = Verbundtypen
+post-holds-bytes = Bytes
 post-none-in = Im Unterordner {$folder} gibt es noch keine Skripte.
 post-to-all = Zu allen hinzufügen
 post-to-all-series = Zu allen {$n} namens {$name} hinzufügen
@@ -102,6 +108,20 @@ post-defaults = Auf Standard zurücksetzen
 post-queue-waits = wartet
 post-queue-on = für {$source}
 post-queue-more = und {$n} weitere
+post-listed-add = Zeitreihe hinzufügen
+post-listed-grip = An seinen Platz ziehen, oder mit ↑ und ↓ verschieben
+post-listed-take = Aus der Liste nehmen
+post-listed-empty-hint = Dieser Eintrag hat noch keine Zeitreihe
+post-listed-empty =
+        { $n ->
+            [one] {$which} hat keine Zeitreihe: eine wählen, oder den Eintrag herausnehmen.
+           *[other] {$which} haben keine Zeitreihe: je eine wählen, oder die Einträge herausnehmen.
+        }
+post-listed-twice = {$which}: ein Alias, den es zweimal gibt, steht für keinen Eintrag.
+post-notes = Hinweise
+post-listed-hint = Im Skript als series[{$i}] geschrieben, oder mit ihrem Alias oder Namen
+post-alias-hint = Ein anderer Name dafür im Skript. Einer, der ein Python-Name ist, kann allein stehen.
+post-alias-twice = Ein anderer Eintrag hat diesen Alias auch
 post-pick-series = Zeitreihe wählen
 post-search-series = Zeitreihe suchen
 post-search-none = Keine Zeitreihe heißt so

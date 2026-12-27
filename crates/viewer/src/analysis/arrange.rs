@@ -11,7 +11,6 @@ use crate::app::App;
 use crate::carbon::{self, Dropdown, Hint};
 use crate::files::SeriesKey;
 use crate::layout::{Arrangement, GroupMode, Item};
-use crate::plot_header::seen_on;
 use crate::tr;
 
 /// The drawing in the list, and the one in the header.
@@ -186,19 +185,20 @@ struct Inks {
 }
 
 impl Inks {
-    /// Those of the first two plots that have one, and that can be told apart on `ground`.
-    fn of(plots: Plots, ground: Color32, common: Color32) -> Inks {
-        let inks: Vec<Color32> = match plots {
+    /// Those of the first two plots that have one, as they are drawn, and where there are fewer the
+    /// next of the palette. They are the same whatever they are drawn on: an entry of the list is
+    /// not to be in others because it is picked, or the pointer is on it.
+    fn of(plots: Plots, common: Color32) -> Inks {
+        let (mut lines, palette): (Vec<Color32>, Vec<Color32>) = match plots {
             Plots::Of(app, item) => {
                 let own = item.members.iter().filter(|&&key| !app.is_grid(key));
-                let own = own.filter_map(|&key| app.colour_of(key));
-                own.chain(app.colour_choices().into_iter().map(|(.., colour)| colour)).collect()
+                let own = own.filter_map(|&key| app.colour_of(key)).take(2).collect();
+                (own, app.colour_choices().into_iter().map(|(.., colour)| colour).collect())
             }
-            Plots::Any(palette) => palette.to_vec(),
+            Plots::Any(palette) => (Vec::new(), palette.to_vec()),
         };
-        let mut lines: Vec<Color32> = Vec::new();
-        for ink in inks.into_iter().map(|ink| seen_on(ink, ground, common)) {
-            if ink != common && !lines.contains(&ink) {
+        for ink in palette {
+            if lines.len() < 2 && !lines.contains(&ink) {
                 lines.push(ink);
             }
         }
@@ -404,6 +404,7 @@ fn pick(
     let window = ui.ctx().content_rect();
     let most = (window.bottom() - rect.bottom()).max(rect.top() - window.top()) - 8.0;
     let size = vec2(list_width(ui, ways).max(rect.width()), (tall + FOOT_H).min(most));
+    let inks = Inks::of(plots, t.icon_secondary);
     let shown = field.list(size).show(ui, |ui| {
         carbon::on_layer(ui);
         for (part, all) in ways.parts() {
@@ -411,7 +412,7 @@ fn pick(
                 heading(ui, part.label());
             }
             for &of in *all {
-                let entry = entry(ui, ways, plots, of, of == now);
+                let entry = entry(ui, ways, plots, inks, of, of == now);
                 seen.push((ways.label(of).to_owned(), entry.rect));
                 if entry.clicked() && of != now {
                     picked = Some(of);
@@ -430,7 +431,6 @@ fn pick(
         );
     });
     let at = Pos2::new(shown.rect.left() + FIELD_PAD, shown.rect.center().y - SMALL.y / 2.0);
-    let inks = Inks::of(plots, t.layer_01, t.icon_secondary);
     draw(ui.painter(), Rect::from_min_size(at, SMALL), now, inks);
     (shown, picked)
 }
@@ -460,7 +460,14 @@ fn heading(ui: &mut Ui, says: &str) {
     text(ui.painter(), rect.left() + PAD, rect.center().y + 2.0, says, font, t.text_secondary);
 }
 
-fn entry(ui: &mut Ui, ways: Ways, plots: Plots, of: Arrangement, picked: bool) -> egui::Response {
+fn entry(
+    ui: &mut Ui,
+    ways: Ways,
+    plots: Plots,
+    inks: Inks,
+    of: Arrangement,
+    picked: bool,
+) -> egui::Response {
     let t = carbon::of(ui);
     let special = plots.special(ways, of);
     let cannot = special.is_some_and(|(_, cannot)| cannot);
@@ -482,7 +489,7 @@ fn entry(ui: &mut Ui, ways: Ways, plots: Plots, of: Arrangement, picked: bool) -
     );
     let inks = match cannot {
         true => Inks::all(t.icon_disabled),
-        false => Inks::of(plots, ground, t.icon_secondary),
+        false => inks,
     };
     draw(p, drawing, of, inks);
     let [name, what] = ways.says(of);

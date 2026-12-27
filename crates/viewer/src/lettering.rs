@@ -5,11 +5,28 @@
 //! read, but not for letters as tall as a hand and turned: what is turned, or made larger, is
 //! the picture, whose edges were smoothed for another place.
 
-use egui::{vec2, ColorImage, Rect, Vec2};
+use std::sync::Arc;
+
+use egui::{vec2, ColorImage, FontFamily, Rect, Vec2};
 use resvg::tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Transform};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
+
+/// A font to take letters from: its outlines, and what says where they go.
+pub struct Face {
+    bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    shaper: harfrust::Font,
+}
+
+impl Face {
+    /// Those of a family, the first first.
+    pub fn all(family: &FontFamily) -> Vec<Face> {
+        let shaper = |bytes: &Arc<_>| harfrust::Font::new(Arc::clone(bytes), 0);
+        let faces = crate::carbon::faces(family).into_iter();
+        faces.filter_map(|bytes| Some(Face { shaper: shaper(&bytes)?, bytes })).collect()
+    }
+}
 
 /// A text as outlines, in units of its font's size, x to the right and y down: it begins at 0,
 /// and half its capitals' height is above 0 and half below, so that 0 is the middle of the line.
@@ -65,9 +82,9 @@ impl OutlinePen for Pen<'_> {
 
 /// `text` in the first of `fonts`, what that has no letters for in the next that has. None if
 /// there is nothing in it to draw.
-pub fn letters(text: &str, fonts: &[&[u8]]) -> Option<Lettering> {
-    let fonts: Vec<FontRef<'_>> =
-        fonts.iter().filter_map(|bytes| FontRef::from_index(bytes, 0).ok()).collect();
+pub fn letters(text: &str, faces: &[Face]) -> Option<Lettering> {
+    let fonts = faces.iter().map(|face| FontRef::from_index((*face.bytes).as_ref(), 0));
+    let fonts: Vec<FontRef<'_>> = fonts.collect::<Result<_, _>>().ok()?;
     let first = fonts.first()?;
     let of = |c: char| fonts.iter().position(|f| f.charmap().map(c).is_some()).unwrap_or(0);
 
@@ -82,17 +99,17 @@ pub fn letters(text: &str, fonts: &[&[u8]]) -> Option<Lettering> {
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         // As much as is in one font, which is asked for where its letters go.
-        let font = of(c);
-        let end = rest.char_indices().find(|(_, c)| of(*c) != font).map_or(rest.len(), |(i, _)| i);
+        let at = of(c);
+        let end = rest.char_indices().find(|(_, c)| of(*c) != at).map_or(rest.len(), |(i, _)| i);
         let (run, after) = rest.split_at(end);
         rest = after;
-        let font = &fonts[font];
+        let font = &fonts[at];
         let scale = 1.0 / f32::from(units(font).units_per_em.max(1));
-        let data = harfrust::ShaperData::new(font);
-        let mut buffer = harfrust::UnicodeBuffer::new();
-        buffer.push_str(run);
-        buffer.guess_segment_properties();
-        let shaped = data.shaper(font).build().shape(buffer, harfrust::ShapeOptions::new());
+        let mut shaped = harfrust::Buffer::new();
+        shaped.push_str(run);
+        shaped.guess_segment_properties();
+        let shaper = harfrust::ShaperFont::new(&faces[at].shaper);
+        harfrust::shape(&shaper, &mut shaped, harfrust::ShapeOptions::new()).ok()?;
         let outlines = font.outline_glyphs();
         for (glyph, at) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
             let mut pen = Pen {
@@ -172,8 +189,7 @@ mod tests {
     use super::*;
 
     fn plex(text: &str) -> Option<Lettering> {
-        let fonts = crate::carbon::faces(&crate::carbon::semibold(1.0).family);
-        letters(text, &fonts.iter().map(|f| (**f).as_ref()).collect::<Vec<_>>())
+        letters(text, &Face::all(&crate::carbon::semibold(1.0).family))
     }
 
     #[test]
@@ -196,15 +212,15 @@ mod tests {
         let l = plex("I").unwrap();
         for angle in [0.0, -0.3, -0.7] {
             let (image, rect) = l.draw(200.0, angle, vec2(150.0, 150.0), vec2(300.0, 300.0));
-            assert_eq!(image.size, [rect.width() as usize, rect.height() as usize]);
+            assert_eq!(image.resolution(), [rect.width() as usize, rect.height() as usize]);
             assert!((rect.center() - egui::pos2(150.0, 150.0)).length() < 2.0, "{rect:?}");
-            let full = image.pixels.iter().filter(|p| p.a() == 255).count();
-            let between = image.pixels.iter().filter(|p| (1..255).contains(&p.a())).count();
+            let full = image.pixels().iter().filter(|p| p.a() == 255).count();
+            let between = image.pixels().iter().filter(|p| (1..255).contains(&p.a())).count();
             assert!(full > 1000 && between > 100, "{angle}: {full} full, {between} between");
             // More than a few shades of it: along an edge that is not quite upright it runs
             // through all of them.
             let shades: std::collections::BTreeSet<u8> =
-                image.pixels.iter().map(|p| p.a()).collect();
+                image.pixels().iter().map(|p| p.a()).collect();
             assert!(angle == 0.0 || shades.len() > 12, "{angle}: {shades:?}");
         }
     }
@@ -214,7 +230,7 @@ mod tests {
         let l = plex("CONFIDENTIAL").unwrap();
         let size = vec2(100.0, 60.0);
         let (image, rect) = l.draw(400.0, -0.5, size / 2.0, size);
-        assert_eq!((image.size, rect.size()), ([100, 60], size));
+        assert_eq!((image.resolution(), rect.size()), ([100, 60], size));
         assert!(!l.draw(10.0, 0.0, vec2(-900.0, 0.0), size).1.is_positive());
     }
 }

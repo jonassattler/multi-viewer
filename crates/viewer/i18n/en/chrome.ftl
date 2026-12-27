@@ -35,32 +35,8 @@ chrome-load-dbc = Load DBC for All Files…
     .disabled = No open file holds CAN frames
 chrome-about = About
     .hint = The version, and the licenses of multi-viewer and of what it is made of
-chrome-status-found = {" "}{ $n ->
-            [one] 1 dataset
-           *[other] {$n} datasets
-        } so far
-chrome-status-reading = Reading {$files}…{$found}
-chrome-status-reading-one = Reading a time series…
-chrome-status-reading-many = Reading {$reading} time series…
-chrome-status-reading-any = Reading…
-chrome-status-stop = Stop
-    .hint = Stop the post processing script that runs
-chrome-status-dismiss = Dismiss
-chrome-status =
-    .hint = Samples read stay in memory until their file is closed
 chrome-badge-not-open = not open yet
 chrome-badge-other = other
-chrome-status-counts =
-        { $files ->
-            [one] 1 file
-           *[other] {$files} files
-        } · {$shown} · {$cached} cached
-chrome-status-plotted = {$n} plotted
-chrome-status-kpis =
-        { $n ->
-            [one] 1 KPI result
-           *[other] {$n} KPI results
-        }
 chrome-chat = Ask about the data, and have the viewer worked
 chrome-chat-waits = It waits for you
 chrome-chat-works = It is at work

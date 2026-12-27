@@ -408,7 +408,7 @@ mod tests {
     fn a_tile_has_its_things_where_they_are_in_the_colours_of_its_theme() {
         for theme in [Theme::Light, Theme::Dark] {
             let is = draw(&scene(), TOP, TOP, Pen { theme, side: 512 }).unwrap();
-            assert_eq!(is.size, [512, 512]);
+            assert_eq!(is.resolution(), [512, 512]);
             assert_eq!(is[(100, 100)], ink(of_area(Area::Forest), theme));
             assert_eq!(is[(400, 400)], ink(GROUND, theme));
             for x in [0, 255, 300, 511] {
@@ -438,7 +438,7 @@ mod tests {
                 let edge = width(EDGE, f32::from(zoom)).ceil() as usize;
                 assert_eq!(is[(0, y + edge + 2)], ink(GROUND, pen.theme), "{zoom}");
             } else {
-                assert!(is.pixels.iter().all(|&p| p == primary), "{zoom}");
+                assert!(is.pixels().iter().all(|&p| p == primary), "{zoom}");
             }
         }
     }

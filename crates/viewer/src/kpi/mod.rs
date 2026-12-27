@@ -16,6 +16,7 @@ use std::collections::HashSet;
 
 use egui::Vec2;
 use serde_json::Value;
+use tsmodel::SeriesInfo;
 
 use crate::analysis::layout::{Holds, Pages, Place, Refused};
 use crate::analysis::Act;
@@ -23,7 +24,8 @@ use crate::app::App;
 use crate::files::{FileId, SeriesKey};
 use crate::layout::{Dragged, Item, ItemId};
 use crate::names::{Name, Named};
-use crate::post::{channel, channel_of, Derived, MadeOf, Order, ScriptKind};
+use crate::post::chosen::list_of;
+use crate::post::{channel, channel_of, Derived, MadeOf, Order, ScriptKind, ValueKind};
 use crate::tab::Tab;
 pub use pane::KpiState;
 use table::{columns, fits, Given, Path, Role, State, Table, View};
@@ -37,6 +39,11 @@ fn keys_of(pages: &Pages, what: Dragged) -> Vec<SeriesKey> {
         Dragged::Series(key) | Dragged::Member(_, key) => vec![key],
         Dragged::Item(id) => pages.item(id).map(|item| item.members.clone()).unwrap_or_default(),
     }
+}
+
+/// Whether two series are called the same, and a script that takes one takes the other as well.
+pub(crate) fn alike(a: &SeriesInfo, b: &SeriesInfo) -> bool {
+    a.name == b.name && ValueKind::of(a.dtype) == ValueKind::of(b.dtype)
 }
 
 impl App {
@@ -275,13 +282,12 @@ impl App {
     pub fn others_like(&self, source: MadeOf) -> Vec<MadeOf> {
         let mut out: Vec<MadeOf> = match source {
             MadeOf::Series(key) => {
-                let Some(name) = self.file(key.file).and_then(|_| Some(&self.info(key)?.name))
-                else {
+                let Some(is) = self.file(key.file).and_then(|_| self.info(key)) else {
                     return Vec::new();
                 };
                 let of = |file: FileId| {
                     let all = self.dataset(file).into_iter().flat_map(|ds| &ds.series);
-                    let same = all.filter(|s| s.name == *name && s.dtype.is_plottable());
+                    let same = all.filter(|s| alike(s, is));
                     let same = same.map(|s| MadeOf::Series(SeriesKey { file, series: s.id }));
                     same.collect::<Vec<_>>()
                 };
@@ -310,6 +316,9 @@ impl App {
         let others = others.into_iter().filter(|other| self.can_process(*other));
         let others = others.map(|other| {
             let settings = order.settings.iter().filter_map(|(name, value)| {
+                if let Some(all) = list_of(value) {
+                    return Some((name.clone(), self.list_beside(order, &all, other)?));
+                }
                 let value = match channel_of(value) {
                     Some(series) => {
                         let key = SeriesKey { file: self.root(order.source.file()), series };
@@ -326,9 +335,9 @@ impl App {
 
     /// The series called as `key` is that is the nearest to something, for a setting that names it.
     fn like_beside(&self, key: SeriesKey, source: MadeOf) -> Option<Value> {
-        let name = &self.info(key)?.name;
+        let is = self.info(key)?;
         let ds = self.dataset(source.file())?;
-        let same = ds.series.iter().filter(|s| s.name == *name && s.dtype.is_plottable());
+        let same = ds.series.iter().filter(|s| alike(s, is));
         let found = self.nearest(source, same.map(|s| s.id))?;
         Some(channel(found, &ds.series(found)?.name))
     }

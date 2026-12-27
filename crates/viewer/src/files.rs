@@ -14,7 +14,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 use tsmodel::{
-    Dataset, DatasetHandle, F64s, Item, Metadata, SeriesId, TimeBaseId, TimeData, TimeKind,
+    Dataset, DatasetHandle, F64s, Item, Metadata, SeriesId, TimeBaseId, TimeData, TimeKind, Values,
 };
 
 use crate::text::quoted;
@@ -560,7 +560,7 @@ impl Jobs {
         });
     }
 
-    /// The same for work that is not worth a word in the status bar.
+    /// The same for work that is not worth a card that says so.
     pub fn spawn_quietly(&self, work: impl FnOnce(&(dyn Fn(Msg) + Sync)) + Send + 'static) {
         struct Quiet(Arc<AtomicUsize>);
         impl Drop for Quiet {
@@ -650,14 +650,14 @@ pub fn series_job(
 ) {
     jobs.spawn(move |send| {
         let mut ids: Vec<SeriesId> = wanted.iter().map(|(id, _)| *id).collect();
-        // The series that are their x as well (an MDF master channel): read in the same
+        // The series that are their x as well (an MDF master channel, an index): read in the same
         // pass as the series of their group.
         let ds = handle.dataset();
         for &(id, _) in &wanted {
             let tb = ds.series(id).and_then(|s| ds.time_base(s.time_base));
-            if let Some(TimeKind::Series(x)) = tb.map(|t| &t.kind) {
-                if !ids.contains(x) {
-                    ids.push(*x);
+            if let Some(x) = tb.and_then(|t| t.kind.series()) {
+                if !ids.contains(&x) {
+                    ids.push(x);
                 }
             }
         }
@@ -708,7 +708,25 @@ fn prepare(handle: &DatasetHandle, id: SeriesId) -> Result<Arc<Prepared>, String
     let time = handle.time_of(id).map_err(quoted)?;
     // Reckoned when they were read.
     let stats = handle.stats(id).or_else(|| values.stats());
+    let ds = handle.dataset();
+    let sparse = ds.series(id).and_then(|s| ds.time_base(s.time_base)).is_some_and(|b| b.sparse);
+    let (values, time) = if sparse { without_empty(values, time) } else { (values, time) };
     Ok(Arc::new(Prepared { stats, ..Prepared::new(values, time) }))
+}
+
+/// Only those samples that have a value, for the line to go on from each to the next.
+fn without_empty(values: Arc<Values>, time: TimeData) -> (Arc<Values>, TimeData) {
+    let known = values.known();
+    if known.len() == values.len() {
+        return (values, time);
+    }
+    let times = match &time {
+        TimeData::Uniform { start, step, .. } => {
+            known.iter().map(|&i| start + step * i as f64).collect()
+        }
+        TimeData::Explicit(t) => known.iter().map(|&i| t[i]).collect::<Vec<_>>(),
+    };
+    (Arc::new(values.pick(&known)), TimeData::Explicit(F64s::from(times)))
 }
 
 /// Read what a file says about one of its groups or series.

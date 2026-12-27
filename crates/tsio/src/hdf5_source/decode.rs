@@ -1,13 +1,14 @@
-//! HDF5's number types as the model's, and reading them.
+//! HDF5's types as the model's, and reading them.
 
 use std::ops::Range;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use hdf5_pure::{
-    Datatype, DatatypeByteOrder, FixedPointType, FloatingPointLayout, FloatingPointType, Layout,
-    MantissaNormalization, VariableLengthType,
+    CompoundMember, Datatype, DatatypeByteOrder, FixedPointType, FloatingPointLayout,
+    FloatingPointType, Layout, MantissaNormalization, StringPadding, VariableLengthType,
 };
-use tsmodel::{DType, Data, Error, Result, ValueTable, VarArray};
+use tsmodel::records::{self, Field, Kind, Number};
+use tsmodel::{DType, Data, Error, Records, Result, ValueTable, VarArray};
 
 use super::err;
 
@@ -31,14 +32,41 @@ pub enum Codec {
         im: usize,
         size: usize,
     },
+    Record(Packed),
     /// Anything else of a fixed size, as it is.
     Bytes(usize),
+}
+
+/// A compound type as the model's records: what these are, and how their bytes come from those in
+/// the file. They have no gaps between their fields, and only numbers that numpy knows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Packed {
+    pub layout: Arc<records::Layout>,
+    steps: Arc<[Step]>,
+}
+
+/// Some bytes of a record out of those in the file.
+#[derive(Clone, Debug, PartialEq)]
+struct Step {
+    from: usize,
+    to: usize,
+    how: How,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum How {
+    /// So many as they are.
+    Copy(usize),
+    /// A text in so many bytes, which may be filled up with spaces.
+    Text(usize, bool),
+    Int(IntBits),
+    /// As an f32, or else as an f64.
+    Float(FloatingPointType, bool),
 }
 
 /// Why a type makes no series.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoSeries {
-    Records,
     /// Each value an array of values.
     Grid,
     Other,
@@ -74,6 +102,11 @@ impl IntBits {
         matches!(self.size, 1 | 2 | 4 | 8)
             && self.offset == 0
             && self.precision == 8 * self.size as u32
+    }
+
+    /// How many bytes a value of [`IntBits::dtype`] has.
+    fn width(&self) -> usize {
+        self.size.next_power_of_two()
     }
 
     fn dtype(&self) -> DType {
@@ -128,6 +161,234 @@ fn readable(t: &FloatingPointType) -> bool {
     t.size().get() <= 16 && t.byte_order() != DatatypeByteOrder::Vax
 }
 
+/// A complex number as h5py and MATLAB write one, a record of two numbers: what these are, and
+/// where. None if the fields are those of another one.
+fn complex(members: &[CompoundMember], size: usize) -> Option<(FloatingPointType, [usize; 2])> {
+    let [re, im] = members else { return None };
+    let Datatype::FloatingPoint(part) = &re.datatype else { return None };
+    // `real` and `imag` are MATLAB's.
+    let named = matches!((&*re.name, &*im.name), ("r", "i") | ("real", "imag"));
+    let at = [re.byte_offset as usize, im.byte_offset as usize];
+    let within = at.iter().all(|at| at.saturating_add(part.size().get() as usize) <= size);
+    let alike = re.datatype == im.datatype;
+    (named && alike && within && readable(part)).then_some((*part, at))
+}
+
+/// Puts together what a compound type is as a record.
+#[derive(Default)]
+struct Packing {
+    steps: Vec<Step>,
+    /// How many bytes the record has so far.
+    size: usize,
+}
+
+impl Packing {
+    fn step(&mut self, from: usize, size: usize, how: How) {
+        let to = self.size;
+        self.size += size;
+        // What is side by side, before and after, is copied at once.
+        if let (How::Copy(more), Some(Step { from: f, to: t, how: How::Copy(n) })) =
+            (&how, self.steps.last_mut())
+        {
+            if *f + *n == from && *t + *n == to {
+                *n += more;
+                return;
+            }
+        }
+        self.steps.push(Step { from, to, how });
+    }
+
+    fn float(&mut self, t: &FloatingPointType, from: usize) -> (usize, bool) {
+        let (size, big) = (t.size().get() as usize, t.byte_order() == DatatypeByteOrder::BigEndian);
+        if is_single(t) || is_double(t) {
+            self.step(from, size, How::Copy(size));
+            return (size, big);
+        }
+        let single = fits_single(t);
+        let size = if single { 4 } else { 8 };
+        self.step(from, size, How::Float(*t, single));
+        (size, false)
+    }
+
+    fn compound(&mut self, members: &[CompoundMember], size: usize, from: usize) -> Option<Kind> {
+        let start = self.size;
+        let mut fields = Vec::with_capacity(members.len());
+        for m in members {
+            let at = usize::try_from(m.byte_offset).ok()?;
+            if at.checked_add(m.datatype.type_size() as usize)? > size {
+                return None;
+            }
+            let name = m.name.clone();
+            fields.push(Field {
+                name,
+                at: self.size - start,
+                of: self.add(&m.datatype, from + at)?,
+            });
+        }
+        Some(Kind::Record(fields))
+    }
+
+    /// Add a value, which is at `from` in the file. None for a type that contradicts itself, or that
+    /// makes a record too large to be one.
+    fn add(&mut self, t: &Datatype, from: usize) -> Option<records::Layout> {
+        /// Bytes that a record can have, and parts that are not copied with those beside them.
+        const MOST: (usize, usize) = (1 << 26, 1 << 18);
+        let start = self.size;
+        let size = t.type_size() as usize;
+        let number = |of, big| Kind::Number { of, big };
+        let kind = match t {
+            Datatype::Compound { members, .. } => match complex(members, size) {
+                Some((part, at)) => {
+                    let [(_, big), _] = at.map(|at| self.float(&part, from + at));
+                    number(Number::Complex, big)
+                }
+                None => self.compound(members, size, from)?,
+            },
+            Datatype::Array { base_type, dimensions } => {
+                let dimensions: Vec<usize> = dimensions.iter().map(|&n| n as usize).collect();
+                let n = dimensions.iter().try_fold(1usize, |all, &n| all.checked_mul(n))?;
+                let mut one = Packing::default();
+                let of = one.add(base_type, 0)?;
+                let width = base_type.type_size() as usize;
+                if n.checked_mul(width)? > size
+                    || n.checked_mul(one.size)? > MOST.0
+                    || n.checked_mul(one.steps.len())? > MOST.1.max(n)
+                {
+                    return None;
+                }
+                match (&one.steps[..], of.kind) {
+                    (_, Kind::Elsewhere(what)) => Kind::Elsewhere(what),
+                    ([], _) => Kind::Elsewhere("values that are not read"),
+                    ([Step { from: 0, to: 0, how: How::Copy(all) }], kind) if *all == width => {
+                        self.step(from, n * width, How::Copy(n * width));
+                        Kind::Array(dimensions, Box::new(records::Layout { size: width, kind }))
+                    }
+                    (steps, kind) => {
+                        if n > MOST.1 {
+                            return None;
+                        }
+                        for i in 0..n {
+                            for step in steps {
+                                self.step(
+                                    from + i * width + step.from,
+                                    step.size(),
+                                    step.how.clone(),
+                                );
+                            }
+                        }
+                        let of = records::Layout { size: one.size, kind };
+                        Kind::Array(dimensions, Box::new(of))
+                    }
+                }
+            }
+            Datatype::String { padding, .. } => {
+                self.step(from, size, How::Text(size, *padding == StringPadding::SpacePad));
+                Kind::Text
+            }
+            Datatype::Reference { .. } => Kind::Elsewhere("reference"),
+            // They are elsewhere in the file, and the crate finds only those of a whole dataset.
+            Datatype::VariableLength(VariableLengthType::String(_)) => {
+                Kind::Elsewhere("text of variable length")
+            }
+            Datatype::VariableLength(_) => Kind::Elsewhere("list of variable length"),
+            _ => match (Codec::of(t), t) {
+                (Ok(Codec::Bool), _) => {
+                    self.step(from, 1, How::Copy(1));
+                    number(Number::Bool, false)
+                }
+                (Ok(Codec::Plain(_) | Codec::Float(_)), Datatype::FloatingPoint(f)) => {
+                    number(Number::Float, self.float(f, from).1)
+                }
+                (Ok(Codec::Complex { part, re, im, .. }), _) => {
+                    let [(_, big), _] = [re, im].map(|at| self.float(&part, from + at));
+                    number(Number::Complex, big)
+                }
+                (Ok(Codec::Int(bits) | Codec::Enum(bits, _)), _) => self.int(bits, from),
+                (Ok(Codec::Plain(_)), Datatype::FixedPoint(i)) => self.int(IntBits::of(i)?, from),
+                (Ok(_), _) => {
+                    self.step(from, size, How::Copy(size));
+                    Kind::Bytes
+                }
+                (Err(_), _) => Kind::Elsewhere("value of another kind"),
+            },
+        };
+        let size = self.size - start;
+        let fits = self.size <= MOST.0 && self.steps.len() <= MOST.1;
+        fits.then_some(records::Layout { size, kind })
+    }
+
+    fn int(&mut self, bits: IntBits, from: usize) -> Kind {
+        let of = if bits.signed { Number::Signed } else { Number::Unsigned };
+        if bits.whole() {
+            self.step(from, bits.size, How::Copy(bits.size));
+            return Kind::Number { of, big: bits.big };
+        }
+        self.step(from, bits.width(), How::Int(bits));
+        Kind::Number { of, big: false }
+    }
+}
+
+impl Step {
+    /// How many bytes it makes.
+    fn size(&self) -> usize {
+        match &self.how {
+            How::Copy(n) | How::Text(n, _) => *n,
+            How::Int(bits) => bits.width(),
+            How::Float(_, single) => 4 << usize::from(!single),
+        }
+    }
+
+    fn take(&self, record: &[u8], out: &mut [u8]) {
+        let out = &mut out[self.to..][..self.size()];
+        let from = &record[self.from..];
+        match &self.how {
+            How::Copy(n) => out.copy_from_slice(&from[..*n]),
+            How::Text(n, spaces) => {
+                let text = from[..*n].split(|&b| b == 0).next().unwrap_or_default();
+                let blank =
+                    if *spaces { text.iter().rev().take_while(|&&b| b == b' ').count() } else { 0 };
+                let text = &text[..text.len() - blank];
+                out[..text.len()].copy_from_slice(text);
+            }
+            How::Int(bits) => {
+                let value = bits.decode(&from[..bits.size]).to_le_bytes();
+                out.copy_from_slice(&value[..out.len()]);
+            }
+            How::Float(t, single) => {
+                let value = value_of(t, from);
+                match single {
+                    true => out.copy_from_slice(&(value as f32).to_le_bytes()),
+                    false => out.copy_from_slice(&value.to_le_bytes()),
+                }
+            }
+        }
+    }
+}
+
+impl Packed {
+    /// None for a type that contradicts itself, or none of whose fields can be read.
+    fn of(t: &Datatype) -> Option<Packed> {
+        let mut all = Packing::default();
+        let layout = all.add(t, 0)?;
+        (layout.size > 0).then(|| Packed { layout: Arc::new(layout), steps: all.steps.into() })
+    }
+
+    /// Records of so many bytes, as the file has them.
+    fn pack(&self, raw: Vec<u8>, size: usize) -> Vec<u8> {
+        if let [Step { from: 0, how: How::Copy(n), .. }] = &self.steps[..] {
+            if *n == size {
+                return raw;
+            }
+        }
+        let size = size.max(1);
+        let mut out = vec![0; raw.len() / size * self.layout.size];
+        for (record, out) in raw.chunks_exact(size).zip(out.chunks_exact_mut(self.layout.size)) {
+            self.steps.iter().for_each(|step| step.take(record, out));
+        }
+        out
+    }
+}
+
 impl Codec {
     pub fn of(t: &Datatype) -> std::result::Result<Codec, NoSeries> {
         let size = t.type_size() as usize;
@@ -178,25 +439,10 @@ impl Codec {
                 let part = c.component();
                 Codec::Complex { part, re: 0, im: part.size().get() as usize, size }
             }
-            Datatype::Compound { members, .. } => {
-                let [re, im] = members.as_slice() else { return Err(NoSeries::Records) };
-                let names = (re.name.as_str(), im.name.as_str());
-                let (Datatype::FloatingPoint(part), true) =
-                    (&re.datatype, re.datatype == im.datatype)
-                else {
-                    return Err(NoSeries::Records);
-                };
-                // `real` and `imag` are MATLAB's.
-                if !matches!(names, ("r", "i") | ("real", "imag")) || !readable(part) {
-                    return Err(NoSeries::Records);
-                }
-                let (re, im) = (re.byte_offset as usize, im.byte_offset as usize);
-                let part_size = part.size().get() as usize;
-                if re.max(im) + part_size > size {
-                    return Err(NoSeries::Other);
-                }
-                Codec::Complex { part: *part, re, im, size }
-            }
+            Datatype::Compound { members, .. } => match complex(members, size) {
+                Some((part, [re, im])) => Codec::Complex { part, re, im, size },
+                None => Codec::Record(Packed::of(t).ok_or(NoSeries::Other)?),
+            },
             Datatype::Array { .. } => return Err(NoSeries::Grid),
             Datatype::Reference { .. } | Datatype::VariableLength(_) => {
                 return Err(NoSeries::Other)
@@ -216,6 +462,7 @@ impl Codec {
             Codec::Text => DType::Str,
             Codec::Complex { part, .. } if fits_single(part) => DType::C32,
             Codec::Complex { .. } => DType::C64,
+            Codec::Record(_) => DType::Record,
             Codec::Bytes(_) => DType::Bytes,
         }
     }
@@ -278,6 +525,12 @@ fn float_of(bits: u128, l: &FloatingPointLayout) -> f64 {
     } else {
         size
     }
+}
+
+/// The value of a type that is not one of the usual ones, from the bytes that begin with it.
+fn value_of(t: &FloatingPointType, bytes: &[u8]) -> f64 {
+    let big = t.byte_order() == DatatypeByteOrder::BigEndian;
+    float_of(gather(&bytes[..t.size().get() as usize], big), &t.layout())
 }
 
 /// Reads of at least this many values are shared among threads.
@@ -411,9 +664,6 @@ pub fn read(
             _ => int!(U64, u64),
         })
     };
-    let float = |part: &FloatingPointType, b: &[u8]| {
-        float_of(gather(b, part.byte_order() == DatatypeByteOrder::BigEndian), &part.layout())
-    };
     Ok(match codec {
         Codec::Plain(t) => match t {
             DType::I8 => plain!(I8, read_i8_region),
@@ -430,13 +680,11 @@ pub fn read(
         Codec::Int(bits) | Codec::Enum(bits, _) => ints(bits)?,
         Codec::Bool => Data::Bool(raw(window, size, bytes, |b| b[0] != 0)?),
         Codec::Float(part) if fits_single(part) => {
-            Data::F32(raw(window, size, bytes, |b| float(part, b) as f32)?)
+            Data::F32(raw(window, size, bytes, |b| value_of(part, b) as f32)?)
         }
-        Codec::Float(part) => Data::F64(raw(window, size, bytes, |b| float(part, b))?),
+        Codec::Float(part) => Data::F64(raw(window, size, bytes, |b| value_of(part, b))?),
         Codec::Complex { part, re, im, .. } => {
-            let width = part.size().get() as usize;
-            let both =
-                |b: &[u8]| [float(part, &b[*re..][..width]), float(part, &b[*im..][..width])];
+            let both = |b: &[u8]| [value_of(part, &b[*re..]), value_of(part, &b[*im..])];
             if fits_single(part) {
                 let narrow = |b: &[u8]| both(b).map(|v| v as f32);
                 Data::C32(raw(window, size, bytes, narrow)?)
@@ -447,6 +695,11 @@ pub fn read(
         Codec::Text => {
             let (start, count) = region(range.clone());
             Data::strings(data.read_string_region(&start, &count).map_err(err)?)
+        }
+        Codec::Record(packed) => {
+            let width = width * packed.layout.size as u64;
+            let all = windowed(&range, width, chunk, |r| Ok(packed.pack(bytes(r)?, size)))?;
+            Data::Record(Records::new(packed.layout.clone(), all).ok_or_else(short)?)
         }
         Codec::Bytes(_) => {
             let all = bytes(range.clone())?;
@@ -462,10 +715,6 @@ pub fn single(datatype: &Datatype, codec: &Codec, bytes: &[u8]) -> Option<Data> 
     if bytes.len() < datatype.type_size() as usize {
         return None;
     }
-    let float = |t: &FloatingPointType, b: &[u8]| {
-        let big = t.byte_order() == DatatypeByteOrder::BigEndian;
-        float_of(gather(&b[..t.size().get() as usize], big), &t.layout())
-    };
     let int = |bits: &IntBits| {
         let v = bits.decode(&bytes[..bits.size]);
         match bits.dtype() {
@@ -482,15 +731,15 @@ pub fn single(datatype: &Datatype, codec: &Codec, bytes: &[u8]) -> Option<Data> 
     Some(match (codec, datatype) {
         (Codec::Plain(_), Datatype::FixedPoint(t)) => int(&IntBits::of(t)?),
         (Codec::Plain(DType::F32), Datatype::FloatingPoint(t)) => {
-            Data::F32(vec![float(t, bytes) as f32])
+            Data::F32(vec![value_of(t, bytes) as f32])
         }
-        (Codec::Plain(_), Datatype::FloatingPoint(t)) => Data::F64(vec![float(t, bytes)]),
+        (Codec::Plain(_), Datatype::FloatingPoint(t)) => Data::F64(vec![value_of(t, bytes)]),
         (Codec::Int(bits) | Codec::Enum(bits, _), _) => int(bits),
-        (Codec::Float(t), _) if fits_single(t) => Data::F32(vec![float(t, bytes) as f32]),
-        (Codec::Float(t), _) => Data::F64(vec![float(t, bytes)]),
+        (Codec::Float(t), _) if fits_single(t) => Data::F32(vec![value_of(t, bytes) as f32]),
+        (Codec::Float(t), _) => Data::F64(vec![value_of(t, bytes)]),
         (Codec::Bool, _) => Data::Bool(vec![bytes[0] != 0]),
         (Codec::Complex { part, re, im, .. }, _) => {
-            let both = [float(part, &bytes[*re..]), float(part, &bytes[*im..])];
+            let both = [value_of(part, &bytes[*re..]), value_of(part, &bytes[*im..])];
             match fits_single(part) {
                 true => Data::C32(vec![both.map(|v| v as f32)]),
                 false => Data::C64(vec![both]),
@@ -499,6 +748,11 @@ pub fn single(datatype: &Datatype, codec: &Codec, bytes: &[u8]) -> Option<Data> 
         (Codec::Text, Datatype::String { .. }) => {
             let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
             Data::strings([String::from_utf8_lossy(&bytes[..end])])
+        }
+        (Codec::Record(packed), _) => {
+            let size = datatype.type_size() as usize;
+            let one = packed.pack(bytes[..size].to_vec(), size);
+            Data::Record(Records::new(packed.layout.clone(), one)?)
         }
         (Codec::Bytes(size), _) => Data::bytes([&bytes[..*size]]),
         _ => return None,

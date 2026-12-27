@@ -23,7 +23,8 @@ use multi_viewer::tab::Tab;
 use serde_json::Value;
 use tsmodel::{SeriesId, TimeBaseId};
 
-const SIZE: Vec2 = Vec2::new(1500.0, 1000.0);
+/// So high that all names of the map of a made up town have room beside the path at first.
+const SIZE: Vec2 = Vec2::new(1500.0, 976.0);
 
 struct Run {
     ctx: egui::Context,

@@ -1070,6 +1070,7 @@ pub fn runs_on(input: post::Input) -> &'static str {
         post::Input::Group => "a group",
         post::Input::File => "a file",
         post::Input::GroupOrFile => "a group or a file",
+        post::Input::AnyOfFile => "a series, a group or a file",
     }
 }
 
@@ -1089,6 +1090,10 @@ pub fn script_told(app: &App, s: &Script, explained: bool) -> Value {
         out.insert("about".into(), json!(format!("{} {notes}", s.description).trim()));
     }
     out.insert("runs_on".into(), json!(runs_on(s.input)));
+    if s.holds != [post::ValueKind::Numbers] {
+        let of: Vec<&str> = s.holds.iter().map(|of| of.name()).collect();
+        out.insert("takes_values_of".into(), json!(of));
+    }
     let settings = s.settings.iter().map(|setting| {
         let mut out = Map::from_iter([
             ("name".to_owned(), json!(setting.name)),
@@ -1102,6 +1107,10 @@ pub fn script_told(app: &App, s: &Script, explained: bool) -> Value {
             post::Kind::Channel(find) => {
                 out.insert("is".into(), json!("the id of a series of the same file"));
                 out.insert("found_by".into(), json!(find));
+            }
+            post::Kind::Channels => {
+                let is = "a list of ids of series of the same file, or of {\"id\", \"alias\"}";
+                out.insert("is".into(), json!(is));
             }
             kind => _ = out.insert("is".into(), json!(format!("{kind:?}").to_lowercase())),
         }
@@ -1322,7 +1331,7 @@ fn told(app: &App, id: FileId, offset: usize, limit: usize) -> Step {
                 out["values_are"] = json!(values);
                 out["over"] = json!(over);
                 match &analysis.shape {
-                    Shape::Line | Shape::Bins { .. } => {
+                    Shape::Line | Shape::Points | Shape::Bins { .. } => {
                         let which = s.within(None, None);
                         out["figures"] = match &analysis.shape {
                             Shape::Bins { edges } => bins_told(&s, edges),

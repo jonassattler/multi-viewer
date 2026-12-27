@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::carbon::{self, Button, Hint, Icon, Severity};
 use crate::export::sheet::{Fonts, Ink as Shade, Sheet, What};
 use crate::files::{Jobs, Msg};
-use crate::lettering;
+use crate::lettering::{self, Face};
 use crate::text;
 use crate::tr;
 use resvg::tiny_skia::PathBuilder;
@@ -213,9 +213,8 @@ const TRIAL: f32 = 100.0;
 /// `text` on the diagonal of a window of `size` pixels, as large as fits: what of the window it
 /// is in, and where that is.
 fn letters_across(text: &str, size: Vec2) -> (ColorImage, Rect) {
-    let fonts = carbon::faces(&carbon::semibold(1.0).family);
-    let fonts: Vec<&[u8]> = fonts.iter().map(|f| (**f).as_ref()).collect();
-    let Some(letters) = lettering::letters(text, &fonts) else {
+    let faces = Face::all(&carbon::semibold(1.0).family);
+    let Some(letters) = lettering::letters(text, &faces) else {
         return (ColorImage::default(), Rect::NOTHING);
     };
     let (scale, angle) = diagonal(size, letters.size * TRIAL);
@@ -371,7 +370,7 @@ pub fn paint(
             let Some(path) = mark.wants_image() else { return };
             picture.want(jobs, path);
             if let Some(texture) = picture.texture(ctx) {
-                let rect = fitted(window, texture.size_vec2());
+                let rect = fitted(window, texture.resolution_vec2());
                 let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
                 p.image(
                     texture.id(),
@@ -449,7 +448,7 @@ pub fn onto(
             }
         }
         (Kind::Image, Some(image)) => {
-            let [w, h] = image.size.map(|side| side as f32);
+            let [w, h] = image.resolution().map(|side| side as f32);
             let rect = fitted(whole, vec2(w, h));
             sheet.push(What::Image(rect, image.into(), part(mark.opacity)), None);
         }
@@ -732,7 +731,7 @@ mod tests {
         for size in [vec2(1500.0, 900.0), vec2(500.0, 1600.0)] {
             for text in ["CONFIDENTIAL", "i", "Draft — do not share"] {
                 let (image, part) = letters_across(text, size);
-                assert_eq!(image.size, [part.width() as usize, part.height() as usize]);
+                assert_eq!(image.resolution(), [part.width() as usize, part.height() as usize]);
                 assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(part), "{part:?}");
                 // Its capitals are in the middle: letters that hang below them are beside it.
                 assert!((part.center() - size / 2.0).to_vec2().length() < 0.1 * size.length());
@@ -823,28 +822,28 @@ mod tests {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
             <rect width="10" height="10" fill="red"/></svg>"#;
         let image = read_svg(svg).unwrap();
-        assert_eq!(image.size, [IMAGE_MOST as usize, IMAGE_MOST as usize / 2]);
-        assert_eq!(image.pixels[0], Color32::from_rgb(255, 0, 0));
-        assert_eq!(image.pixels.last(), Some(&Color32::TRANSPARENT));
+        assert_eq!(image.resolution(), [IMAGE_MOST as usize, IMAGE_MOST as usize / 2]);
+        assert_eq!(image.pixels()[0], Color32::from_rgb(255, 0, 0));
+        assert_eq!(image.pixels().last(), Some(&Color32::TRANSPARENT));
         assert!(read_svg(b"<svg").is_err());
         let text = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
             <text>ACME</text></svg>"#;
         assert!(read_svg(text).is_err_and(|why| why.contains("paths")));
         // The logo has a picture in it, its ground.
         let logo = read_svg(include_bytes!("../../../packaging/multi-viewer.svg")).unwrap();
-        let (w, n) = (logo.size[0], logo.pixels.len());
-        assert_ne!(logo.pixels[n / 2 + w / 8], Color32::TRANSPARENT);
+        let (w, n) = (logo.resolution()[0], logo.pixels().len());
+        assert_ne!(logo.pixels()[n / 2 + w / 8], Color32::TRANSPARENT);
 
         let mut bytes = std::io::Cursor::new(Vec::new());
         let png = image::RgbaImage::from_pixel(3000, 30, image::Rgba([0, 0, 255, 128]));
         png.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         let image = read_pixels(bytes.get_ref()).unwrap();
-        assert_eq!(image.size, [2048, 20]);
-        assert_eq!(image.pixels[0], Color32::from_rgba_unmultiplied(0, 0, 255, 128));
+        assert_eq!(image.resolution(), [2048, 20]);
+        assert_eq!(image.pixels()[0], Color32::from_rgba_unmultiplied(0, 0, 255, 128));
         let mut bytes = std::io::Cursor::new(Vec::new());
         let jpeg = image::RgbImage::from_pixel(8, 8, image::Rgb([255, 255, 255]));
         jpeg.write_to(&mut bytes, image::ImageFormat::Jpeg).unwrap();
-        assert_eq!(read_pixels(bytes.get_ref()).unwrap().size, [8, 8]);
+        assert_eq!(read_pixels(bytes.get_ref()).unwrap().resolution(), [8, 8]);
         assert!(read_pixels(b"no image").is_err());
         assert!(read_image(Path::new("/there/is/none.png")).is_err());
     }

@@ -16,7 +16,7 @@ of them was sampled at.
   | MDF 3.x and 4.x (`.mf4`, `.mdf`, `.dat`) | See [crates/mdf/SPEC_COVERAGE.md](crates/mdf/SPEC_COVERAGE.md) for the parts of the standard that are covered |
   | RPC III (`.rsp`, `.tim`, `.drv`, `.rpc`) | Time histories |
   | Parquet (`.parquet`) | Numeric columns; the time is found or chosen |
-  | HDF5 (`.h5`, `.hdf5`) | 1D datasets, with the time found in their group or one above; virtual datasets too, out of the files they are put together from |
+  | HDF5 (`.h5`, `.hdf5`) | 1D datasets, with the time found in their group or one above; virtual datasets too, out of the files they are put together from. Compounds, complex numbers and texts are listed for [scripts](scripts/README.md#values-that-are-no-numbers) to make something of |
   | CSV and TSV (`.csv`, `.tsv`, `.txt`) | Columns of numbers, whatever is between them; the time is found or chosen |
 
 - **CAN logs, decoded** with a DBC file, for one log or for all that are open.
@@ -25,6 +25,9 @@ of them was sampled at.
   and file.
 - **No spike is thinned away.** Plots are drawn by
   [plotcore](https://github.com/jonassattler/plotcore), which keeps every extreme at any zoom.
+- **Time as the file says it, or as you do.** Where it is unclear, choose another series, a start and
+  a step, or an index times a step: the number of the row, or a column that counts. So samples that
+  were left out still take their time.
 - **Files compared.** The list of series can be turned round: by name first and by file last, so that
   what several files have in common is together, and is ticked at once.
 - **Plots in groups:** below one another, on one y axis, or with a y axis each in one plot.
@@ -34,7 +37,7 @@ of them was sampled at.
   ones you choose, for each quantity or for a single series.
 - **Shift, offset and scale** of a series, typed or by dragging its plot.
 - **Post processing in Python.** A script in a folder of yours makes something of a series:
-  another series, an analysis, KPIs or highlights, with settings the viewer shows. 24 [Standard
+  another series, an analysis, KPIs or highlights, with settings the viewer shows. 27 [Standard
   Tools](scripts/README.md#the-standard-tools) for the usual things come with it, from limits and
   peaks to filters, spectra and statistics. See [how a script is written](scripts/README.md).
 - **Analyses:** spectra, histograms, heat maps, one series over another, and whatever else a
@@ -231,7 +234,9 @@ where the viewer has no letters for that.
 
 Click a series in the list and a line opens under it with what scripts can make of it: a time series
 or highlights in the *Time Series* and *Geospatial* tabs, an analysis as well in the *Analysis* tab.
-Under a group or a file it has highlights, for scripts that look at all that is in there.
+Under a group or a file it has the same, for scripts that look at all that is in there or that calculate
+with several series you choose. *Expression* does that with any of them, in
+[Python](scripts/EXPRESSIONS.md).
 Each opens the menu of its scripts. The [Standard Tools](scripts/README.md#the-standard-tools) are
 there from the start: where there is no scripts folder, the viewer makes one with them in it. It never
 touches one that is there, and *Add Standard Tools* in the same menu puts those into it that are

@@ -11,6 +11,7 @@ pub mod error;
 pub mod handle;
 pub mod held;
 pub mod meta;
+pub mod records;
 pub mod source;
 pub mod timeguess;
 pub mod track;
@@ -25,6 +26,7 @@ pub use dataset::{
 pub use error::{check_range, Error, Result};
 pub use handle::{parallel, reader_threads, DatasetHandle, TimeOverride};
 pub use meta::{MetaValue, Metadata};
+pub use records::Records;
 pub use source::{Context, Item, Source, TimeData};
 pub use track::{Drawn, Pass, Stay, Track};
 pub use ucum::{UcumStatus, Unit};

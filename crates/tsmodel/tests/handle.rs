@@ -173,6 +173,56 @@ fn overriding_and_resetting_a_time_base() {
 }
 
 #[test]
+fn a_time_counted_by_the_samples_or_by_an_index() {
+    let mut ds = Dataset::new(dataset().origin);
+    let tb = ds.add_time_base(TimeBase::index(TimeBaseId(0), "rows", 4, "no time column"));
+    let mut add =
+        |name: &str, dtype| ds.add_series(SeriesInfo::new(SeriesId(0), name, dtype, 4, tb));
+    let [value, numbers, index] =
+        [("value", DType::F64), ("numbers", DType::F64), ("Index", DType::I64)]
+            .map(|(n, t)| add(n, t));
+    let [empty, back] = [("empty", DType::I32), ("back", DType::I32)].map(|(n, t)| add(n, t));
+    assert_eq!(ds.index_candidates(tb), [index, empty, back], "integers, what is called one first");
+    let some = Some(Bitmap::from_bools(&[true, true, false, true]));
+    let all = vec![
+        Data::F64(vec![1.0, f64::NAN, 3.0, 4.0]).into(),
+        Data::F64(vec![0.0, 1.0, 2.0, 3.0]).into(),
+        Data::I64(vec![0, 3, 3, 10]).into(),
+        Values::new(Data::I32(vec![0, 1, 2, 3]), some),
+        Data::I32(vec![0, 5, 4, 6]).into(),
+    ];
+    let h = DatasetHandle::in_memory(ds, all, vec![None]).unwrap();
+    let set =
+        |index, start, step| h.set_time_override(tb, TimeOverride::Counted { index, start, step });
+    // By their number there is nothing to read.
+    set(None, 1.0, 0.5).unwrap();
+    assert_eq!(h.time(tb).unwrap(), TimeData::Uniform { start: 1.0, step: 0.5, len: 4 });
+    let is = h.dataset().time_base(tb).unwrap().clone();
+    assert!(is.sparse && is.confidence == Confidence::User && is.unit.label() == "s");
+    set(Some(index), 1.0, 0.5).unwrap();
+    assert_eq!(h.time_of(value).unwrap().to_vec(), [1.0, 2.5, 2.5, 6.0]);
+    h.dataset().validate().unwrap();
+    // What an index cannot be is said, with where.
+    let said = |index| {
+        set(Some(index), 0.0, 1.0).unwrap();
+        h.time(tb).unwrap_err().to_string()
+    };
+    assert_eq!(said(empty), "the index empty is empty in row 2");
+    assert_eq!(said(back), "the index back goes back in row 2: 4 after 5");
+    assert!(set(Some(numbers), 0.0, 1.0).unwrap_err().to_string().contains("4 integers"));
+    for (start, step) in [(0.0, 0.0), (0.0, -1.0), (f64::NAN, 1.0), (0.0, f64::INFINITY)] {
+        assert!(set(None, start, step).is_err(), "{start} {step}");
+    }
+    // Set in another way, or given back, nothing is left out any more.
+    h.set_time_override(tb, TimeOverride::Uniform { start: 0.0, step: 1.0 }).unwrap();
+    assert!(!h.dataset().time_base(tb).unwrap().sparse);
+    set(None, 0.0, 1.0).unwrap();
+    h.set_time_override(tb, TimeOverride::Reset).unwrap();
+    let is = h.dataset().time_base(tb).unwrap().clone();
+    assert!(!is.sparse && is.quantity == Quantity::Index && is.original.is_none());
+}
+
+#[test]
 fn overriding_with_another_series_invalidates_the_cached_time() {
     let (h, _) = handle();
     let tb = TimeBaseId(0);

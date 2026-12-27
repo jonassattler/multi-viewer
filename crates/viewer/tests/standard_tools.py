@@ -37,18 +37,25 @@ host = host_without_its_loop()
 names = (HERE.parent / "src/carbon.rs").read_text(encoding="utf-8")
 names = names.split("HIGHLIGHT_NAMES: [&str; MARKS] = [")[1].split("];")[0]
 host.COLORS = tuple(re.findall('"(.*?)"', names))
-sys.modules["multi_viewer"] = types.SimpleNamespace(Channel=host.Channel, progress=lambda *_: None)
+sys.modules["multi_viewer"] = types.SimpleNamespace(
+    Channel=host.Channel,
+    Channels=host.Channels,
+    evaluate=lambda text, names: host.Expression(np, str(text), names).value(),
+    progress=lambda *_: None,
+)
 
 
 class Series:
     """What a script is given, without a viewer."""
 
     kind = "series"
-    is_number, is_time, groups = True, False, ()
+    is_number, is_time, groups, left_out = True, False, (), {}
     at = host.Series.at
 
     def __init__(self, values, time=None, unit="V", name="Signal", time_unit="s", rate=1.0):
-        self.values = np.asarray(values, dtype=float)
+        self.values = np.asarray(values)
+        if self.values.dtype.kind in "biuf":
+            self.values = self.values.astype(float)
         self.time = np.arange(len(self.values)) / rate if time is None else np.asarray(time, float)
         self.unit, self.name, self.time_unit = unit, name, time_unit
         self._viewer = types.SimpleNamespace(np=np)
@@ -61,8 +68,17 @@ class Series:
         return len(self.values)
 
 
+def chosen(*series, aliases=None, paths=None):
+    """Series as a setting that lists some has them, each by its name or under a path of its own."""
+    names = paths or [s.name for s in series]
+    aliases = aliases or [""] * len(series)
+    return host.Chosen("series", list(series), names, aliases, ["/" + name for name in names])
+
+
 class File:
     """A file, or a group of it."""
+
+    kind = "file"
 
     def __init__(self, *series):
         self.series = series
@@ -82,7 +98,8 @@ def run(key, given, dataset=None, **settings):
     """What a tool makes of something, as the host takes it."""
     kind, name = key.split("/")
     folder = SCRIPTS / kind / "Standard Tools"
-    sys.modules.pop("_shared", None)
+    for shared in ("_shared", "_times"):
+        sys.modules.pop(shared, None)
     sys.path.insert(0, str(folder))
     try:
         script = load(folder / (name + ".py"), name)
@@ -92,11 +109,14 @@ def run(key, given, dataset=None, **settings):
         for k, v in settings.items():
             assert not isinstance(there[k], list) or v in there[k], "%s: no %r" % (key, v)
         more = {"dataset": dataset} if key.endswith("/formula") else {}
+        for name, first in firsts.items():
+            if isinstance(first, host.Channels):
+                firsts[name] = chosen(*[given] if isinstance(given, Series) else given.series)
         out = script.process(given, **dict(firsts, **settings), **more)
     finally:
         sys.path.remove(str(folder))
     checked = {
-        "timeseries": lambda: host.a_series(np, out, lambda: len(given)),
+        "timeseries": lambda: host.a_series(np, out, lambda: None if type(given) is File else len(given)),
         "analysis": lambda: host.an_analysis(np, out),
         "highlights": lambda: host.the_highlights(np, out),
         "kpi": lambda: host.the_kpis(np, out),
@@ -115,7 +135,7 @@ def same(a, b, within=1e-9):
 def wrong(says, key, *given, **settings):
     try:
         run(key, *given, **settings)
-    except ValueError as e:
+    except (ValueError, host.Mistake) as e:
         assert says in str(e), e
     else:
         raise AssertionError("%s took %s" % (key, settings))
@@ -547,6 +567,192 @@ def test_formula():
 # --- analyses ------------------------------------------------------------------------------------
 
 
+def test_hdf5_extract_compound():
+    key = "timeseries/hdf5_extract_compound"
+    inner = np.dtype([("c", "<f8"), ("d", "<i2", (2, 3)), ("name", "S8")])
+    some = np.zeros(5, dtype=[("a", inner), ("on", bool)])
+    some["a"]["c"], some["on"] = np.arange(5) / 4, [1, 0, 1, 1, 0]
+    some["a"]["d"][:, 1, 2] = [5, 4, 3, 2, 1]
+    series = Series(some)
+    same(run(key, series, path='["a", "c"]')["values"], np.arange(5) / 4)
+    for path in ("a.d.1.2", "a, d, 1, 2", "[a, d, 1, 2]", '"a", "d", 1, 2'):
+        same(run(key, series, path=path)["values"], [5, 4, 3, 2, 1])
+    dotted = Series(np.array([(1.5,), (2.5,)], dtype=[("a.b", [("c", "<f4")])]))
+    for path in ('["a.b", "c"]', "a.b, c"):
+        same(run(key, dotted, path=path)["values"], [1.5, 2.5])
+    same(run(key, series, path="on")["values"], [1, 0, 1, 1, 0])
+    wrong("There are: a.c (float64), a.d (int16[2][3]), a.name (text), on (bool)", key, series)
+    wrong("a.name is a text, and no number", key, series, path="a.name")
+    wrong("add a number from 0 to 2", key, series, path="a.d.1")
+    turned = Series([1 + 2j, 3 - 4j])
+    for name in ("r", "real"):
+        same(run(key, turned, path=name)["values"], [1, 3])
+    for name in ("i", "imag"):
+        same(run(key, turned, path=name)["values"], [2, -4])
+
+
+def test_expression():
+    key = "timeseries/expression"
+    speed = Series([1.0, 2, 3, 4], name="Speed")
+    torque = Series([10.0, 20, NAN, 40], name="Torque")
+    some = chosen(speed, torque, aliases=["", "m"], paths=["Engine/Speed", "Engine/Torque"])
+    # By its number, its alias, its name with the groups and without, and with all of them.
+    for of in ("series[1]", 'series["m"]', "m", 'series["Engine/Torque"]', "series['Torque']",
+               'series["/Engine/Torque"]', "series[-1]", "(np.sum(series, axis=0) - series[0])"):
+        out = run(key, File(speed), series=some, expression="series[0] * %s" % of)
+        same(out["values"], [10, 40, NAN, 160])
+        same(out["time"], speed.time)
+    out = run(key, speed, series=some, expression="np.where(\n  m > 15 and t < 3, m, 0)", unit=" kW ")
+    same(out["values"], [0, 20, 0, 0])
+    assert out["unit"] == "kW"
+    # Without a unit it is said that there is none, unless it is of what has none anyway.
+    assert run(key, speed, series=some)["unit"] == "1"
+    assert run(key, File(speed), series=some)["unit"] is None
+    same(run(key, speed, series=some, expression="np.nanmax(m)")["values"], [40] * 4)
+    wrong("complex numbers: take np.abs", key, speed, series=some, expression="1j * m")
+    wrong("gives 3 values for 4 points in time", key, speed, series=some, expression="np.diff(m)")
+    wrong("an array of 2 by 4 values", key, speed, series=some, expression="np.array(series)")
+    wrong("choose at least one series", key, speed, series=chosen())
+    # Two of the same name in two groups.
+    other = Series([5.0, 6, 7, 8], name="Speed")
+    both = chosen(speed, other, paths=["Front/Speed", "Rear/Speed"])
+    same(run(key, speed, series=both, expression='series["Rear/Speed"]')["values"], other.values)
+    wrong("'Speed' can be [0] Front/Speed and [1] Rear/Speed: use the number", key, speed,
+          series=both, expression='series["Speed"]')
+    wrong("no series here is called 'Middle': there are [0] Front/Speed, [1] Rear/Speed", key, speed,
+          series=both, expression='series["Middle"]')
+    wrong("there is no series [2]", key, speed, series=both, expression="series[2]")
+    # What is no number can be compared, and a field of a compound be taken.
+    state = Series(np.array(["idle", "drive", None, "drive"], dtype=object), name="State")
+    pair = np.zeros(4, dtype=[("a", [("b", "<f4")]), ("n", "<i4")])
+    pair["a"]["b"] = [4, 3, 2, 1]
+    odd = chosen(speed, state, Series(pair, name="Pair"), aliases=["v", "state", "p"])
+    same(run(key, speed, series=odd, expression='np.where(state == "drive", v, np.nan)')["values"],
+         [NAN, 2, NAN, 4])
+    same(run(key, speed, series=odd, expression='p["a"]["b"] + v')["values"], [5] * 4)
+    wrong("this gives no numbers", key, speed, series=odd, expression="state")
+    wrong('p["c"]'.replace('"', "'"), key, speed, series=odd, expression='p["c"]')
+
+
+def test_series_of_other_times():
+    key = "timeseries/expression"
+    a = Series([0.0, 10, 20, 30], [0, 1, 2, 3], name="a")
+    b = Series([1.0, 3, 5], [1, 2, 4], name="b")
+    two = {"series": chosen(a, b), "expression": "series[0] + series[1]"}
+    wrong("[0] a has 4 samples from 0 to 3, and [1] b has 3 samples from 1 to 4", key, a, **two)
+    ways = {
+        "shared points only": ([1, 2], [11, 23]),
+        "interpolate": ([0, 1, 2, 3], [NAN, 11, 23, 34]),
+        "previous value": ([0, 1, 2, 3], [NAN, 11, 23, 33]),
+        "nearest value": ([0, 1, 2, 3], [NAN, 11, 23, 33]),
+        "interpolate at all points": ([0, 1, 2, 3, 4], [NAN, 11, 23, 34, NAN]),
+    }
+    for times, (time, values) in ways.items():
+        out = run(key, a, times=times, **two)
+        same(out["time"], time)
+        same(out["values"], values)
+    for of in ("1", "b", "-1"):
+        out = run(key, a, times="interpolate", times_of=of, **two)
+        same(out["time"], [1, 2, 4])
+        same(out["values"], [11, 23, NAN])
+    # Clocks that are a little apart, and those that differ by a rounding alone.
+    c = Series([1.0, 2, 3, 4], [0.02, 1.01, 2.4, 2.98], name="c")
+    near = {"series": chosen(a, c), "expression": "series[0] + series[1]"}
+    wrong("different times", key, a, tolerance=0.01, **near)
+    out = run(key, a, times="shared points only", tolerance=0.05, **near)
+    same(out["time"], [0, 1, 3])
+    same(out["values"], [1, 12, 34])
+    d = Series(a.values, a.time + 1e-10, name="d")
+    same(run(key, a, series=chosen(a, d), expression="series[1]")["time"], a.time)
+    out = run(key, a, series=chosen(a, d, b), times="interpolate at all points")
+    assert len(out["time"]) == 5
+    far = {"series": chosen(a, Series([1.0], [99], name="f"))}
+    wrong("no point in time in common", key, a, times="shared points only", **far)
+    ms = {"series": chosen(a, Series([1.0], [99], name="f", time_unit="ms"))}
+    wrong("[0] a is over s and [1] f over ms", key, a, times="interpolate", **ms)
+    word = {"series": chosen(a, Series(np.array(["x", "y"], dtype=object), [0, 2], name="w")),
+            "expression": 'np.where(series[1] == "x", series[0], -1)'}
+    wrong("w: there is nothing between two texts", key, a, times="interpolate", **word)
+    same(run(key, a, times="previous value", **word)["values"], [0, 10, -1, -1])
+
+
+def test_an_expression_runs_nothing_but_numbers():
+    key = "timeseries/expression"
+    given = Series([1.0, 2, 3])
+    for text, says in {
+        "": "the expression is empty",
+        "series[0] +": "this is no expression",
+        "np.load('/etc/passwd')": "np.load cannot be used in an expression",
+        "np.lib.format.open_memmap('x')": "np.lib.format.open_memmap cannot be used",
+        "np.fromfile('x')": "np.fromfile cannot be used",
+        "series[0].tofile('x')": "cannot be in an expression",
+        "series[0].dump('x')": "cannot be in an expression",
+        "series[0].__class__": "cannot be in an expression",
+        "series.together('same')": "cannot be in an expression",
+        "series._chosen": "cannot be in an expression",
+        "np.__loader__": "np.__loader__ cannot be used",
+        "np.sum.__self__": "np.sum.__self__ cannot be used",
+        "np.sum(series[0], out=series[0])": "cannot be in an expression",
+        "np.sum(*[series[0]])": "cannot be in an expression",
+        "np.sum(**{})": "cannot be in an expression",
+        "__import__('os')": "__import__ is no function here",
+        "open('x')": "open is no function here",
+        "(lambda: 1)()": "cannot be in an expression",
+        "[x for x in series]": "cannot be in an expression",
+        "f'{series}'": "cannot be in an expression",
+        "'a' * 10 ** 9": "cannot be in an expression",
+        "1 if t[0] else 2": "write np.where",
+        "sqrt(series[0])": "sqrt is no function here: it is np.sqrt",
+        "speed * 2": "speed is not known: there are series[0] and so on, t, and np for numpy",
+        "np": "np is not a value",
+        "np.squrt(t)": "is it np.sqrt",
+        "t + np.zeros(2)": "t + np.zeros(2): operands could not be broadcast",
+    }.items():
+        wrong(says, key, given, expression=text)
+    # As large as it gets, it is a number at once.
+    assert np.isnan(run(key, given, expression="9 ** 9 ** 9 ** 9")["values"]).all()
+    for text, value in {
+        "max(t, 1)": [1, 1, 2],
+        "abs(-series[0])": [1, 2, 3],
+        "max(series[0]) - len(t)": [0, 0, 0],
+        "not series[0] > 2": [1, 1, 0],
+        "~(series[0] > 2) | (t == 2)": [1, 1, 1],
+        "1 < series[0] <= 2": [0, 1, 0],
+        "series[0].astype('int') % 2 == 0": [0, 1, 0],
+        "np.maximum.accumulate(-series[0])": [-1, -1, -1],
+        "series[0][::-1]": [3, 2, 1],
+        "np.linalg.norm([series[0], t], axis=0) ** 2": [1, 5, 13],
+        "np.abs(np.fft.fft(series[0]))[0]": [6, 6, 6],
+        "np.interp(t, [0, 2], [0, 1])": [0, 0.5, 1],
+        "np.polyval(np.polyfit(t, series[0], 1), t)": [1, 2, 3],
+        "0": [0, 0, 0],
+    }.items():
+        same(run(key, given, expression=text)["values"], value)
+
+
+def test_expression_over_another():
+    key = "analysis/expression"
+    speed = Series([3.0, 1, 2, NAN], name="Speed", unit="m/s")
+    force = Series([1.0, 2, 3, 4], name="Force", unit="N")
+    two = {"series": chosen(speed, force, aliases=["v", "f"])}
+    out = run(key, speed, **two)
+    same(out["x"], speed.time)
+    assert (out["x_label"], out["x_unit"], out["label"], out["unit"]) == ("Time", "s", "series[0]", None)
+    out = run(key, File(speed), x="v", y="v * f", show="points", x_unit="m/s", unit="W", **two)
+    same(out["y"], [3, 2, 6, NAN])
+    assert (out["x_label"], out["x_unit"], out["label"], out["unit"]) == ("v", "m/s", "v * f", "W")
+    assert host.an_analysis(np, out)[0]["shape"] == "points"
+    tone = {"series": chosen(sines((2, 50), rate=1000)), "x": "np.fft.rfftfreq(len(t), t[1] - t[0])",
+            "y": "np.abs(np.fft.rfft(series[0])) * 2 / len(t)", "x_unit": "Hz"}
+    out = run(key, speed, **tone)
+    top = np.argmax(out["y"])
+    same([out["x"][top], out["y"][top]], [50, 2], 1e-6)
+    same(run(key, speed, y="2.5", **two)["y"], [2.5] * 4)
+    wrong("x gives 4 values and y 3", key, speed, y="np.diff(f)", **two)
+    wrong("y gives complex numbers", key, speed, y="np.fft.fft(f)", **two)
+    wrong("y gives an array of 2 by 4 values", key, speed, y="np.array(series)", **two)
+
+
 def test_spectrum():
     key = "analysis/spectrum"
     tones = sines((3, 50), (1, 120), unit="m/s2")
@@ -710,9 +916,10 @@ def test_comparison():
 
 
 def test_what_folders_share_is_the_same():
-    """Each folder has a _shared.py of its own, so that it is whole without the others."""
+    """Each folder has a _shared.py of its own, so that it is whole without the others, and so with
+    what came later: a _shared.py that is there already is never written over."""
     texts = {}
-    for path in SCRIPTS.glob("*/Standard Tools/_shared.py"):
+    for path in SCRIPTS.glob("*/Standard Tools/_[a-z]*.py"):
         for part in re.split(r"\n\n\n", path.read_text(encoding="utf-8")):
             name = re.match(r"(?:def|class) (\w+)", part)
             if name:
@@ -732,8 +939,56 @@ def test_none_changes_what_it_is_given():
         settings = {"over": other} if name == "over_another" else {}
         if name in ("comparison", "correlation"):
             settings = {"other": other}
-        of_many = re.search(r'^INPUT = "(group|file)', path.read_text(encoding="utf-8"), re.MULTILINE)
+        if name == "hdf5_extract_compound":
+            given, settings = Series(given.values + 1j), {"path": "r"}
+            given.values.setflags(write=False)
+        text = path.read_text(encoding="utf-8")
+        of_many = re.search(r'^INPUT = "(series, )?(group|file)', text, re.MULTILINE)
         run("%s/%s" % (kind, name), File(given) if of_many else given, File(given), **settings)
+
+
+
+def test_the_guide_says_what_can_be_in_an_expression():
+    guide = (SCRIPTS / "EXPRESSIONS.md").read_text(encoding="utf-8")
+    examples, listed = guide.split("What there is:")
+    # Every function is in its table, and nothing else is.
+    called = set(re.findall(r"`np\.([a-z0-9_.]+)`", listed))
+    assert called == host.OF_NUMPY | host.NUMPY_VALUES, called ^ (host.OF_NUMPY | host.NUMPY_VALUES)
+    of_an_array = next(line for line in listed.splitlines() if line.startswith("| Of an array"))
+    methods = set(re.findall(r"`([a-z]+)`", of_an_array.split("methods")[1]))
+    assert methods == host.METHODS, methods ^ host.METHODS
+    assert set(re.findall(r"`a\.([A-Za-z]+)`", of_an_array)) == host.OF_ARRAYS
+    without = next(line for line in listed.splitlines() if line.startswith("| Without"))
+    assert set(re.findall(r"`([a-z]+)`", without)) == set(host.BARE)
+
+    # And its examples are worked out as they are written there.
+    t = np.arange(100.0) / 10
+    record = np.zeros(100, dtype=[("errors", [("count", "<i4")])])
+    names = {
+        "speed": t * 3,
+        "torque": t + 1,
+        "gear": np.round(t),
+        "ax": t,
+        "ay": -t,
+        "flow": t,
+        "Oil temp": t,
+        "Engine/Water": t,
+        "state": np.array(["Drive", None] * 50, dtype=object),
+        "status": record,
+        "z": t + 1j,
+    }
+    written = re.findall(r"^\| (`.+`) \| ", examples, re.MULTILINE)
+    written = [text for cell in written for text in re.findall(r"`([^`]+)`", cell)]
+    prose = ["np.diff(speed, prepend=speed[0])", "np.abs(np.fft.rfft(series[0]))"]
+    prose += ["np.fft.rfftfreq(len(t), t[1] - t[0])"]
+    assert all(text in examples for text in prose) and len(written) > 14, written
+    for text in written + prose + ['series[0].astype("int") & 4']:
+        numbers = "series[1:]" in text or "(series," in text
+        over = {k: v for k, v in names.items() if v.dtype.kind == "f"} if numbers else names
+        all_of_it = [Series(v, time=t) for v in over.values()]
+        both = chosen(*all_of_it, aliases=list(over), paths=list(over)).together()
+        value = np.asarray(host.Expression(np, text, both.variables()).value())
+        assert value.size >= 1 and value.dtype.kind in "bif", (text, value.dtype)
 
 
 if __name__ == "__main__":

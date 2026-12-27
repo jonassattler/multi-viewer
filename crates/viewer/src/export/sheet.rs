@@ -22,8 +22,8 @@ use egui::{
 use resvg::tiny_skia::{self, Path, PathBuilder, PathSegment, Pixmap, Transform};
 use resvg::usvg;
 
+use crate::lettering::{self, Face};
 use crate::tr;
-use crate::{carbon, lettering};
 
 /// A colour, and how much of it there is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -128,13 +128,12 @@ pub struct Sheet {
 
 /// The fonts a sheet's letters are taken from, kept from one sheet to the next.
 #[derive(Default)]
-pub struct Fonts(HashMap<FontFamily, Vec<Arc<dyn AsRef<[u8]> + Send + Sync>>>);
+pub struct Fonts(HashMap<FontFamily, Vec<Face>>);
 
 impl Fonts {
     pub fn letters(&mut self, text: &str, family: &FontFamily) -> Option<lettering::Lettering> {
-        let faces = self.0.entry(family.clone()).or_insert_with(|| carbon::faces(family));
-        let faces: Vec<&[u8]> = faces.iter().map(|f| (**f).as_ref()).collect();
-        lettering::letters(text, &faces)
+        let faces = self.0.entry(family.clone()).or_insert_with(|| Face::all(family));
+        lettering::letters(text, faces)
     }
 }
 
@@ -282,7 +281,8 @@ impl Sheet {
             | Shape::Band(_)
             | Shape::QuadraticBezier(_)
             | Shape::CubicBezier(_)
-            | Shape::Callback(_) => {}
+            | Shape::Callback(_)
+            | Shape::Clear(_) => {}
         }
     }
 
@@ -544,7 +544,7 @@ impl Sheet {
             let image = small.as_ref().unwrap_or(image);
             let [across, down] =
                 [to.width() / image.width() as f32, to.height() / image.height() as f32];
-            let [w, h] = image.size.map(|side| side as u32);
+            let [w, h] = image.resolution().map(|side| side as u32);
             let Some(pixels) = tiny_skia::PixmapRef::from_bytes(image.as_raw(), w, h) else {
                 continue;
             };
@@ -566,14 +566,14 @@ impl Sheet {
 
 /// An image with one pixel for each `n` by `n` of its own, of their mean colour.
 fn smaller(image: &ColorImage, n: usize) -> ColorImage {
-    let [w, h] = image.size.map(|side| side.div_ceil(n));
+    let [w, h] = image.resolution().map(|side| side.div_ceil(n));
     let one = |x: usize, y: usize| {
         let (rows, of) = (y * n..((y + 1) * n).min(image.height()), x * n..);
         let mut sum = [0u32; 4];
         let mut many = 0;
         for row in rows {
             let from = row * image.width();
-            for p in &image.pixels[from + of.start..from + (of.start + n).min(image.width())] {
+            for p in &image.pixels()[from + of.start..from + (of.start + n).min(image.width())] {
                 sum.iter_mut().zip(p.to_array()).for_each(|(sum, one)| *sum += u32::from(one));
                 many += 1;
             }
@@ -848,8 +848,8 @@ fn write_png(
 
 /// An image as a PNG, for an SVG that has it in it.
 fn png_of(image: &ColorImage) -> Vec<u8> {
-    let bytes: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
-    let size = image.size.map(|side| side as u32);
+    let bytes: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+    let size = image.resolution().map(|side| side as u32);
     write_png(size, png::ColorType::Rgba, &bytes, Extent::Pixels).unwrap_or_default()
 }
 
@@ -878,6 +878,7 @@ pub fn jpeg(map: &Pixmap, extent: Extent) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::carbon;
 
     const BLACK: Color32 = Color32::BLACK;
 
@@ -948,7 +949,7 @@ mod tests {
         }
         // Each of its own is one of the picture's, and what is beside it is the ground.
         let at = |x, y| map.pixel(x, y).map(|p| [p.red(), p.green(), p.blue()]).unwrap();
-        let first = image.pixels[0];
+        let first = image.pixels()[0];
         assert_eq!((at(19, 10), at(20, 10)), ([20, 60, 90], [first.r(), first.g(), first.b()]));
         assert_eq!(at(80, 40), [0, 0, 0]);
     }

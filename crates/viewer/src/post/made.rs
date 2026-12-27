@@ -29,6 +29,8 @@ use crate::units::{self, Measure};
 pub enum Shape {
     /// A line, whose x may turn back.
     Line,
+    /// The same samples with no line from one to the next.
+    Points,
     /// A count between every two edges, of which there is one more.
     Bins { edges: F64s },
     /// A value at every x of every y, a row for each y.
@@ -420,6 +422,7 @@ fn analysis(
             base.kind = TimeKind::Uniform { start: 0.0, step: 1.0 };
             (Shape::Grid { x, y, y_label, y_unit }, None)
         }
+        Some("points") => (Shape::Points, Some(next()?)),
         _ => (Shape::Line, Some(next()?)),
     };
     ds.time_bases[0] = base;

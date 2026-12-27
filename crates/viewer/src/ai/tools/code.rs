@@ -78,12 +78,16 @@ pub static TOOLS: &[Tool] = &[
                 - highlights: a list of {\"x\": time or (from, to), \"y\": value or (from, to), \
                 \"label\": \"short\", \"note\": \"longer\"}, with x or y or both. \"color\" only \
                 where colours tell kinds apart: a whole number, the same for all of a kind, a name \
-                as \"Dark Blue\" or \"#FF8800\". With INPUT = \"group\", \"file\" or \
-                \"group or file\" they are times, x alone, of all that is in it\n\
-                - timeseries: an array as long as series.values, or {\"values\", \"time\", \"unit\"}\n\
+                as \"Dark Blue\" or \"#FF8800\". Of a group or a file they are times, x alone\n\
+                - timeseries: an array as long as series.values, or {\"values\", \"time\", \"unit\"}, \
+                of a group or a file always with \"time\"\n\
                 - analysis: {\"x\", \"y\", \"x_label\", \"x_unit\", \"label\", \"unit\"}, or \
                 {\"edges\", \"counts\", ...}, or a heat map {\"x\", \"y\", \"z\", ...}\n\
                 - kpi: {\"Largest\": (12.5, \"km/h\"), ...}\n\
+                It runs on a series, or with INPUT = \"group\", \"file\", \"group or file\" or \
+                \"series, group or file\" on those. Values that are no numbers it gets with TAKES = \
+                \"text\", \"records\", \"complex\" or \"anything\". For a calculation with several \
+                series there is timeseries/Standard Tools/expression.\n\
                 how_to_write_scripts has the rest. Put what somebody may want to change into \
                 SETTINGS, and raise ValueError(\"...\") where it cannot be done.",
         input: || {

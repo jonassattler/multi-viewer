@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use tsio::OpenOptions;
+use tsmodel::records::{Kind, Layout, Number};
 use tsmodel::{
     Confidence, DType, Data, Dataset, DatasetHandle, GroupId, Item, MetaValue, Quantity, SeriesId,
     SeriesInfo, TimeKind,
@@ -55,6 +56,60 @@ fn times(h: &DatasetHandle, path: &str) -> Vec<f64> {
     h.time_of(id(&h.dataset(), path)).unwrap().to_vec()
 }
 
+/// Whether the bytes of a value are what h5py reads, a field of a record by its name.
+fn equal_to(layout: &Layout, bytes: &[u8], want: &Value) -> bool {
+    assert_eq!(bytes.len(), layout.size);
+    let bits = |b: &[u8], big: bool| {
+        let add = |n: u64, b: &u8| n << 8 | u64::from(*b);
+        if big {
+            b.iter().fold(0, add)
+        } else {
+            b.iter().rev().fold(0, add)
+        }
+    };
+    let float = |b: &[u8], big| match b.len() {
+        4 => f64::from(f32::from_bits(bits(b, big) as u32)),
+        8 => f64::from_bits(bits(b, big)),
+        n => panic!("a number of {n} bytes"),
+    };
+    match &layout.kind {
+        Kind::Number { of, big } => match of {
+            Number::Bool => want.as_bool() == Some(bytes[0] != 0),
+            Number::Float => want.as_f64() == Some(float(bytes, *big)),
+            Number::Unsigned => want.as_u64() == Some(bits(bytes, *big)),
+            Number::Signed => {
+                let unused = 64 - 8 * bytes.len();
+                want.as_i64() == Some((bits(bytes, *big) << unused) as i64 >> unused)
+            }
+            Number::Complex => {
+                let (re, im) = bytes.split_at(bytes.len() / 2);
+                want == &Value::from(vec![float(re, *big), float(im, *big)])
+            }
+        },
+        Kind::Text => want.as_str().unwrap().as_bytes() == bytes.split(|&b| b == 0).next().unwrap(),
+        Kind::Bytes => {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            want.as_str() == Some(&hex)
+        }
+        Kind::Record(fields) => {
+            let read = fields.iter().filter(|f| f.of.size > 0);
+            assert_eq!(read.clone().count(), want.as_object().unwrap().len(), "{layout}");
+            read.clone().all(|f| equal_to(&f.of, &bytes[f.at..][..f.of.size], &want[&f.name]))
+        }
+        Kind::Array(sizes, of) => {
+            let mut wanted = vec![want];
+            for &n in sizes {
+                let inner = wanted.into_iter().flat_map(|v| v.as_array().unwrap());
+                wanted = inner.collect();
+                assert_eq!(wanted.len() % n, 0);
+            }
+            let got: Vec<&[u8]> = bytes.chunks_exact(of.size).collect();
+            got.len() == wanted.len() && got.iter().zip(wanted).all(|(b, w)| equal_to(of, b, w))
+        }
+        Kind::Elsewhere(_) => panic!("it has no bytes"),
+    }
+}
+
 fn same(got: &Data, i: usize, want: &Value, what: &str) {
     let number = |v: &Value| match v {
         Value::String(s) => s.parse::<f64>().unwrap(),
@@ -74,6 +129,7 @@ fn same(got: &Data, i: usize, want: &Value, what: &str) {
             equal(v[i][0].into(), number(&want[0])) && equal(v[i][1].into(), number(&want[1]))
         }
         Data::C64(v) => equal(v[i][0], number(&want[0])) && equal(v[i][1], number(&want[1])),
+        Data::Record(r) => equal_to(r.layout(), r.get(i), want),
         other => equal(other.get_f64(i).unwrap(), number(want)),
     };
     assert!(ok, "{what}[{i}]: {} but h5py reads {want}", got.format(i));
@@ -165,12 +221,59 @@ fn groups_times_and_units_are_found() {
         // What is not listed is accounted for.
         let shapes = ds.groups.iter().find(|g| g.name == "shapes").unwrap();
         let MetaValue::Text(text) = &shapes.metadata["not listed"] else { panic!() };
-        assert_eq!(text, "3 datasets of several dimensions, 1 table of records, 1 single value");
+        assert_eq!(text, "3 datasets of several dimensions, 1 single value");
         assert_eq!(ds.metadata["Operator"], MetaValue::Text("tester".into()));
         let gains = MetaValue::List(vec![0.1.into(), 0.5.into()]);
         assert_eq!(ds.metadata["gains"], gains);
         assert!(ds.warnings.is_empty(), "{:?}", ds.warnings);
     }
+}
+
+#[test]
+fn compounds_are_records_of_their_fields() {
+    let h = compare("compounds");
+    let ds = h.dataset();
+    let of = |path: &str| ds.series(id(&ds, path)).unwrap();
+    for path in ["/nested", "/mixed", "/arrays", "/elsewhere", "/virtual"] {
+        assert_eq!(of(path).dtype, DType::Record, "{path}");
+        assert!(!of(path).dtype.is_plottable());
+        assert_eq!(time_path(&ds, path).as_deref(), Some("/time"));
+    }
+    // A complex number is one of them that has a name of its own, and is not one number either.
+    assert_eq!(of("/complex").dtype, DType::C64);
+    assert!(!of("/complex").dtype.is_plottable());
+    let layout = |path: &str| {
+        let values = h.series(id(&ds, path)).unwrap();
+        let Data::Record(records) = &values.data else { panic!("{path}") };
+        (records.layout().to_string(), records.format(2))
+    };
+    let (is, third) = layout("/nested");
+    assert_eq!(is, "{a: {b: {c: float64, d: int16}, n: uint8}, ok: bool}");
+    assert_eq!(third, "{a: {b: {c: 0.5, d: -3}, n: 2}, ok: true}");
+    // What numpy has no type for, or another one on other machines, is made one that it has.
+    let (is, _) = layout("/mixed");
+    assert_eq!(
+        is,
+        "{tag: text, half: float32, single: float32, double: float64, long: float64, \
+         count: uint32, z: complex128, small: complex64, raw: bytes, gear: int16}"
+    );
+    let (is, third) = layout("/arrays");
+    assert_eq!(is, "{list: int32[3], grid: float64[2, 3], points: {x: float32, half: float32}[2]}");
+    assert!(third.starts_with("{list: [2, 102, 202], grid: [0, 2, 4, 6, 8, 10], "), "{third}");
+    // What is elsewhere in the file is named, and leaves the others as they are.
+    let (is, third) = layout("/elsewhere");
+    assert_eq!(
+        is,
+        "{text: text of variable length, value: float64, of: reference, \
+         ragged: list of variable length}"
+    );
+    assert_eq!(
+        third,
+        "{text: (text of variable length), value: 4, of: (reference), \
+         ragged: (list of variable length)}"
+    );
+    // One of nothing else is no series.
+    assert_eq!(ds.metadata["not listed"].to_string(), "1 dataset of another kind");
 }
 
 #[test]

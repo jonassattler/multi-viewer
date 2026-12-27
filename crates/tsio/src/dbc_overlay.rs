@@ -358,6 +358,7 @@ pub fn apply_dbc(
                         quantity: frame_tb.quantity,
                         unit: frame_tb.unit.clone(),
                         confidence: frame_tb.confidence,
+                        sparse: false,
                         note: Some(format!(
                             "times of the {group_name} frames in {}",
                             frame_tb.name

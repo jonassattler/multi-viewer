@@ -1056,6 +1056,45 @@ fn several_of_something_are_a_list_or_a_text() {
 }
 
 #[test]
+fn an_expression_is_of_the_series_that_are_listed() {
+    let Some(mut rig) = with_examples("expression", Api::OpenAi) else { return };
+    let file = rig.open("geo/decimal_degrees.mf4");
+    let (speed, whole) = (rig.find(file, "VehicleSpeed"), file.to_string());
+    let script = "timeseries/Standard Tools/expression";
+    let run = |on: &str, series: Value, expression: &str| json!({"script": script, "on": [on], "settings": {"series": series, "expression": expression}});
+    let scripts = rig.call("list_scripts", json!({"kind": "timeseries"})).unwrap().to_string();
+    assert!(scripts.contains("a series, a group or a file"), "{scripts}");
+    assert!(scripts.contains("a list of ids of series of the same file"), "{scripts}");
+    let listed = |rig: &Rig| {
+        let d = rig.app.post.results.last().unwrap();
+        assert!(d.failure.is_none(), "{:?}", d.failure);
+        post::chosen::list_of(&d.settings["series"]).unwrap()
+    };
+    // By an id, by several, with an alias or without.
+    let v = json!([{"id": id(speed), "alias": "v"}]);
+    rig.call("run_script", run(&whole, v, "2 * v")).unwrap();
+    let all = listed(&rig);
+    assert_eq!((all[0].series, all[0].alias.as_str()), (Some(speed.series), "v"));
+    rig.call("run_script", run(&whole, json!(id(speed)), "3 * series[0]")).unwrap();
+    assert_eq!(listed(&rig)[0].series, Some(speed.series));
+    // On a series that itself is the first, unless it is said otherwise.
+    rig.call("run_script", json!({"script": script, "on": [id(speed)]})).unwrap();
+    assert_eq!(listed(&rig)[0].series, None);
+    rig.call("run_script", run(&id(speed), json!([id(speed)]), "t")).unwrap();
+    assert_eq!(listed(&rig)[0].series, None);
+    let n = rig.app.post.results.len();
+    let other = rig.open("hdf5/compounds.h5");
+    let foreign = id(rig.find(other, "value"));
+    for (series, says) in [(json!([foreign]), "same file"), (json!(["9:9"]), "9:9")] {
+        let why = rig.call("run_script", run(&whole, series, "t")).unwrap_err();
+        assert!(why.contains(says), "{why}");
+    }
+    assert_eq!(rig.app.post.results.len(), n);
+    let why = rig.call("run_script", run(&whole, json!([id(speed)]), "np.load('x')")).unwrap_err();
+    assert!(why.contains("np.load cannot be used in an expression"), "{why}");
+}
+
+#[test]
 fn results_are_changed_and_removed() {
     let Some(mut rig) = with_examples("results", Api::OpenAi) else { return };
     let file = rig.open("geo/decimal_degrees.mf4");
@@ -2097,8 +2136,8 @@ fn what_is_written_is_in_a_strip_across_the_foot_of_the_chat() {
     let close = rig.app.ai.last.close.unwrap();
     let one = strip(&rig);
     assert_eq!((one.right(), one.width()), (close.right(), 400.0), "from edge to edge");
-    // The status line is under it, and nothing else.
-    assert_eq!(one.bottom(), 900.0 - 24.0);
+    // There is nothing under it.
+    assert_eq!(one.bottom(), 900.0);
     // It grows upwards with what is written, but not over all that was said.
     let tall = |rig: &mut Rig, lines: usize| {
         rig.app.ai.input = vec!["a line"; lines].join("\n");

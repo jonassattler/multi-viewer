@@ -18,10 +18,15 @@ rng = np.random.default_rng(11)
 
 
 def plain(v):
-    """A JSON-safe value: NaN and infinities as text, bytes as text, complex as a pair."""
+    """A JSON-safe value: NaN and infinities as text, bytes as text, complex as a pair, a record as a
+    dict of those of its fields that are read."""
     if isinstance(v, bytes):
         return v.decode("utf-8", "replace")
-    if isinstance(v, (np.void,)):
+    if isinstance(v, np.ndarray):
+        return [plain(one) for one in v]
+    if isinstance(v, np.void) and v.dtype.names:
+        return {name: plain(v[name]) for name in v.dtype.names if readable(v.dtype[name])}
+    if isinstance(v, np.void):
         return bytes(v).hex()
     if isinstance(v, (complex, np.complexfloating)):
         return [float(v.real), float(v.imag)]
@@ -32,6 +37,13 @@ def plain(v):
     if isinstance(v, float) and not np.isfinite(v):
         return str(v)
     return v
+
+
+def readable(t):
+    """Whether a field of a compound type is read: not one whose values are elsewhere in the file."""
+    if t.subdtype:
+        return readable(t.subdtype[0])
+    return not t.names and t.kind != "O" or any(readable(t[n]) for n in t.names or ())
 
 
 def series(f):
@@ -60,7 +72,7 @@ def series(f):
                 item.id.read(h5py.h5s.ALL, h5py.h5s.ALL, v, h5py.h5t.NATIVE_INT64)
                 out[here] = {"type": "integer", "values": v.tolist()}
                 continue
-            if t.names and t.names != ("r", "i"):
+            if t.names and not any(readable(t[n]) for n in t.names):
                 continue
             if t.subdtype or h5py.check_ref_dtype(t) or h5py.check_vlen_dtype(t) not in (None, str, bytes):
                 continue
@@ -162,6 +174,54 @@ def types(f):
         d = h5py.h5d.create(f.id, name.encode(), t, space)
         v = (np.arange(n) * 50 - (1000 if sign else 0)).astype("i4")
         d.write(h5py.h5s.ALL, h5py.h5s.ALL, v, h5py.h5t.NATIVE_INT32)
+
+
+def compounds(f):
+    """Records of fields, one within the other."""
+    n = 30
+    k = np.arange(n)
+    f["time"] = k * 0.5
+    f["time"].attrs["unit"] = "s"
+    # Three levels, and the names of the example in scripts/README.md.
+    c = np.dtype([("c", "f8"), ("d", "i2")])
+    b = np.dtype([("b", c), ("n", "u1")])
+    v = np.zeros(n, dtype=[("a", b), ("ok", "?")])
+    v["a"]["b"]["c"], v["a"]["b"]["d"], v["a"]["n"], v["ok"] = k * 0.25, k - 5, k, k % 2 == 0
+    f["nested"] = v
+    # As a compiler of C lays it out, and with every kind of number.
+    v = np.zeros(n, dtype=np.dtype([
+        ("tag", "S6"), ("half", "f2"), ("single", ">f4"), ("double", "f8"), ("long", "longdouble"),
+        ("count", ">u4"), ("z", "c16"), ("small", "c8"), ("raw", "V3"),
+        ("gear", h5py.enum_dtype({"P": -1, "N": 0, "D": 4}, basetype="i2")),
+    ], align=True))
+    v["tag"] = [b"left", b"", b"right!"] * 10
+    v["half"], v["single"], v["double"], v["long"] = k * 0.5, k * 1.5, k / 3, k - 0.5
+    v["count"], v["z"], v["small"], v["gear"] = k * 1000, k * (1 - 2j), k * 1j, [-1, 0, 4] * 10
+    v["raw"] = [bytes([i, 0, 255]) for i in range(n)]
+    f.create_dataset("mixed", data=v, chunks=(7,), compression="gzip")
+    # Arrays as fields: of numbers, of two dimensions, and of records.
+    point = np.dtype([("x", "f4"), ("half", "f2")])
+    v = np.zeros(n, dtype=[("list", "i4", (3,)), ("grid", "f8", (2, 3)), ("points", point, (2,))])
+    v["list"], v["grid"] = k[:, None] + [0, 100, 200], k[:, None, None] * np.arange(6.0).reshape(2, 3)
+    v["points"]["x"], v["points"]["half"] = k[:, None] + [0.0, 0.5], k[:, None] * [1, -1]
+    f["arrays"] = v
+    # Some of them elsewhere in the file, and a column of MATLAB's shape.
+    v = np.zeros((n, 1), dtype=[
+        ("text", h5py.string_dtype()), ("value", "f8"), ("of", h5py.ref_dtype),
+        ("ragged", h5py.vlen_dtype("i4")),
+    ])
+    for i in range(n):
+        v[i, 0] = ("text", i * 2.0, f["time"].ref, np.arange(i % 3, dtype="i4"))
+    f["elsewhere"] = v
+    f.create_dataset("only_elsewhere", (n,), dtype=[("of", h5py.ref_dtype)])
+    f.create_dataset("text", data=[["idle", "drive", "größer"][i % 3] for i in k], dtype=h5py.string_dtype())
+    f["complex"] = k * (3 + 4j)
+    f["value"] = k * 1.0
+    # Half of it from one dataset, half from another, and nothing between them.
+    layout = h5py.VirtualLayout((n,), dtype=f["nested"].dtype)
+    layout[:10] = h5py.VirtualSource(f["nested"])[:10]
+    layout[20:] = h5py.VirtualSource(f["nested"])[20:]
+    f.create_virtual_dataset("virtual", layout)
 
 
 def storage(f):
@@ -385,6 +445,7 @@ def main():
     write("runs", runs)
     write("runs_latest", runs, libver="latest")
     write("types", types)
+    write("compounds", compounds)
     write("storage", storage)
     write("storage_v114", storage, libver=("earliest", "v114"))
     write("user_block", lambda f: f.create_dataset("x", data=np.arange(5.0)), userblock_size=1024)

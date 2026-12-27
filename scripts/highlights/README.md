@@ -15,6 +15,7 @@ it is made for:
 | `INPUT = "group"` | A [group of a file](#of-a-group-or-a-file) with all that is in it, such as one run of several |
 | `INPUT = "file"` | A whole file |
 | `INPUT = "group or file"` | Either of these two |
+| `INPUT = "series, group or file"` | Any of the three. Of a series its highlights can have a `"y"`. |
 
 ```python
 # highlights/standstill.py

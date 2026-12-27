@@ -1,21 +1,19 @@
 //! What is around the panels: the header at the top -- Carbon's UI shell header, Gray
-//! 100 in either theme, which is the window's title bar too -- the window's edges, the status
-//! line at the bottom, and the badges that tell file formats apart.
+//! 100 in either theme, which is the window's title bar too -- the window's edges, and the badges
+//! that tell file formats apart.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use egui::{CornerRadius, Rect, RichText, Sense, Ui, Vec2, ViewportCommand};
+use egui::{CornerRadius, Rect, Sense, Ui, Vec2, ViewportCommand};
 
-use crate::app::{Action, App, SeriesData};
-use crate::carbon::{self, Checkbox, Hint, Icon, Severity, Tag, Tokens};
+use crate::app::{Action, App};
+use crate::carbon::{self, Checkbox, Hint, Icon, Tag, Tokens};
 use crate::controls;
-use crate::files::{name_of, FileKind, Status};
+use crate::files::{name_of, FileKind};
 use crate::names::Name;
 use crate::plot_settings;
 use crate::settings::{Recent, Theme};
 use crate::tab::Tab;
-use crate::text;
 use crate::tr;
 use crate::units;
 use crate::watermark::{self, Watermark};
@@ -177,7 +175,7 @@ fn resize_at(window: Rect, p: egui::Pos2) -> Option<egui::ResizeDirection> {
     })
 }
 
-/// Whether the window has a line around it: not where it fills the screen.
+/// Whether the window can be made larger by its edges: not where it fills the screen.
 fn has_edges(ui: &Ui) -> bool {
     !ui.input(|i| {
         let v = i.viewport();
@@ -185,21 +183,13 @@ fn has_edges(ui: &Ui) -> bool {
     })
 }
 
-/// What of `rect` is within that line, which is drawn over everything else.
-pub fn within_edges(ui: &Ui, rect: Rect) -> Rect {
-    let window = ui.ctx().content_rect();
-    rect.intersect(if has_edges(ui) { window.shrink(1.0) } else { window })
-}
-
-/// The window's edges, which a window manager would draw and resize it by: a line around it,
-/// and a strip that takes the press. Drawn last, so that the strip is over the panels.
+/// The window's edges, which a window manager would resize it by: a strip that takes the press, and
+/// nothing that is seen. Last, so that the strip is over the panels.
 pub fn window_edges(ui: &mut Ui, app: &mut App) {
     if !has_edges(ui) {
         return;
     }
     let window = ui.ctx().content_rect();
-    let line = egui::Stroke::new(1.0, carbon::of(ui).border_subtle_01);
-    ui.painter().rect_stroke(window, CornerRadius::ZERO, line, egui::StrokeKind::Inside);
     let strips = [
         Rect::from_min_max(window.min, egui::pos2(window.right(), window.top() + EDGE)),
         Rect::from_min_max(egui::pos2(window.left(), window.bottom() - EDGE), window.max),
@@ -579,111 +569,6 @@ impl Default for Last {
 /// be taken back.
 pub fn close_button(ui: &mut Ui, rect: Rect, id: egui::Id, hint: &str) -> egui::Response {
     carbon::danger_icon_button_at(ui, rect, id, Icon::Close).hint(hint)
-}
-
-/// A notice's icon and text, in a line.
-/// A notice on one line, which is shortened where it is too long for `room`.
-fn notice(ui: &mut Ui, text: &str, error: bool, room: f32, t: &Tokens) {
-    let severity = if error { Severity::Error } else { Severity::Info };
-    let (colour, icon, inner) = severity.look(t);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-        carbon::paint_filled(ui.painter(), r, icon, colour, inner);
-        ui.set_max_width((room - 22.0).max(40.0));
-        let text = RichText::new(text).size(carbon::LABEL).color(t.text_primary);
-        ui.add(egui::Label::new(text).truncate().show_tooltip_when_elided(false));
-    });
-}
-
-/// How much there is, plotted and in memory, as the status bar has it at its right.
-fn counts(ui: &Ui, app: &App) -> Arc<egui::Galley> {
-    let made = app.post.results.iter().filter_map(|d| d.handle.as_ref());
-    let cached: usize = app
-        .files
-        .iter()
-        .filter_map(|f| f.handle.as_ref())
-        .chain(made)
-        .map(|h| h.cache_bytes())
-        .sum();
-    let shown = match app.on_kpis() {
-        true => tr!("chrome-status-kpis", n = app.kpi.pages.plotted().len()),
-        false => tr!("chrome-status-plotted", n = app.plotted_here().len()),
-    };
-    let (files, cached) = (app.files.len(), text::bytes(cached as u64));
-    let counts = tr!("chrome-status-counts", files = files, shown = shown, cached = cached);
-    let ink = carbon::of(ui).text_secondary;
-    ui.painter().layout_job(carbon::numbers_in(&counts, carbon::LABEL, ink))
-}
-
-pub fn status_bar(ui: &mut Ui, app: &mut App) {
-    let t = carbon::of(ui);
-    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        let busy = app.jobs.loud();
-        let opening: Vec<String> = app
-            .files
-            .iter()
-            .filter(|f| matches!(f.status, Status::Opening | Status::Loading) || f.dbc_busy)
-            .map(|f| f.name())
-            .collect();
-        let found: usize = app
-            .files
-            .iter()
-            .filter(|f| f.status == Status::Opening)
-            .map(|f| f.progress.found())
-            .sum();
-        let reading = app.data.values().filter(|d| matches!(d, SeriesData::Loading)).count();
-        let running = app.python_does();
-        let maps = app.maps.says();
-        if busy > 0 {
-            ui.add(carbon::spinner(ui, 12.0));
-            let text = match &running {
-                _ if !opening.is_empty() => {
-                    let found = match found {
-                        0 => String::new(),
-                        n => tr!("chrome-status-found", n = n),
-                    };
-                    tr!("chrome-status-reading", files = opening.join(", "), found = found)
-                }
-                Some(text) => text.clone(),
-                None if maps.is_some() => maps.unwrap_or_default(),
-                None if reading == 1 => tr!("chrome-status-reading-one").to_owned(),
-                None if reading > 1 => tr!("chrome-status-reading-many", reading = reading),
-                None if app.export.doing.is_some() => app.export.doing.clone().unwrap_or_default(),
-                None => tr!("chrome-status-reading-any").to_owned(),
-            };
-            let label = ui.label(RichText::new(text).size(carbon::LABEL).color(t.text_secondary));
-            if running.is_some() {
-                crate::post::ui::queue_popover(label, app);
-                // A link: a button is as tall as this line, and would move the plots.
-                let stop = ui.link(RichText::new(tr!("chrome-status-stop")).size(carbon::LABEL));
-                app.post.last.stop = Some(stop.rect);
-                if stop.hint(tr!("chrome-status-stop.hint")).clicked() {
-                    app.act(Action::StopScripts);
-                }
-            }
-            ui.add_space(12.0);
-        }
-        let counts = counts(ui, app);
-        if let Some(last) = app.notices.last().cloned() {
-            // The counts at the right and the button after it have their place, however long it is.
-            let room = ui.available_width() - counts.size().x - 48.0;
-            ui.scope(|ui| notice(ui, &last.text, last.error, room, t)).response.hint_ui(|ui| {
-                for n in app.notices.iter().rev().take(20) {
-                    notice(ui, &n.text, n.error, f32::INFINITY, t);
-                }
-            });
-            if carbon::icon_button(ui, Icon::Close, 20.0)
-                .hint(tr!("chrome-status-dismiss"))
-                .clicked()
-            {
-                app.notices.clear();
-            }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(counts).hint(tr!("chrome-status.hint"));
-        });
-    });
 }
 
 /// The letter of a format's badge and the format's name.

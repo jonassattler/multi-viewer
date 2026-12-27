@@ -24,7 +24,7 @@ use crate::i18n::{self, Spoken};
 use crate::kpi::table::{self, By, Reference, Shown, Sorted};
 use crate::layout::{Arrangement, Dragged, GroupMode, ItemId, Target};
 use crate::names::Named;
-use crate::post::{self, Changed, MadeOf, Order, Range, Registry, Script, ScriptKind};
+use crate::post::{self, chosen, Changed, MadeOf, Order, Range, Registry, Script, ScriptKind};
 use crate::style::{Interp, Marks};
 use crate::tab::Tab;
 use crate::tr;
@@ -216,10 +216,14 @@ pub static TOOLS: &[Tool] = &[
         input: || {
             Fields::none()
                 .need("script", text("Its key, as highlights/Standard Tools/peaks"))
-                .need("on", texts("Id of what it runs on, as [\"1:12\"]; or several, and it runs on each"))
+                .need("on", texts(
+                    "Id of what it runs on, as [\"1:12\"]; or several, and it runs on each by itself. \
+                     Where a setting lists the series, one is enough: the first of them, or their file",
+                ))
                 .may("settings", object(
                     "What is set of it by name, as {\"limit\": 20}; the rest is as usual. A setting \
-                     that is a series takes its id",
+                     that is a series takes its id, and one that is several a list of ids or of \
+                     {\"id\", \"alias\"}",
                 ))
                 .may("range", one_of(RANGE, &RANGES))
                 .may("from", number(FROM))
@@ -1188,10 +1192,45 @@ fn settings_of(
                 let of = app.info(key).map(|s| s.name.clone()).unwrap_or_default();
                 post::channel(key.series, &of)
             }
+            post::Kind::Channels => {
+                let all: Vec<Value> = match v {
+                    Value::Array(all) => all.clone(),
+                    Value::String(ids) => ids.split(',').map(|id| json!(id.trim())).collect(),
+                    one => vec![one.clone()],
+                };
+                let one = |v: &Value| series_listed(app, source, setting, name, v);
+                chosen::list(&all.iter().map(one).collect::<Result<Vec<_>, _>>()?)
+            }
         };
         out.insert(setting.name.clone(), value);
     }
     Ok(out)
+}
+
+/// One of the series a setting lists: its id, or {"id", "alias"}.
+fn series_listed(
+    app: &App,
+    source: MadeOf,
+    setting: &post::Setting,
+    name: &str,
+    given: &Value,
+) -> Result<chosen::Listed, String> {
+    let id = given.get("id").unwrap_or(given);
+    let key = series_of(app, &post::said(id))?;
+    let id = id_of(key);
+    let own = source == key.into();
+    if !own && key.file != app.root(source.file()) {
+        return Err(format!("\"{name}\" has to be of the same file, and {id} is not"));
+    }
+    if !app.info(key).is_some_and(|s| setting.fits(s)) {
+        return Err(format!("\"{name}\" cannot be {id}: the script does not take such values"));
+    }
+    let listed = app.listed(source, (!own).then_some(key.series));
+    let mut listed = listed.ok_or_else(|| format!("{id} is not there any more"))?;
+    if let Some(alias) = given.get("alias").and_then(Value::as_str) {
+        listed.alias = alias.trim().to_owned();
+    }
+    Ok(listed)
 }
 
 fn range_of(input: &Input) -> Result<Option<Range>, String> {

@@ -96,6 +96,29 @@ def main():
         }
     )
     dump("pyarrow_types", t, compression="lz4", use_dictionary=False)
+    skipped()
+
+
+def skipped():
+    """Samples that were left out: with an empty row each, and with an index that goes on."""
+    n = 200
+    # Every channel has a value only now and then, never two rows after one another.
+    every = lambda k, off: [i % k == off for i in range(n)]
+    slow, fast = every(10, 3), every(2, 0)
+    t = pa.table(
+        {
+            "slow": pa.array([i / 10 if there else None for i, there in enumerate(slow)], pa.float64()),
+            "fast": pa.array([i * i if there else None for i, there in enumerate(fast)], pa.int32()),
+            "text": pa.array([f"row {i}" if i % 3 == 0 else None for i in range(n)]),
+        }
+    )
+    dump("empty_rows", t, compression="snappy")
+    # What is empty in all channels is not in the file at all.
+    index = [i for i in range(n) if slow[i] or fast[i]]
+    kept = t.take(index).append_column("index", pa.array(index, pa.int64()))
+    broken = pa.array([None if i == 6 else i for i in index], pa.int32())
+    back = pa.array([1 if i == 6 else i for i in index], pa.int32())
+    dump("index_with_gaps", kept.append_column("broken", broken).append_column("back", back))
 
 
 if __name__ == "__main__":

@@ -271,7 +271,7 @@ impl Window {
     /// What is shown, once it is there.
     pub fn previewed(&self) -> Option<Vec2> {
         let settled = !self.preview.drawing && self.preview.failure.is_none();
-        self.preview.image.as_ref().filter(|_| settled).map(|i| i.size_vec2())
+        self.preview.image.as_ref().filter(|_| settled).map(|i| i.resolution_vec2())
     }
 }
 
@@ -1022,7 +1022,7 @@ fn picture(ui: &mut Ui, window: &mut Window, geom: &mut Geom, height: f32) {
                 chequered(p, rect);
             }
             // While another is drawn the last one is shown, in the shape that has.
-            let was = image.size_vec2();
+            let was = image.resolution_vec2();
             let fits = (rect.width() / was.x).min(rect.height() / was.y);
             let at = Rect::from_center_size(rect.center(), was * fits);
             let at = if (at.size() - rect.size()).length() < 2.0 { rect } else { at };

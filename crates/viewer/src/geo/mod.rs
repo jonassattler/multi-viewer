@@ -41,6 +41,7 @@ use crate::colourmap::{ColourMap, Scheme};
 use crate::files::{FileId, Jobs, Msg, SeriesKey};
 use crate::i18n;
 use crate::names::Name;
+use crate::post;
 use crate::tab::Tab;
 use crate::text;
 use crate::tr;
@@ -328,8 +329,11 @@ impl App {
     /// The time a series has, of the file it is in or was made from in the end: what a script
     /// makes of a series was recorded where that was.
     pub fn time_of(&self, key: SeriesKey) -> Option<(FileId, TimeBaseId)> {
-        let root = self.root_series(key)?;
-        Some((root.file, self.info(root)?.time_base))
+        match self.root_of(key.into()) {
+            post::MadeOf::Series(root) => Some((root.file, self.info(root)?.time_base)),
+            // Of a group it is where all of that was, if it has one time.
+            root => Some((root.file(), self.common_time(root)?)),
+        }
     }
 
     /// The channels that say where a file was at one of its times.

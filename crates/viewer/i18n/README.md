@@ -5,14 +5,14 @@ a file for each part of the app. They are in the executable. English is the one 
 what another one lacks is said in English.
 
 A message is in the file that its id begins with: `map-open-folder` is in `map.ftl`. In the code it is
-`tr!("map-open-folder")`, and `tr!("chrome-status-kpis", n = 3)` where something is put into it. What explains it
+`tr!("map-open-folder")`, and `tr!("toast-more", n = 3)` where something is put into it. What explains it
 under the pointer is its attribute `.hint`.
 
 ```ftl
-chrome-status-kpis =
+toast-more =
         { $n ->
-            [one] 1 KPI result
-           *[other] {$n} KPI results
+            [one] 1 more message
+           *[other] {$n} more messages
         }
 ```
 

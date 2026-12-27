@@ -2,8 +2,11 @@
 //! a series.
 //!
 //! - **One-dimensional** is also N×1 and 1×N, the only way MATLAB stores a vector. Datasets
-//!   of more dimensions, single values and tables of records are not listed; the group and
-//!   the file say how many there are.
+//!   of more dimensions and single values are not listed; the group and the file say how many
+//!   there are.
+//! - **Compound types** make a series of records, which is for the scripts: which of its fields
+//!   is meant nobody but the user knows. A field that is a reference or of a variable length is
+//!   not read, and the others are.
 //! - **Time** is a one-dimensional dataset called "Time" (in any capitalisation) with as many
 //!   values as the series, looked for in the series' group, then in the one above, and so on
 //!   to the root ([`time`]). Failing that, one named like a time (`t`, `timestamp`, …) is

@@ -248,6 +248,7 @@ fn time_base(mdf: &Mdf, g: usize, base: &[Option<usize>], name: &str) -> TimeBas
                 quantity,
                 unit: Unit::from_raw(&ch.unit),
                 confidence,
+                sparse: false,
                 note: Some(format!("{note}{remote}")),
                 source: 0,
                 original: None,
@@ -611,6 +612,7 @@ fn fit(data: Data, n: usize) -> Data {
         Data::C64(v) => Data::C64(resize(v, n, [f64::NAN; 2])),
         Data::Str(a) => Data::Str(var(a, n)),
         Data::Bytes(a) => Data::Bytes(var(a, n)),
+        Data::Record(_) => unreachable!("MDF has no records of values"),
     }
 }
 

@@ -4,7 +4,8 @@ A script in this folder makes something whose x axis is not that of the plots ov
 histogram or a heat map. It is listed in magenta and plotted in the *Analysis* tab.
 
 [How a script is written](../README.md) says what it declares and what it is given. With
-`INPUT = "analysis"` or `"any"` it can go on with what another analysis made.
+`INPUT = "analysis"` or `"any"` it can go on with what another analysis made, and with `"group"` or
+`"file"` look at all that is in there.
 
 ## A line
 
@@ -36,6 +37,7 @@ def process(series, points):
 | | |
 |---|---|
 | `"x"`, `"y"` | As many of one as of the other. Required. The x may go back: a line of one series over another does. NaN leaves a gap. |
+| `"style"` | `"points"` for the points alone, with no line from one to the next. It is `"line"` unless it says so. |
 
 ## A histogram
 
@@ -118,6 +120,7 @@ key is an error.
 | | |
 |---|---|
 | `correlation.py` | How alike two series are when one is shifted in time, which says how late it is |
+| `expression.py` | [An expression over another](../EXPRESSIONS.md), both in Python and of several series of a group or a file: as a line or as points |
 | `histogram.py` | How often there are which values: as samples, as a share or as time, summed up if one wants |
 | `over_another.py` | The series over another one: as a line, as the mean of each bin, or as a heat map |
 | `spectrogram.py` | How the frequencies change over time, as a heat map |

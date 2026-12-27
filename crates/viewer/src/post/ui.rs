@@ -13,11 +13,12 @@ use tsmodel::SeriesId;
 
 use super::browse::{self, Browse};
 use super::derived::check_job;
+use super::listing;
 use super::python::Stopper;
 use super::source::{scripts_in, Source};
 use super::{
     channel, channel_of, default_folder, default_python, said, Config, Failure, Hello, Kind,
-    MadeOf, Order, PostSettings, Range, Registry, Script, ScriptKind, Setting,
+    MadeOf, Order, PostSettings, Range, Registry, Script, ScriptKind, Setting, ValueKind,
 };
 use crate::ai::label;
 use crate::app::{Action, App};
@@ -49,7 +50,7 @@ pub struct Last {
     pub fields: Vec<(String, Rect)>,
     pub options: Vec<(String, Rect)>,
     pub reset: Option<Rect>,
-    /// The status line's Stop.
+    /// The Stop of the card that says what is being done.
     pub stop: Option<Rect>,
     pub dialog: Option<Geom>,
     /// What can be added to the row of the tree that is selected, and the dialog that starts it.
@@ -134,23 +135,27 @@ pub fn kind_heading(ui: &mut Ui, kind: ScriptKind) {
 
 /// What is said where there are no scripts for something: whether there are none at all, and
 /// where they would have to be.
-fn no_scripts(app: &App) -> String {
+fn no_scripts(app: &App, source: MadeOf) -> String {
+    let holds = source.series().and_then(|key| app.info(key)).map(|s| ValueKind::of(s.dtype));
     if app.post.scripts().is_empty() {
         let folders = ScriptKind::ALL.map(ScriptKind::folder);
         let [first @ .., last] = &folders;
         tr!("post-none", folders = first.join(", "), last = last)
+    } else if let Some(holds) = holds.filter(|holds| *holds != ValueKind::Numbers) {
+        let takes = format!("TAKES = \"{}\"", holds.name());
+        tr!("post-none-takes", dtype = holds.title(), takes = takes)
     } else {
         tr!("post-none-fits").to_owned()
     }
 }
 
 /// The same where only those of a category are asked for.
-pub(super) fn none_of(app: &App, only: Option<ScriptKind>) -> String {
+pub(super) fn none_of(app: &App, source: MadeOf, only: Option<ScriptKind>) -> String {
     match only {
         Some(kind) if app.post.scripts().iter().all(|s| s.kind != kind) => {
             tr!("post-none-in", folder = kind.folder())
         }
-        _ => no_scripts(app),
+        _ => no_scripts(app, source),
     }
 }
 
@@ -217,7 +222,7 @@ pub fn script_menu(
         Registry::Loaded(_) if scripts.is_empty() => {
             carbon::in_menu(ui, |ui| {
                 ui.set_max_width(MENU_W);
-                say(ui, &none_of(app, only));
+                say(ui, &none_of(app, source, only));
             });
             if item(ui, tr!("post-add-standard"))
                 .hint(tr!("post-into", folder = app.settings.post.folder().display()))
@@ -335,6 +340,10 @@ impl Scripts<'_> {
                         let order = Order::new(self.source, &s.key);
                         Action::AddOrders(self.app.orders_for_all(&order))
                     }
+                    // Of a group nobody knows yet which series are meant.
+                    _ if self.app.has_to_choose(self.source, s) => {
+                        Action::DeriveDialogWith(self.source, s.key.clone())
+                    }
                     _ => Action::AddResult(self.source, s.key.clone()),
                 });
                 ui.close();
@@ -372,8 +381,10 @@ pub fn remove_button(ui: &mut Ui, app: &mut App, rect: Rect, id: FileId) {
 /// The menu of settings: how wide its names and its fields are.
 const NAME_W: f32 = 120.0;
 pub(super) const FIELD_W: f32 = 160.0;
+/// A text can be longer than any other value, as an expression is: its field takes what room there is.
+const TEXT_W: f32 = 280.0;
 /// How wide a list of series is at least: their names are longer than most fields.
-const CHANNELS_W: f32 = 280.0;
+pub(super) const CHANNELS_W: f32 = 280.0;
 
 /// The times that a script on `source` is given, and what they were set to, if they were: all there
 /// are, or some, for which there is a slider under the list and a field for either end. Where all of
@@ -572,7 +583,9 @@ pub fn settings_fields(
     let mut done = None;
     carbon::in_menu(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-        ui.set_width(NAME_W + 8.0 + FIELD_W);
+        // What works on a list of series has long names in it, and often an expression.
+        let lists = settings.iter().any(|s| s.kind == Kind::Channels);
+        ui.set_width(NAME_W + 8.0 + if lists { TEXT_W } else { FIELD_W });
         ui.label(RichText::new(name.as_str()).font(carbon::semibold(carbon::BODY)));
         for s in settings.iter() {
             let now = set.get(&s.name).unwrap_or(&s.default);
@@ -668,6 +681,7 @@ fn channel_field(
     app: &App,
     salt: impl Hash + Debug,
     source: MadeOf,
+    setting: &Setting,
     now: &Value,
     options: &mut Vec<(String, Rect)>,
 ) -> (Rect, Option<Value>) {
@@ -702,7 +716,7 @@ fn channel_field(
             let all = app.dataset(file).into_iter().flat_map(|ds| &ds.series);
             let found = all.filter(|s| {
                 Some(s.id) != own
-                    && s.dtype.is_plottable()
+                    && setting.fits(s)
                     && (pattern.is_empty() || app.finds(&pattern, of(s.id), &s.name))
             });
             let series = Arc::new(found.map(|s| s.id).collect::<Vec<_>>());
@@ -735,8 +749,8 @@ fn channel_field(
 }
 
 /// A setting: its name and its field, of the kind its default says, for a script on `source`, or
-/// only to be seen where there is none. Where the field is, and what it was set to, if it was. What an open list of series offers goes
-/// into `options`.
+/// only to be seen where there is none. Where the field is, and what it was set to, if it was. What
+/// an open list of series offers goes into `options`.
 pub fn field(
     ui: &mut Ui,
     app: &App,
@@ -747,6 +761,9 @@ pub fn field(
     options: &mut Vec<(String, Rect)>,
 ) -> (Rect, Option<Value>) {
     let size = vec2(FIELD_W, 24.0);
+    if let (Kind::Channels, Some(source)) = (&s.kind, source) {
+        return listing::field(ui, app, (id, &s.name), source, (s, now), options);
+    }
     ui.horizontal(|ui| {
         let called = field_name(ui, &s.title);
         if !s.description.is_empty() {
@@ -758,7 +775,7 @@ pub fn field(
         };
         match &s.kind {
             Kind::Channel(like) => match source {
-                Some(source) => channel_field(ui, app, (id, &s.name), source, now, options),
+                Some(source) => channel_field(ui, app, (id, &s.name), source, s, now, options),
                 // What it is depends on the file. It is looked for by this.
                 None => {
                     let like = tr!("post-like", name = crate::text::quoted(like.clone()));
@@ -766,6 +783,14 @@ pub fn field(
                     (field.width(FIELD_W).show(ui, |_| {}).rect, None)
                 }
             },
+            // Which there are depends on what the script is run on.
+            Kind::Channels => {
+                let field = carbon::Dropdown::new(
+                    ("post channels of none", id, &s.name),
+                    tr!("post-pick-series"),
+                );
+                (field.width(FIELD_W).show(ui, |_| {}).rect, None)
+            }
             Kind::Bool => {
                 let mut on = now.as_bool().unwrap_or_default();
                 let response = carbon::checkbox(ui, &mut on, "");
@@ -789,6 +814,7 @@ pub fn field(
                 // Kept apart while it is written: the script is run once that is done.
                 let edit = Id::unique(("post text", id, &s.name));
                 let mut text = ui.data(|d| d.get_temp::<String>(edit)).unwrap_or_else(|| said(now));
+                let size = vec2(ui.available_width().clamp(FIELD_W, TEXT_W), size.y);
                 let response = carbon::text_field(ui, &mut text, edit, "", size);
                 let done = response.lost_focus();
                 if response.has_focus() {
