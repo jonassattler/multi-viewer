@@ -344,7 +344,8 @@ pub fn field(
         .height(rect.height())
         .pad(FIELD_PAD)
         .font(carbon::LABEL);
-    let (shown, picked) = pick(&mut ui, field, rect, ways, now, Plots::Of(app, item), seen);
+    let (shown, picked) =
+        pick(&mut ui, field, (rect, FIELD_PAD), ways, now, Plots::Of(app, item), seen);
     let [name, what] = ways.says(now);
     shown.hint(match ways.part_of(now) {
         Some(part) => tr!("analysis-arrange.hint", part = part.label(), name = name, what = what),
@@ -364,9 +365,8 @@ pub fn field_of_dialog(
 ) -> Rect {
     let rect = Rect::from_min_size(ui.cursor().min, size);
     let says = beside_drawing(ways.label(*now), carbon::BODY);
-    let field =
-        Dropdown::new(("groups are", ways), says).width(size.x).height(size.y).pad(FIELD_PAD);
-    let (shown, picked) = pick(ui, field, rect, ways, *now, Plots::Any(palette), seen);
+    let field = Dropdown::new(("groups are", ways), says).width(size.x).height(size.y).pad(PAD);
+    let (shown, picked) = pick(ui, field, (rect, PAD), ways, *now, Plots::Any(palette), seen);
     let rect = shown.rect;
     shown.hint(ways.says(*now)[1]);
     *now = picked.unwrap_or(*now);
@@ -383,12 +383,12 @@ fn beside_drawing(says: &str, font: f32) -> LayoutJob {
     job
 }
 
-/// Such a field, which is at `rect`, with the list and the drawing of what it is at; and what was
-/// picked in that.
+/// Such a field, which is at `rect` and has what is in it inset by `pad`, with the list and the
+/// drawing of what it is at; and what was picked in that.
 fn pick(
     ui: &mut Ui,
     field: Dropdown,
-    rect: Rect,
+    (rect, pad): (Rect, f32),
     ways: Ways,
     now: Arrangement,
     plots: Plots,
@@ -430,7 +430,7 @@ fn pick(
             ink,
         );
     });
-    let at = Pos2::new(shown.rect.left() + FIELD_PAD, shown.rect.center().y - SMALL.y / 2.0);
+    let at = Pos2::new(shown.rect.left() + pad, shown.rect.center().y - SMALL.y / 2.0);
     draw(ui.painter(), Rect::from_min_size(at, SMALL), now, inks);
     (shown, picked)
 }

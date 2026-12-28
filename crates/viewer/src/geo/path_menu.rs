@@ -20,6 +20,7 @@ use crate::colourmap::{self, Swatch};
 use crate::files::SeriesKey;
 use crate::search::Pattern;
 use crate::tr;
+use crate::typeahead::{self, Best, Keys};
 
 /// How wide the list of the series to add is, and how tall it gets and one of them is.
 const LIST_W: f32 = 300.0;
@@ -166,11 +167,18 @@ fn add(
 ) {
     ui.set_width(LIST_W);
     ui.spacing_mut().item_spacing.y = 0.0;
-    let search =
-        carbon::search(ui, &mut find.query, "series query", tr!("map-search-series"), 32.0);
-    seen.push((tr!("map-search-series").to_owned(), search.rect));
+    carbon::on_layer(ui);
     let now = ui.ctx().cumulative_frame_nr();
-    if std::mem::replace(&mut find.open, now) + 1 < now {
+    let fresh = std::mem::replace(&mut find.open, now) + 1 < now;
+    let id = Id::unique("series to add");
+    if fresh {
+        typeahead::forget(ui, id);
+    }
+    let mut keys = Keys::take(ui, id);
+    let hint = tr!("map-search-series");
+    let search = keys.search(ui, &mut find.query, "series query", hint, 32.0);
+    seen.push((hint.to_owned(), search.rect));
+    if fresh {
         search.request_focus();
     }
     let of = ListOf {
@@ -192,11 +200,17 @@ fn add(
         };
         carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, says)));
     }
+    let pattern = Pattern::new(&find.query, false);
+    let is_series = |i: usize| matches!(list[i], Row::Series(_));
+    let lit = keys.over(ui, &find.query, list.len(), Best::First, is_series);
+    if let Some(Row::Series(key)) = lit.chosen.map(|i| list[i]) {
+        acts.push(Action::AddToMap(vec![key]));
+    }
     ui.spacing_mut().button_padding.x = carbon::MENU_INSET;
     ui.spacing_mut().interact_size.y = ROW_H;
     egui::ScrollArea::vertical().max_height(LIST_H).id_salt("series to add").show(ui, |ui| {
         ui.set_min_width(LIST_W);
-        carbon::long_list(ui, list.len(), |ui, i| {
+        typeahead::rows(ui, list.len(), &lit, |ui, i, lit| {
             let key = match list[i] {
                 Row::Heading(says) => {
                     let (rect, _) =
@@ -211,21 +225,21 @@ fn add(
             };
             let Some(ds) = app.dataset(key.file) else { return };
             let name = dialog::said(app, ds, key.file, key.series);
-            let font = carbon::sans(carbon::BODY);
-            let mut job = name.job_on(&font, Color32::PLACEHOLDER, carbon::of(ui).layer_01);
+            let (kind, marks) = app.found_as(&pattern, key, &name);
+            let mut job = typeahead::job(ui, &name, &marks, carbon::BODY);
             // The dot of its plot is where its name would begin.
             let dot = app.swatch(key).filter(|_| app.pane.model.contains(key));
             if let (Some(_), Some(first)) = (dot, job.sections.first_mut()) {
                 first.leading_space = 16.0;
             }
-            let mut picked = None;
-            let option = carbon::option(ui, &mut picked, Some(key), job);
+            let kind = (!pattern.is_empty()).then_some(kind);
+            let option = typeahead::suggestion(ui, job, kind, lit);
             if let Some(dot) = dot {
                 let at = option.rect.left_center() + egui::vec2(carbon::MENU_INSET + 4.0, 0.0);
                 dot.dot(ui.painter(), at, 4.0);
             }
             seen.push((name.text().to_owned(), option.rect));
-            if picked == Some(key) {
+            if option.clicked() {
                 acts.push(Action::AddToMap(vec![key]));
             }
         });

@@ -2,10 +2,15 @@
 //! seen, each with its time. What the plots show of it is cut from that by those times, so that it
 //! need not be made again for as long as their window moves.
 
-use tsmodel::Track;
+use std::ops::Range;
+
+use egui::Pos2;
+use tsmodel::{Drawn, Track};
 
 /// A line is nowhere farther than so many points from the path it is of.
 const FLAT: f64 = 0.05;
+/// The same of what is around what is highlighted, which is wider than the path that it is over.
+const FLAT_AROUND: f64 = 0.15;
 /// Where it is broken.
 const NOWHERE: [f64; 2] = [f64::NAN; 2];
 
@@ -15,6 +20,8 @@ pub struct Line {
     pub at: Vec<[f64; 2]>,
     /// When it was at each; where it is broken, when it was at the one before.
     time: Vec<f64>,
+    /// As far as it is there, `[x0, x1, y0, y1]`, in what the places of the path are given in.
+    pub area: [f64; 4],
 }
 
 /// Where the places of a path are on a map, and how large it is there.
@@ -31,15 +38,33 @@ impl Line {
         track: &Track,
         area: [f64; 4],
         fine: f64,
-        map: &OnMap<impl Fn([f64; 2]) -> [f64; 2]>,
+        map: &OnMap<impl Fn([f64; 2]) -> [f64; 2] + Sync>,
     ) -> Line {
         let drawn = track.timed(track.times(), area, fine);
+        // One place more than its part is in each: they begin where the ones before them end.
+        let ends = ends(&drawn.time);
+        let parts: Vec<Range<usize>> =
+            ends.windows(2).map(|w| w[0]..(w[1] + 1).min(drawn.time.len())).collect();
+        let mut lines =
+            tsmodel::parallel_map(&parts, |part| Line::of(&drawn, part.clone(), map)).into_iter();
+        let mut line = lines.next().unwrap_or_default();
+        for next in lines {
+            line.at.extend_from_slice(&next.at[1..]);
+            line.time.extend_from_slice(&next.time[1..]);
+        }
+        line.area = area;
+        line
+    }
+
+    /// That of some of the places that a path is drawn with.
+    fn of(drawn: &Drawn, those: Range<usize>, map: &OnMap<impl Fn([f64; 2]) -> [f64; 2]>) -> Line {
         let mut line = Line::default();
         // Which stay is found by where they would be on a map that is as large everywhere as it is
         // where it is the largest: to have each of them on the map as it is takes far longer.
         let mut bends = Bends::new();
         let [sx, sy] = map.scale;
-        for ((&x, &y), &time) in drawn.x.iter().zip(&drawn.y).zip(&drawn.time) {
+        for i in those {
+            let (x, y, time) = (drawn.x[i], drawn.y[i], drawn.time[i]);
             if time.is_nan() {
                 if let Some(at) = bends.end() {
                     line.put((map.place)([at.x / sx, at.y / sy]), at.time);
@@ -62,6 +87,23 @@ impl Line {
         self.time.push(time);
     }
 
+    /// When it was at each of its places; where it is broken, when it was at the one before.
+    pub fn times(&self) -> &[f64] {
+        &self.time
+    }
+
+    /// Which of its places are between two times: from the first of them to the one after the last.
+    pub fn places(&self, [a, b]: [f64; 2]) -> (usize, usize) {
+        let from = self.time.partition_point(|&t| t < a);
+        (from, self.time.partition_point(|&t| t <= b).max(from))
+    }
+
+    /// Whether it goes on from the place before the `i`th to that.
+    pub fn goes(&self, i: usize) -> bool {
+        let is = |i: usize| self.at.get(i).is_some_and(|at| !at[0].is_nan());
+        i > 0 && is(i - 1) && is(i)
+    }
+
     /// What of it is between two times. It begins and ends right there: `place` is where it was
     /// at a time.
     pub fn between(
@@ -81,19 +123,40 @@ impl Line {
         if a.is_nan() || b.is_nan() || a > b {
             return Vec::new();
         }
-        let from = self.time.partition_point(|&t| t < a);
-        let to = self.time.partition_point(|&t| t <= b).max(from);
-        // Whether the line goes on from the one before a place to that.
-        let goes = |i: usize| {
-            let is = |i: usize| self.at.get(i).is_some_and(|at| !at[0].is_nan());
-            i > 0 && is(i - 1) && is(i)
-        };
+        let (from, to) = self.places([a, b]);
         let there = |t: f64| Some((place(t)?, t));
-        let start = Some(a).filter(|_| goes(from)).and_then(there);
-        let end = Some(b).filter(|_| goes(to)).and_then(there);
+        let start = self.goes(from).then_some(a).and_then(there);
+        let end = self.goes(to).then_some(b).and_then(there);
         let between = self.at[from..to].iter().copied().zip(self.time[from..to].iter().copied());
         start.into_iter().chain(between).chain(end).collect()
     }
+}
+
+/// No more of the places that what is around a line goes through on the screen than can be seen
+/// there. Where a position is noise about as large as [`FLAT`] the line has nearly all of them.
+pub(super) fn thinned(run: &[Pos2]) -> Vec<Pos2> {
+    let mut bends = Bends::new();
+    let by = FLAT_AROUND / FLAT;
+    let point = |at: Passed| Pos2::new((at.x * by) as f32, (at.y * by) as f32);
+    let passed = |at: &Pos2| Passed { x: f64::from(at.x) / by, y: f64::from(at.y) / by, time: 0.0 };
+    let mut out: Vec<Pos2> = run.iter().filter_map(|at| bends.to(passed(at))).map(point).collect();
+    out.extend(bends.end().map(point));
+    out
+}
+
+/// Where so many places are cut into parts, for each to be made on a thread of its own: at places
+/// that the path goes on through. Few of them are one part.
+fn ends(time: &[f64]) -> Vec<usize> {
+    /// As many as one thread is done with in about a millisecond.
+    const PART: usize = 40_000;
+    let n = time.len();
+    let parts = (n / PART).clamp(1, tsmodel::reader_threads());
+    let goes = |i: &usize| !time[*i - 1].is_nan() && !time[*i].is_nan();
+    let cut = |k: usize| (k * (n / parts)..n).find(goes);
+    let mut ends: Vec<usize> = std::iter::once(0).chain((1..parts).filter_map(cut)).collect();
+    ends.push(n);
+    ends.dedup();
+    ends
 }
 
 /// A place a path came by, in points, and when.
@@ -229,6 +292,25 @@ mod tests {
         let most = (0..20_000).step_by(7).map(|i| off(&line.at, at(i))).fold(0.0, f64::max);
         assert!(most <= FLAT * 1.001, "{most}");
         assert_eq!((line.at[0], line.at[line.at.len() - 1]), (at(0), at(19_999)));
+    }
+
+    #[test]
+    fn what_is_around_a_line_that_shakes_has_far_fewer_places_and_is_as_near_as_can_be_seen() {
+        // As much as a line is not to be off itself, so that it has to have most of it.
+        let at = |i: usize| {
+            let shakes = 0.07 * ((i * 7919) % 101) as f64 / 101.0;
+            [i as f64 * 0.2, 40.0 * (i as f64 * 0.002).sin() + shakes]
+        };
+        let line = line(&track((0..10_000).map(at)));
+        let run: Vec<Pos2> =
+            line.at.iter().map(|at| Pos2::new(at[0] as f32, at[1] as f32)).collect();
+        let few = thinned(&run);
+        assert!(few.len() * 4 < run.len(), "{} of {}", few.len(), run.len());
+        assert_eq!((few[0], few[few.len() - 1]), (run[0], run[run.len() - 1]));
+        let few: Vec<_> = few.iter().map(|at| [f64::from(at.x), f64::from(at.y)]).collect();
+        let most = line.at.iter().step_by(3).map(|&at| off(&few, at)).fold(0.0, f64::max);
+        assert!(most <= FLAT_AROUND * 1.01, "{most}");
+        assert!(thinned(&[]).is_empty() && thinned(&run[..1]).len() == 1);
     }
 
     #[test]

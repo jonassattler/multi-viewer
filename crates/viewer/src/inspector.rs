@@ -827,14 +827,18 @@ fn transform(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     });
     (app.inspector.resets, app.inspector.convert) = (resets, convert);
     ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         let reset = Button::ghost(tr!("info-reset-all")).size(Size::Xs);
         let converted = conv.enabled && converts;
         if ui.add_enabled(!t.is_identity() || converted, reset).clicked() {
             t = Transform::default();
             conv.enabled = false;
         }
-        carbon::helper(ui, tr!("info-order"));
+        // All its lines are beside the button.
+        ui.vertical(|ui| {
+            ui.add_space(4.0);
+            carbon::helper(ui, tr!("info-order"));
+        });
     });
     if !t.shift.is_finite() || !t.offset.is_finite() || !t.scale.is_finite() {
         t = before;

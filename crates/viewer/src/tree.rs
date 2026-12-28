@@ -39,6 +39,7 @@ use crate::tr;
 use crate::units::{self, QuantityFilter};
 
 pub mod inverted;
+pub mod suggest;
 
 use inverted::{Called, Picked};
 
@@ -82,6 +83,8 @@ pub struct Filters {
     /// nothing could be read out of.
     pub quantity: Option<QuantityFilter>,
     pub file: Option<FileId>,
+    /// Only what is in this group, or in one of those in it.
+    pub group: Option<(FileId, GroupId)>,
     pub case_sensitive: bool,
     /// Match the comment and the unit as well as the name.
     pub search_comments: bool,
@@ -101,6 +104,7 @@ impl Filters {
         self.unit.is_some()
             || self.quantity.is_some()
             || self.file.is_some()
+            || self.group.is_some()
             || self.only_plotted
             || self.only_unclear
             || self.hide_unplottable
@@ -226,6 +230,8 @@ pub struct Carried {
 #[derive(Default)]
 pub struct TreeState {
     pub search: String,
+    /// What the search suggests while something is typed.
+    pub suggest: suggest::Suggest,
     pub filters: Filters,
     /// What the user opened or closed by hand; forgotten when the search changes, so the
     /// automatic rule applies again.
@@ -272,6 +278,11 @@ pub struct TreeState {
 pub struct Drawn {
     /// The first line: the search.
     pub head: Option<Rect>,
+    /// What egui knows its field by, and what that suggests: what it is, its name, and its row.
+    pub search: Option<egui::Id>,
+    pub suggested: Vec<(crate::typeahead::Kind, String, Rect)>,
+    /// What the list is limited to, and the × that takes that off.
+    pub limits: Vec<(crate::typeahead::Kind, Rect)>,
     /// The row that opens what else it goes by, and in that whether aliases are searched.
     pub options: Option<Rect>,
     pub by_alias: Option<Rect>,
@@ -389,18 +400,27 @@ impl TreeState {
         // What was made by scripts matches as a series does, and then keeps what it is under in
         // the list, matching or not. It is found by its name here and by its source's.
         let places = Places::of(files, results);
+        let within = Within::of(f, files);
+        let mut matching = suggest::Matches::default();
         let elsewhere = |d: &&Derived| places.under(d.id) != Some(d.source);
         let elsewhere: HashSet<FileId> = results.iter().filter(elsewhere).map(|d| d.id).collect();
         let mut marks: HashMap<FileId, Marks> = HashMap::new();
         for d in results {
             let up = |id: &FileId| places.under(*id).map(MadeOf::file);
-            let root = std::iter::successors(Some(d.id), up).last().unwrap_or(d.id);
+            let ways: Vec<FileId> = std::iter::successors(Some(d.id), up).collect();
+            let root = ways.last().copied().unwrap_or(d.id);
+            // What of its file it is under in the end.
+            let of = ways.iter().rev().find_map(|id| places.under(*id));
             let s = &d.dataset.series[0];
             let unit = assigned.get(&d.key()).unwrap_or(&s.unit);
             let passes = f.file.is_none_or(|id| id == root)
+                && within.as_ref().is_none_or(|w| of.is_some_and(|of| w.has(files, of)))
                 && passes(f, &d.dataset, s, d.key(), unit, plotted, d.handle.is_some());
             let found = passes.then(|| {
                 let alias = aliases.of(Named::Series(d.key()));
+                if !pattern.is_empty() && Name::found(&pattern, alias, &s.name, by_alias) {
+                    matching.offer(&pattern, alias.filter(|_| by_alias), &s.name);
+                }
                 Name::find(&pattern, alias, &listed_as(d, &elsewhere), by_alias).or_else(|| {
                     let whole = pattern.matches(&s.name) || besides(&pattern, f, s);
                     whole.then(Vec::new)
@@ -419,7 +439,8 @@ impl TreeState {
         // What matches, file by file.
         let mut found: Vec<(FileId, Hits)> = Vec::new();
         for file in files {
-            if f.file.is_some_and(|id| id != file.id) {
+            let limit = f.file.or(within.as_ref().map(|w| w.file));
+            if limit.is_some_and(|id| id != file.id) {
                 continue;
             }
             let Some(ds) = &file.dataset else {
@@ -428,27 +449,49 @@ impl TreeState {
             };
             // In parallel where there are many: a file may hold hundreds of thousands, and
             // they are gone through with every key typed.
-            let parts: Vec<(&[SeriesInfo], OnceLock<Hits>)> =
+            type Part<'a> = (&'a [SeriesInfo], OnceLock<(Hits, suggest::Matches)>);
+            let parts: Vec<Part<'_>> =
                 ds.series.chunks(AT_ONCE).map(|part| (part, OnceLock::new())).collect();
             tsmodel::parallel(&parts, |(part, out)| {
                 let mut hits = Vec::new();
+                let mut matching = suggest::Matches::default();
                 for s in *part {
                     let key = SeriesKey { file: file.id, series: s.id };
                     let unit = assigned.get(&key).unwrap_or(&s.unit);
                     let alias = aliases.of(Named::Series(key));
-                    let named = || Name::found(&pattern, alias, &s.name, by_alias);
-                    let matched = passes(f, ds, s, key, unit, plotted, true)
-                        && (named() || besides(&pattern, f, s));
+                    let passes = within.as_ref().is_none_or(|w| w.holds(s))
+                        && passes(f, ds, s, key, unit, plotted, true);
+                    let named = passes && Name::found(&pattern, alias, &s.name, by_alias);
+                    if named && !pattern.is_empty() {
+                        matching.offer(&pattern, alias.filter(|_| by_alias), &s.name);
+                    }
+                    let matched = named || (passes && besides(&pattern, f, s));
                     if matched || made.contains_key(&key.into()) {
                         let selectable = matched && s.dtype.is_plottable() && !s.is_master;
                         hits.push(Hit { series: s.id, matched, selectable });
                     }
                 }
-                let _ = out.set(hits);
+                let _ = out.set((hits, matching));
             });
-            let hits = parts.into_iter().filter_map(|(_, out)| out.into_inner()).flatten();
-            found.push((file.id, hits.collect()));
+            let mut hits = Vec::new();
+            for (part, more) in parts.into_iter().filter_map(|(_, out)| out.into_inner()) {
+                hits.extend(part);
+                matching.and(more);
+            }
+            found.push((file.id, hits));
         }
+        self.suggest.list = match pattern.is_empty() {
+            true => Vec::new(),
+            false => {
+                let listed: Vec<&OpenFile> = files
+                    .iter()
+                    .filter(|file| found.iter().any(|(id, _)| *id == file.id))
+                    .collect();
+                let groups = within.as_ref().map(|w| &w.groups);
+                let aliases = by_alias.then_some(aliases);
+                matching.best(&pattern, &self.search, &listed, groups, aliases)
+            }
+        };
         self.matches += found.iter().flat_map(|(_, h)| h).filter(|h| h.matched).count();
         self.selectable = Vec::new();
         for (file, hits) in &found {
@@ -760,6 +803,51 @@ fn select_made(out: &mut Vec<SeriesKey>, made: &Made, key: SeriesKey) {
     }
 }
 
+/// The group the list is limited to, and those in it.
+struct Within {
+    file: FileId,
+    groups: HashSet<GroupId>,
+}
+
+impl Within {
+    fn of(f: &Filters, files: &[OpenFile]) -> Option<Within> {
+        let (file, group) = f.group?;
+        let ds = files.iter().find(|x| x.id == file)?.dataset.as_ref()?;
+        let mut below: HashMap<GroupId, Vec<GroupId>> = HashMap::new();
+        for g in &ds.groups {
+            if let Some(parent) = g.parent {
+                below.entry(parent).or_default().push(g.id);
+            }
+        }
+        let (mut groups, mut next) = (HashSet::new(), vec![group]);
+        while let Some(group) = next.pop() {
+            if groups.insert(group) {
+                next.extend(below.get(&group).into_iter().flatten());
+            }
+        }
+        Some(Within { file, groups })
+    }
+
+    /// Whether a series of its file is in it.
+    fn holds(&self, s: &SeriesInfo) -> bool {
+        s.group.is_some_and(|group| self.groups.contains(&group))
+    }
+
+    /// Whether what something was made of is.
+    fn has(&self, files: &[OpenFile], of: MadeOf) -> bool {
+        of.file() == self.file
+            && match of {
+                MadeOf::File(_) => false,
+                MadeOf::Group(_, group) => self.groups.contains(&group),
+                MadeOf::Series(key) => {
+                    let file = files.iter().find(|x| x.id == key.file);
+                    let ds = file.and_then(|x| x.dataset.as_ref());
+                    ds.and_then(|ds| ds.series(key.series)).is_some_and(|s| self.holds(s))
+                }
+            }
+    }
+}
+
 /// Whether a series passes the filters. `unit` is the one in force, the file's or the one set by
 /// hand; `known`, whether its samples are there to be counted.
 fn passes(
@@ -816,6 +904,8 @@ const PAD: f32 = 8.0;
 pub(crate) const MARK_W: f32 = 4.0;
 /// The panel's margins at the left and the right, which the search reaches over.
 pub const MARGIN: f32 = 8.0;
+/// What the options leave of the panel's height: for a few rows, and the buttons below them.
+const LEFT_FOR_LIST: f32 = 240.0;
 /// A caret, and what is between it and the icon.
 const CARET: f32 = 16.0 + 4.0;
 
@@ -838,9 +928,17 @@ fn after(icon: Rect) -> f32 {
 
 pub fn show(ui: &mut Ui, app: &mut App) {
     app.tree.drawn = Drawn::default();
-    search_field(ui, app);
+    let (head, keys) = search_field(ui, app);
+    suggest::limits(ui, app);
     let more = carbon::accordion(tr!("tree-options")).id_salt("tree options").no_line();
-    app.tree.drawn.options = Some(more.show(ui, |ui| options(ui, app)).0.rect);
+    // In a low window they are scrolled, for some of the list and what is below it to be there.
+    let most = (ui.available_height() - LEFT_FOR_LIST).max(LEFT_FOR_LIST / 2.0);
+    let options = |ui: &mut Ui| {
+        let area = egui::ScrollArea::vertical().max_height(most).id_salt("tree options scrolled");
+        area.show(ui, |ui| options(ui, app));
+    };
+    let head_of_options = more.show(ui, options).0.rect;
+    app.tree.drawn.options = Some(head_of_options);
     ui.add_space(4.0);
 
     let plotted = app.plotted_here();
@@ -848,6 +946,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let (units, aliases) = (&app.unit_overrides, &app.aliases);
     let by_alias = app.settings.search_aliases;
     app.tree.refresh(&app.files, results, &plotted, app.generation, units, (aliases, by_alias));
+    suggest::menu(ui, app, head, keys);
 
     let t = carbon::of(ui);
     egui::Panel::bottom("tree bottom")
@@ -1180,22 +1279,21 @@ fn confirm_many(ui: &mut Ui, app: &mut App) {
     }
 }
 
-/// The search: Carbon's search field, the width of the panel and no more -- asked for more
-/// than the panel has, it widened the panel a little with every key typed, until the plots
-/// had no room left.
-/// The search, the panel's first line: from edge to edge of it.
-fn search_field(ui: &mut Ui, app: &mut App) {
+/// The search, the panel's first line: Carbon's search field from edge to edge of the panel, and no
+/// wider -- asked for more than the panel has, it widened that a little with every key typed, until
+/// the plots had no room left. Where it is, and the keys for what it suggests.
+fn search_field(ui: &mut Ui, app: &mut App) -> (Rect, suggest::Keys) {
     let row = ui.available_rect_before_wrap();
     let head = Rect::from_min_size(row.min, Vec2::new(row.width(), carbon::HEAD_H));
     app.tree.drawn.head = Some(head);
-    let mut ui_head = ui.new_child(UiBuilder::new().max_rect(head.expand2(Vec2::new(MARGIN, 0.0))));
-    let hint = tr!("tree-search");
-    carbon::search(&mut ui_head, &mut app.tree.search, "tree search", hint, carbon::HEAD_H)
-        .hint(tr!("tree-search.hint"));
+    let wide = head.expand2(Vec2::new(MARGIN, 0.0));
+    let mut ui_head = ui.new_child(UiBuilder::new().max_rect(wide));
+    let keys = suggest::field(&mut ui_head, app, carbon::HEAD_H);
     // What is below it follows without a gap.
     let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
     ui.advance_cursor_after_rect(head);
     ui.spacing_mut().item_spacing.y = gap;
+    (wide, keys)
 }
 
 /// A Carbon dropdown with its label over it.
@@ -1208,7 +1306,7 @@ fn dropdown(
     list: impl FnOnce(&mut Ui),
 ) {
     ui.label(carbon::key(ui, label));
-    carbon::Dropdown::new(id, selected).width(width).height(32.0).pad(16.0).show(ui, list);
+    carbon::Dropdown::new(id, selected).width(width).height(32.0).show(ui, list);
     ui.add_space(8.0);
 }
 
@@ -1244,12 +1342,17 @@ fn options(ui: &mut Ui, app: &mut App) {
     let one = f.file.and_then(|id| app.files.iter().find(|x| x.id == id));
     let label = one.map_or_else(|| tr!("tree-all-files").into(), called);
     let files = &app.files;
+    let before = f.file;
     dropdown(ui, tr!("tree-file"), "file filter", label, width, |ui| {
         carbon::option(ui, &mut f.file, None, tr!("tree-all-files"));
         for file in files {
             carbon::option(ui, &mut f.file, Some(file.id), called(file));
         }
     });
+    if f.file != before && f.group.is_some_and(|(file, _)| f.file != Some(file)) {
+        // Nothing is in a group of one file and in another one.
+        f.group = None;
+    }
     carbon::checkbox(ui, &mut f.case_sensitive, tr!("tree-match-case"));
     let aliases = &mut app.settings.search_aliases;
     let by_alias = carbon::checkbox(ui, aliases, tr!("tree-search-aliases"));
@@ -1953,7 +2056,7 @@ fn alias_items(ui: &mut Ui, app: &mut App, of: Named) {
         ui.close();
     }
     if app.aliases.of(of).is_some() {
-        let remove = carbon::menu_item(ui, tr!("tree-remove-alias"));
+        let remove = carbon::menu_danger_item(ui, tr!("tree-remove-alias"));
         app.tree.drawn.menu.push((tr!("tree-remove-alias").to_owned(), remove.rect));
         if remove.clicked() {
             app.act(Action::SetAlias(of, String::new()));

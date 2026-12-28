@@ -11,6 +11,7 @@ use multi_viewer::app::{Action, App, SeriesData};
 use multi_viewer::files::{SeriesKey, Status};
 use multi_viewer::settings::Settings;
 use multi_viewer::style::{Interp, LineStyle, Marks};
+use multi_viewer::watermark::{Kind, Watermark};
 
 const SIZE: Vec2 = Vec2::new(1500.0, 900.0);
 
@@ -22,6 +23,9 @@ struct Run {
     /// What the last frame asked of the window, and the pointer's look in it.
     commands: Vec<ViewportCommand>,
     cursor: CursorIcon,
+    /// Whether the window fills the screen, and how many pixels a point has.
+    maximised: bool,
+    scale: f32,
 }
 
 impl Run {
@@ -33,6 +37,8 @@ impl Run {
             time: 0.0,
             commands: Vec::new(),
             cursor: CursorIcon::Default,
+            maximised: false,
+            scale: 1.0,
         };
         run.settle();
         run
@@ -47,6 +53,9 @@ impl Run {
             events: std::mem::take(&mut self.events),
             ..RawInput::default()
         };
+        let window = input.viewports.entry(ViewportId::ROOT).or_default();
+        window.maximized = Some(self.maximised);
+        window.native_pixels_per_point = Some(self.scale);
         self.app.raw_input_hook(&self.ctx, &mut input);
         let app = &mut self.app;
         let mut output = self.ctx.run_ui(input, |ui| app.draw(ui));
@@ -244,4 +253,70 @@ fn a_series_of_few_values_is_a_staircase() {
     assert_eq!(lines(&run), [stairs, stairs, straight, stairs]);
     assert_eq!(run.app.style(keys[0]).marks, Marks::On);
     assert_eq!(drawn(&run), [true, true, false, true]);
+}
+
+#[test]
+fn a_window_has_a_frame_and_one_that_fills_the_screen_has_none() {
+    let mut run = Run::new();
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        run.scale = scale;
+        run.settle();
+        let window = run.ctx.content_rect();
+        let frame = run.app.chrome.frame.expect("a frame");
+        let pixel = 1.0 / scale;
+        let outer = frame.iter().fold(Rect::NOTHING, |all, side| all.union(*side));
+        assert!((outer.min - window.min).length() < pixel, "{outer:?} around {window:?}");
+        assert!((outer.max - window.max).length() < pixel, "{outer:?} around {window:?}");
+        for (i, side) in frame.iter().enumerate() {
+            // Whole pixels, and as many on every side.
+            let wide = side.size().min_elem() * scale;
+            assert!((wide - scale.round().max(1.0)).abs() < 0.01, "{scale}: {side:?}");
+            for edge in [side.min.x, side.min.y, side.max.x, side.max.y] {
+                assert!((edge * scale - (edge * scale).round()).abs() < 0.01, "{scale}: {side:?}");
+            }
+            for other in &frame[..i] {
+                assert!(!other.shrink(0.01).intersects(side.shrink(0.01)), "one is on the other");
+            }
+        }
+    }
+    // It takes no click: what is under it is dragged to make the window larger.
+    let edge = Pos2::new(run.ctx.content_rect().right() - 0.5, 300.0);
+    assert_eq!(run.to(edge), CursorIcon::ResizeEast);
+    run.maximised = true;
+    run.settle();
+    assert!(run.app.chrome.frame.is_none());
+    run.maximised = false;
+    run.settle();
+    assert!(run.app.chrome.frame.is_some());
+}
+
+#[test]
+fn a_text_is_repeated_over_the_window_in_the_size_that_is_set() {
+    let mut run = Run::new();
+    run.app.set_settings(Settings {
+        watermark: Watermark { enabled: true, kind: Kind::Repeated, ..Watermark::default() },
+        ..run.app.settings.clone()
+    });
+    let mut counts = Vec::new();
+    for font_size in [12, 24, 48] {
+        let watermark = Watermark { font_size, ..run.app.settings.watermark.clone() };
+        run.app.set_settings(Settings { watermark, ..run.app.settings.clone() });
+        run.settle();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            ..RawInput::default()
+        };
+        let app = &mut run.app;
+        let mut output = run.ctx.run_ui(input, |ui| app.draw(ui));
+        let shapes = std::mem::take(&mut output.shapes);
+        output.drop_without_applying_deltas();
+        // The text is the last thing over everything, one mesh of as many as there are.
+        let Some(egui::Shape::Mesh(mesh)) = shapes.last().map(|s| &s.shape) else {
+            panic!("no text over the window")
+        };
+        let bounds = mesh.calc_bounds();
+        assert!(bounds.contains_rect(Rect::from_min_size(Pos2::ZERO, SIZE)), "{bounds:?}");
+        counts.push(mesh.vertices.len() / 4);
+    }
+    assert!(counts[0] > 2 * counts[1] && counts[1] > 2 * counts[2] && counts[2] > 4, "{counts:?}");
 }

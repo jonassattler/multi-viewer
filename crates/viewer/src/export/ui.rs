@@ -423,7 +423,7 @@ impl App {
 // --- the drawing --------------------------------------------------------------------------------
 
 /// The column of what is set, and from there to the preview.
-const COLUMN: f32 = 304.0;
+const COLUMN: f32 = 336.0;
 const GAP: f32 = 24.0;
 /// A field's height: Carbon's small.
 const FIELD: f32 = 32.0;
@@ -528,7 +528,7 @@ fn settings(ui: &mut Ui, window: &mut Window, geom: &mut Geom) {
 
     ui.label(carbon::key(ui, tr!("export-file-type")));
     let format = &mut window.choices.format;
-    let field = Dropdown::new("export format", format.label()).width(width).height(FIELD).pad(16.0);
+    let field = Dropdown::new("export format", format.label()).width(width).height(FIELD);
     let field = field.show(ui, |ui| {
         for one in Format::ALL {
             let response = carbon::option(ui, format, one, one.label());
@@ -606,7 +606,7 @@ fn legend_of(ui: &mut Ui, window: &mut Window, width: f32, geom: &mut Geom) {
         ui.add_enabled_ui(window.choices.legend, |ui| {
             let width = ui.available_width();
             let field = Dropdown::new("export corner", corner.label()).width(width).height(FIELD);
-            field.pad(8.0).show(ui, |ui| {
+            field.show(ui, |ui| {
                 for one in Corner::ALL {
                     let response = carbon::option(ui, corner, one, one.label());
                     geom.list.push((one.label().to_owned(), response.rect));
@@ -753,7 +753,7 @@ pub(crate) fn legend_fields(
     seen: &mut Vec<(String, Rect)>,
 ) -> [Rect; 2] {
     let field = |id: &str, now: &str| {
-        let field = Dropdown::new(id, now).width(width).height(FIELD).pad(8.0);
+        let field = Dropdown::new(id, now).width(width).height(FIELD);
         if in_menu {
             field.in_menu()
         } else {
@@ -810,7 +810,7 @@ fn size_of(ui: &mut Ui, size: &mut Size, screen: [u32; 2], geom: &mut Geom) {
     let on_screen = size.is(screen);
     let now = size.preset().unwrap_or(if on_screen { of_screen } else { tr!("plots-custom") });
     let mut picked = None;
-    let preset = Dropdown::new("export preset", now).width(width).height(FIELD).pad(16.0);
+    let preset = Dropdown::new("export preset", now).width(width).height(FIELD);
     let preset = preset.show(ui, |ui| {
         let mut current = now;
         let mut entry = |ui: &mut Ui, name: &'static str, text: String, sides: [f64; 2]| {
@@ -835,7 +835,7 @@ fn size_of(ui: &mut Ui, size: &mut Size, screen: [u32; 2], geom: &mut Geom) {
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        const RATIO: f32 = 84.0;
+        const RATIO: f32 = 104.0;
         const TIMES: f32 = 8.0;
         let side = ((width - RATIO - TIMES - 3.0 * 6.0) / 2.0).floor();
         let suffix = match unit {
@@ -976,14 +976,11 @@ fn picture(ui: &mut Ui, window: &mut Window, geom: &mut Geom, height: f32) {
             name.job_on(&carbon::sans(carbon::BODY), Color32::PLACEHOLDER, t.layer_01)
         };
         let mut shown = window.shown;
-        Dropdown::new("export shown", called(shown)).width(width).height(FIELD).pad(16.0).show(
-            ui,
-            |ui| {
-                carbon::long_list(ui, count, |ui, n| {
-                    carbon::option(ui, &mut shown, n, called(n));
-                });
-            },
-        );
+        Dropdown::new("export shown", called(shown)).width(width).height(FIELD).show(ui, |ui| {
+            carbon::long_list(ui, count, |ui, n| {
+                carbon::option(ui, &mut shown, n, called(n));
+            });
+        });
         window.shown = shown;
     }
     let page = window.page(window.shown);

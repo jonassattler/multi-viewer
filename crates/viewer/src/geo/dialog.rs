@@ -15,6 +15,7 @@ use crate::files::{FileId, SeriesKey};
 use crate::names::Name;
 use crate::search::Pattern;
 use crate::tr;
+use crate::typeahead::{self, Best, Keys};
 use crate::units;
 
 /// The size of what it says, that of the right panel.
@@ -324,30 +325,51 @@ fn channel(
     let mut options = Vec::new();
     let me = ui.scope_id().with((axis, i));
     let mut open = false;
-    let field = field.font(TEXT).show(ui, |ui| {
-        open = true;
-        let search =
-            carbon::search(ui, &mut edit.query, "channel query", tr!("map-search-channels"), 32.0);
-        if edit.open != Some(me) {
+    let mut query = edit.query.clone();
+    let fresh = edit.open != Some(me);
+    let head = |ui: &mut Ui| {
+        let mut keys = Keys::take(ui, me);
+        let hint = tr!("map-search-channels");
+        let search = keys.search(ui, &mut query, "channel query", hint, 32.0);
+        if fresh {
             // It has just been opened, to be typed in at once.
-            edit.open = Some(me);
             search.request_focus();
         }
+        (keys, query)
+    };
+    let field = field.font(TEXT).show_under(ui, head, |ui, (keys, query)| {
+        open = true;
+        edit.open = Some(me);
+        edit.query.clone_from(&query);
+        let pattern = Pattern::new(&query, false);
         let (generation, aliases) = (app.generation, app.aliases.changes());
-        let of = ListOf { generation, aliases, query: edit.query.clone(), kind, axis, with };
+        let of = ListOf { generation, aliases, query, kind, axis, with };
         let list = edit.list(app, ds, file, of);
         if list.is_empty() {
             carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, tr!("map-no-channel"))));
         }
-        carbon::long_list(ui, list.len(), |ui, k| {
+        let lit = keys.over(ui, &edit.query, list.len(), Best::First, |_| true);
+        typeahead::rows(ui, list.len(), &lit, |ui, k, lit| {
             let id = list[k];
-            let option = carbon::option(ui, &mut picked, Some(id), set(said(app, ds, file, id)));
+            let name = said(app, ds, file, id);
+            let (kind, marks) = app.found_as(&pattern, SeriesKey { file, series: id }, &name);
+            let job = typeahead::job(ui, &name, &marks, TEXT);
+            let kind = (!pattern.is_empty()).then_some(kind);
+            let option = typeahead::entry(ui, job, kind, [picked == Some(id), lit]);
             options.push((id, option.rect));
+            if option.clicked() {
+                picked = Some(id);
+            }
         });
+        if let Some(k) = lit.chosen {
+            picked = Some(list[k]);
+            ui.close();
+        }
     });
     if !open && edit.open == Some(me) {
         edit.open = None;
         edit.query.clear();
+        typeahead::forget(ui, me);
     }
     geom.fields[axis].push(field.rect);
     geom.options.extend(options);

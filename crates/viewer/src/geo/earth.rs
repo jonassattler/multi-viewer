@@ -3,6 +3,7 @@
 //! says how long something on it is, and what place is under the pointer.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use egui::{CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
@@ -39,7 +40,7 @@ pub(super) struct Drawn {
     area: [f64; 4],
     per: f64,
     /// Each with the path it is of.
-    lines: Vec<(Same<Track>, Line)>,
+    lines: Vec<(Same<Track>, Arc<Line>)>,
 }
 
 /// What a fit clear of the wind rose depends on: the paths, how wide they are with what is beside
@@ -288,12 +289,17 @@ impl Earth {
         Camera::fitted(self.around(shown.iter().copied()), size, fit)
     }
 
+    /// The lines of the paths, as they were drawn last.
+    pub(super) fn lines_drawn(&self) -> impl Iterator<Item = &Arc<Line>> {
+        self.drawn.iter().flat_map(Drawn::lines)
+    }
+
     /// Have the lines made anew, if those there are would not do.
     fn lines(&mut self, view: &View, shown: &[Shown]) {
         let good = self.drawn.as_ref().is_some_and(|d| {
             let ([w, e, s, n], sees) = (d.area, view.bounds());
             let there = sees[0] >= w && sees[1] <= e && sees[2] >= s && sees[3] <= n;
-            let as_large = (0.3..=2.0).contains(&(view.world_width() / d.per));
+            let as_large = (0.6..=2.0).contains(&(view.world_width() / d.per));
             there
                 && as_large
                 && d.lines.iter().map(|(of, _)| of.clone()).eq(shown.iter().map(track_id))
@@ -314,12 +320,17 @@ impl Drawn {
         let area = [sees[0] - w, sees[1] + w, sees[2] - h, sees[3] + h];
         let line =
             |s: &Shown| Line::new(&s.track, area, fine(view, s, area), &on_map(per, s, area));
-        Drawn { area, per, lines: shown.iter().map(|s| (track_id(s), line(s))).collect() }
+        Drawn { area, per, lines: shown.iter().map(|s| (track_id(s), Arc::new(line(s)))).collect() }
+    }
+
+    /// The line of each path.
+    pub(super) fn lines(&self) -> impl Iterator<Item = &Arc<Line>> {
+        self.lines.iter().map(|(_, line)| line)
     }
 
     /// Where the paths go, for no name to be written on them.
     pub fn over(&self) -> impl Iterator<Item = &[[f64; 2]]> {
-        self.lines.iter().map(|(_, line)| &line.at[..])
+        self.lines().map(|line| &line.at[..])
     }
 
     /// Paint the paths over the map: first what the plots do not show of them, then those with
@@ -365,10 +376,12 @@ impl Drawn {
             [ROAD, ROAD / view.metres_per_point((south + north) / 2.0) / per]
         };
         bands.make(shown, view.bounds(), per, fine, large, road, world);
-        bands.paint(p, shown, ground, |at| view.on_screen(at), world);
-        above.into_iter().for_each(paint);
-        let of: Vec<&Line> = self.lines.iter().map(|(_, line)| line).collect();
+        let of: Vec<&Arc<Line>> = self.lines().collect();
         let on_screen = |at| view.on_screen(at);
+        if !bands.paint(p, shown, ground, on_screen, world) {
+            Bands::paint_lines(p, (shown, &of), ground, on_screen, world);
+        }
+        above.into_iter().for_each(paint);
         highlights::paint_stretches(p, shown, &of, bands, ground, on_screen, world);
     }
 }
@@ -460,7 +473,7 @@ fn keep(
 }
 
 /// The distance on a path that cannot be told apart, in a part of the Earth.
-fn fine(view: &View, s: &Shown, area: [f64; 4]) -> f64 {
+pub(super) fn fine(view: &View, s: &Shown, area: [f64; 4]) -> f64 {
     // A point is the fewest metres where the path is the farthest from the equator.
     FINE * view.metres_per_point(farthest(s, area))
 }

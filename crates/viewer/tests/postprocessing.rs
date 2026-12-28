@@ -3016,6 +3016,113 @@ fn highlights_are_on_the_path_of_their_series_where_it_was_at_the_time() {
     assert_eq!(rig.app.map.last.highlights.len(), 3);
 }
 
+const NESTED: &str = r#"
+NAME = "Nested"
+
+def process(series):
+    names = ["Drive", "City", "Quarter", "Street", "Crossing", "Light"]
+    spans = [(0.0, 1e9), (20.0, 180.0), (50.0, 150.0), (80.0, 120.0), (95.0, 105.0), (99.0, 101.0)]
+    found = [{"x": span, "label": name} for name, span in zip(names, spans)]
+    return found + [{"x": 100.0, "label": "Stop"}, {"x": 100.0, "y": 0.0, "label": "Slowest"}]
+"#;
+
+#[test]
+fn every_highlight_in_view_has_a_label_on_the_map_that_no_other_is_on() {
+    let Some(mut rig) = Rig::new("nested", &[("highlights/nested.py", NESTED)]) else { return };
+    let geo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/generated/geo");
+    let file = rig.app.open(geo.join("decimal_degrees.mf4"));
+    rig.settle();
+    let ds = rig.app.dataset(file).unwrap().clone();
+    let of = ds.series.iter().find(|s| s.name == "VehicleSpeed").unwrap();
+    let key = SeriesKey { file, series: of.id };
+    let found = guess(&ds, of.time_base, Kind::LatLon, |s| s.unit.clone());
+    rig.act(Action::SetPosition(file, of.time_base, found, true));
+    rig.act(Action::Plot(key));
+    rig.act(Action::ShowTab(Tab::Geospatial));
+    let marks = rig.run(key, "highlights/nested");
+    let path = rig.app.path_of(key).unwrap();
+    let track = rig.app.geo.track(&path).unwrap().clone();
+    let [first, last] = track.times();
+    let spans = [[0.0f64, 1e9], [20.0, 180.0], [50.0, 150.0], [80.0, 120.0], [95.0, 105.0]];
+    let spans = spans.into_iter().chain([[99.0, 101.0], [100.0, 100.0], [100.0, 100.0]]);
+    let spans: Vec<[f64; 2]> = spans.map(|[a, b]| [a.max(first), b.min(last)]).collect();
+
+    // Whatever is in view of one, by where it was at so many times: it is labelled, and there.
+    let look = |rig: &Rig, when: &str| -> usize {
+        let last = &rig.app.map.last;
+        let pane = last.pane.unwrap();
+        let labels: Vec<Rect> = last.highlights.iter().filter_map(|d| d.label).collect();
+        for (n, [a, b]) in spans.iter().enumerate() {
+            let at = |i: i32| a + (b - a) * f64::from(i) / 400.0;
+            let on = |t: f64| rig.app.map.on_screen(track.at(t)?);
+            let seen = (0..=400).filter_map(|i| on(at(i))).any(|at| pane.shrink(2.0).contains(at));
+            let drawn = last.highlights.iter().find(|d| d.of == (marks, n));
+            let label = drawn.and_then(|d| d.label);
+            assert!(!seen || label.is_some(), "{when}: the {n}th is in view and has no label");
+        }
+        for (i, label) in labels.iter().enumerate() {
+            assert!(pane.contains_rect(*label), "{when}: {label:?} is not on the map");
+            let on = labels[..i].iter().find(|other| other.intersects(*label));
+            assert!(on.is_none(), "{when}: {label:?} is on {on:?}");
+        }
+        labels.len()
+    };
+    assert_eq!(look(&rig, "all of it"), 8);
+    let wheel = |rig: &mut Rig, at: Pos2, notches: f32| {
+        rig.hover(at);
+        rig.frame_with(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::Vec2::new(0.0, notches),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        rig.settle();
+    };
+    // Ever closer to where all of them are and to an end of the longest, and turned at each step.
+    for to in [100.0, 21.0, last] {
+        rig.act(Action::FitAll);
+        for step in 0..18 {
+            let at = rig.app.map.on_screen(track.at(to).unwrap()).unwrap();
+            let pane = rig.app.map.last.pane.unwrap();
+            wheel(&mut rig, at.clamp(pane.min, pane.max), 1.0);
+            let rose = rig.app.map.last.rose.expect("a wind rose").rect.center();
+            for turned in 0..4 {
+                look(&rig, &format!("at {to}, step {step}, turned {turned} times"));
+                wheel(&mut rig, rose, 5.0);
+            }
+        }
+    }
+
+    // Where the map is only moved a little no label jumps: each goes along with it.
+    rig.act(Action::FitAll);
+    let at = rig.app.map.on_screen(track.at(100.0).unwrap()).unwrap();
+    wheel(&mut rig, at, 4.0);
+    let button = |pressed, pos| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let pane = rig.app.map.last.pane.unwrap();
+    let from = pane.center();
+    rig.hover(from);
+    let before = rig.app.map.last.highlights.clone();
+    rig.frame_with(vec![button(true, from)]);
+    for i in 1..=8 {
+        rig.frame_with(vec![egui::Event::PointerMoved(from + egui::vec2(4.0, 2.0) * i as f32)]);
+    }
+    rig.frame_with(vec![button(false, from + egui::vec2(32.0, 16.0))]);
+    rig.settle();
+    look(&rig, "moved a little");
+    for was in &before {
+        let is = rig.app.map.last.highlights.iter().find(|d| d.of == was.of).unwrap();
+        let moved = is.label.unwrap().min - was.label.unwrap().min;
+        let room = pane.shrink(40.0).contains_rect(was.label.unwrap());
+        assert!(!room || (moved - egui::vec2(32.0, 16.0)).length() < 3.0, "{was:?}: {moved:?}");
+    }
+}
+
 const THREE_TIMES: &str = r#"
 NAME = "Three times"
 
@@ -3369,4 +3476,77 @@ fn apply(rig: &mut Rig) {
     }
     rig.settle();
     assert!(rig.app.post.draft.is_none(), "it is applied");
+}
+
+#[test]
+fn a_series_is_picked_by_typing_and_what_it_was_found_by_is_said() {
+    let find =
+        "from multi_viewer import Channel\nNAME = 'Minus'\nSETTINGS = {'other': Channel('')}\n\
+        def process(series, other):\n    return series.values - other.at(series.time)\n";
+    let scripts = [post::STANDARD.as_slice(), &[("minus.py", find)]].concat();
+    let Some(mut rig) = Rig::new("typeahead", &scripts) else { return };
+    let [run, ..] = two_runs(&mut rig);
+    let torque = rig.within("run_2", "torque");
+    rig.act(Action::SetAlias(Named::Series(torque), "moment".into()));
+    let press = |rig: &mut Rig, key| {
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        rig.frame_with(vec![event(true)]);
+        rig.frame_with(vec![event(false)]);
+        rig.settle();
+    };
+    // How many aliases and how many series are suggested, over what else says that.
+    let count = |rig: &mut Rig| {
+        let written = rig.written();
+        ["Alias", "Series"].map(|says| written.iter().filter(|l| *l == says).count())
+    };
+    let tags = |rig: &mut Rig, before: [usize; 2]| {
+        let now = count(rig);
+        [now[0] - before[0], now[1] - before[1]]
+    };
+
+    // In a list of series.
+    rig.act(Action::DeriveDialogWith(run, EXPRESSION.into()));
+    rig.click_on("add");
+    let before = count(&mut rig);
+    rig.click_on("series 0");
+    assert_eq!(tags(&mut rig, before), [0, 0], "nothing is suggested before something is typed");
+    rig.write("mom");
+    assert_eq!(tags(&mut rig, before), [1, 0]);
+    press(&mut rig, egui::Key::Enter);
+    assert!(rig.written().iter().any(|line| line.contains("/run_2/torque")), "Enter took it");
+    rig.click_on("add");
+    let before = count(&mut rig);
+    rig.click_on("series 1");
+    rig.write("speed");
+    assert_eq!(tags(&mut rig, before), [0, 2]);
+    // Down to the second, over the end to the first, and up to the last.
+    press(&mut rig, egui::Key::ArrowDown);
+    press(&mut rig, egui::Key::ArrowDown);
+    press(&mut rig, egui::Key::ArrowUp);
+    press(&mut rig, egui::Key::Enter);
+    assert!(rig.written().iter().any(|line| line.contains("/run_2/speed")), "{:?}", rig.written());
+    press(&mut rig, egui::Key::Escape);
+
+    // And in the field of one.
+    let own = rig.within("run_1", "speed");
+    let id = rig.run(own, "minus");
+    let was = rig.result(id).settings.get("other").cloned();
+    rig.act(Action::Select(Selection::Series(rig.result(id).key())));
+    let gear = |rig: &Rig| rig.app.post.last.gears.iter().find(|(of, _)| *of == id).unwrap().1;
+    rig.click(gear(&rig).center());
+    let fields = rig.app.post.last.fields.clone();
+    rig.click(fields.iter().find(|(name, _)| name == "other").expect("its settings").1.center());
+    let before = count(&mut rig);
+    rig.write("mom");
+    assert_eq!(tags(&mut rig, before), [1, 0]);
+    press(&mut rig, egui::Key::Enter);
+    let is = rig.result(id).settings.get("other").cloned();
+    assert_ne!(is, was);
+    assert_eq!(post::channel_of(&is.unwrap()), Some(torque.series));
 }

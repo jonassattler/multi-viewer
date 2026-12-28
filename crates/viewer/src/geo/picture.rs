@@ -21,7 +21,7 @@ use basemap::{Camera, Layer, Over, Sight, View};
 
 use super::bands::{Bands, Ground, Manner};
 use super::earth::{self, Drawn};
-use super::highlights;
+use super::highlights::{self, Labels};
 use super::line::Line;
 use super::map::{self, Place, Shown};
 use super::{maps, rose, Kind};
@@ -90,6 +90,8 @@ pub struct Chart {
     colours: maps::Colours,
     manner: Manner,
     metres: bool,
+    /// Where the labels of what is highlighted are on the screen.
+    labels: Labels,
 }
 
 /// What of it the window shows.
@@ -123,7 +125,7 @@ impl map::MapState {
             Kind::Plane => self.last.figure?,
         };
         let mut shown = map::shown(app, kind);
-        self.bands.beside(app, &mut shown);
+        self.bands.beside(app, &mut shown, true);
         let sees = match kind {
             Kind::LatLon => Sees::Earth(self.camera()?),
             Kind::Plane => Sees::Plane(Place::seen(self.view(kind)?, pane.size())),
@@ -155,6 +157,7 @@ impl map::MapState {
             colours: app.settings.map_colours,
             manner: Manner::of(&app.settings),
             metres,
+            labels: app.map.labels.clone(),
         })
     }
 }
@@ -344,7 +347,9 @@ impl Chart {
         let bounds = map::bounds(shown).unwrap_or([0.0, 1.0, 0.0, 1.0]);
         // What is around the map goes by its numbers, and they by how large it is: some turns, and
         // it holds still.
-        let mut pane = Rect::from_min_max(rect.min + vec2(70.0, 8.0), rect.max - vec2(14.0, 40.0));
+        let [left, right] = [figure::GUTTERS[0], figure::RIGHT_GUTTER];
+        let mut pane = Rect::from_min_max(rect.min + vec2(left, 8.0), rect.max - vec2(right, 40.0));
+        let mut room = figure::Room::default();
         let mut place = seen;
         for turn in 0..5 {
             let size = pane.size().max(Vec2::splat(1.0));
@@ -360,6 +365,7 @@ impl Chart {
                 map::draw_lines(&mut figure, shown, &lines, t, (look.wider, self.manner.on_top));
             }
             let _ = figure.set_view(x0, x1, y0, y1);
+            room.make(ctx, &mut figure, &[([x0, x1], false)], false);
             let scene = scene(&mut figure, 0)?;
             let now = picture::area_of(&scene).translate(rect.min.to_vec2());
             let still = (now.min - pane.min).length() + (now.max - pane.max).length() < 0.25;
@@ -397,6 +403,7 @@ impl Laid<'_> {
         // What is in the corners already, for the legend to keep clear of.
         let mut corners = [None; 4];
         let mut notes = Vec::new();
+        let mut plane = Vec::new();
         match &self.on {
             On::Earth { view, drawn } => {
                 drawn.paint(&inside, view, &self.shown, &mut kit.bands, &ground);
@@ -414,8 +421,8 @@ impl Laid<'_> {
                 kit.bands.make(&self.shown, sees, per, fine, large, |_| road, |at| at);
                 let at = |place| self.place(place);
                 kit.bands.paint(&inside, &self.shown, &ground, at, |at| at);
-                let lines = map::plane_lines(&self.shown, sees, per);
-                let of: Vec<&Line> = lines.iter().collect();
+                plane = map::plane_lines(&self.shown, sees, per);
+                let of: Vec<&Arc<Line>> = plane.iter().collect();
                 let bands = &mut kit.bands;
                 highlights::paint_stretches(&inside, &self.shown, &of, bands, &ground, at, |at| at);
             }
@@ -423,13 +430,32 @@ impl Laid<'_> {
         map::paint_ends(&inside, &self.shown, t.background, |path, place, time| {
             Some(self.place(place) + kit.bands.moved(path, time))
         });
+        let lines: Vec<&Arc<Line>> = match &self.on {
+            On::Earth { drawn, .. } => drawn.lines().collect(),
+            On::Plane { .. } => plane.iter().collect(),
+        };
+        let on_screen = |at: [f64; 2]| match &self.on {
+            On::Earth { view, .. } => view.on_screen(at),
+            On::Plane { .. } => self.place(at),
+        };
+        let avoid: Vec<Rect> = corners.iter().flatten().copied().collect();
+        let look = highlights::Look {
+            dark: self.look.dark,
+            wider: self.look.wider,
+            left: kit.bands.left(),
+            moves: kit.bands.moves(),
+            // A picture is made once.
+            view: [f64::NAN; 5],
+        };
         let marked = highlights::paint(
             &inside,
-            self.look.dark,
             self.pane,
-            &self.shown,
-            (self.look.wider, kit.bands.left()),
+            (&self.shown, &lines),
+            look,
+            on_screen,
             |path, place, time| Some(self.place(place) + kit.bands.moved(path, time)),
+            &mut self.chart.labels.clone(),
+            &avoid,
         );
         let labels: Vec<Rect> = marked.iter().filter_map(|marked| marked.label).collect();
         notes.extend(self.legend(&inside, &corners, &labels));
@@ -493,7 +519,7 @@ impl Laid<'_> {
             On::Plane { place, .. } => {
                 let sees = place.view(self.pane.size());
                 let lines = map::plane_lines(&self.shown, sees, place.per());
-                let at = |line: &Line| line.at.iter().map(|&at| self.place(at)).collect();
+                let at = |line: &Arc<Line>| line.at.iter().map(|&at| self.place(at)).collect();
                 lines.iter().map(at).collect()
             }
         }

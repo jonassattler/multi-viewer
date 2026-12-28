@@ -575,6 +575,19 @@ impl View {
 pub fn round_off(lines: &mut Vec<Shape>, stroke: Stroke) {
     /// The cosine of how far one turns where that is not seen.
     const SHARP: f32 = 0.6;
+    round_off_beyond(SHARP, lines, stroke);
+}
+
+/// The same with a dot at their ends, and else only where egui cuts a line off, which it does where
+/// one turns by more than a right angle: for lines with so many turns that each dot counts.
+pub fn round_off_few(lines: &mut Vec<Shape>, stroke: Stroke) {
+    /// A little less than a right angle.
+    const CUT: f32 = 0.02;
+    round_off_beyond(CUT, lines, stroke);
+}
+
+/// Where the cosine of how far a line turns is less than `sharp`.
+fn round_off_beyond(sharp: f32, lines: &mut Vec<Shape>, stroke: Stroke) {
     let dot = |at: Pos2| Shape::circle_filled(at, stroke.width / 2.0, stroke.color);
     let mut dots = Vec::new();
     for shape in &*lines {
@@ -582,7 +595,7 @@ pub fn round_off(lines: &mut Vec<Shape>, stroke: Stroke) {
         dots.extend([path.points.first(), path.points.last()].into_iter().flatten().copied());
         dots.extend(path.points.windows(3).filter_map(|w| {
             let (a, b) = ((w[1] - w[0]).normalized(), (w[2] - w[1]).normalized());
-            (a.dot(b) < SHARP).then_some(w[1])
+            (a.dot(b) < sharp).then_some(w[1])
         }));
     }
     lines.extend(dots.into_iter().map(dot));
@@ -957,5 +970,25 @@ mod tests {
             .collect();
         let [a, b] = [MUNICH, VIENNA].map(|p| v.place(p));
         assert_eq!(dots, [a, b, b, b, a]);
+    }
+
+    #[test]
+    fn a_line_has_dots_where_it_ends_and_where_it_turns() {
+        let to = |x: f32, y: f32| Pos2::new(x, y);
+        // By a little, by some 60 degrees, and back.
+        let turns = vec![to(0.0, 0.0), to(9.0, 0.0), to(18.0, 1.0), to(23.0, 10.0), to(18.0, 2.0)];
+        let stroke = Stroke::new(3.0, egui::Color32::RED);
+        let dots = |round: fn(&mut Vec<Shape>, Stroke)| {
+            let mut all = vec![Shape::line(turns.clone(), stroke)];
+            round(&mut all, stroke);
+            let at = |s: &Shape| match s {
+                Shape::Circle(c) => Some(c.center),
+                _ => None,
+            };
+            all.iter().filter_map(at).collect::<Vec<_>>()
+        };
+        let (ends, cut) = ([turns[0], turns[4]], turns[3]);
+        assert_eq!(dots(round_off), [ends[0], ends[1], turns[2], cut]);
+        assert_eq!(dots(round_off_few), [ends[0], ends[1], cut]);
     }
 }

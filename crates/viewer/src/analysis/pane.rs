@@ -24,11 +24,11 @@ use crate::controls::{self, Axes, Snap};
 use crate::cursor::{Line, Note};
 use crate::export::picture::{Across, LineLook, Plot as Pictured, Row as PicturedRow, Subject};
 use crate::figure::{
-    boxes_in, build_cost, crossed, fit_shown, free_axes, hairs, in_time, line_of, make, new_fig,
-    overlay, paint_band_marks, paint_marks, recipe, reset_along, same_window, say, say_why,
-    series_at, show_x, signature, time_in, told_at, view_of, x_between, Dress, Fig, LineRecipe,
-    Look, Made, Makers, Named, OwnX, Paint, RowId, RowRects, Said, Samples, Told, BUILD_BUDGET_NS,
-    FEET, GUTTERS, INLINE_NS,
+    boxes_in, build_cost, crossed, feet_of, fit_shown, free_axes, hairs, in_time, line_of, make,
+    new_fig, overlay, paint_band_marks, paint_marks, recipe, reset_along, same_window, say,
+    say_why, series_at, show_x, signature, time_in, told_at, view_of, x_between, Dress, Fig,
+    LineRecipe, Look, Made, Makers, Named, OwnX, Paint, RowId, RowRects, Said, Samples, Told,
+    BUILD_BUDGET_NS, FEET, GUTTERS, INLINE_NS,
 };
 use crate::files::{FileId, SeriesKey};
 use crate::highlights;
@@ -136,6 +136,8 @@ pub struct AnalysisState {
     pub pages: Pages,
     bar: Bar,
     figs: HashMap<RowId, Fig>,
+    /// The room for the numbers under the plots.
+    foot: crate::figure::Room,
     /// The part of x that is shown, where that is not all of it.
     windows: HashMap<Moves, [f64; 2]>,
     /// The same of the y of those side by side; and all there is of it.
@@ -764,6 +766,10 @@ impl AnalysisState {
                     });
                 };
                 translate();
+                if let Some(axes) = &fig.axes {
+                    let feet = feet_of(&mut fig.view.figure, &fig.lines, axes);
+                    self.foot.make(ui.ctx(), &mut fig.view.figure, &feet, axes.log[0]);
+                }
                 let response = fig.view.show(&mut child);
                 translate();
                 if let Some((_, [a, b])) = from.filter(|_| fig.view.changed()) {

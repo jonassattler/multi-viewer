@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-use egui::{Color32, Pos2, Rect, Ui, Vec2};
+use egui::{Color32, Context, Pos2, Rect, Ui, Vec2};
 use plotcore::{Axis, Figure, TextRole};
 use plotcore_egui::PlotView;
 use tsmodel::TimeData;
@@ -34,11 +34,15 @@ use crate::text;
 use crate::tr;
 use crate::units;
 
-/// plotcore's gutter right of a pane (its `s9`, 24 by default): the handle sits close.
-pub(crate) const RIGHT_GUTTER: f32 = 14.0;
+/// plotcore's gutter right of a pane (its `s9`, 24 by default). The number of a step is under the
+/// middle of it, and the last step can be at the very edge: half of `1234.56` has room here, and
+/// half of `23:59:59.999` where x is written as a clock. So the pane stays as wide as it is while it
+/// is zoomed, and is only made narrower for longer ones, by [`Room`].
+pub(crate) const RIGHT_GUTTER: f32 = 26.0;
+pub(crate) const CLOCK_GUTTER: f32 = 44.0;
 
 /// What a figure's gutters are taken to be before it has drawn.
-pub(crate) const GUTTERS: [f32; 2] = [NUMBERS_W + 18.0, RIGHT_GUTTER];
+pub(crate) const GUTTERS: [f32; 2] = [NUMBERS_W + 18.0, CLOCK_GUTTER];
 /// The same above and below it.
 pub(crate) const FEET: [f32; 2] = [8.0, 40.0];
 
@@ -332,6 +336,76 @@ pub(crate) fn base_figure() -> Figure {
     let _ = figure.set_style("radius", 0.0);
     figure
 }
+
+/// Makes the room right of a figure's pane that the numbers under it need, for none of them to be
+/// cut off.
+#[derive(Default)]
+pub(crate) struct Room {
+    ruler: Option<Figure>,
+    /// What was found: many figures show the same window of the same time.
+    had: HashMap<Foot, f32>,
+}
+
+/// What the numbers under a pane depend on: from where to where, as a clock, logarithmic.
+type Foot = ([u64; 2], bool, bool, Decimal);
+
+impl Room {
+    /// Numbers are as close to one another here as they ever are, and so as long: how wide the
+    /// figure is must not matter, or it would have other numbers for being made narrower for them.
+    const EXTENT: f64 = 4000.0;
+
+    /// Give `f` the room for what is under it: from where to where each of its x axes is, and
+    /// whether that is written as a clock.
+    pub fn make(&mut self, ctx: &Context, f: &mut Figure, axes: &[([f64; 2], bool)], log: bool) {
+        let need = axes.iter().map(|&(window, clock)| self.beside(ctx, window, clock, log));
+        let need = f64::from(need.fold(RIGHT_GUTTER, f32::max));
+        if f.style("s9").map_or(true, |has| (has - need).abs() > 0.01) {
+            let _ = f.set_style("s9", need);
+        }
+    }
+
+    fn beside(&mut self, ctx: &Context, [a, b]: [f64; 2], clock: bool, log: bool) -> f32 {
+        let decimal = crate::i18n::current().decimal;
+        let foot = ([a.to_bits(), b.to_bits()], clock, log, decimal);
+        if let Some(had) = self.had.get(&foot) {
+            return *had;
+        }
+        let ruler = self.ruler.get_or_insert_with(base_figure);
+        let _ = ruler.set_bool("xClock", clock);
+        let _ = ruler.set_bool("xLog", log);
+        numbered(ruler, decimal);
+        let steps = ruler.ticks_between(Axis::X, a, b, Self::EXTENT).unwrap_or_default();
+        let wide = |text: String| {
+            let font = font_of(TextRole::Tick);
+            ctx.fonts_mut(|f| f.layout_no_wrap(text, font, Color32::WHITE)).size().x
+        };
+        let widest = steps.into_iter().map(|(_, text)| wide(text)).fold(0.0, f32::max);
+        let least = if clock { CLOCK_GUTTER } else { RIGHT_GUTTER };
+        let need = (widest / 2.0).ceil().max(least);
+        // A window for every step of a zoom, for as long as it goes on.
+        if self.had.len() > 256 {
+            self.had.clear();
+        }
+        self.had.insert(foot, need);
+        need
+    }
+}
+
+/// From where to where the x axes of a figure are, and which of them are written as a clock.
+pub(crate) fn feet_of(f: &mut Figure, lines: &[(SeriesKey, i32)], axes: &Named) -> Feet {
+    let own = |x: &OwnX| {
+        let (_, line) = *lines.iter().find(|(key, _)| *key == x.key)?;
+        Some((x_seen(f, line)?, x.clock))
+    };
+    let own: Feet = axes.own.iter().filter_map(own).collect();
+    if own.is_empty() {
+        let v = f.view();
+        return vec![([v[0], v[1]], axes.clock)];
+    }
+    own
+}
+
+pub(crate) type Feet = Vec<([f64; 2], bool)>;
 
 /// The edge around a line that has a colour for each of its values, which is seen where the line
 /// itself hardly is: how wide it is, and how much there is of it.

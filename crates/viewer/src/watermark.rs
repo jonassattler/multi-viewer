@@ -1,5 +1,5 @@
-//! The watermark: a text or an image over the whole application, and lines under it, for what
-//! is not to be shown around without a mark on it. Set in Options ▸ Watermarking, and switched
+//! The watermark: a text, once or again and again, or an image over the whole application, and
+//! lines under it, for what is not to be shown around without a mark on it. Set in Options ▸ Watermarking, and switched
 //! on and off in the menu itself.
 //!
 //! It is painted last and above everything, dialogs and menus too, and takes no click: there
@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use egui::emath::Rot2;
 use egui::{
     pos2, vec2, Color32, ColorImage, Context, Id, LayerId, Mesh, Order, Painter, Pos2, Rangef,
     Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
@@ -28,6 +29,8 @@ use resvg::tiny_skia::PathBuilder;
 pub enum Kind {
     #[default]
     Text,
+    /// The text in a size of its own, over and over.
+    Repeated,
     Image,
 }
 
@@ -119,6 +122,8 @@ pub struct Watermark {
     pub enabled: bool,
     pub kind: Kind,
     pub text: String,
+    /// How large a repeated text is, in points.
+    pub font_size: u8,
     pub ink: Ink,
     /// Where the image is.
     pub image: String,
@@ -135,6 +140,7 @@ impl Default for Watermark {
             enabled: false,
             kind: Kind::Text,
             text: "CONFIDENTIAL".to_owned(),
+            font_size: 24,
             ink: Ink::Red,
             image: String::new(),
             opacity: 30,
@@ -146,6 +152,9 @@ impl Default for Watermark {
     }
 }
 
+/// How small and how large a repeated text can be.
+pub const FONT_SIZES: std::ops::RangeInclusive<u8> = 8..=96;
+
 /// How far apart the lines are, from the fewest to the most of them.
 const SPACING: [f32; 2] = [64.0, 4.0];
 
@@ -155,6 +164,11 @@ impl Watermark {
     fn spacing(&self) -> f32 {
         let [far, near] = SPACING;
         far * (near / far).powf(f32::from(self.density.min(100)) / 100.0)
+    }
+
+    /// How large the repeated text is, whatever the settings say.
+    fn font_size(&self) -> f32 {
+        f32::from(self.font_size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end()))
     }
 
     /// The image it needs, if it needs one.
@@ -204,6 +218,101 @@ impl Letters {
             p.image(texture.id(), part.translate(window.min.to_vec2()), whole, ink);
         }
     }
+}
+
+/// The repeated text as it was drawn last: once, turned as it is seen, to be put wherever it is
+/// repeated. So a small text over a large window costs no picture of that size.
+#[derive(Default)]
+pub struct Tile {
+    /// What was drawn, how large and with how many pixels to a point.
+    of: Option<(String, [u32; 2])>,
+    drawn: Option<Drawn>,
+}
+
+struct Drawn {
+    texture: TextureHandle,
+    /// Where it is around its middle, and how large the text is, in points.
+    around: Rect,
+    size: Vec2,
+}
+
+impl Tile {
+    fn paint(&mut self, p: &Painter, window: Rect, text: &str, points: f32, ink: Color32) {
+        if text.is_empty() || ink == Color32::TRANSPARENT {
+            return;
+        }
+        let ctx = p.ctx();
+        let ppp = ctx.pixels_per_point();
+        let of = (text.to_owned(), [points.to_bits(), ppp.to_bits()]);
+        if self.of.as_ref() != Some(&of) {
+            self.of = Some(of);
+            let most = ctx.input(|i| i.max_texture_side) as f32;
+            self.drawn = letters_once(text, points, ppp, most).map(|(image, around, size)| {
+                let options = egui::TextureOptions::LINEAR;
+                Drawn { texture: ctx.load_texture("watermark tile", image, options), around, size }
+            });
+        }
+        let Some(Drawn { texture, around, size }) = &self.drawn else { return };
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        let mut mesh = Mesh::with_texture(texture.id());
+        for middle in repeated(window, *size, points) {
+            // A pixel for a pixel: one that is between two would be blurred, each in its own way.
+            let at = (middle + around.min.to_vec2()) * ppp;
+            let rect = Rect::from_min_size(at.round() / ppp, around.size());
+            mesh.add_rect_with_uv(rect, whole, ink);
+        }
+        p.add(Shape::mesh(mesh));
+    }
+}
+
+/// `text` drawn once, `points` large and turned as it is when it is repeated: where that is around
+/// its middle and how large the text is, both in points. With `ppp` pixels to a point, or fewer if
+/// a side were longer than `most` pixels.
+fn letters_once(text: &str, points: f32, ppp: f32, most: f32) -> Option<(ColorImage, Rect, Vec2)> {
+    let letters = lettering::letters(text, &Face::all(&carbon::semibold(1.0).family))?;
+    let size = letters.size * points;
+    // Some more around it: a letter may reach over the line it is on.
+    let room = upright(size) + Vec2::splat(points);
+    let ppp = ppp.min(most / room.max_elem());
+    let pixels = (room * ppp).ceil();
+    let centre = (pixels / 2.0).round();
+    let (image, part) = letters.draw(points * ppp, SLANT, centre, pixels);
+    part.is_positive().then(|| (image, part.translate(-centre) / ppp, size))
+}
+
+/// The angle of a repeated text, up to the right.
+const SLANT: f32 = -std::f32::consts::FRAC_PI_6;
+
+/// What is between a repeated text and the next one in its row, and from row to row, in its size.
+const APART: Vec2 = vec2(2.5, 3.5);
+
+/// The upright box that a text of `size` is in when it is turned.
+fn upright(size: Vec2) -> Vec2 {
+    let (sin, cos) = (SLANT.sin().abs(), SLANT.cos());
+    vec2(size.x * cos + size.y * sin, size.x * sin + size.y * cos)
+}
+
+/// Where the middle of a text of `size` is, `points` large, each time it is repeated: in rows all
+/// over `window`, every other one of them half a step further along, one of them in the middle.
+fn repeated(window: Rect, size: Vec2, points: f32) -> Vec<Pos2> {
+    let step = vec2(size.x + APART.x * points, APART.y * points);
+    let turn = Rot2::from_angle(SLANT);
+    let near = window.expand2(upright(size) / 2.0 + Vec2::splat(points));
+    // The corners of that, seen from the middle along the rows and across them.
+    let corners = [near.left_top(), near.right_top(), near.left_bottom(), near.right_bottom()]
+        .map(|corner| turn.inverse() * (corner - window.center()));
+    let far = |of: fn(&Vec2) -> f32| corners.iter().map(of).fold(0.0, f32::max);
+    let (columns, rows) = ((far(|c| c.x) / step.x).ceil(), (far(|c| c.y) / step.y).ceil());
+    let mut all = Vec::new();
+    for row in -(rows as i32)..=rows as i32 {
+        let shift = if row % 2 == 0 { 0.0 } else { 0.5 };
+        for column in -(columns as i32) - 1..=columns as i32 {
+            let at = vec2((column as f32 + shift) * step.x, row as f32 * step.y);
+            all.push(window.center() + turn * at);
+        }
+    }
+    all.retain(|at| near.contains(*at));
+    all
 }
 
 /// What a text is weighed as to fit it: one of some size, so that a point does not count as a
@@ -343,12 +452,15 @@ pub fn paint(
     ctx: &Context,
     mark: &Watermark,
     picture: &mut Picture,
-    letters: &mut Letters,
+    letters: &mut (Letters, Tile),
     jobs: &Jobs,
 ) {
+    // As large as the window, it is not kept for nothing.
     if !mark.enabled || mark.kind != Kind::Text {
-        // As large as the window, it is not kept for nothing.
-        *letters = Letters::default();
+        letters.0 = Letters::default();
+    }
+    if !mark.enabled || mark.kind != Kind::Repeated {
+        letters.1 = Tile::default();
     }
     if !mark.enabled {
         return;
@@ -361,10 +473,11 @@ pub fn paint(
         let ink = carbon::tokens(dark).text_primary.gamma_multiply(part(mark.lines_opacity));
         p.add(lines(window, mark.direction, mark.spacing(), ctx.pixels_per_point(), ink));
     }
+    let ink = mark.ink.colour(dark).gamma_multiply(part(mark.opacity));
     match mark.kind {
-        Kind::Text => {
-            let ink = mark.ink.colour(dark).gamma_multiply(part(mark.opacity));
-            letters.paint(&p, window, mark.text.trim(), ink);
+        Kind::Text => letters.0.paint(&p, window, mark.text.trim(), ink),
+        Kind::Repeated => {
+            letters.1.paint(&p, window, mark.text.trim(), mark.font_size(), ink);
         }
         Kind::Image => {
             let Some(path) = mark.wants_image() else { return };
@@ -444,6 +557,21 @@ pub fn onto(
             let (scale, angle) = diagonal(whole.size(), letters.size * TRIAL);
             let centre = whole.center().to_vec2();
             if let Some(path) = letters.across(TRIAL * scale, angle, centre) {
+                sheet.push(What::Fill(path, of(mark.ink.colour(dark), mark.opacity).into()), None);
+            }
+        }
+        (Kind::Repeated, _) => {
+            let family = carbon::semibold(1.0).family;
+            let Some(letters) = fonts.letters(mark.text.trim(), &family) else { return };
+            let points = mark.font_size();
+            // All of them in one, as the lines are.
+            let mut path = PathBuilder::new();
+            for middle in repeated(whole, letters.size * points, points) {
+                if let Some(one) = letters.across(points, SLANT, middle.to_vec2()) {
+                    path.push_path(&one);
+                }
+            }
+            if let Some(path) = path.finish() {
                 sheet.push(What::Fill(path, of(mark.ink.colour(dark), mark.opacity).into()), None);
             }
         }
@@ -539,9 +667,12 @@ fn fitted(window: Rect, size: Vec2) -> Rect {
 pub struct Geom {
     pub rect: Rect,
     pub enabled: Rect,
-    pub kinds: [Rect; 2],
+    /// A text, a repeated one, and an image.
+    pub kinds: [Rect; 3],
     /// The text, or the path of the image.
     pub field: Rect,
+    /// How large the text is, if it is repeated.
+    pub font_size: Rect,
     pub inks: [Rect; Ink::ALL.len()],
     pub opacity: Rect,
     pub lines: Rect,
@@ -558,8 +689,9 @@ impl Default for Geom {
         Geom {
             rect: none,
             enabled: none,
-            kinds: [none; 2],
+            kinds: [none; 3],
             field: none,
+            font_size: none,
             inks: [none; Ink::ALL.len()],
             opacity: none,
             lines: none,
@@ -582,6 +714,8 @@ pub enum Answer {
 }
 
 const MODAL_W: f32 = 480.0;
+/// The field of the font size.
+const SIZE_W: f32 = 120.0;
 /// The button beside the field of the image.
 const CHOOSE_W: f32 = 120.0;
 /// A colour to pick, and what is between two.
@@ -607,25 +741,35 @@ pub fn window(
             ui.label(carbon::key(ui, tr!("export-watermark")));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
-                let kinds =
-                    [(Kind::Text, tr!("options-text")), (Kind::Image, tr!("options-image"))];
+                let kinds = [
+                    (Kind::Text, tr!("options-text")),
+                    (Kind::Repeated, tr!("options-text-repeated")),
+                    (Kind::Image, tr!("options-image")),
+                ];
                 geom.kinds = kinds
                     .map(|(kind, name)| carbon::radio_value(ui, &mut draft.kind, kind, name).rect);
             });
             let width = ui.available_width();
             match draft.kind {
-                Kind::Text => {
+                Kind::Text | Kind::Repeated => {
                     let hint = "CONFIDENTIAL";
                     let size = vec2(width, 32.0);
                     let field =
                         carbon::text_field(ui, &mut draft.text, "watermark text", hint, size);
                     geom.field = field.rect;
+                    if draft.kind == Kind::Repeated {
+                        ui.add_space(4.0);
+                        ui.label(carbon::key(ui, tr!("options-font-size")));
+                        let value = carbon::number(&mut draft.font_size).range(FONT_SIZES);
+                        let value = value.speed(0.2).suffix(" pt").update_while_editing(false);
+                        geom.font_size = carbon::number_field(ui, vec2(SIZE_W, 32.0), value).rect;
+                    }
                 }
                 Kind::Image => {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 1.0;
                         let size = vec2(width - CHOOSE_W - 1.0, 32.0);
-                        let hint = "A PNG, JPEG or SVG file";
+                        let hint = tr!("options-image-hint");
                         let field =
                             carbon::text_field(ui, &mut draft.image, "watermark image", hint, size);
                         geom.field = field.rect;
@@ -643,7 +787,7 @@ pub fn window(
             ui.add_space(4.0);
 
             ui.label(carbon::key(ui, tr!("options-color")));
-            let text = draft.kind == Kind::Text;
+            let text = draft.kind != Kind::Image;
             ui.add_enabled_ui(text, |ui| geom.inks = swatches(ui, &mut draft.ink));
             ui.add_space(4.0);
             geom.opacity = percent(ui, tr!("options-opacity"), &mut draft.opacity, true);
@@ -724,7 +868,6 @@ fn percent(ui: &mut Ui, name: &str, value: &mut u8, enabled: bool) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::emath::Rot2;
 
     #[test]
     fn the_text_is_drawn_across_the_window_a_pixel_for_a_pixel() {
@@ -737,6 +880,76 @@ mod tests {
                 assert!((part.center() - size / 2.0).to_vec2().length() < 0.1 * size.length());
             }
         }
+    }
+
+    #[test]
+    fn a_repeated_text_is_all_over_the_window_and_never_on_itself() {
+        for size in [vec2(1500.0, 900.0), vec2(500.0, 1600.0), vec2(3840.0, 2160.0)] {
+            let window = Rect::from_min_size(pos2(10.0, 20.0), size);
+            for text in ["CONFIDENTIAL", "i", "Draft — do not share this with anybody at all"] {
+                for points in [8.0, 24.0, 96.0] {
+                    let (image, around, large) =
+                        letters_once(text, points, 1.0, 16_384.0).expect("letters");
+                    let pixels =
+                        [around.width().round() as usize, around.height().round() as usize];
+                    assert_eq!(image.resolution(), pixels, "a pixel for a pixel");
+                    let all = repeated(window, large, points);
+                    assert!(all.len() < 40_000, "{text}, {points}: {}", all.len());
+                    // Along the rows and across them: whole steps, so that none is on another.
+                    let turn = Rot2::from_angle(SLANT).inverse();
+                    let seen: Vec<Vec2> =
+                        all.iter().map(|at| turn * (*at - window.center())).collect();
+                    assert!(seen.iter().any(|at| at.length() < 0.1), "one is in the middle");
+                    for (i, a) in seen.iter().enumerate().take(200) {
+                        for b in &seen[i + 1..] {
+                            let off = (*a - *b).abs();
+                            assert!(
+                                off.x > large.x || off.y > large.y,
+                                "{text}, {points}: {off:?}"
+                            );
+                        }
+                    }
+                    // Wherever one looks there is one within a step or so.
+                    let reach = vec2(large.x + APART.x * points, 2.0 * APART.y * points);
+                    for i in 0..=20 {
+                        for k in 0..=20 {
+                            let part = vec2(i as f32, k as f32) / 20.0;
+                            let at = turn * (window.min + size * part - window.center());
+                            let near = |s: &Vec2| {
+                                let off = (*s - at).abs();
+                                off.x <= reach.x / 2.0 + 1.0 && off.y <= reach.y / 2.0 + 1.0
+                            };
+                            assert!(seen.iter().any(near), "{text}, {points}: none by {part:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // A texture has a largest size: what is larger is drawn with fewer pixels.
+        let long = "a very long text indeed ".repeat(20);
+        let (image, around, _) = letters_once(&long, 96.0, 2.0, 2048.0).unwrap();
+        assert!(image.resolution().iter().all(|side| *side <= 2048));
+        assert!(around.width() > 2048.0);
+        assert!(letters_once("", 24.0, 1.0, 2048.0).is_none());
+    }
+
+    #[test]
+    fn a_watermark_from_before_is_read_as_it_was() {
+        let was = r#"{"enabled":true,"kind":"Text","text":"ACME","ink":"Blue","opacity":40}"#;
+        let is: Watermark = serde_json::from_str(was).unwrap();
+        let want = Watermark {
+            enabled: true,
+            text: "ACME".into(),
+            ink: Ink::Blue,
+            opacity: 40,
+            ..Watermark::default()
+        };
+        assert_eq!(is, want);
+        assert_eq!(is.font_size, 24);
+        let now = Watermark { kind: Kind::Repeated, font_size: 200, ..is };
+        let back: Watermark = serde_json::from_str(&serde_json::to_string(&now).unwrap()).unwrap();
+        assert_eq!(back, now);
+        assert_eq!(back.font_size(), 96.0, "no larger than it can be set");
     }
 
     #[test]

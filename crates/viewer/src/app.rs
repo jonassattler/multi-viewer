@@ -366,7 +366,7 @@ pub struct App {
     pub watermark_draft: Option<Watermark>,
     pub picture: watermark::Picture,
     /// The text of the watermark, as it is drawn.
-    letters: watermark::Letters,
+    letters: (watermark::Letters, watermark::Tile),
     /// The post processing scripts and what they made of series.
     pub post: Post,
     /// What makes pictures of plots, and the window that says how they look.
@@ -454,7 +454,7 @@ impl App {
             about: false,
             watermark_draft: None,
             picture: watermark::Picture::default(),
-            letters: watermark::Letters::default(),
+            letters: Default::default(),
             post: Post::default(),
             export: Export::default(),
             selection: Selection::None,
@@ -902,6 +902,9 @@ impl App {
         if self.assign.as_ref().is_some_and(|(k, _)| !stays(k)) {
             self.assign = None;
         }
+        // The groups of a file that is read anew may be others.
+        let gone = |(file, _): &(FileId, _)| ids.contains(file);
+        self.tree.filters.group = self.tree.filters.group.filter(|group| !gone(group));
         if match self.selection {
             Selection::Group(f, _) => ids.contains(&f),
             Selection::Series(k) => !stays(&k),
@@ -926,6 +929,7 @@ impl App {
         if self.selection == Selection::File(id) {
             self.selection = Selection::None;
         }
+        self.tree.filters.file = self.tree.filters.file.filter(|&file| file != id);
     }
 
     // --- messages from jobs -----------------------------------------------------------

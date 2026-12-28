@@ -305,7 +305,8 @@ mod tests {
             // It is gone, or is so but for whoever has to take note of that.
             let state =
                 std::fs::read_to_string(format!("/proc/{_started}/stat")).unwrap_or_default();
-            assert!(state.is_empty() || state.contains(") Z"), "{state}");
+            let gone = [") Z", ") X"].iter().any(|is| state.contains(is));
+            assert!(state.is_empty() || gone, "{state}");
         }
         // And what is not waited for any more.
         job.most = Duration::from_secs(60);

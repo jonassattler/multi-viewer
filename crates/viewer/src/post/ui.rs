@@ -31,6 +31,7 @@ use crate::search::Pattern;
 use crate::settings::Settings;
 use crate::slider::{Hold, Moved, Slider};
 use crate::tr;
+use crate::typeahead::{self, Best, Keys};
 
 /// Where things were drawn last frame: the self-test drives them through egui headless, and can
 /// only click where something is.
@@ -697,22 +698,26 @@ fn channel_field(
     let mut picked = was;
     let mut open = false;
     let field = carbon::Dropdown::new(id, set(shown.clone())).width(FIELD_W);
-    let field = field.show(ui, |ui| {
-        open = true;
+    let head = |ui: &mut Ui| {
         ui.set_min_width(CHANNELS_W);
+        let mut keys = Keys::take(ui, id);
         let kept = ui.data(|d| d.get_temp::<String>(id));
         let mut query = kept.clone().unwrap_or_default();
         let search =
-            carbon::search(ui, &mut query, "post channel query", tr!("post-search-series"), 32.0);
+            keys.search(ui, &mut query, "post channel query", tr!("post-search-series"), 32.0);
         if kept.is_none() {
             // It has just been opened, to be typed in at once.
             search.request_focus();
         }
-        let of_list = (root, app.generation, app.aliases.changes(), query.clone());
-        ui.data_mut(|d| d.insert_temp(id, query));
+        ui.data_mut(|d| d.insert_temp(id, query.clone()));
+        (keys, query)
+    };
+    let field = field.show_under(ui, head, |ui, (keys, query)| {
+        open = true;
+        let pattern = Pattern::new(&query, false);
+        let of_list = (root, app.generation, app.aliases.changes(), query);
         let before = ui.data(|d| d.get_temp::<Offered>(id)).filter(|o| o.of == of_list);
         let list = before.map(|o| o.series).unwrap_or_else(|| {
-            let pattern = Pattern::new(&of_list.3, false);
             let all = app.dataset(file).into_iter().flat_map(|ds| &ds.series);
             let found = all.filter(|s| {
                 Some(s.id) != own
@@ -720,24 +725,36 @@ fn channel_field(
                     && (pattern.is_empty() || app.finds(&pattern, of(s.id), &s.name))
             });
             let series = Arc::new(found.map(|s| s.id).collect::<Vec<_>>());
-            ui.data_mut(|d| d.insert_temp(id, Offered { of: of_list, series: series.clone() }));
+            let of = of_list.clone();
+            ui.data_mut(|d| d.insert_temp(id, Offered { of, series: series.clone() }));
             series
         });
         if list.is_empty() {
             carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, tr!("post-search-none"))));
         }
-        carbon::long_list(ui, list.len(), |ui, k| {
+        let lit = keys.over(ui, &of_list.3, list.len(), Best::First, |_| true);
+        typeahead::rows(ui, list.len(), &lit, |ui, k, lit| {
             let name = app.series_name(of(list[k]));
-            let said = name.to_string();
-            let option = carbon::option(ui, &mut picked, Some(list[k]), set(name));
-            options.push((said, option.rect));
+            let (kind, marks) = app.found_as(&pattern, of(list[k]), &name);
+            let job = typeahead::job(ui, &name, &marks, carbon::BODY);
+            let kind = (!pattern.is_empty()).then_some(kind);
+            let option = typeahead::entry(ui, job, kind, [picked == Some(list[k]), lit]);
+            options.push((name.to_string(), option.rect));
+            if option.clicked() {
+                picked = Some(list[k]);
+            }
         });
+        if let Some(k) = lit.chosen {
+            picked = Some(list[k]);
+            ui.close();
+        }
     });
     if !open {
         ui.data_mut(|d| {
             d.remove::<String>(id);
             d.remove::<Offered>(id);
         });
+        typeahead::forget(ui, id);
     }
     let rect = field.rect;
     if was.is_some() {
@@ -1013,7 +1030,7 @@ fn relabelled(text: &str, ai: bool) -> String {
 
 const MODAL_W: f32 = 720.0;
 /// The two buttons beside each field.
-const BUTTON_W: f32 = 120.0;
+const BUTTON_W: f32 = 128.0;
 /// The scripts, and what is seen of the one that is picked: how tall at the least and at the most,
 /// and how much of the window's height the rest of the dialog needs.
 const BODY_H: std::ops::RangeInclusive<f32> = 160.0..=400.0;

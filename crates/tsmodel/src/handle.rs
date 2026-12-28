@@ -510,6 +510,17 @@ pub fn reader_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8)
 }
 
+/// What `make` makes of every item, in their order, spread over the threads as in [`parallel`].
+pub fn parallel_map<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let made: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    let all: Vec<(&T, &Mutex<Option<R>>)> = items.iter().zip(&made).collect();
+    parallel(&all, |(item, made)| {
+        *made.lock().unwrap_or_else(|e| e.into_inner()) = Some(make(item));
+    });
+    let made = made.into_iter().map(|made| made.into_inner().unwrap_or_else(|e| e.into_inner()));
+    made.flatten().collect()
+}
+
 /// `work` on every item, spread over [`reader_threads`] scoped threads; on this thread
 /// alone when there is one item.
 pub fn parallel<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {

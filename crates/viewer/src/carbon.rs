@@ -1729,7 +1729,7 @@ impl Button {
     fn height_and_pad(&self) -> (f32, f32) {
         match self.size {
             Size::Xs => (24.0, 8.0),
-            Size::Sm => (32.0, 12.0),
+            Size::Sm => (32.0, 16.0),
             Size::Lg => (48.0, 16.0),
             Size::Xl => (64.0, 16.0),
         }
@@ -2018,11 +2018,6 @@ pub fn paint_letter(p: &Painter, rect: Rect, letter: &str, font: FontId, ink: Co
 
 /// The look of an icon-only ghost button at `rect`, for a response had elsewhere.
 pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: Icon) {
-    paint_icon_button_of(ui, rect, response, icon, 16.0);
-}
-
-/// The same with an icon that is `size` large.
-fn paint_icon_button_of(ui: &Ui, rect: Rect, response: &Response, icon: Icon, size: f32) {
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -2034,7 +2029,7 @@ fn paint_icon_button_of(ui: &Ui, rect: Rect, response: &Response, icon: Icon, si
         p.rect_filled(rect, CornerRadius::ZERO, t.background_hover);
     }
     let ink = if ui.is_enabled() { t.icon_primary } else { t.icon_disabled };
-    paint_icon(p, Rect::from_center_size(rect.center(), Vec2::splat(size)), icon, ink);
+    paint_icon(p, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, ink);
     if response.has_focus() {
         focus_ring(p, t, rect, false);
     }
@@ -2055,29 +2050,35 @@ pub fn paint_checkbox(p: &Painter, t: &Tokens, rect: Rect, checked: bool, enable
     }
 }
 
-/// A Carbon radio button drawn at `rect` (16 px): a ring, and a dot in it when it is the one.
+/// A Carbon radio button drawn at `rect` (20 px): a ring, and a dot in it when it is the one.
 pub fn paint_radio(p: &Painter, t: &Tokens, rect: Rect, checked: bool, enabled: bool) {
     let ink = if enabled { t.icon_primary } else { t.icon_disabled };
     let c = rect.center();
     p.circle_stroke(c, rect.width() / 2.0 - 0.5, Stroke::new(1.0, ink));
     if checked {
-        p.circle_filled(c, rect.width() / 4.0, ink);
+        p.circle_filled(c, rect.width() / 5.0, ink);
     }
 }
 
-/// A box or a ring with its label: what a checkbox and a radio button share.
+/// How large a checkbox and a radio button are.
+const CHECKBOX: f32 = 16.0;
+const RADIO: f32 = 20.0;
+
+/// A box or a ring, `side` large, with its label: what a checkbox and a radio button share.
+/// `corner` is that of the focus around it.
 fn choice(
     ui: &mut Ui,
     text: WidgetText,
     checked: bool,
+    (side, corner): (f32, u8),
     paint: fn(&Painter, &Tokens, Rect, bool, bool),
 ) -> Response {
     let t = of(ui);
     let gap = 8.0;
-    let wrap = (ui.available_width() - 16.0 - gap).max(40.0);
+    let wrap = (ui.available_width() - side - gap).max(40.0);
     let galley = text.into_galley(ui, Some(TextWrapMode::Wrap), wrap, TextStyle::Body);
     let height = galley.size().y.max(ui.spacing().interact_size.y);
-    let size = vec2(16.0 + gap + galley.size().x, height);
+    let size = vec2(side + gap + galley.size().x, height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let enabled = ui.is_enabled();
@@ -2085,14 +2086,14 @@ fn choice(
         let first_line = galley.rows.first().map_or(height, |r| r.rect().height());
         let text_top = rect.center().y - galley.size().y / 2.0;
         let mark = Rect::from_center_size(
-            Pos2::new(rect.left() + 8.0, text_top + first_line / 2.0),
-            Vec2::splat(16.0),
+            Pos2::new(rect.left() + side / 2.0, text_top + first_line / 2.0),
+            Vec2::splat(side),
         );
         paint(&p, t, mark, checked, enabled);
         if response.has_focus() {
             p.rect_stroke(
-                mark.expand(2.0),
-                CornerRadius::same(2),
+                mark.expand(3.0),
+                CornerRadius::same(corner),
                 Stroke::new(2.0, t.focus),
                 StrokeKind::Inside,
             );
@@ -2119,7 +2120,7 @@ impl<'a> Checkbox<'a> {
 impl Widget for Checkbox<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let label = self.text.text().to_owned();
-        let mut response = choice(ui, self.text, *self.value, paint_checkbox);
+        let mut response = choice(ui, self.text, *self.value, (CHECKBOX, 3), paint_checkbox);
         if response.clicked() {
             *self.value = !*self.value;
             response.mark_changed();
@@ -2134,7 +2135,7 @@ impl Widget for Checkbox<'_> {
 pub fn checkbox_width(ui: &Ui, text: &str) -> f32 {
     let font = TextStyle::Body.resolve(ui.style());
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::WHITE);
-    (16.0 + 8.0 + galley.size().x).ceil()
+    (CHECKBOX + 8.0 + galley.size().x).ceil()
 }
 
 /// A Carbon checkbox for `value`.
@@ -2177,7 +2178,7 @@ fn toggle_that_says(ui: &mut Ui, value: &mut bool, name: &str, text: &str) -> Re
     };
     p.rect_filled(track, CornerRadius::same(8), fill);
     let x = if on { track.right() - 8.0 } else { track.left() + 8.0 };
-    let knob = if enabled { t.text_on_color } else { t.icon_disabled };
+    let knob = if enabled { t.text_on_color } else { t.text_on_color_disabled };
     p.circle_filled(Pos2::new(x, track.center().y), 5.0, knob);
     if on {
         // Carbon's own check mark for it, which is no icon: 6 × 5 px in the knob.
@@ -2204,6 +2205,8 @@ pub fn slider(
     name: &str,
 ) -> Response {
     const HANDLE: f32 = 7.0;
+    const HELD: f32 = 10.0;
+    const TRACK: f32 = 4.0;
     let (rect, mut response) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click_and_drag());
     let (least, most) = (f32::from(*range.start()), f32::from(*range.end()));
     let track = rect.x_range().shrink(HANDLE);
@@ -2228,15 +2231,21 @@ pub fn slider(
     if ui.is_rect_visible(rect) {
         let t = of(ui);
         let p = painter(ui);
-        let ink = if enabled { t.icon_primary } else { t.icon_disabled };
+        let (hot, held) = (enabled && response.hovered(), enabled && response.dragged());
+        let ink = match (enabled, held) {
+            (false, _) => t.icon_disabled,
+            (true, true) => t.interactive,
+            (true, false) => t.icon_primary,
+        };
+        let filled = if response.has_focus() { t.interactive } else { ink };
         let share = (f32::from(*value) - least) / (most - least);
         let at = Pos2::new(track.min + share * track.span(), rect.center().y);
-        p.hline(track, at.y, Stroke::new(2.0, t.border_subtle_01));
-        p.hline(track.min..=at.x, at.y, Stroke::new(2.0, ink));
-        let held = response.hovered() || response.dragged();
-        p.circle_filled(at, if enabled && held { HANDLE + 2.0 } else { HANDLE }, ink);
+        p.hline(track, at.y, Stroke::new(TRACK, t.border_subtle_01));
+        p.hline(track.min..=at.x, at.y, Stroke::new(TRACK, filled));
+        let handle = if hot || held { HELD } else { HANDLE };
+        p.circle_filled(at, handle, ink);
         if response.has_focus() {
-            p.circle_stroke(at, HANDLE + 3.0, Stroke::new(2.0, t.focus));
+            p.circle_stroke(at, handle + 2.0, Stroke::new(2.0, t.focus));
         }
     }
     let now = f64::from(*value);
@@ -2254,7 +2263,7 @@ pub fn radio_value<V: PartialEq>(
     let text = text.into();
     let label = text.text().to_owned();
     let checked = *current == alternative;
-    let mut response = choice(ui, text, checked, paint_radio);
+    let mut response = choice(ui, text, checked, (RADIO, 13), paint_radio);
     if response.clicked() && !checked {
         *current = alternative;
         response.mark_changed();
@@ -2271,14 +2280,19 @@ pub fn icon_switcher<V: PartialEq + Copy, const N: usize>(
     current: &mut V,
     choices: [(V, Icon, &str); N],
 ) -> [Rect; N] {
-    const SIDE: Vec2 = vec2(40.0, 32.0);
-    let (all, _) = ui.allocate_exact_size(vec2(SIDE.x * N as f32, SIDE.y), Sense::hover());
+    const SIDE: f32 = 32.0;
+    const CORNER: u8 = 4;
+    let (all, _) = ui.allocate_exact_size(vec2(SIDE * N as f32, SIDE), Sense::hover());
     let id = ui.scope_id().with(("switcher", choices[0].2));
     let (t, enabled) = (of(ui), ui.is_enabled());
-    let mut left = all.left();
+    let mut n = 0;
+    let mut before_picked = true;
     let rects = choices.map(|(choice, icon, name)| {
-        let rect = Rect::from_min_size(Pos2::new(left, all.top()), SIDE);
-        left = rect.right();
+        let left = all.left() + n as f32 * SIDE;
+        let rect = Rect::from_min_size(Pos2::new(left, all.top()), Vec2::splat(SIDE));
+        let round = |is: bool| if is { CORNER } else { 0 };
+        let (west, east) = (round(n == 0), round(n + 1 == N));
+        n += 1;
         let mut response = ui.interact(rect, id.with(name), Sense::click());
         if response.clicked() && *current != choice {
             *current = choice;
@@ -2287,13 +2301,18 @@ pub fn icon_switcher<V: PartialEq + Copy, const N: usize>(
         let picked = *current == choice;
         let (ground, ink) = match (enabled, picked) {
             (true, true) => (t.layer_selected_inverse, t.text_inverse),
-            (true, false) if response.hovered() => (t.layer_hover_01, t.icon_primary),
-            (true, false) => (Color32::TRANSPARENT, t.icon_secondary),
+            (true, false) if response.hovered() => (t.background_hover, t.icon_primary),
+            (true, false) => (Color32::TRANSPARENT, t.icon_primary),
             (false, true) => (t.layer_selected_01, t.icon_disabled),
             (false, false) => (Color32::TRANSPARENT, t.icon_disabled),
         };
         let p = painter(ui);
-        p.rect_filled(rect, CornerRadius::ZERO, ground);
+        p.rect_filled(rect, CornerRadius { nw: west, sw: west, ne: east, se: east }, ground);
+        // A line parts two of which neither has a ground of its own.
+        if !picked && !before_picked {
+            p.vline(left, rect.y_range().shrink(8.0), Stroke::new(1.0, t.border_subtle_01));
+        }
+        before_picked = picked;
         paint_icon(&p, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, ink);
         if response.has_focus() {
             focus_ring(&p, t, rect, false);
@@ -2302,8 +2321,8 @@ pub fn icon_switcher<V: PartialEq + Copy, const N: usize>(
         response.hint(name);
         rect
     });
-    let edge = if enabled { t.border_strong_01 } else { t.icon_disabled };
-    painter(ui).rect_stroke(all, CornerRadius::ZERO, Stroke::new(1.0, edge), StrokeKind::Inside);
+    let edge = Stroke::new(1.0, if enabled { t.border_inverse } else { t.icon_disabled });
+    painter(ui).rect_stroke(all, CornerRadius::same(CORNER), edge, StrokeKind::Inside);
     rects
 }
 
@@ -2340,8 +2359,8 @@ pub fn tabs<V: PartialEq + Copy>(ui: &mut Ui, current: &mut V, choices: &[(V, &s
             font,
             ink,
         );
-        if open {
-            let line = Stroke::new(2.0, t.interactive);
+        if open || response.hovered() {
+            let line = Stroke::new(2.0, if open { t.interactive } else { t.border_strong_01 });
             p.hline(rect.x_range(), rect.bottom() - 1.0, line);
         }
         if response.has_focus() {
@@ -2372,18 +2391,65 @@ pub fn option<V: PartialEq>(
     value: V,
     text: impl Into<WidgetText>,
 ) -> Response {
+    let mut response = option_with(ui, *current == value, text, Extra::default());
+    if response.clicked() && *current != value {
+        *current = value;
+        response.mark_changed();
+    }
+    response
+}
+
+/// What there can be more to an entry of a list than its text.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Extra<'a> {
+    /// The arrow keys are at it.
+    pub lit: bool,
+    /// None of the list is ever selected: there need not be room for the checkmark.
+    pub plain: bool,
+    /// A small tag at its right, what is on it and its colours.
+    pub tag: Option<(&'a str, Tag)>,
+}
+
+/// The height of a small tag, how far what is on it is from its ends, and how far it is from the
+/// text of its entry.
+const TAG_H: f32 = 18.0;
+const TAG_PAD: f32 = 8.0;
+const TAG_GAP: f32 = 8.0;
+
+/// How much of an entry's width its tag takes.
+pub fn beside_tag(ui: &Ui, says: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(says.to_owned(), sans(LABEL), Color32::PLACEHOLDER);
+    TAG_GAP + galley.size().x + 2.0 * TAG_PAD
+}
+
+/// An [`option`] by whether it is the `selected` one, with what else there is to it.
+pub fn option_with(
+    ui: &mut Ui,
+    selected: bool,
+    text: impl Into<WidgetText>,
+    extra: Extra<'_>,
+) -> Response {
     let t = of(ui);
-    let selected = *current == value;
     let text = text.into();
-    let label = text.text().to_owned();
+    let label = match extra.tag {
+        Some((tag, _)) => format!("{}, {tag}", text.text()),
+        None => text.text().to_owned(),
+    };
     let pad = ui.spacing().button_padding.x;
-    let galley = text.into_galley(ui, Some(TextWrapMode::Truncate), LIST_MAX, TextStyle::Button);
-    let natural = pad + galley.size().x + LIST_MARK + pad;
+    let tag = extra.tag.map(|(says, look)| {
+        let galley = ui.painter().layout_no_wrap(says.to_owned(), sans(LABEL), look.text);
+        (galley.size().x + 2.0 * TAG_PAD, galley, look)
+    });
+    let beside = tag.as_ref().map_or(0.0, |(wide, ..)| TAG_GAP + wide);
+    let most = LIST_MAX - beside;
+    let mark = if extra.plain { 0.0 } else { LIST_MARK };
+    let galley = text.into_galley(ui, Some(TextWrapMode::Truncate), most, TextStyle::Button);
+    let natural = pad + galley.size().x + beside + mark + pad;
     let height = ui.spacing().interact_size.y;
     let size = vec2(across(ui, natural), height);
-    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
-        let hot = response.hovered();
+        let hot = response.hovered() || extra.lit;
         let fill = match (selected, hot) {
             (true, true) => t.layer_selected_hover_01,
             (true, false) => t.layer_selected_01,
@@ -2404,6 +2470,13 @@ pub fn option<V: PartialEq>(
         let ink = if selected || hot { t.text_primary } else { t.text_secondary };
         let at = Pos2::new(rect.left() + pad, rect.center().y - galley.size().y / 2.0);
         p.galley(at, galley, ink);
+        if let Some((wide, says, look)) = tag {
+            let right = rect.right() - pad - mark;
+            let at = Pos2::new(right - wide, rect.center().y - TAG_H / 2.0);
+            let at = Rect::from_min_size(at, vec2(wide, TAG_H));
+            paint_tag(p, at, look.background);
+            paint_centred(p, at.left() + TAG_PAD, at.center().y, says, 0.0, look.text);
+        }
         if selected {
             let c = Pos2::new(rect.right() - pad - 8.0, rect.center().y);
             paint_icon(
@@ -2416,10 +2489,6 @@ pub fn option<V: PartialEq>(
         if response.has_focus() {
             focus_ring(p, t, rect, false);
         }
-    }
-    if response.clicked() && !selected {
-        *current = value;
-        response.mark_changed();
     }
     let enabled = ui.is_enabled();
     response.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, enabled, selected, &label));
@@ -2434,7 +2503,7 @@ pub struct Dropdown {
     selected: WidgetText,
     width: f32,
     height: f32,
-    pad: f32,
+    pad: Option<f32>,
     font: f32,
     inline: bool,
     in_menu: bool,
@@ -2453,7 +2522,7 @@ impl Dropdown {
             selected: selected.into(),
             width: 160.0,
             height: 24.0,
-            pad: 8.0,
+            pad: None,
             font: BODY,
             inline: false,
             in_menu: false,
@@ -2473,9 +2542,10 @@ impl Dropdown {
         self
     }
 
-    /// The inset of the text, in the field as in the list.
+    /// The inset of the text, in the field as in the list, where it is not that of a field of its
+    /// height.
     pub fn pad(mut self, pad: f32) -> Dropdown {
-        self.pad = pad;
+        self.pad = Some(pad);
         self
     }
 
@@ -2518,7 +2588,19 @@ impl Dropdown {
 
     /// The field; `list` adds the entries while it is open, and a click on one closes it.
     pub fn show(self, ui: &mut Ui, list: impl FnOnce(&mut Ui)) -> Response {
+        self.show_under(ui, |_| (), |ui, ()| list(ui))
+    }
+
+    /// The same with something over the entries that stays there while they are scrolled: what they
+    /// are searched by.
+    pub fn show_under<H>(
+        self,
+        ui: &mut Ui,
+        head: impl FnOnce(&mut Ui) -> H,
+        list: impl FnOnce(&mut Ui, H),
+    ) -> Response {
         let t = of(ui);
+        let pad = self.pad.unwrap_or(if self.inline { 8.0 } else { field_pad(self.height) });
         let (rect, _) = ui.allocate_exact_size(vec2(self.width, self.height), Sense::hover());
         let response = ui.interact(rect, ui.scope_id().with(self.id_salt), Sense::click());
         let list_id = egui::Popup::default_response_id(&response);
@@ -2534,8 +2616,7 @@ impl Dropdown {
             let p = painter(ui);
             let hot = enabled && (response.hovered() || open);
             // On a layer -- a modal -- a field is of the layer above it.
-            let raised = ui.visuals().widgets.inactive.weak_bg_fill == t.field_02
-                && t.field_02 != t.field_01;
+            let raised = is_on_layer(ui);
             let fill = match (self.inline, hot, raised) {
                 (true, false, _) => Color32::TRANSPARENT,
                 (true, true, _) => t.background_hover,
@@ -2546,28 +2627,27 @@ impl Dropdown {
             };
             p.rect_filled(rect, CornerRadius::ZERO, fill);
             let ink = if enabled { t.text_primary } else { t.text_disabled };
-            let room = (rect.width() - 2.0 * self.pad - LIST_MARK).max(8.0);
+            let room = (rect.width() - 2.0 * pad - LIST_MARK).max(8.0);
             let selected = match &self.selected {
                 WidgetText::Text(text) => RichText::new(text).font(sans(self.font)).into(),
                 set => set.clone(),
             };
             let cut = Some(TextWrapMode::Truncate);
             let galley = selected.into_galley(ui, cut, room, TextStyle::Button);
-            let at = Pos2::new(rect.left() + self.pad, rect.center().y - galley.size().y / 2.0);
+            let at = Pos2::new(rect.left() + pad, rect.center().y - galley.size().y / 2.0);
             p.galley(at, galley, ink);
-            let centre = Pos2::new(rect.right() - self.pad - 8.0, rect.center().y);
+            let centre = Pos2::new(rect.right() - pad - 8.0, rect.center().y);
             let icon = if enabled { t.icon_primary } else { t.icon_disabled };
             paint_chevron(&p, centre, if open { PI } else { 0.0 }, icon);
             if response.has_focus() || (open && !self.inline) {
                 focus_ring(&p, t, rect, false);
             } else if !self.inline {
-                let line = if enabled { t.border_strong_01 } else { t.border_subtle_01 };
-                p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, line));
+                underline(ui, rect);
             }
         }
         let selected = self.selected.text();
         response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, enabled, selected));
-        let (pad, font, height) = (self.pad, self.font, self.height.max(24.0));
+        let (font, height) = (self.font, self.height.max(24.0));
         let frame = egui::Frame::new().fill(t.layer_01).shadow(ui.visuals().popup_shadow);
         let width = self.list.map_or(rect.width(), |size| size.x);
         let popup = egui::Popup::menu(&response).frame(frame).gap(0.0).width(width);
@@ -2585,12 +2665,14 @@ impl Dropdown {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.style_mut().text_styles.insert(TextStyle::Button, sans(font));
             let most = self.list.map_or(ui.spacing().combo_height, |size| size.y);
+            on_layer(ui);
+            let head = head(ui);
             // egui gives a list some 400 at first, and it would stay at that.
             let least = self.list.map_or(64.0, |size| size.y);
             let area = egui::ScrollArea::vertical().max_height(most).min_scrolled_height(least);
             area.show(ui, |ui| {
                 ui.set_min_width(width);
-                list(ui);
+                list(ui, head);
             });
         });
         if self.in_menu {
@@ -2833,7 +2915,7 @@ enum Lead {
     Dot(Swatch),
     /// Room for an icon, which is put there by who asked for it.
     Icon,
-    /// Nothing, and at its end room for the checkmark of what is picked.
+    /// Room for the checkmark of what is picked.
     Pick,
     /// Nothing, for what removes something: Carbon's danger, under the pointer.
     Danger,
@@ -2849,11 +2931,11 @@ fn menu_row(ui: &mut Ui, text: impl Into<WidgetText>, lead: Lead, submenu: bool)
     let whole = Some(TextWrapMode::Extend);
     let galley = text.into_galley(ui, whole, f32::INFINITY, TextStyle::Button);
     let dot = match lead {
-        Lead::Nothing | Lead::Pick | Lead::Danger => 0.0,
+        Lead::Nothing | Lead::Danger => 0.0,
         Lead::Dot(_) => 8.0 + 8.0,
-        Lead::Icon => 16.0 + 8.0,
+        Lead::Icon | Lead::Pick => 16.0 + 8.0,
     };
-    let mark = if submenu || matches!(lead, Lead::Pick) { 8.0 + 16.0 } else { 0.0 };
+    let mark = if submenu { 8.0 + 16.0 } else { 0.0 };
     let natural = pad + dot + galley.size().x + mark + pad;
     let size = vec2(across(ui, natural.max(MENU_LEAST)), MENU_ROW);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -2936,11 +3018,11 @@ pub fn menu_colour(ui: &mut Ui, name: &str, colour: Color32, picked: bool) -> Re
     response
 }
 
-/// One of several to choose from in a Carbon menu: a checkmark at the end of the one it is at.
+/// One of several to choose from in a Carbon menu: a checkmark before the one it is at.
 pub fn menu_radio(ui: &mut Ui, text: &str, picked: bool) -> Response {
     let response = menu_row(ui, text, Lead::Pick, false);
     if picked && ui.is_rect_visible(response.rect) {
-        let at = Pos2::new(response.rect.right() - 16.0, response.rect.center().y);
+        let at = Pos2::new(response.rect.left() + MENU_INSET + 8.0, response.rect.center().y);
         let at = Rect::from_center_size(at, Vec2::splat(16.0));
         paint_icon(&painter(ui), at, Icon::Checkmark, of(ui).icon_primary);
     }
@@ -2971,18 +3053,21 @@ pub fn menu_divider(ui: &mut Ui) {
 }
 
 /// Carbon's search field, `height` tall: a magnifier, the text, a close button to clear it
-/// while there is text; a line under it, or the focus around it. The text edit is given
-/// `id_salt`, so that what is around it cannot change its id and take its focus.
+/// while there is text; a line under it, or the focus around it. Escape clears it too, and is for
+/// what it is in once there is nothing to clear. The text edit is given `id_salt`, so that what is
+/// around it cannot change its id and take its focus.
 pub fn search(ui: &mut Ui, text: &mut String, id_salt: &str, hint: &str, height: f32) -> Response {
     let t = of(ui);
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let hot = ui.rect_contains_pointer(rect);
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::ZERO,
-        if hot { t.field_hover_01 } else { t.field_01 },
-    );
+    let fill = match (hot, is_on_layer(ui)) {
+        (false, false) => t.field_01,
+        (true, false) => t.field_hover_01,
+        (false, true) => t.field_02,
+        (true, true) => t.field_hover_02,
+    };
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
     let icon =
         Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(16.0));
     paint_icon(ui.painter(), icon, Icon::Search, t.icon_secondary);
@@ -2997,12 +3082,21 @@ pub fn search(ui: &mut Ui, text: &mut String, id_salt: &str, hint: &str, height:
         .align(egui::Align2::LEFT_CENTER)
         .min_size(vec2(0.0, height))
         .desired_width(text_rect.width());
-    let response = ui.put(text_rect, edit);
+    let mut response = ui.put(text_rect, edit);
+    if response.lost_focus()
+        && !text.is_empty()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        text.clear();
+        response.mark_changed();
+        response.request_focus();
+    }
     if !text.is_empty() {
         let r = Rect::from_min_max(Pos2::new(rect.right() - clear, rect.top()), rect.max);
         let id = ui.scope_id().with((id_salt, "clear"));
         if icon_button_at(ui, r, id, Icon::Close).hint(tr!("common-clear-search.hint")).clicked() {
             text.clear();
+            response.mark_changed();
             response.request_focus();
         }
     }
@@ -3075,7 +3169,7 @@ fn field(
         widgets.inactive.weak_bg_fill
     };
     ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
-    let inner = rect.shrink2(vec2(if size.y < 32.0 { 8.0 } else { 16.0 }, 0.0));
+    let inner = rect.shrink2(vec2(field_pad(size.y), 0.0));
     let font = TextStyle::Body.resolve(ui.style());
     let ink = ui.visuals().widgets.inactive.text_color();
     let mut set = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
@@ -3107,9 +3201,13 @@ fn field(
 /// focus around it while it is written.
 pub fn number_field(ui: &mut Ui, size: Vec2, value: egui::DragValue<'_>) -> Response {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let mut within = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    // It begins at the left, as a text does.
+    let left = egui::Align::Min;
+    let line = egui::Layout::left_to_right(egui::Align::Center).with_main_align(left);
+    let mut within = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(line));
     within.shrink_clip_rect(rect);
-    let response = within.add_sized(size, value.clip_text(true));
+    within.spacing_mut().button_padding.x = field_pad(size.y);
+    let response = within.add(value.clip_text(true).min_size(size));
     if response.has_focus() {
         focus_ring(ui.painter(), of(ui), rect, false);
     } else {
@@ -3137,15 +3235,16 @@ pub fn percent(
     range: std::ops::RangeInclusive<u8>,
     [width, height]: [f32; 2],
 ) -> Response {
-    const NUMBER: f32 = 64.0;
+    // Room for "100 %".
+    let number_w = 48.0 + 2.0 * field_pad(height);
     ui.label(key(ui, name));
     // As tall as the field from the start, or the slider would be in the middle of a lower line.
     let line = egui::Layout::left_to_right(egui::Align::Center);
     ui.allocate_ui_with_layout(vec2(width, height), line, |ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
-        let slider = slider(ui, value, range.clone(), width - NUMBER - 16.0, name);
+        let slider = slider(ui, value, range.clone(), width - number_w - 16.0, name);
         let number = self::number(value).range(range).suffix(" %");
-        number_field(ui, vec2(NUMBER, height), number.update_while_editing(false));
+        number_field(ui, vec2(number_w, height), number.update_while_editing(false));
         slider
     })
     .inner
@@ -3190,8 +3289,8 @@ pub fn selectable_tag(
     on: bool,
 ) -> Response {
     const HEIGHT: f32 = 24.0;
-    const PAD: f32 = 10.0;
-    const GAP: f32 = 6.0;
+    const PAD: f32 = TAG_PAD;
+    const GAP: f32 = 4.0;
     let (t, enabled) = (of(ui), ui.is_enabled());
     let name = ui.painter().layout_no_wrap(text.to_owned(), sans(LABEL), Color32::PLACEHOLDER);
     let many = ui.painter().layout_no_wrap(n.to_string(), sans(LABEL), Color32::PLACEHOLDER);
@@ -3231,6 +3330,40 @@ pub fn selectable_tag(
     }
     response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, on, text));
     response
+}
+
+/// Carbon's dismissible tag, of the medium size: what is on it, no wider than `room` lets it be, and a ×
+/// that takes it away. Where that is, and whether it was clicked.
+pub fn dismissible_tag(
+    ui: &mut Ui,
+    id: Id,
+    look: Tag,
+    says: &Name,
+    room: f32,
+    hints: [&str; 2],
+) -> (Rect, bool) {
+    const HEIGHT: f32 = 24.0;
+    let font = sans(LABEL);
+    let fits = says.fitted(ui.ctx(), &font, room - TAG_PAD - 2.0 - HEIGHT);
+    let galley = ui.fonts_mut(|f| f.layout_job(fits.job(&font, look.text)));
+    let wide = TAG_PAD + galley.size().x + 2.0 + HEIGHT;
+    let (rect, response) = ui.allocate_exact_size(vec2(wide.ceil(), HEIGHT), Sense::hover());
+    let close = rect.with_min_x(rect.right() - HEIGHT);
+    let button = ui.interact(close, id, Sense::click());
+    let p = painter(ui);
+    paint_tag(&p, rect, look.background);
+    if button.hovered() {
+        paint_tag(&p, close, look.hover);
+    }
+    paint_centred(&p, rect.left() + TAG_PAD, rect.center().y, galley, 0.0, look.text);
+    let icon = Rect::from_center_size(close.center(), Vec2::splat(16.0));
+    paint_icon(&p, icon, Icon::Close, look.text);
+    if button.has_focus() {
+        let round = CornerRadius::same((HEIGHT / 2.0) as u8);
+        p.rect_stroke(close, round, Stroke::new(2.0, of(ui).focus), StrokeKind::Inside);
+    }
+    response.hint(hints[0]);
+    (close, button.hint(hints[1]).clicked())
 }
 
 /// A tag's ground: a pill.
@@ -3361,9 +3494,11 @@ pub fn modal<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> egui::ModalResponse<R> {
     let t = tokens(ctx.global_style().visuals.dark_mode);
-    let shadow = ctx.global_style().visuals.window_shadow;
+    // It has a line around it, right outside of what is in it, and throws no shadow: what is
+    // behind it is under the overlay.
+    let edge = Stroke::new(1.0, t.border_subtle_01);
     egui::Modal::new(Id::unique(("modal", id)))
-        .frame(egui::Frame::new().fill(t.layer_01).shadow(shadow))
+        .frame(egui::Frame::new().fill(t.layer_01).stroke(edge).outer_margin(-1))
         .backdrop_color(t.overlay)
         .show(ctx, |ui| {
             ui.set_width(width);
@@ -3396,7 +3531,7 @@ pub fn modal_close(ui: &mut Ui) {
     let rect = Rect::from_min_size(at, Vec2::splat(MODAL_CLOSE));
     let id = ui.scope_id().with("close the modal");
     let response = ui.interact(rect, id, Sense::click());
-    paint_icon_button_of(ui, rect, &response, Icon::Close, 20.0);
+    paint_icon_button(ui, rect, &response, Icon::Close);
     if response.hint(tr!("common-close")).clicked() {
         ui.close();
     }
@@ -3472,12 +3607,28 @@ pub fn on_layer(ui: &mut Ui) {
     v.text_edit_bg_color = Some(t.field_02);
 }
 
-/// The line under a Carbon field -- a text box, a dropdown, a number -- at `rect`'s bottom.
-pub fn underline(ui: &Ui, rect: Rect) {
+/// Whether it is, for [`on_layer`].
+fn is_on_layer(ui: &Ui) -> bool {
     let t = of(ui);
-    let ink = if ui.is_enabled() { t.border_strong_01 } else { t.border_subtle_01 };
-    let stroke = Stroke::new(1.0, ink);
-    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, stroke);
+    ui.visuals().widgets.inactive.weak_bg_fill == t.field_02 && t.field_02 != t.field_01
+}
+
+/// The line under a Carbon field -- a text box, a dropdown, a number -- at `rect`'s bottom. One that
+/// is disabled has none.
+pub fn underline(ui: &Ui, rect: Rect) {
+    if ui.is_enabled() {
+        let stroke = Stroke::new(1.0, of(ui).border_strong_01);
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, stroke);
+    }
+}
+
+/// The inset of what is written in a field so many points tall.
+fn field_pad(height: f32) -> f32 {
+    if height < 32.0 {
+        8.0
+    } else {
+        16.0
+    }
 }
 
 /// How bad what a notification says is.

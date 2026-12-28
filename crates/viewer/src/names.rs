@@ -160,6 +160,11 @@ impl Name {
         }
     }
 
+    /// Where what is after the alias begins, which it does with.
+    pub fn after_the_alias(&self) -> usize {
+        self.aliases.first().map_or(0, |a| (a.end + APART.len()).min(self.text.len()))
+    }
+
     pub fn has_alias(&self) -> bool {
         !self.aliases.is_empty()
     }

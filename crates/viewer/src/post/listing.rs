@@ -22,6 +22,7 @@ use crate::names::Name;
 use crate::plot_header::paint_held;
 use crate::search::Pattern;
 use crate::tr;
+use crate::typeahead::{self, Best, Keys};
 
 /// How high the title and each row are, which is Carbon's small size, and the fields in a row.
 const ROW_H: f32 = 32.0;
@@ -290,31 +291,50 @@ impl Rows<'_> {
             }
         };
         let mut open = false;
-        let mut picked = was.as_ref().map(|one| one.series);
         let mut new = None;
         let field = carbon::Dropdown::new(edit, shown).width(width).height(FIELD_H);
-        let field = field.show(ui, |ui| {
-            open = true;
-            ui.set_min_width(CHANNELS_W);
-            let there = self.offered(ui, edit, i);
-            if there.is_empty() {
-                carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, tr!("post-search-none"))));
-            }
-            carbon::long_list(ui, there.len(), |ui, k| {
-                let name = there[k].shown().job(&font, egui::Color32::PLACEHOLDER);
-                let option = carbon::option(ui, &mut picked, Some(there[k].series), name);
-                self.drawn.push((there[k].name.clone(), option.rect));
-                if option.clicked() {
-                    new = Some(there[k].clone());
+        let field = field.show_under(
+            ui,
+            |ui| {
+                ui.set_min_width(CHANNELS_W);
+                search(ui, edit)
+            },
+            |ui, (keys, query)| {
+                open = true;
+                let there = self.offered(ui, edit, i, &query);
+                if there.is_empty() {
+                    carbon::in_menu(ui, |ui| ui.label(carbon::key(ui, tr!("post-search-none"))));
                 }
-            });
-        });
+                let pattern = Pattern::new(&query, false);
+                let lit = keys.over(ui, &query, there.len(), Best::First, |_| true);
+                typeahead::rows(ui, there.len(), &lit, |ui, k, lit| {
+                    let one = &there[k];
+                    let name = one.shown();
+                    let alias = Some(one.alias.as_str()).filter(|alias| !alias.is_empty());
+                    let (kind, marks) =
+                        typeahead::found_as(&pattern, alias, &one.name, &name, true);
+                    let job = typeahead::job(ui, &name, &marks, carbon::BODY);
+                    let kind = (!pattern.is_empty()).then_some(kind);
+                    let is = was.as_ref().is_some_and(|was| was.series == one.series);
+                    let option = typeahead::entry(ui, job, kind, [is, lit]);
+                    self.drawn.push((one.name.clone(), option.rect));
+                    if option.clicked() {
+                        new = Some(one.clone());
+                    }
+                });
+                if let Some(k) = lit.chosen {
+                    new = Some(there[k].clone());
+                    ui.close();
+                }
+            },
+        );
         self.drawn.push((format!("series {i}"), field.rect));
         if !open {
             ui.data_mut(|d| {
                 d.remove::<String>(edit);
                 d.remove::<Offered>(edit);
             });
+            typeahead::forget(ui, edit);
         }
         match &was {
             Some(one) => _ = field.hint(one.name.as_str()),
@@ -331,21 +351,12 @@ impl Rows<'_> {
         }
     }
 
-    /// The search of an open list, and the series it finds that no other entry has.
-    fn offered(&self, ui: &mut Ui, id: Id, i: usize) -> Arc<Vec<Listed>> {
-        let kept = ui.data(|d| d.get_temp::<String>(id));
-        let mut query = kept.clone().unwrap_or_default();
-        let hint = tr!("post-search-series");
-        let search = carbon::search(ui, &mut query, "post channels query", hint, 32.0);
-        if kept.is_none() {
-            // It has just been opened, to be typed in at once.
-            search.request_focus();
-        }
-        ui.data_mut(|d| d.insert_temp(id, query.clone()));
+    /// The series that the search of an open list finds and no other entry has.
+    fn offered(&self, ui: &mut Ui, id: Id, i: usize, query: &str) -> Arc<Vec<Listed>> {
         let others = self.kept.entries.iter().enumerate().filter(|(k, _)| *k != i);
         let others: Vec<_> = others.filter_map(|(_, one)| Some(one.listed()?.series)).collect();
         let app = self.app;
-        let of = (self.source, app.generation, app.aliases.changes(), query, others);
+        let of = (self.source, app.generation, app.aliases.changes(), query.to_owned(), others);
         let before = ui.data(|d| d.get_temp::<Offered>(id)).filter(|a| a.of == of);
         before.map(|a| a.series).unwrap_or_else(|| {
             let pattern = Pattern::new(&of.3, false);
@@ -358,6 +369,21 @@ impl Rows<'_> {
             series
         })
     }
+}
+
+/// The search of an open list: what is typed, and the keys that are for the list.
+fn search(ui: &mut Ui, id: Id) -> (Keys, String) {
+    let mut keys = Keys::take(ui, id);
+    let kept = ui.data(|d| d.get_temp::<String>(id));
+    let mut query = kept.clone().unwrap_or_default();
+    let hint = tr!("post-search-series");
+    let search = keys.search(ui, &mut query, "post channels query", hint, 32.0);
+    if kept.is_none() {
+        // It has just been opened, to be typed in at once.
+        search.request_focus();
+    }
+    ui.data_mut(|d| d.insert_temp(id, query.clone()));
+    (keys, query)
 }
 
 /// The series that an open list offers, and what it was made for.

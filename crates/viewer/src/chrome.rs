@@ -4,13 +4,14 @@
 
 use std::path::PathBuf;
 
-use egui::{CornerRadius, Rect, Sense, Ui, Vec2, ViewportCommand};
+use egui::{CornerRadius, LayerId, Order, Rect, Sense, Ui, Vec2, ViewportCommand};
 
 use crate::app::{Action, App};
 use crate::carbon::{self, Checkbox, Hint, Icon, Tag, Tokens};
 use crate::controls;
 use crate::files::{name_of, FileKind};
 use crate::names::Name;
+use crate::pixels::{self, Pixels};
 use crate::plot_settings;
 use crate::settings::{Recent, Theme};
 use crate::tab::Tab;
@@ -183,13 +184,38 @@ fn has_edges(ui: &Ui) -> bool {
     })
 }
 
-/// The window's edges, which a window manager would resize it by: a strip that takes the press, and
-/// nothing that is seen. Last, so that the strip is over the panels.
+/// The frame around a window that has no decorations, on its outermost pixels: a line as wide and as
+/// strong as Carbon's between surfaces that are to be told apart. Without it a window over another
+/// one of the same colour has no end.
+fn frame_of(window: Rect, pixels: Pixels) -> [Rect; 4] {
+    let window = Rect::from_min_max(
+        egui::pos2(pixels.at(window.left()), pixels.at(window.top())),
+        egui::pos2(pixels.at(window.right()), pixels.at(window.bottom())),
+    );
+    let wide = pixels.wide(1.0);
+    let between = window.shrink2(Vec2::new(0.0, wide));
+    [
+        window.with_max_y(window.top() + wide),
+        window.with_min_y(window.bottom() - wide),
+        between.with_max_x(window.left() + wide),
+        between.with_min_x(window.right() - wide),
+    ]
+}
+
+/// The window's edges, which a window manager would draw and resize it by: a line around it, and a
+/// strip that takes the press. Last, so that they are over the panels, and the line over dialogs and
+/// menus too.
 pub fn window_edges(ui: &mut Ui, app: &mut App) {
+    app.chrome.frame = None;
     if !has_edges(ui) {
         return;
     }
     let window = ui.ctx().content_rect();
+    let frame = frame_of(window, Pixels::of(ui));
+    // In a layer with no area in it, which is under no pointer.
+    let layer = LayerId::new(Order::Tooltip, egui::Id::unique("window frame"));
+    pixels::fill(&ui.ctx().layer_painter(layer), frame, carbon::of(ui).border_strong_01);
+    app.chrome.frame = Some(frame);
     let strips = [
         Rect::from_min_max(window.min, egui::pos2(window.right(), window.top() + EDGE)),
         Rect::from_min_max(egui::pos2(window.left(), window.bottom() - EDGE), window.max),
@@ -267,7 +293,7 @@ fn recent_menu(ui: &mut Ui, app: &mut App) -> RecentGeom {
             }
         }
         carbon::menu_divider(ui);
-        let clear = carbon::menu_item(ui, tr!("chrome-recent-clear"));
+        let clear = carbon::menu_danger_item(ui, tr!("chrome-recent-clear"));
         geom.clear = Some(clear.rect);
         if clear.hint(tr!("chrome-recent-clear.hint")).clicked() {
             app.act(Action::ForgetRecent);
@@ -496,6 +522,8 @@ pub struct Last {
     pub chat: Option<Rect>,
     /// Minimise, maximise and close, at the header's right.
     pub window_buttons: [Rect; 3],
+    /// The frame around the window, where there is one: above, below, left and right.
+    pub frame: Option<[Rect; 4]>,
     /// What files held over the window can be dropped on, while there are any.
     pub drop: Option<Rect>,
     /// The "Language & Formatting" item, and the dialog it opens.
@@ -535,6 +563,7 @@ pub struct Last {
 impl Default for Last {
     fn default() -> Last {
         Last {
+            frame: None,
             options: None,
             tabs: [Rect::NOTHING; Tab::ALL.len()],
             chat: None,

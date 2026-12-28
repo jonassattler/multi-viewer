@@ -1,17 +1,19 @@
 //! Large files, for checking that opening, reading and plotting stay fast: an MDF 4 file of
 //! many channel groups, an RPC III file and a Parquet file, of thousands of series with
-//! millions of samples each, and an HDF5 file of hundreds of groups with a thousand datasets
-//! each. Written as a stream, so they need no memory of their size; the HDF5 file does.
+//! millions of samples each, an HDF5 file of hundreds of groups with a thousand datasets
+//! each, a CSV file, and a drive of millions of positions with what was measured on it, for the
+//! map. Written as a stream, so they need no memory of their size; the HDF5 file does.
 //!
 //! ```text
-//! cargo run --release -p tsio --example gen_large -- DIR [mdf|rpc3|parquet|hdf5|all]
+//! cargo run --release -p tsio --example gen_large -- DIR [mdf|rpc3|parquet|hdf5|csv|drive|all]
 //!     [--channels N] [--samples M] [--groups G]
 //! ```
 //!
 //! Defaults: MDF 20 groups of 100 int16 channels, 1 000 000 records each (about 4 GB);
 //! RPC III 2000 channels of 1 000 000 samples (4 GB); Parquet 500 float columns of
-//! 2 000 000 rows; HDF5 200 groups of 1000 float datasets with 200 values each. `--channels`
-//! is the channels of a group for MDF and HDF5, of the file otherwise.
+//! 2 000 000 rows; HDF5 200 groups of 1000 float datasets with 200 values each; CSV 40 columns of
+//! 1 000 000 rows (about 400 MB); the drive 4 000 000 positions and 8 series. `--channels` is the
+//! channels of a group for MDF and HDF5, of the file otherwise.
 
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -334,6 +336,79 @@ fn write_parquet(path: &Path, columns: usize, rows: usize) -> std::io::Result<()
     Ok(())
 }
 
+fn write_csv(path: &Path, columns: usize, rows: usize) -> std::io::Result<()> {
+    let mut out = BufWriter::with_capacity(1 << 20, File::create(path)?);
+    write!(out, "time [s]")?;
+    for c in 0..columns {
+        write!(out, ",signal_{c:04} [{}]", UNITS[c % UNITS.len()])?;
+    }
+    writeln!(out)?;
+    let mut signals: Vec<Signal> = (0..columns).map(Signal::new).collect();
+    for r in 0..rows {
+        let t = r as f64 * 0.001;
+        write!(out, "{t:.3}")?;
+        for s in &mut signals {
+            write!(out, ",{:.6}", s.at(t))?;
+        }
+        writeln!(out)?;
+    }
+    out.flush()
+}
+
+/// A drive at 100 positions a second that turns this way and that, and signals recorded on it.
+fn write_drive(path: &Path, columns: usize, rows: usize) -> std::io::Result<()> {
+    use arrow_array::{ArrayRef, Float32Array, Float64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+
+    let with_unit = |name: String, of: DataType, unit: &str| {
+        let unit = std::collections::HashMap::from([("unit".to_owned(), unit.to_owned())]);
+        Field::new(name, of, false).with_metadata(unit)
+    };
+    let mut fields = vec![
+        with_unit("time".into(), DataType::Float64, "s"),
+        with_unit("Latitude".into(), DataType::Float64, "deg"),
+        with_unit("Longitude".into(), DataType::Float64, "deg"),
+    ];
+    let units = UNITS.iter().cycle().enumerate().take(columns);
+    fields.extend(units.map(|(c, u)| with_unit(format!("signal_{c:04}"), DataType::Float32, u)));
+    let schema = Arc::new(Schema::new(fields));
+    let file = File::create(path)?;
+    let mut writer =
+        ArrowWriter::try_new(file, schema.clone(), None).map_err(std::io::Error::other)?;
+    let mut signals: Vec<Signal> = (0..columns).map(Signal::new).collect();
+    let mut turns = Signal::new(0);
+    let (mut lat, mut lon, mut heading) = (50.0f64, 8.0f64, 0.0f64);
+    let mut r = 0;
+    while r < rows {
+        let n = (1 << 16).min(rows - r);
+        let t: Vec<f64> = (r..r + n).map(|k| k as f64 * 0.01).collect();
+        let (mut lats, mut lons) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for t in &t {
+            heading += 0.2 * turns.noise();
+            let way = (20.0 + 10.0 * (t / 400.0).sin()) * 0.01;
+            lat += way * heading.cos() / 111_320.0;
+            lon += way * heading.sin() / (111_320.0 * lat.to_radians().cos());
+            lats.push(lat);
+            lons.push(lon);
+        }
+        let mut arrays: Vec<ArrayRef> = vec![
+            Arc::new(Float64Array::from(t.clone())),
+            Arc::new(Float64Array::from(lats)),
+            Arc::new(Float64Array::from(lons)),
+        ];
+        for s in &mut signals {
+            let v: Vec<f32> = t.iter().map(|&t| s.at(t) as f32).collect();
+            arrays.push(Arc::new(Float32Array::from(v)));
+        }
+        let b = RecordBatch::try_new(schema.clone(), arrays).map_err(std::io::Error::other)?;
+        writer.write(&b).map_err(std::io::Error::other)?;
+        r += n;
+    }
+    writer.close().map_err(std::io::Error::other)?;
+    Ok(())
+}
+
 fn write_hdf5(path: &Path, groups: usize, channels: usize, samples: usize) -> std::io::Result<()> {
     let mut file = hdf5_pure::FileBuilder::new();
     for g in 0..groups {
@@ -357,7 +432,7 @@ fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(dir) = args.first().map(PathBuf::from) else {
         eprintln!(
-            "usage: gen_large DIR [mdf|rpc3|parquet|hdf5|all] [--channels N] [--samples M] [--groups G]"
+            "usage: gen_large DIR [mdf|rpc3|parquet|hdf5|csv|drive|all] [--channels N] [--samples M] [--groups G]"
         );
         std::process::exit(2);
     };
@@ -406,6 +481,22 @@ fn main() -> std::io::Result<()> {
         eprintln!("{}: {g} groups of {c} datasets, {m} values", p.display());
         let t = Instant::now();
         write_hdf5(&p, g, c, m)?;
+        eprintln!("  {:.1} s", t.elapsed().as_secs_f64());
+    }
+    if all || what == "csv" {
+        let (c, m) = (flag("--channels").unwrap_or(40), flag("--samples").unwrap_or(1_000_000));
+        let p = dir.join("large.csv");
+        eprintln!("{}: {c} columns, {m} rows", p.display());
+        let t = Instant::now();
+        write_csv(&p, c, m)?;
+        eprintln!("  {:.1} s", t.elapsed().as_secs_f64());
+    }
+    if all || what == "drive" {
+        let (c, m) = (flag("--channels").unwrap_or(8), flag("--samples").unwrap_or(4_000_000));
+        let p = dir.join("drive.parquet");
+        eprintln!("{}: {m} positions, {c} series", p.display());
+        let t = Instant::now();
+        write_drive(&p, c, m)?;
         eprintln!("  {:.1} s", t.elapsed().as_secs_f64());
     }
     Ok(())

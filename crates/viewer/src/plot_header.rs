@@ -465,7 +465,7 @@ pub(crate) fn plot_menu(
                 ui.close();
             }
             let remove =
-                ui.add_enabled_ui(any, |ui| carbon::menu_item(ui, tr!("plots-unpin"))).inner;
+                ui.add_enabled_ui(any, |ui| carbon::menu_danger_item(ui, tr!("plots-unpin"))).inner;
             seen.push((tr!("plots-unpin").to_owned(), remove.rect));
             if remove.hint_disabled(tr!("plots-unpin.disabled")).clicked() {
                 acts.push(Action::Unpin(members.to_vec()));
@@ -474,7 +474,8 @@ pub(crate) fn plot_menu(
         }
         // One plot: what its group's chip has no button for.
         if let [key] = *members {
-            let remove = carbon::menu_item(ui, tr!("plots-remove"));
+            carbon::menu_divider(ui);
+            let remove = carbon::menu_danger_item(ui, tr!("plots-remove"));
             seen.push((tr!("plots-remove").to_owned(), remove.rect));
             if remove.clicked() {
                 acts.push(Action::Unplot(key));

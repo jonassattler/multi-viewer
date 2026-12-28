@@ -22,12 +22,14 @@ pub mod dialog;
 pub mod earth;
 pub mod guess;
 pub mod highlights;
+mod labels;
 mod line;
 pub mod map;
 pub mod maps;
 pub mod path_menu;
 pub mod picture;
 pub mod rose;
+mod route;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

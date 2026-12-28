@@ -352,6 +352,8 @@ pub struct Studio {
     map: geo::Kit,
     /// What says where the axes of charts of KPIs are numbered.
     ruler: Option<Figure>,
+    /// The room for the numbers under the plots.
+    room: figure::Room,
 }
 
 /// The pixels a point has for the painter. It places letters on them, though there are none here:
@@ -375,7 +377,14 @@ impl Default for Studio {
         // Its fonts are there after its first frame.
         ctx.run_ui(input(vec2(100.0, 100.0)), |_| {}).drop_without_applying_deltas();
         let (fonts, map) = (Fonts::default(), geo::Kit::default());
-        Studio { ctx, fonts, figures: HashMap::new(), map, ruler: None }
+        Studio {
+            ctx,
+            fonts,
+            figures: HashMap::new(),
+            map,
+            ruler: None,
+            room: figure::Room::default(),
+        }
     }
 }
 
@@ -657,6 +666,14 @@ impl Studio {
             }
         }
         figure::own_axes(f, lines, &row.own);
+        let (feet, log) = match &row.across {
+            Some(across) => (figure::feet_of(f, lines, &across.axes), across.axes.log[0]),
+            None => {
+                let v = f.view();
+                (vec![([v[0], v[1]], clock)], false)
+            }
+        };
+        self.room.make(&self.ctx, f, &feet, log);
         let groups: &[_] = if look.highlights { &row.groups } else { &[] };
         highlights::put_on(f, lines, groups, timed, look.dark);
     }
@@ -735,7 +752,8 @@ impl Studio {
         look: &Look,
         rects: impl Fn(&[Gutters]) -> Vec<Rect>,
     ) -> Result<Vec<Placed<'a>>, String> {
-        let mut gutters = vec![Gutters([70.0, 14.0, 8.0, 8.0]); rows.len()];
+        let [left, right] = figure::GUTTERS;
+        let mut gutters = vec![Gutters([left, right, 8.0, 8.0]); rows.len()];
         for _ in 0..4 {
             let placed = rects(&gutters);
             let mut now = Vec::with_capacity(rows.len());

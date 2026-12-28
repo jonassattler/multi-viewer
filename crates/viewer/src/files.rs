@@ -6,12 +6,12 @@
 //! so "nothing busy and nothing queued" means everything asked for has arrived -- what the
 //! self-test waits for.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tsmodel::{
     Dataset, DatasetHandle, F64s, Item, Metadata, SeriesId, TimeBaseId, TimeData, TimeKind, Values,
@@ -213,6 +213,9 @@ pub struct Prepared {
     pub x_range: Option<[f64; 2]>,
     /// Whether x never falls: what finding the samples in a window by halving needs.
     sorted: bool,
+    /// Those that have an x in the order of that, where they are not in it themselves: once it has
+    /// been found.
+    order: OnceLock<Arc<[u32]>>,
     /// Its least, its most and its mean, where they are known.
     pub stats: Option<tsmodel::Stats>,
     /// How many different values it has; None where there is none, or more than
@@ -255,6 +258,24 @@ impl Hasher for Bits {
         let mixed = (bits ^ bits >> 32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         self.0 = mixed ^ mixed >> 32;
     }
+}
+
+/// Those of so many samples that have an x, in the order of that.
+fn in_order(n: usize, x: impl Fn(usize) -> f64 + Sync) -> Arc<[u32]> {
+    // Each part is put in order on a thread of its own: sorting all of them then finds that they are
+    // there, and merges them.
+    let part = n.div_ceil(tsmodel::reader_threads()).max(1 << 16);
+    let parts: Vec<usize> = (0..n).step_by(part).collect();
+    let sorted = tsmodel::parallel_map(&parts, |&from| {
+        let of = from..(from + part).min(n);
+        let mut of: Vec<(f64, u32)> =
+            of.map(|i| (x(i), i as u32)).filter(|(x, _)| x.is_finite()).collect();
+        of.sort_by(|a, b| a.0.total_cmp(&b.0));
+        of
+    });
+    let mut all = sorted.concat();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    all.into_iter().map(|(_, i)| i).collect()
 }
 
 /// How many samples without a value [`Prepared::nearest`] goes past: it is asked in every
@@ -316,46 +337,76 @@ impl Prepared {
     /// The sample with a value whose x is nearest to `x`; the earlier of two as near. None
     /// where none has one, or none within [`NEAREST_REACH`] samples.
     pub fn nearest(&self, x: f64) -> Option<usize> {
-        let n = self.len();
-        if n == 0 || !x.is_finite() {
+        if self.is_empty() || !x.is_finite() {
             return None;
         }
+        if let TimeData::Explicit(v) = &self.time {
+            if let Some(order) = self.order.get() {
+                let at = order.partition_point(|&i| v[i as usize] < x);
+                let i = self.nearest_from(at, order.len(), |k| order[k] as usize, x)?;
+                return Some(i);
+            }
+            if !self.sorted {
+                // Their order is not known yet. Of many it would take too long to ask each.
+                let off = |i: &usize| (self.x_at(*i) - x).abs();
+                let few = self.len() <= NEAREST_REACH;
+                return (0..self.len())
+                    .filter(|_| few)
+                    .filter(|i| off(i).is_finite() && self.y_at(*i).is_finite())
+                    .min_by(|a, b| off(a).total_cmp(&off(b)));
+            }
+        }
         // The first sample at or past `x`, where x is in order, either way.
+        let n = self.len();
         let at = match &self.time {
             TimeData::Uniform { start, step, .. } if *step != 0.0 => {
                 ((x - start) / step).ceil().clamp(0.0, n as f64) as usize
             }
             TimeData::Uniform { .. } => 0,
-            TimeData::Explicit(v) if self.sorted => v[..n.min(v.len())].partition_point(|&t| t < x),
-            TimeData::Explicit(_) => {
-                let off = |i: &usize| (self.x_at(*i) - x).abs();
-                return (0..n)
-                    .filter(|i| off(i).is_finite() && self.y_at(*i).is_finite())
-                    .min_by(|a, b| off(a).total_cmp(&off(b)));
-            }
+            TimeData::Explicit(v) => v[..n.min(v.len())].partition_point(|&t| t < x),
         };
-        // Outwards from there, the nearer of the two sides first.
+        self.nearest_from(at, n, |k| k, x)
+    }
+
+    /// The same of `n` samples that are in order, of which `of` says which they are: outwards from
+    /// `at`, the nearer of the two sides first.
+    fn nearest_from(
+        &self,
+        at: usize,
+        n: usize,
+        of: impl Fn(usize) -> usize,
+        x: f64,
+    ) -> Option<usize> {
         let (mut before, mut after) = (at, at);
         for _ in 0..NEAREST_REACH {
             let left = before.checked_sub(1);
             let right = (after < n).then_some(after);
-            let off = |i: usize| (self.x_at(i) - x).abs();
-            let i = match (left, right) {
+            let off = |k: usize| (self.x_at(of(k)) - x).abs();
+            let k = match (left, right) {
                 (Some(l), Some(r)) if off(r) < off(l) => r,
                 (Some(l), _) => l,
                 (None, Some(r)) => r,
                 (None, None) => return None,
             };
-            if self.y_at(i).is_finite() {
-                return Some(i);
+            if self.y_at(of(k)).is_finite() {
+                return Some(of(k));
             }
-            if Some(i) == left {
-                before = i;
+            if Some(k) == left {
+                before = k;
             } else {
-                after = i + 1;
+                after = k + 1;
             }
         }
         None
+    }
+
+    /// The samples that have an x in the order of that, if they are not in it themselves. Finding it
+    /// takes as long as sorting them does, which is for a job to do.
+    pub fn order(&self) -> Option<&Arc<[u32]>> {
+        if self.sorted {
+            return None;
+        }
+        Some(self.order.get_or_init(|| in_order(self.len(), |i| self.x_at(i))))
     }
 
     pub fn dtype(&self) -> tsmodel::DType {
@@ -396,7 +447,9 @@ impl Prepared {
             TimeData::Uniform { step, .. } => *step > 0.0,
             TimeData::Explicit(v) => v.windows(2).all(|w| w[0] <= w[1]),
         };
-        let mut out = Prepared { values, time, x_range, sorted, stats: None, distinct: None };
+        let order = OnceLock::new();
+        let mut out =
+            Prepared { values, time, x_range, sorted, order, stats: None, distinct: None };
         out.distinct = distinct((0..out.len()).map(|i| out.y_at(i)), DISTINCT_MOST);
         out
     }
@@ -511,25 +564,72 @@ impl Pick {
 }
 
 pub struct Jobs {
-    tx: Sender<Msg>,
+    run: Runner,
     rx: Receiver<Msg>,
+}
+
+/// What starts jobs: for those who have something made while they have nothing of the app.
+#[derive(Clone)]
+pub struct Runner {
+    tx: Sender<Msg>,
     busy: Arc<AtomicUsize>,
     /// How many of them nothing is said of.
     quiet: Arc<AtomicUsize>,
     repaint: Option<egui::Context>,
 }
 
+/// Something that a job makes, for whoever had it made to look for in every frame.
+pub struct Later<T>(Arc<OnceLock<T>>);
+
+impl<T> Clone for Later<T> {
+    fn clone(&self) -> Self {
+        Later(self.0.clone())
+    }
+}
+
+impl<T> Later<T> {
+    /// What is there already.
+    pub fn now(it: T) -> Later<T> {
+        Later(Arc::new(OnceLock::from(it)))
+    }
+
+    pub fn get(&self) -> Option<&T> {
+        self.0.get()
+    }
+}
+
 impl Default for Jobs {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Jobs { tx, rx, busy: Arc::default(), quiet: Arc::default(), repaint: None }
+        let run = Runner { tx, busy: Arc::default(), quiet: Arc::default(), repaint: None };
+        Jobs { run, rx }
+    }
+}
+
+impl std::ops::Deref for Jobs {
+    type Target = Runner;
+
+    fn deref(&self) -> &Runner {
+        &self.run
     }
 }
 
 impl Jobs {
     /// Wake the UI when a job reports.
     pub fn set_repaint(&mut self, ctx: egui::Context) {
-        self.repaint = Some(ctx);
+        self.run.repaint = Some(ctx);
+    }
+
+    /// Everything reported since the last call.
+    pub fn poll(&self) -> Vec<Msg> {
+        self.rx.try_iter().collect()
+    }
+}
+
+impl Runner {
+    /// Another one, to be kept.
+    pub fn runner(&self) -> Runner {
+        self.clone()
     }
 
     /// Run `work` on a thread of its own; it sends what it finds through the sender.
@@ -576,9 +676,17 @@ impl Jobs {
         });
     }
 
-    /// Everything reported since the last call.
-    pub fn poll(&self) -> Vec<Msg> {
-        self.rx.try_iter().collect()
+    /// Have something made, without a card that says so.
+    pub fn later<T: Send + Sync + 'static>(
+        &self,
+        make: impl FnOnce() -> T + Send + 'static,
+    ) -> Later<T> {
+        let there = Arc::new(OnceLock::new());
+        let put = there.clone();
+        self.spawn_quietly(move |_| {
+            let _ = put.set(make());
+        });
+        Later(there)
     }
 
     /// Jobs still running.
@@ -649,21 +757,23 @@ pub fn series_job(
     wanted: Vec<(SeriesId, u64)>,
 ) {
     jobs.spawn(move |send| {
+        let stamps: HashMap<SeriesId, u64> = wanted.iter().copied().collect();
         let mut ids: Vec<SeriesId> = wanted.iter().map(|(id, _)| *id).collect();
+        let mut there: HashSet<SeriesId> = ids.iter().copied().collect();
         // The series that are their x as well (an MDF master channel, an index): read in the same
         // pass as the series of their group.
         let ds = handle.dataset();
         for &(id, _) in &wanted {
             let tb = ds.series(id).and_then(|s| ds.time_base(s.time_base));
             if let Some(x) = tb.and_then(|t| t.kind.series()) {
-                if !ids.contains(&x) {
+                if there.insert(x) {
                     ids.push(x);
                 }
             }
         }
         // Batches of x alone first (a Parquet time column), so that the series after them
         // do not each read it; what is cached already as batches of one, last.
-        let is_wanted = |id: &SeriesId| wanted.iter().any(|(w, _)| w == id);
+        let is_wanted = |id: &SeriesId| stamps.contains_key(id);
         let (x_only, mut batches): (Vec<_>, Vec<_>) =
             handle.batches(&ids).into_iter().partition(|b| !b.iter().any(is_wanted));
         tsmodel::parallel(&x_only, |batch| {
@@ -685,19 +795,48 @@ pub fn series_job(
                 let _ = handle.time(tb);
             });
         }
+        let out_of_order: Mutex<Vec<Arc<Prepared>>> = Mutex::default();
         tsmodel::parallel(&batches, |batch| {
-            let failed = handle.load_many(batch);
-            for &id in batch {
-                let Some(&(_, stamp)) = wanted.iter().find(|(w, _)| *w == id) else { continue };
+            let failed: HashMap<SeriesId, String> =
+                handle.load_many(batch).into_iter().map(|(id, e)| (id, quoted(e))).collect();
+            // Each is there to be seen as soon as it is ready, and those of one batch, which can be
+            // hundreds, are made ready side by side.
+            tsmodel::parallel(batch, |&id| {
+                let Some(&stamp) = stamps.get(&id) else { return };
                 let key = SeriesKey { file, series: id };
-                let result = match failed.iter().find(|(f, _)| *f == id) {
-                    Some((_, e)) => Err(quoted(e)),
+                let result = match failed.get(&id) {
+                    Some(e) => Err(e.clone()),
                     None => prepare(&handle, id),
                 };
+                if let Some(of) = result.as_ref().ok().filter(|of| !of.in_order()) {
+                    out_of_order.lock().unwrap_or_else(|e| e.into_inner()).push(of.clone());
+                }
                 send(Msg::Series { key, stamp, result });
-            }
+            });
         });
+        // They are seen by now: what is still to be found is where the pointer is on them.
+        let out_of_order = out_of_order.into_inner().unwrap_or_else(|e| e.into_inner());
+        put_in_order(&out_of_order);
     });
+}
+
+/// Find the order of the samples of each: once for those that have one x.
+fn put_in_order(those: &[Arc<Prepared>]) {
+    let mut by_x: HashMap<(*const f64, usize), Vec<&Prepared>> = HashMap::new();
+    for of in those {
+        let x = match &of.time {
+            TimeData::Explicit(x) => x.as_ptr(),
+            TimeData::Uniform { .. } => continue,
+        };
+        by_x.entry((x, of.len())).or_default().push(of);
+    }
+    let by_x: Vec<Vec<&Prepared>> = by_x.into_values().collect();
+    for those in by_x {
+        let Some(order) = those[0].order().cloned() else { continue };
+        for of in &those[1..] {
+            let _ = of.order.set(order.clone());
+        }
+    }
 }
 
 fn prepare(handle: &DatasetHandle, id: SeriesId) -> Result<Arc<Prepared>, String> {
@@ -861,6 +1000,18 @@ mod tests {
         }
         // Out of order, it is looked for among them all.
         assert_eq!(explicit(&[0.0, 2.0, 1.0]).nearest(1.2), Some(2));
+        // The same once their order has been found, which more than that have to have.
+        let x: Vec<f64> =
+            (0..300_000u32).map(|i| f64::from(i.wrapping_mul(7919) % 300_007)).collect();
+        let p = explicit(&x);
+        assert_eq!(p.nearest(1000.2), None);
+        let order = p.order().unwrap();
+        assert!(order.windows(2).all(|w| x[w[0] as usize] <= x[w[1] as usize]));
+        for at in [-5.0, 0.0, 1000.2, 77_777.4, 150_000.0, 1e9] {
+            let off = |i: usize| (x[i] - at).abs();
+            let nearest = (0..x.len()).map(off).fold(f64::INFINITY, f64::min);
+            assert_eq!(p.nearest(at).map(off), Some(nearest), "{at}");
+        }
         // Backwards.
         let p = prepared(TimeData::Uniform { start: 5.0, step: -1.0, len: 5 }, 5);
         assert_eq!(p.nearest(3.9), Some(1));

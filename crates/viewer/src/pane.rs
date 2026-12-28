@@ -42,7 +42,6 @@
 //! plot.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, Stroke,
@@ -62,7 +61,8 @@ use crate::figure::{
     keep_axis, line_of, make, new_fig, numbered, overlay, paint_band_marks, paint_marks, put_axes,
     recipe, same_series, same_window, say, say_why, series_at, series_meant, show_x, signature,
     time_in, told_at, under, unit_shown, view_of, Built, Dress, Fig, Look, Made, Makers, Paint,
-    Pin, RowId, RowRects, Said, Samples, Taken, Told, Under, BUILD_BUDGET_NS, GUTTERS, INLINE_NS,
+    Pin, Room, RowId, RowRects, Said, Samples, Taken, Told, Under, BUILD_BUDGET_NS, GUTTERS,
+    INLINE_NS,
 };
 use crate::files::{FileId, SeriesKey};
 use crate::geo;
@@ -130,6 +130,8 @@ pub struct Geometry {
     pub steps: Vec<(f64, String)>,
     /// What the overview says the window starts and stops at; None when it is everything.
     pub shown: Option<[String; 2]>,
+    /// Where on the track that is written: the two times, or both in one.
+    pub shown_at: Vec<Rect>,
     /// And when the paths were there that are pointed at on the map.
     pub marks: Vec<Marked>,
     /// Items not shown because the stack is paged.
@@ -161,6 +163,7 @@ impl Default for Geometry {
             track: Rect::NOTHING,
             steps: Vec::new(),
             shown: None,
+            shown_at: Vec::new(),
             marks: Vec::new(),
             hidden: 0,
             bar: [Rect::NOTHING; 4],
@@ -281,6 +284,8 @@ pub struct PaneState {
     /// A figure of nothing, asked how the time axis is numbered: the overview's steps are
     /// the plots' own.
     ruler: Option<Figure>,
+    /// The room for the times under the plots.
+    room: Room,
     /// The cursors that stay, in the order they were pinned, and the sample the last right click
     /// on a plot was on, which its menu can pin.
     pub pins: Vec<Pin>,
@@ -537,6 +542,45 @@ impl PaneState {
 /// Figures in these rooms, those of rooms as wide as one another and at the same place with their
 /// panes in line: with the widest of what is left and right of a pane there, by the number of its
 /// room.
+/// Where the times of `window` can be written on the timeline's `track`, the best way first: how
+/// large the first, the last and both in one are, and of each way which of them is where.
+fn window_times(window: Rect, track: Rect, [a, b, both]: [Vec2; 3]) -> Vec<Vec<(usize, Rect)>> {
+    const GAP: f32 = 6.0;
+    let at = |of: usize, size: Vec2, x: f32| {
+        (of, Rect::from_min_size(Pos2::new(x, track.center().y - size.y / 2.0), size))
+    };
+    let (first_out, first_in) = (window.left() - GAP - a.x, window.left() + GAP);
+    let (last_out, last_in) = (window.right() + GAP, window.right() - GAP - b.x);
+    let ways = [
+        // Outside of its edges, inside where the track ends there.
+        vec![at(0, a, first_out), at(1, b, last_out)],
+        vec![at(0, a, first_in), at(1, b, last_out)],
+        vec![at(0, a, first_out), at(1, b, last_in)],
+        vec![at(0, a, first_in), at(1, b, last_in)],
+        // Both at one side of it where it is too narrow for that.
+        vec![at(2, both, window.right() + GAP)],
+        vec![at(2, both, window.left() - GAP - both.x)],
+    ];
+    let room = track.x_range().shrink(GAP);
+    let fits = |way: &Vec<(usize, Rect)>| {
+        let there = way.iter().all(|(_, r)| room.contains(r.left()) && room.contains(r.right()));
+        // Neither through an edge of the window nor on one another.
+        let through = |r: &Rect| {
+            [window.left(), window.right()].iter().any(|x| r.x_range().expand(2.0).contains(*x))
+        };
+        let apart = way.len() < 2 || way[0].1.right() + 2.0 * GAP <= way[1].1.left();
+        there && apart && !way.iter().any(|(_, r)| through(r))
+    };
+    let mut ways: Vec<_> = ways.into_iter().filter(fits).collect();
+    // Where there is room for none of it, over an edge of the window: that is seen beside it.
+    let x = match both.x <= room.span() {
+        true => (window.center().x - both.x / 2.0).clamp(room.min, room.max - both.x),
+        false => track.center().x - both.x / 2.0,
+    };
+    ways.push(vec![at(2, both, x)]);
+    ways
+}
+
 pub(crate) fn in_line(rooms: &[Rect], gutters: impl Fn(usize) -> [f32; 2]) -> Vec<Rect> {
     let column = |room: &Rect| [room.left().round(), room.right().round()];
     let mut widest: Vec<([f32; 2], [f32; 2])> = Vec::new();
@@ -1204,6 +1248,9 @@ impl PaneState {
                     });
                 };
                 translate();
+                let v = fig.view.figure.view();
+                let times = [([v[0], v[1]], !app.settings.only_seconds)];
+                self.room.make(ui.ctx(), &mut fig.view.figure, &times, false);
                 let response = fig.view.show(&mut child);
                 translate();
                 if let Some([a, b]) = keep_x.filter(|_| fig.view.changed()) {
@@ -1773,6 +1820,7 @@ impl PaneState {
         self.last.track = track;
         self.last.steps.clear();
         self.last.shown = None;
+        self.last.shown_at.clear();
         self.last.marks.clear();
         slider.paint_ground(ui);
         let weak = t.text_secondary;
@@ -1882,8 +1930,7 @@ impl PaneState {
         }
     }
 
-    /// Say from when to when the window is, on the timeline, and nothing where there is one of
-    /// `tags` already.
+    /// Say from when to when the window is, on the timeline: always, off `tags` if that can be.
     fn mark_window(
         &mut self,
         ui: &Ui,
@@ -1893,66 +1940,35 @@ impl PaneState {
         tags: &[(Rect, String)],
         say: impl Fn(f64) -> String,
     ) {
-        let (t, p) = (carbon::of(ui), ui.painter());
-        let window = slider.window([v0, v1]);
-        let galley = |s: &str, ink: Color32| {
-            ui.fonts_mut(|f| f.layout_job(carbon::numbers_in(s, carbon::LABEL, ink)))
-        };
-        // The window's times, to a pixel of the plots or so: outside its edges, inside
-        // where the track ends there, and both at one side where it is too narrow for that.
         // Everything in view, they are the first and the last time, which stand below.
         if same_window([v0, v1], slider.whole) {
             return;
         }
-        let shown = [say(v0), say(v1)];
+        let (t, p) = (carbon::of(ui), ui.painter());
+        let window = slider.window([v0, v1]);
         let ink = t.text_primary;
-        let [a, b] = [galley(&shown[0], ink), galley(&shown[1], ink)];
-        let (wa, wb) = (a.size().x, b.size().x);
-        const GAP: f32 = 6.0;
-        let left_of = window.left() - GAP - wa;
-        let right_of = window.right() + GAP;
-        let (fits_l, fits_r) =
-            (left_of >= track.left() + GAP, right_of + wb <= track.right() - GAP);
-        let inside = window.width() - 2.0 * GAP;
-        let place = |g: Arc<egui::Galley>, x: f32| {
+        // The window's times, to a pixel of the plots or so.
+        let shown = [say(v0), say(v1)];
+        let texts = [&shown[0], &shown[1], &format!("{} – {}", shown[0], shown[1])];
+        let galleys = texts
+            .map(|s| ui.fonts_mut(|f| f.layout_job(carbon::numbers_in(s, carbon::LABEL, ink))));
+        let sizes = galleys.each_ref().map(|g| g.size());
+        let places = window_times(window, track, sizes);
+        // Off what else is said there, else over the least of it.
+        let hidden = |place: &Vec<(usize, Rect)>| -> f32 {
+            let on = |r: Rect| tags.iter().map(move |(tag, _)| r.intersect(*tag));
+            let over = place.iter().flat_map(|(_, r)| on(*r)).filter(|r| r.is_positive());
+            over.map(|r| r.area()).sum()
+        };
+        let best = places.into_iter().min_by(|a, b| hidden(a).total_cmp(&hidden(b)));
+        for (of, on) in best.unwrap_or_default() {
             // No step marked through the digits.
-            let on =
-                Rect::from_min_size(Pos2::new(x, track.center().y - g.size().y / 2.0), g.size());
-            if tags.iter().any(|(r, _)| r.intersects(on)) {
-                return;
-            }
             let ground = if window.contains_rect(on) { t.highlight } else { t.field_01 };
             let between = track.y_range().shrink(STEP_INSET);
             let clear = Rect::from_x_y_ranges(on.x_range().expand(2.0), between);
             p.rect_filled(clear, CornerRadius::ZERO, ground);
-            p.galley(on.min, g, ink);
-        };
-        match (fits_l, fits_r) {
-            (true, true) => {
-                place(a, left_of);
-                place(b, right_of);
-            }
-            (false, true) if wa <= inside => {
-                place(a, window.left() + GAP);
-                place(b, right_of);
-            }
-            (true, false) if wb <= inside => {
-                place(a, left_of);
-                place(b, window.right() - GAP - wb);
-            }
-            (false, false) if wa + wb + 2.0 * GAP <= inside => {
-                place(a, window.left() + GAP);
-                place(b, window.right() - GAP - wb);
-            }
-            _ => {
-                let both = galley(&format!("{} – {}", shown[0], shown[1]), ink);
-                let w = both.size().x;
-                if right_of + w <= track.right() - GAP {
-                    place(both, right_of);
-                } else if window.left() - GAP - w >= track.left() + GAP {
-                    place(both, window.left() - GAP - w);
-                }
-            }
+            p.galley(on.min, galleys[of].clone(), ink);
+            self.last.shown_at.push(on);
         }
         self.last.shown = Some(shown);
     }

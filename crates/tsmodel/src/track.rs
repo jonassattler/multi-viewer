@@ -358,9 +358,10 @@ impl Track {
         if n <= CHUNK || across <= 0.0 {
             return;
         }
-        // From finer than anyone zooms to what a small picture of all of it shows.
-        for step in 0..6 {
-            let apart = across * 2f64.powi(2 * step - 18);
+        // From finer than anyone zooms to what a small picture of all of it shows. The one that is
+        // drawn has no more than about twice as many as are needed.
+        for step in 0..=10 {
+            let apart = across * 2f64.powi(step - 18);
             let before = &self.levels[self.levels.len() - 1].kept;
             let mut kept: Vec<u32> = Vec::new();
             let mut gaps = self.gaps.iter().peekable();

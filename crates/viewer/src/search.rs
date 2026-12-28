@@ -4,7 +4,8 @@
 //! term is a glob -- `*` any run of characters, `?` any one -- that may match anywhere in the
 //! name, so `speed` finds `VehicleSpeed` and `eng*temp` finds `EngineOilTemp`. The parts of
 //! the name the terms' characters matched are returned for highlighting; what a `*` spanned
-//! is not highlighted.
+//! is not highlighted. What is in quotes is one term, spaces and all, in which `*` and `?` are
+//! themselves: a name as [`quoted`] has it.
 
 use std::ops::Range;
 
@@ -29,16 +30,53 @@ fn fold(c: char, case_sensitive: bool) -> char {
     }
 }
 
+/// The terms of a text, and which of them were in quotes. A quote that is not closed goes on to
+/// the end: it is still being typed. Two of them in one are the sign itself.
+fn terms(text: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut rest = text.trim_start();
+    while let Some(first) = rest.chars().next() {
+        let mut term = String::new();
+        let quoted = first == '"';
+        let mut chars = rest.char_indices().skip(usize::from(quoted)).peekable();
+        let mut end = rest.len();
+        while let Some((i, c)) = chars.next() {
+            let done = if quoted { c == '"' } else { c.is_whitespace() };
+            if done && quoted && chars.peek().is_some_and(|(_, next)| *next == '"') {
+                chars.next();
+            } else if done {
+                end = i + c.len_utf8();
+                break;
+            }
+            term.push(c);
+        }
+        out.push((term, quoted));
+        rest = rest[end..].trim_start();
+    }
+    out
+}
+
+/// What finds `name` when it is searched for: itself, in quotes where it has something in it that
+/// would be read as something else.
+pub fn quoted(name: &str) -> String {
+    let odd = |c: char| c.is_whitespace() || c == '*' || c == '?';
+    if name.contains(odd) || name.starts_with('"') {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    } else {
+        name.to_owned()
+    }
+}
+
 impl Pattern {
     pub fn new(text: &str, case_sensitive: bool) -> Pattern {
-        let terms = text
-            .split_whitespace()
-            .map(|term| {
+        let terms = terms(text)
+            .into_iter()
+            .map(|(term, quoted)| {
                 let mut tokens: Vec<Token> = Vec::new();
                 for c in term.chars() {
                     let token = match c {
-                        '*' => Token::Star,
-                        '?' => Token::Any,
+                        '*' if !quoted => Token::Star,
+                        '?' if !quoted => Token::Any,
                         c => Token::Char(fold(c, case_sensitive)),
                     };
                     // `**` is `*`.
@@ -69,9 +107,7 @@ impl Pattern {
             text.char_indices().map(|(i, c)| (i, fold(c, self.case_sensitive))).collect();
         let mut hits: Vec<usize> = Vec::new();
         for term in &self.terms {
-            if !match_term(term, chars.len(), &|i| chars[i].1, &mut hits) {
-                return None;
-            }
+            match_term(term, chars.len(), &|i| chars[i].1, &mut hits)?;
         }
         hits.sort_unstable();
         hits.dedup();
@@ -97,7 +133,37 @@ impl Pattern {
             true => char::from(bytes[i]),
             false => char::from(bytes[i].to_ascii_lowercase()),
         };
-        self.terms.iter().all(|term| match_term(term, bytes.len(), &at, &mut ()))
+        self.terms.iter().all(|term| match_term(term, bytes.len(), &at, &mut ()).is_some())
+    }
+
+    /// How well `text`, which matches, does by where the first term is in it: 0 at its beginning, 1
+    /// at that of a word in it, and 2 elsewhere.
+    pub fn place(&self, text: &str) -> u8 {
+        let Some(term) = self.terms.first() else { return 0 };
+        let chars: Vec<char>;
+        let bytes = text.as_bytes();
+        let (at, len): (&dyn Fn(usize) -> char, usize) = if text.is_ascii() {
+            (&|i| char::from(bytes[i]), bytes.len())
+        } else {
+            chars = text.chars().collect();
+            (&|i| chars[i], chars.len())
+        };
+        let folded = |i: usize| fold(at(i), self.case_sensitive);
+        match match_term(term, len, &folded, &mut ()) {
+            Some(0) => 0,
+            Some(i) => {
+                let (before, first) = (at(i - 1), at(i));
+                let word = !before.is_alphanumeric()
+                    || (first.is_uppercase() && !before.is_uppercase())
+                    || (first.is_alphabetic() && before.is_numeric());
+                if word {
+                    1
+                } else {
+                    2
+                }
+            }
+            None => 2,
+        }
     }
 }
 
@@ -129,7 +195,7 @@ impl Taken for () {
 }
 
 /// The leftmost match of one term anywhere in a text of `len` characters, `at` each of them:
-/// whether there is one; `taken` is given the indices of the characters its literal and `?`
+/// where it begins, if there is one; `taken` is given the indices of the characters its literal and `?`
 /// tokens took. The term is matched as `*term*` with lazy stars, the classic two-pointer
 /// wildcard match with one backtracking point.
 fn match_term(
@@ -137,13 +203,13 @@ fn match_term(
     len: usize,
     at: &impl Fn(usize) -> char,
     taken: &mut impl Taken,
-) -> bool {
+) -> Option<usize> {
     let before = taken.count();
     // Leading implicit star: try each start, leftmost first. Within a start, the
     // two-pointer algorithm handles the term's own stars.
     for start in 0..=len {
         if match_from(term, len, at, start, taken) {
-            return true;
+            return Some(start);
         }
         taken.back_to(before);
         // Without a leading literal the first start is as good as any.
@@ -151,7 +217,7 @@ fn match_term(
             break;
         }
     }
-    false
+    None
 }
 
 fn match_from(
@@ -249,6 +315,40 @@ mod tests {
         assert_eq!(spans("ab?c", "abxxabyc"), Some(vec!["abyc"]));
         assert_eq!(spans("a*bc", "abxbc"), Some(vec!["a", "bc"]));
         assert_eq!(spans("a*b*c", "a_b_b_c"), Some(vec!["a", "b", "c"]));
+    }
+
+    #[test]
+    fn a_quoted_name_finds_itself_and_nothing_that_is_only_like_it() {
+        assert_eq!(quoted("OilTemp"), "OilTemp");
+        assert_eq!(quoted("Oil Temp"), "\"Oil Temp\"");
+        for name in ["Oil Temp", "a*b", "is it?", "\"so\"", "5\" pipe", "two  spaces", "Öl °C"] {
+            let pattern = Pattern::new(&quoted(name), true);
+            assert_eq!(
+                pattern.find(name).unwrap(),
+                std::slice::from_ref(&(0..name.len())),
+                "{name}"
+            );
+        }
+        assert_eq!(spans("\"Oil Temp\"", "Oil and Temp"), None);
+        assert_eq!(spans("\"a*b\"", "aXb"), None);
+        // One that is still being typed, and one with something after it.
+        assert_eq!(spans("\"oil t", "The Oil Temp"), Some(vec!["Oil T"]));
+        assert_eq!(spans("\"oil t\" eng", "Oil Temp Engine"), Some(vec!["Oil T", "Eng"]));
+        // Within a term it is a sign like any other.
+        assert_eq!(spans("5\"", "a 5\" pipe"), Some(vec!["5\""]));
+        assert!(Pattern::new("\"", false).is_empty() && Pattern::new("\"\"", false).is_empty());
+    }
+
+    #[test]
+    fn a_match_at_the_beginning_is_better_than_one_in_a_word() {
+        let place = |pattern: &str, text: &str| Pattern::new(pattern, false).place(text);
+        assert_eq!(place("speed", "SpeedLimit"), 0);
+        for text in ["VehicleSpeed", "vehicle_speed", "v2speed", "Öl speed"] {
+            assert_eq!(place("speed", text), 1, "{text}");
+        }
+        for text in ["airspeed", "VEHICLESPEED", "nothing"] {
+            assert_eq!(place("speed", text), 2, "{text}");
+        }
     }
 
     #[test]

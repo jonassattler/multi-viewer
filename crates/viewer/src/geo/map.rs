@@ -32,7 +32,7 @@ use tsmodel::{Pass, Stay, Track};
 use super::aside::{PART, ROAD};
 use super::bands::{self, Band, Bands, Ground, Manner, Part};
 use super::earth::Earth;
-use super::highlights;
+use super::highlights::{self, Labels};
 use super::line::{Line, OnMap};
 use super::{dialog, length_unit, path_menu, Kind, PathKey, PathState};
 use crate::app::{Action, App, Selection};
@@ -41,7 +41,7 @@ use crate::colourmap;
 use crate::controls;
 use crate::cursor;
 use crate::export::{self, ui::Has};
-use crate::figure::{self, Paint};
+use crate::figure::{self, Paint, FEET, GUTTERS, RIGHT_GUTTER};
 use crate::files::{FileId, SeriesKey};
 use crate::highlights::Group;
 use crate::i18n;
@@ -137,6 +137,8 @@ pub struct MapState {
     find: path_menu::Find,
     /// The paths the pointer is at.
     pub pointed: Vec<Pointed>,
+    /// Where the labels of highlights were.
+    pub(super) labels: Labels,
     /// What numbers the distances.
     ruler: Option<Figure>,
     /// Where it drew everything last frame, for the tests.
@@ -589,7 +591,7 @@ fn paint_pie(p: &egui::Painter, at: Pos2, r: f32, inks: &[Color32]) {
 /// The lines of the paths, and what they were made of: they are made again once that differs, or
 /// they are too coarse for what is shown, or not there where that is.
 struct Lines {
-    lines: Vec<Line>,
+    lines: Vec<Arc<Line>>,
     of: Vec<Same<Track>>,
     area: [f64; 4],
     per: f64,
@@ -611,6 +613,8 @@ struct Map {
     only: Option<PathKey>,
     /// What the figure has around its pane, as it drew it last: left, top, right and bottom.
     around: Option<[f32; 4]>,
+    /// The room for the numbers under it.
+    room: figure::Room,
     lines: Option<Lines>,
     drawn: Option<Drawn>,
     labels: Option<[String; 2]>,
@@ -1244,11 +1248,38 @@ impl MapState {
     /// Mark what is highlighted, and say what the pointer is on of that.
     fn highlights(&mut self, ui: &Ui, app: &App, pane: Rect, kind: Kind, shown: &[Shown]) {
         let p = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
-        let look = (1.0, self.bands.left());
-        self.last.highlights =
-            highlights::paint(&p, app.dark, pane, shown, look, |path, place, time| {
-                Some(self.at(kind, pane, place)? + self.bands.moved(path, time))
-            });
+        let Some([x0, x1, y0, y1]) = self.view(kind) else { return };
+        let turn = self.earth.view().map_or(0.0, |v| v.camera().turn().in_degrees());
+        let look = highlights::Look {
+            dark: app.dark,
+            wider: 1.0,
+            left: self.bands.left(),
+            moves: self.bands.moves(),
+            view: [x0, x1, y0, y1, turn],
+        };
+        let mut labels = std::mem::take(&mut self.labels);
+        // Off what is written in the corners.
+        let avoid = [
+            self.last.rose.as_ref().map(|rose| rose.rect),
+            self.last.scale.as_ref().map(|(at, _)| *at),
+        ];
+        let avoid: Vec<Rect> = avoid.into_iter().chain([self.last.readout]).flatten().collect();
+        let at = |path: &PathKey, place, time| {
+            Some(self.at(kind, pane, place)? + self.bands.moved(path, time))
+        };
+        let lines: Vec<&Arc<Line>> = match kind {
+            Kind::LatLon => self.earth.lines_drawn().collect(),
+            Kind::Plane => self.plane.lines.iter().flat_map(|lines| &lines.lines).collect(),
+        };
+        // A place that is on neither map is nowhere.
+        let on_screen = |[x, y]: [f64; 2]| match self.earth.view() {
+            Some(view) if kind == Kind::LatLon => view.on_screen([x, y]),
+            _ => self.at(kind, pane, [x, y]).unwrap_or(Pos2::new(f32::NAN, f32::NAN)),
+        };
+        let paths = (shown, &lines[..]);
+        let drawn = highlights::paint(&p, pane, paths, look, on_screen, at, &mut labels, &avoid);
+        self.last.highlights = drawn;
+        self.labels = labels;
         let at = ui.input(|i| i.pointer.latest_pos().filter(|_| !i.pointer.any_down()));
         let on = |at: &Pos2| ui.ctx().layer_id_at(*at).is_none_or(|l| l == ui.layer_id());
         let at = at.filter(|at| ui.is_enabled() && pane.contains(*at) && on(at));
@@ -1817,7 +1848,7 @@ fn times_of(
 impl Map {
     /// What the figure has around the map itself, as far as that is known.
     fn around(&self) -> [f32; 4] {
-        self.around.unwrap_or([70.0, 8.0, 14.0, 40.0])
+        self.around.unwrap_or([GUTTERS[0], FEET[0], RIGHT_GUTTER, FEET[1]])
     }
 
     /// The figure with the paths on it, moved by the pointer first. Its pane.
@@ -1899,7 +1930,7 @@ impl Map {
         let good = self.lines.as_ref().is_some_and(|lines| {
             let [x0, x1, y0, y1] = lines.area;
             let there = sees[0] >= x0 && sees[1] <= x1 && sees[2] >= y0 && sees[3] <= y1;
-            let as_large = (0.3..=2.0).contains(&(place.per / lines.per));
+            let as_large = (0.6..=2.0).contains(&(place.per / lines.per));
             there && as_large && lines.of.iter().cloned().eq(shown.iter().map(track_id))
         });
         if !good {
@@ -1921,6 +1952,8 @@ impl Map {
             self.drawn = Some(drawn);
         }
         let _ = view.figure.set_view(sees[0], sees[1], sees[2], sees[3]);
+        let across = [([sees[0], sees[1]], false)];
+        self.room.make(ui.ctx(), &mut view.figure, &across, false);
         let response = view.show(&mut child);
         if let Some(scene) = view.last_scene() {
             let a = &scene.area;
@@ -1955,8 +1988,10 @@ impl Map {
         let (per, road) = (place.per, road(shown, metres));
         bands.make(shown, sees, per, |_, _| 0.25 / per, |_, _| [per; 2], |_| [road; 2], |at| at);
         let ground = Ground::on_screen(t, None, manner);
-        bands.paint(&p, shown, &ground, on_screen, |at| at);
-        let of: Vec<&Line> = lines.lines.iter().collect();
+        let of: Vec<&Arc<Line>> = lines.lines.iter().collect();
+        if !bands.paint(&p, shown, &ground, on_screen, |at| at) {
+            Bands::paint_lines(&p, (shown, &of), &ground, on_screen, |at| at);
+        }
         highlights::paint_stretches(&p, shown, &of, bands, &ground, on_screen, |at| at);
         self.told = Told::paint(&p, t, pane, spots, under, |[x, y]| {
             let [x, y] = [x, y].map(|v| about(v, 1.0 / place.per));
@@ -2119,9 +2154,9 @@ pub(super) fn faint(s: &Shown, ground: Color32, wider: f32) -> Stroke {
 }
 
 /// The lines of the paths as far as they are in `area`, on a plane where a metre is `per` points.
-pub(super) fn plane_lines(shown: &[Shown], area: [f64; 4], per: f64) -> Vec<Line> {
+pub(super) fn plane_lines(shown: &[Shown], area: [f64; 4], per: f64) -> Vec<Arc<Line>> {
     let map = OnMap { scale: [per; 2], place: |at| at };
-    shown.iter().map(|s| Line::new(&s.track, area, 0.25 / per, &map)).collect()
+    shown.iter().map(|s| Arc::new(Line::new(&s.track, area, 0.25 / per, &map))).collect()
 }
 
 /// Those lines on a figure, so many times as wide as on the screen: what the plots do not show of
@@ -2131,7 +2166,7 @@ pub(super) fn plane_lines(shown: &[Shown], area: [f64; 4], per: f64) -> Vec<Line
 pub(super) fn draw_lines(
     figure: &mut Figure,
     shown: &[Shown],
-    lines: &[Line],
+    lines: &[Arc<Line>],
     t: &carbon::Tokens,
     (wider, on_top): (f32, bool),
 ) {

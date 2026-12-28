@@ -64,6 +64,7 @@ pub mod tab;
 pub mod text;
 pub mod toasts;
 pub mod tree;
+pub mod typeahead;
 pub mod units;
 pub mod watermark;
 #[cfg(target_os = "linux")]

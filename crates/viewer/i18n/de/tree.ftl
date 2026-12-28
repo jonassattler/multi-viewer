@@ -107,3 +107,13 @@ tree-facts = {$type} · { $n ->
             [one] 1 Abtastwert
            *[other] {$n} Abtastwerte
         }{$unit}
+
+tree-suggest-series = Zeitreihe
+tree-suggest-alias = Alias
+tree-suggest-group = Gruppe
+tree-suggest-file = Datei
+tree-only-group = Gruppe: { $it }
+tree-only-group-hint = Nur die Zeitreihen dieser Gruppe sind aufgeführt
+tree-only-file = Datei: { $it }
+tree-only-file-hint = Nur die Zeitreihen dieser Datei sind aufgeführt
+tree-only-take-off = Wieder alle auflisten

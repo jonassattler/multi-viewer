@@ -106,6 +106,13 @@ list on the left sets its alias, as does the field under its name on the right. 
 not kept when the file is closed. A search finds a file and a series by either, unless *Additional
 Options*, below the search, says otherwise.
 
+As you type, the search suggests what it could be, and a tag says what each of these is: a *Series*, an
+*Alias*, a *Group* or a *File*. The arrow keys go through them and Enter takes one, as a click does;
+Escape closes them, and once more empties the search. A series or an alias completes the search. A
+group or a file limits the list to what is in it, which a tag below the search says, and its cross
+undoes. In quotation marks, `"Vehicle Speed"` is found as a whole. The lists in which a series is
+chosen for a script or for a position have the same tags and keys.
+
 *Select All*, with a right click on a file or a group, ticks every series in it, or with a search those
 that were found.
 
@@ -188,7 +195,9 @@ another. The *Map Settings* switch it off altogether.
 
 What is highlighted is over everything else on the map: around a stretch of a path, or around its line
 and the series beside it, on the side of the road that these are on. It is faint where the plots do not
-show it.
+show it. Each has its name on the map as long as any of it is in sight, stretches within others too:
+the names are put where none is on another, farther out with a line to what they name if need be, and
+where there is no room for all of them, where they cover the least.
 
 A series has a slider of its own in these colours, and a red cross below that which takes it off the
 map. The button below the slider of a path adds and removes such series, those that are plotted first,
@@ -385,6 +394,13 @@ What you should know before you use it:
 - Code that it runs has your rights. It is not in a sandbox. Read it before you allow it.
 - It can be wrong. The numbers its tools return are those of the viewer, but what it says of them
   is its own.
+
+### Watermark
+
+*Options ▸ Watermarking* puts a watermark over the window: a *Text* across it, a *Repeated Text*, which
+is all over it in the font size you set, or an *Image*. All have an opacity, and texts a color; lines
+over the window can go with each. A picture that is exported has it too, unless you untick *Watermark*
+there.
 
 ### Language and formatting
 

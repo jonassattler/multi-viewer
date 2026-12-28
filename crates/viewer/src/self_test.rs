@@ -547,6 +547,11 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
         &format!("a file held over the window can be dropped anywhere on it: {held:?}"),
     );
 
+    walk.check(
+        walk.app.chrome.frame.is_some(),
+        "the window, which has no decorations of the system, has a frame",
+    );
+
     // --- search -------------------------------------------------------------------------
     let some = walk.series(rpc, 0).expect("an RPC III channel");
     let name = walk.app.info(some).unwrap().name.clone();
@@ -598,6 +603,7 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
     );
     walk.app.tree.search.clear();
     walk.settle();
+    suggestions(&mut walk, &name);
 
     // --- plotting different time bases together --------------------------------------------
     let a = walk.series(rpc, 0).unwrap();
@@ -2196,6 +2202,33 @@ fn timeline(walk: &mut Walk) {
         "…and without it, as a clock again, on the plots' axes too",
     );
     walk.act(Action::FitAll);
+}
+
+/// What the search suggests while the name of a series is typed, and that one of them completes it.
+fn suggestions(walk: &mut Walk, name: &str) {
+    use crate::typeahead::Kind;
+    let head = walk.app.tree.drawn.head.map_or(Pos2::ZERO, |r| r.center());
+    walk.click(head, PointerButton::Primary);
+    let begins: String = name.chars().take(3).collect();
+    walk.frame(vec![Event::Text(begins.clone())]);
+    walk.settle();
+    let offered = walk.app.tree.drawn.suggested.clone();
+    let the_one = offered.iter().find(|(kind, says, _)| *kind == Kind::Series && says == name);
+    walk.check(
+        the_one.is_some() && offered.len() <= crate::tree::suggest::MOST,
+        &format!("typing {begins} suggests {name}, a series, and {} in all", offered.len()),
+    );
+    if let Some((.., row)) = the_one {
+        walk.click(row.center(), PointerButton::Primary);
+    }
+    walk.settle();
+    let search = walk.app.tree.search.clone();
+    walk.check(
+        search.contains(name) && walk.app.tree.drawn.suggested.is_empty(),
+        &format!("the suggestion completes the search: {search}"),
+    );
+    walk.app.tree.search.clear();
+    walk.settle();
 }
 
 /// Select All: every series found by a search, and nothing else, plotted.
@@ -5204,6 +5237,18 @@ fn watermark(walk: &mut Walk, key: SeriesKey) {
         walk.click(g.apply.center(), left);
     }
     walk.check(walk.app.settings.watermark == want, "Apply keeps it");
+
+    // The text all over the window, in a size of its own.
+    open(walk);
+    if let Some(g) = walk.app.chrome.watermark {
+        walk.click(g.kinds[1].left_center() + Vec2::new(8.0, 0.0), left);
+    }
+    walk.settle();
+    let sized = walk.app.chrome.watermark.is_some_and(|g| g.font_size.is_positive());
+    let repeated = draft(walk).kind == crate::watermark::Kind::Repeated;
+    walk.check(repeated && sized, "a text is repeated, in a font size that can be set");
+    walk.frame(vec![crate::self_test::key(egui::Key::Escape)]);
+    walk.settle();
 
     // Over everything, and under no click.
     let tick = walk.app.tree.drawn.series.iter().find(|(k, ..)| *k == key).map(|(_, r, _)| *r);

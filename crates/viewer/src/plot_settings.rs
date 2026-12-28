@@ -116,15 +116,15 @@ impl Default for Geom {
     }
 }
 
-const MODAL_W: f32 = 752.0;
+const MODAL_W: f32 = 776.0;
 /// Its two columns, the second one the palettes' and the groups', and what is between them.
-const LEFT_W: f32 = 312.0;
+const LEFT_W: f32 = 336.0;
 const COLUMN_GAP: f32 = 32.0;
 /// What of the dialog is not these: in a window too short for them, they scroll.
 const AROUND: f32 = 220.0;
 /// Between two parts of a column.
 const PART_GAP: f32 = 16.0;
-const FIELD_W: f32 = 72.0;
+const FIELD_W: f32 = 88.0;
 const FIELD_H: f32 = 32.0;
 /// A colour of a palette, and how many of one are seen.
 const SWATCH: f32 = 12.0;

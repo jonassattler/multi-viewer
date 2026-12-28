@@ -101,3 +101,13 @@ tree-dbc-attached =
            *[other] DBC files are attached to it: select the file to apply them.
         }
 tree-facts = {$type} · {$n} samples{$unit}
+
+tree-suggest-series = Series
+tree-suggest-alias = Alias
+tree-suggest-group = Group
+tree-suggest-file = File
+tree-only-group = Group: { $it }
+tree-only-group-hint = Only the time series in this group are listed
+tree-only-file = File: { $it }
+tree-only-file-hint = Only the time series of this file are listed
+tree-only-take-off = List All Again
