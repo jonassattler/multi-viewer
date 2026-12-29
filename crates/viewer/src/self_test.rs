@@ -1272,6 +1272,7 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
     counted_time(&mut walk, dir.join("parquet/index_with_gaps.parquet"));
     cards(&mut walk);
     recent_files(&mut walk, ["hdf5/virtual_latest.h5", "hdf5/virtual.h5"].map(|f| dir.join(f)));
+    file_dialogs(&mut walk, &dir.join("hdf5/virtual.h5"));
 
     // --- the watermark ------------------------------------------------------------------------
     if let Some(key) = walk.series(rpc, 0) {
@@ -1854,14 +1855,15 @@ fn units_menu(walk: &mut Walk) {
     );
 
     // In line: the rows that start their Units cell with a dropdown all begin it at the
-    // same x — the acceleration row's radio and the frequency's `1 /` come before theirs —
-    // and every tick sits on its dropdowns' centre line.
+    // same x — the frequency's `1 /` comes before its own — and every tick sits on its
+    // dropdowns' centre line.
     let left = |m: units::Measure| -> Option<f32> {
         geom.rows.iter().find(|r| r.measure == m)?.combos.first().map(|c| c.button.left())
     };
     let xs: Vec<f32> = [
         units::Measure::Displacement,
         units::Measure::Speed,
+        units::Measure::Acceleration,
         units::Measure::Force,
         units::Measure::Torque,
     ]
@@ -1873,7 +1875,7 @@ fn units_menu(walk: &mut Walk) {
         .iter()
         .all(|r| r.combos.iter().all(|c| (c.button.center().y - r.check.center().y).abs() < 1.5));
     walk.check(
-        xs.len() == 4 && xs.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5) && centred,
+        xs.len() == 5 && xs.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5) && centred,
         &format!("rows line up: dropdowns from x {xs:?}, ticks on their line: {centred}"),
     );
     // What does not fit into one line makes a row higher than the others.
@@ -1943,6 +1945,34 @@ fn units_menu(walk: &mut Walk) {
         walk.check(false, "the time dropdown offers minutes");
     }
     walk.check(!egui::Popup::is_any_open(&walk.ctx), "picking a unit closes its dropdown");
+
+    // An acceleration in g: one of the units in its first dropdown, and nothing after it.
+    let accel = |walk: &Walk| row(walk, units::Measure::Acceleration).unwrap_or(speed.clone());
+    walk.click(accel(walk).check.center(), PointerButton::Primary);
+    let was = draft(walk).acceleration.pick.clone();
+    for (unit, dropdowns) in [("g", 1), ("m", 2)] {
+        let first = accel(walk).combos.first().cloned();
+        walk.click(first.map_or(Pos2::ZERO, |c| c.button.center()), PointerButton::Primary);
+        walk.settle();
+        let items = accel(walk).combos.first().map(|c| c.items.clone()).unwrap_or_default();
+        let labels: Vec<&str> = items.iter().map(|(t, _)| t.as_str()).collect();
+        walk.check(
+            labels == ["m", "mm", "km", "g"],
+            &format!("an acceleration can be in g as in lengths: {labels:?}"),
+        );
+        let at = items.iter().find(|(t, _)| t == unit).map_or(Pos2::ZERO, |(_, r)| r.center());
+        walk.click(at, PointerButton::Primary);
+        walk.settle();
+        let (picked, drawn) = (draft(walk).acceleration.pick.clone(), accel(walk).combos.len());
+        let as_picked = match unit {
+            "g" => picked.label() == "g",
+            _ => picked == was,
+        };
+        walk.check(
+            as_picked && drawn == dropdowns,
+            &format!("{unit} makes it {picked:?}, with {drawn} dropdowns"),
+        );
+    }
     let chosen = draft(walk);
     walk.frame(vec![key(egui::Key::Escape)]);
     walk.settle();
@@ -3023,9 +3053,37 @@ fn post_processing(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.app.inspector.source.is_some() && shown.is_ok_and(|s| s.contains("def process")),
         "…and opened it shows the script that made it",
     );
+    // Folded again: other scripts have texts that quote in ways of their own.
+    if let Some((row, true)) = walk.app.inspector.folds[0] {
+        walk.click(row.center(), left);
+    }
     walk.act(Action::Select(Selection::None));
     walk.size = size;
     walk.settle();
+
+    // --- the details of highlights: what was found, and nothing that they do not have
+    walk.act(Action::AddResult(source.into(), "highlights/Standard Tools/extremes".into()));
+    let marks = walk.app.post.results.last().map(|d| d.key()).unwrap_or(source);
+    walk.act(Action::Select(Selection::Series(marks)));
+    let shown = walk.app.inspector;
+    walk.check(
+        shown.transform.is_none()
+            && shown.convert.is_none()
+            && shown.folds[1..] == [None, None]
+            && shown.folds[0].is_some(),
+        "highlights have no transform, no unit, no time and no metadata in their details",
+    );
+    if let Some((row, None)) = shown.highlights {
+        walk.click(row.center(), left);
+    }
+    let list = walk.app.inspector.highlights.and_then(|(_, list)| list);
+    let found = walk.app.result(marks.file).map_or(0, |d| d.highlights().len());
+    walk.check(
+        found == 2 && list.is_some_and(|r| r.height() > 40.0),
+        &format!("…but a list of the {found} that were found: {list:?}"),
+    );
+    walk.act(Action::RemoveResult(marks.file));
+    walk.act(Action::Select(Selection::None));
 
     // --- the scripts in the dialog
     walk.act(Action::PostDialog);
@@ -4747,6 +4805,122 @@ fn recent_files(walk: &mut Walk, paths: [PathBuf; 2]) {
     walk.check(walk.app.settings.recent.is_empty(), "Clear List empties the list");
     walk.frame(vec![key(egui::Key::Escape)]);
     walk.settle();
+}
+
+/// While the system's file dialog is open the viewer waits for it. In place of that there is one
+/// here that answers when it is told to.
+fn file_dialogs(walk: &mut Walk, path: &Path) {
+    let left = PointerButton::Primary;
+    let ask = |walk: &Walk| {
+        let (answer, answers) = std::sync::mpsc::channel::<Vec<PathBuf>>();
+        walk.app.jobs.ask(
+            move |_| answers.recv().ok(),
+            |paths, send| {
+                let paths = paths.unwrap_or_default();
+                send(crate::files::Msg::Picked { paths, purpose: crate::files::Pick::Open });
+            },
+        );
+        answer
+    };
+    // As settle does, which would wait until it is answered.
+    let frames = |walk: &mut Walk, events: Vec<Event>| {
+        walk.frame(events);
+        (0..4).for_each(|_| walk.frame(vec![]));
+    };
+    let click = |walk: &mut Walk, at: Pos2| {
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: left,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        walk.frame(vec![Event::PointerMoved(at)]);
+        walk.frame(vec![button(true)]);
+        frames(walk, vec![button(false)]);
+    };
+    let (count, tab) = (walk.app.files.len(), walk.app.tab);
+    let answer = ask(walk);
+    frames(walk, vec![]);
+    walk.check(walk.app.chrome.asks.is_some(), "the viewer waits for the system's file dialog");
+    // No key and no click does anything, and no second one is asked.
+    let other = walk.app.chrome.tabs[2].center();
+    click(walk, other);
+    let options = walk.app.chrome.options.map_or(Pos2::ZERO, |r| r.center());
+    click(walk, options);
+    let open = Event::Key {
+        key: egui::Key::O,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    frames(walk, vec![Event::ModifiersChanged(Modifiers::COMMAND), open]);
+    frames(walk, vec![Event::ModifiersChanged(Modifiers::NONE), key(egui::Key::Escape)]);
+    walk.holds_file = true;
+    frames(walk, vec![]);
+    let over = walk.app.chrome.drop;
+    walk.holds_file = false;
+    frames(walk, vec![]);
+    walk.check(
+        walk.app.tab == tab
+            && !egui::Popup::is_any_open(&walk.ctx)
+            && over.is_none()
+            && walk.app.jobs.busy() == 1
+            && walk.app.chrome.asks.is_some(),
+        &format!("…and hears nothing until then: {:?}, {over:?}", walk.app.tab),
+    );
+    // Nothing is being read, and nothing says so.
+    let time = walk.ctx.input(|i| i.time);
+    for later in [2.0, 4.0] {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, walk.size)),
+            time: Some(time + later),
+            ..RawInput::default()
+        };
+        let app = &mut walk.app;
+        walk.ctx.run_ui(input, |ui| app.draw(ui)).drop_without_applying_deltas();
+    }
+    walk.check(
+        walk.app.jobs.loud() == 0 && walk.app.toasts.last.working.is_none(),
+        "…and does not say that it reads anything",
+    );
+    let _ = answer.send(vec![path.to_owned()]);
+    walk.settle();
+    let opened = walk.app.files.last().filter(|_| walk.app.files.len() == count + 1);
+    let opened = opened.map(|f| (f.id, f.status == Status::Ready));
+    walk.check(
+        opened.is_some_and(|(_, ready)| ready) && walk.app.chrome.asks.is_none(),
+        "what is chosen there is opened, and the viewer goes on",
+    );
+    if let Some((id, _)) = opened {
+        walk.act(Action::CloseFile(id));
+    }
+    // Aborted.
+    let answer = ask(walk);
+    frames(walk, vec![]);
+    drop(answer);
+    walk.settle();
+    walk.check(
+        walk.app.files.len() == count && walk.app.chrome.asks.is_none(),
+        "…as it does when nothing is chosen",
+    );
+    // Given up here.
+    let answer = ask(walk);
+    frames(walk, vec![]);
+    let leave = walk.app.chrome.asks.map_or(Pos2::ZERO, |r| r.center());
+    click(walk, leave);
+    let gone = walk.app.chrome.asks.is_none();
+    let _ = answer.send(vec![path.to_owned()]);
+    walk.settle();
+    walk.check(
+        gone && walk.app.files.len() == count,
+        "one that is lost can be given up, and what it says later is not heard",
+    );
+    // What goes wrong with one is no reason to wait for ever.
+    walk.app.jobs.ask(|_| -> Option<()> { panic!("a dialog that fails") }, |_, _| ());
+    walk.settle();
+    walk.check(walk.app.chrome.asks.is_none(), "…and one that fails is not waited for");
+    walk.wait(20.0);
 }
 
 /// The time of a series set in its details to what an index says that leaves samples out.

@@ -62,6 +62,12 @@ pub enum ScriptKind {
 }
 
 impl ScriptKind {
+    /// Whether what it makes has values of its own: samples, in a unit, that a plot can move and
+    /// scale. Highlights are at those of what they were found in, and each KPI is by itself.
+    pub fn has_values(self) -> bool {
+        matches!(self, ScriptKind::TimeSeries | ScriptKind::Analysis)
+    }
+
     pub const ALL: [ScriptKind; 4] =
         [ScriptKind::TimeSeries, ScriptKind::Analysis, ScriptKind::Highlight, ScriptKind::Kpi];
 
@@ -455,10 +461,10 @@ impl Script {
     }
 
     /// The folders it is listed in below its kind, the outermost first, as they are called in the
-    /// viewer. All drafts are in one: that theirs are named after chats is of no use to anybody.
+    /// viewer. None for a draft: that theirs are named after chats is of no use to anybody.
     pub fn folders(&self) -> Vec<&str> {
         if self.is_draft() {
-            return vec![tr!("post-drafts")];
+            return Vec::new();
         }
         let mut parts: Vec<&str> = self.key.split('/').skip(1).collect();
         parts.pop();
@@ -497,10 +503,12 @@ fn tell_apart(scripts: &mut [Script]) {
             None => s.title.original().to_owned(),
         };
         let mut called: HashMap<(ScriptKind, String), usize> = HashMap::new();
-        for s in scripts.iter() {
+        // Drafts are not listed: nobody takes one for another that is.
+        for s in scripts.iter().filter(|s| !s.is_draft()) {
             *called.entry((s.kind, title(s))).or_default() += 1;
         }
-        let of = |s: &Script| match (called[&(s.kind, title(s))], s.folders()) {
+        let many = |s: &Script| called.get(&(s.kind, title(s))).copied().unwrap_or_default();
+        let of = |s: &Script| match (many(s), s.folders()) {
             (2.., folders) if !folders.is_empty() => format!("{}/{}", folders.join("/"), title(s)),
             _ => title(s),
         };
@@ -609,6 +617,11 @@ impl Post {
         }
     }
 
+    /// Those the user has: all but the drafts of the AI.
+    pub fn saved(&self) -> impl Iterator<Item = &Script> {
+        self.scripts().iter().filter(|s| !s.is_draft())
+    }
+
     /// Whether some of the Standard Tools are not in the folder.
     pub fn lacks_standard(&self) -> bool {
         let there = |key: &str| self.scripts().iter().any(|s| s.key == key);
@@ -630,17 +643,31 @@ impl Post {
 
 // --- settings ------------------------------------------------------------------------------
 
-/// Options ▸ Post Processing Settings. Both are empty for the platform's usual ones.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Options ▸ Post Processing Settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PostSettings {
-    /// An interpreter, the folder of an environment, or a name on the PATH.
+    /// An interpreter, the folder of an environment, or a name on the PATH; empty for the
+    /// platform's usual one.
     pub python: String,
-    /// Where the scripts are.
+    /// Where the scripts are; empty for the usual folder.
     pub folder: String,
+    /// How many seconds a script may take; 0 for as long as it likes.
+    pub limit: u32,
+}
+
+impl Default for PostSettings {
+    fn default() -> PostSettings {
+        PostSettings { python: String::new(), folder: String::new(), limit: 5 * 60 }
+    }
 }
 
 impl PostSettings {
+    /// Whether both have the same scripts, run by the same Python.
+    pub fn same_scripts(&self, other: &PostSettings) -> bool {
+        (&self.python, &self.folder) == (&other.python, &other.folder)
+    }
+
     /// The folder of the scripts, the usual one if none is set.
     pub fn folder(&self) -> PathBuf {
         match self.folder.trim() {
@@ -651,7 +678,8 @@ impl PostSettings {
 
     /// What Python is started with; `drafts` is the folder of the scripts that nobody saved yet.
     pub fn config(&self, drafts: PathBuf) -> Config {
-        Config { python: self.python.trim().to_owned(), folder: self.folder(), drafts }
+        let limits = python::Limits::of(self.limit);
+        Config { python: self.python.trim().to_owned(), folder: self.folder(), drafts, limits }
     }
 }
 
@@ -927,7 +955,7 @@ mod tests {
         let name = format!("multi-viewer standard {}", std::process::id());
         let folder = std::env::temp_dir().join(name).join("scripts");
         let drafts = folder.with_file_name("drafts");
-        let config = Config { python: String::new(), folder: folder.clone(), drafts };
+        let config = Config { folder: folder.clone(), drafts, ..Config::default() };
         let look = || look(&config);
         let empty = look();
         // One from before there were folders is the user's, and nothing that is read.

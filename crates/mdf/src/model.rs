@@ -413,7 +413,7 @@ pub struct ArrayInfo {
     pub byte_offset_base: i32,
     pub inval_bit_base: u32,
     /// Fixed axis values per dimension, when the file has them.
-    pub axes: Vec<Vec<f64>>,
+    pub axes: Arc<Vec<Vec<f64>>>,
 }
 
 /// An attachment (MDF 4 AT block): embedded bytes or a reference to an external file.

@@ -571,12 +571,12 @@ fn windowed<T: Copy + Default + Send>(
                     false => Err(short()),
                 });
                 if let Err(e) = result {
-                    *failed.lock().expect("no reader panics with it") = Some(e);
+                    *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                 }
             });
         }
     });
-    match failed.into_inner().expect("no reader panics with it") {
+    match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
         Some(e) => Err(e),
         None => Ok(out),
     }

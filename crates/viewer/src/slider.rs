@@ -421,7 +421,7 @@ impl Slider {
         let line = px.wide(1.0);
         let inset = px.at(STEP_INSET);
         let steps = steps.into_iter().map(|value| {
-            let x = px.at((self.to(value) - line / 2.0).clamp(0.0, length - line));
+            let x = px.at(carbon::between(self.to(value) - line / 2.0, 0.0, length - line));
             self.part([x, x + line], [inset, thick - inset])
         });
         fill(p, steps, t.border_strong_01);

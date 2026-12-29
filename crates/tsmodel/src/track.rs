@@ -141,7 +141,11 @@ impl Track {
         let mut along = Vec::with_capacity(time.len());
         along.push(0.0);
         for i in 1..time.len() {
-            far += apart(scale, [x[i - 1], y[i - 1]], [x[i], y[i]]);
+            let step = apart(scale, [x[i - 1], y[i - 1]], [x[i], y[i]]);
+            // One that is too far for a number to say is none: nothing could be found after it.
+            if (far + step).is_finite() {
+                far += step;
+            }
             along.push(far);
         }
         let mut track =
@@ -559,6 +563,20 @@ mod tests {
     /// East for 4 m, still for 3 s, north for 3 m.
     fn stop() -> Track {
         track(&[(0., 0., 0.), (2., 4., 0.), (3., 4., 0.), (5., 4., 0.), (6., 4., 3.)])
+    }
+
+    /// A broken channel: a step from one end of what a number can be to the other has no length.
+    #[test]
+    fn positions_as_far_apart_as_numbers_go_are_a_track_too() {
+        for scale in [[1.0, 1.0], [0.0, 1.0], [1e300, 1.0]] {
+            let samples = [(0., 1e308, 0.), (1., -1e308, 0.), (2., 1e308, 5.), (3., 1e308, 9.)];
+            let track = Track::new(samples, |_| scale).unwrap();
+            assert!(track.length().is_finite());
+            for far in [0.0, 1.0, 1e308, f64::INFINITY, -1.0] {
+                let times = [Stay::Reached, Stay::Left].map(|stay| track.time_at(far, stay));
+                assert!(times.iter().all(|t| (0.0..=3.0).contains(t)), "{scale:?} {far} {times:?}");
+            }
+        }
     }
 
     #[test]

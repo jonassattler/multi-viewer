@@ -362,7 +362,7 @@ impl Picture {
         self.state = State::Reading;
         let path = path.to_owned();
         jobs.spawn(move |send| {
-            let result = read_image(Path::new(&path));
+            let result = crate::files::surely(|| read_image(Path::new(&path)));
             send(Msg::Watermark { path: path.clone(), result });
         });
     }
@@ -399,9 +399,12 @@ impl Picture {
     }
 }
 
+/// How large the file of an image may be.
+const FILE_MOST: u64 = 256 << 20;
+
 /// An image file as pixels, one that is larger than needed made smaller.
 fn read_image(path: &Path) -> Result<ColorImage, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = crate::files::read_whole(path, FILE_MOST).map_err(|e| e.to_string())?;
     let svg = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("svg"));
     if svg {
         read_svg(&bytes)

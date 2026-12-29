@@ -136,6 +136,7 @@ plots-mode =
     .hint =
         Darstellung der Diagramme dieser Gruppe.
         {$name}: {$what}
+plots-times-differ = die Datei hat dafür {$values} Werte, aber {$times} Zeiten
 plots-no-values = Werte vom Typ {$dtype} können nicht dargestellt werden
 plots-log-nothing-y = Hier liegt kein Wert über null, und eine logarithmische Y-Achse kann nur solche Werte darstellen.
 plots-log-nothing-x = Hier liegt kein x-Wert über null, und eine logarithmische X-Achse kann nur solche Werte darstellen.

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::dataset::{Confidence, Dataset, Quantity, SeriesId, TimeBaseId, TimeKind};
 use crate::error::{check_range, Error, Result};
@@ -152,20 +152,20 @@ impl DatasetHandle {
     /// A snapshot of the dataset; cheap. It changes when an overlay is added or a time base
     /// is overridden.
     pub fn dataset(&self) -> Arc<Dataset> {
-        self.dataset.read().expect("dataset lock").clone()
+        self.dataset.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     fn source(&self, index: u16) -> Result<Arc<dyn Source>> {
         self.sources
             .read()
-            .expect("sources lock")
+            .unwrap_or_else(PoisonError::into_inner)
             .get(index as usize)
             .cloned()
             .ok_or_else(|| Error::format(format!("no source {index}")))
     }
 
     fn cached(&self, key: Key) -> Option<Arc<Values>> {
-        match self.cache.lock().expect("cache lock").get(&key) {
+        match self.cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
             Some(Entry::Values(v, _)) => Some(v.clone()),
             _ => None,
         }
@@ -173,7 +173,7 @@ impl DatasetHandle {
 
     fn insert(&self, key: Key, entry: Entry) {
         let size = entry.byte_size();
-        let mut cache = self.cache.lock().expect("cache lock");
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(old) = cache.insert(key, entry) {
             self.bytes.fetch_sub(old.byte_size(), Ordering::Relaxed);
         }
@@ -202,7 +202,7 @@ impl DatasetHandle {
         let ds = self.dataset();
         let info = ds.series(id).ok_or(Error::UnknownSeries(id.0))?;
         let source = self.source(info.source)?;
-        let values = source.read_series(self, id, None)?;
+        let values = read(&*source, || source.read_series(self, id, None))?;
         self.check_len(id, &values)?;
         Ok(self.store(id, values))
     }
@@ -223,7 +223,8 @@ impl DatasetHandle {
         if let Some(v) = self.cached(Key::Series(id)) {
             return Ok(v.slice(range.start as usize, range.end as usize));
         }
-        let values = self.source(info.source)?.read_series(self, id, Some(range.clone()))?;
+        let source = self.source(info.source)?;
+        let values = read(&*source, || source.read_series(self, id, Some(range.clone())))?;
         if values.len() as u64 != range.end - range.start {
             return Err(Error::format(format!(
                 "{}: range read gave {} samples, expected {}",
@@ -272,23 +273,31 @@ impl DatasetHandle {
             let source = match self.source(index) {
                 Ok(s) => s,
                 Err(e) => {
-                    let mut errors = errors.lock().expect("errors lock");
+                    let mut errors = errors.lock().unwrap_or_else(PoisonError::into_inner);
                     errors.extend(batch.iter().map(|&id| (id, Error::format(e.to_string()))));
                     return;
                 }
             };
-            let results = source.read_many(self, batch);
+            let results = read(&*source, || Ok(source.read_many(self, batch)));
+            let results = match results {
+                Ok(results) if results.len() == batch.len() => results,
+                Ok(_) => batch.iter().map(|_| Err(Error::format("it was not read"))).collect(),
+                Err(e) => {
+                    let why = e.to_string();
+                    batch.iter().map(|_| Err(Error::format(why.clone()))).collect()
+                }
+            };
             for (&id, result) in batch.iter().zip(results) {
                 match result.and_then(|v| self.check_len(id, &v).map(|()| v)) {
                     Ok(values) => {
                         self.store(id, values);
                     }
-                    Err(e) => errors.lock().expect("errors lock").push((id, e)),
+                    Err(e) => errors.lock().unwrap_or_else(PoisonError::into_inner).push((id, e)),
                 }
             }
         };
         parallel(&batches, |b| read(b));
-        errors.into_inner().expect("errors lock")
+        errors.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Read the whole file into the cache (small files are read eagerly).
@@ -298,11 +307,11 @@ impl DatasetHandle {
     }
 
     pub fn is_cached(&self, id: SeriesId) -> bool {
-        self.cache.lock().expect("cache lock").contains_key(&Key::Series(id))
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&Key::Series(id))
     }
 
     pub fn stats(&self, id: SeriesId) -> Option<Stats> {
-        match self.cache.lock().expect("cache lock").get(&Key::Series(id)) {
+        match self.cache.lock().unwrap_or_else(PoisonError::into_inner).get(&Key::Series(id)) {
             Some(Entry::Values(_, s)) => *s,
             _ => None,
         }
@@ -326,7 +335,7 @@ impl DatasetHandle {
             }
             kind => {
                 if let Some(Entry::Time(t)) =
-                    self.cache.lock().expect("cache lock").get(&Key::Time(id))
+                    self.cache.lock().unwrap_or_else(PoisonError::into_inner).get(&Key::Time(id))
                 {
                     return Ok(TimeData::Explicit(t.clone()));
                 }
@@ -342,7 +351,10 @@ impl DatasetHandle {
                         let index = self.series(*sid)?;
                         F64s::from(counted(&index, name, *start, *step)?)
                     }
-                    _ => F64s::from(self.source(tb.source)?.read_time(self, id, None)?),
+                    _ => {
+                        let source = self.source(tb.source)?;
+                        F64s::from(read(&*source, || source.read_time(self, id, None))?)
+                    }
                 };
                 if values.len() as u64 != tb.len {
                     return Err(Error::format(format!(
@@ -354,7 +366,7 @@ impl DatasetHandle {
                 }
                 // While it was read the user may have said that the time is another one. These are
                 // not the times to be found from then on.
-                let now = self.dataset.read().expect("dataset lock");
+                let now = self.dataset.read().unwrap_or_else(PoisonError::into_inner);
                 if now.time_base(id).is_some_and(|is| is.kind == tb.kind) {
                     self.insert(Key::Time(id), Entry::Time(values.clone()));
                 }
@@ -378,12 +390,13 @@ impl DatasetHandle {
             Item::Group(_) => 0,
             Item::Series(id) => self.dataset().series(id).ok_or(Error::UnknownSeries(id.0))?.source,
         };
-        self.source(source)?.read_metadata(self, of)
+        let source = self.source(source)?;
+        read(&*source, || source.read_metadata(self, of))
     }
 
     /// Replace (or restore) the x of every series sharing `id`.
     pub fn set_time_override(&self, id: TimeBaseId, change: TimeOverride) -> Result<()> {
-        let mut guard = self.dataset.write().expect("dataset lock");
+        let mut guard = self.dataset.write().unwrap_or_else(PoisonError::into_inner);
         let mut ds = (**guard).clone();
         let picked = match &change {
             TimeOverride::Series(sid) | TimeOverride::Counted { index: Some(sid), .. } => {
@@ -447,7 +460,7 @@ impl DatasetHandle {
         }
         *guard = Arc::new(ds);
         drop(guard);
-        let mut cache = self.cache.lock().expect("cache lock");
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(old) = cache.remove(&Key::Time(id)) {
             self.bytes.fetch_sub(old.byte_size(), Ordering::Relaxed);
         }
@@ -461,8 +474,8 @@ impl DatasetHandle {
     where
         F: FnOnce(&mut Dataset, u16) -> Result<Arc<dyn Source>>,
     {
-        let mut guard = self.dataset.write().expect("dataset lock");
-        let mut sources = self.sources.write().expect("sources lock");
+        let mut guard = self.dataset.write().unwrap_or_else(PoisonError::into_inner);
+        let mut sources = self.sources.write().unwrap_or_else(PoisonError::into_inner);
         let index = u16::try_from(sources.len()).map_err(|_| Error::format("too many overlays"))?;
         let mut ds = (**guard).clone();
         let source = build(&mut ds, index)?;
@@ -521,6 +534,21 @@ pub fn parallel_map<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync
     made.flatten().collect()
 }
 
+/// What a source reads. A file may hold what no reader thought of: a panic is an error of what was
+/// asked for, and no more than that.
+pub fn guarded<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|_| Err(Error::format("it is damaged, or its reader has a bug")))
+}
+
+/// What a source reads, if that was in its file.
+fn read<T>(source: &dyn Source, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    let out = guarded(read);
+    // Before what a reader makes of a file with nothing in it.
+    source.check()?;
+    out
+}
+
 /// `work` on every item, spread over [`reader_threads`] scoped threads; on this thread
 /// alone when there is one item.
 pub fn parallel<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
@@ -529,13 +557,17 @@ pub fn parallel<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
         return;
     }
     let next = AtomicUsize::new(0);
+    let some = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(item) = items.get(i) else { break };
+        work(item);
+    };
     std::thread::scope(|s| {
-        for _ in 0..reader_threads().min(items.len()) {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(item) = items.get(i) else { break };
-                work(item);
-            });
+        let threads = 0..reader_threads().min(items.len());
+        let spawned = threads.map(|_| std::thread::Builder::new().spawn_scoped(s, some));
+        // Where the system has no thread to give, this one does it.
+        if spawned.filter(|thread| thread.is_ok()).count() == 0 {
+            some();
         }
     });
 }

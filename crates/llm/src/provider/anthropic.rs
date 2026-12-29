@@ -133,7 +133,8 @@ impl Reading {
     fn used(&mut self, usage: &Value) {
         let of = |key: &str| usage[key].as_u64().unwrap_or_default();
         let cached = of("cache_read_input_tokens");
-        let read = of("input_tokens") + cached + of("cache_creation_input_tokens");
+        let new = of("input_tokens").saturating_add(of("cache_creation_input_tokens"));
+        let read = new.saturating_add(cached);
         if read > 0 {
             self.usage.read = read;
             self.usage.cached = cached;

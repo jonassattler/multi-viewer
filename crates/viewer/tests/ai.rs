@@ -61,7 +61,11 @@ impl Rig {
         std::fs::create_dir_all(&folder).unwrap();
         let mut app = App::new();
         let python = std::env::var("MULTI_VIEWER_PYTHON").unwrap_or_default();
-        let post = PostSettings { python, folder: folder.join("scripts").display().to_string() };
+        let post = PostSettings {
+            python,
+            folder: folder.join("scripts").display().to_string(),
+            ..Default::default()
+        };
         let ai =
             AiSettings { folder: folder.join("llm").display().to_string(), ..Default::default() };
         app.set_settings(Settings { post, ai, chat_open: true, ..Settings::default() });
@@ -1788,7 +1792,6 @@ fn a_draft_is_written_run_and_saved() {
     assert_eq!(made["settings"].to_string().matches("below").count(), 1, "{made}");
     let script = rig.app.post.script(&draft).unwrap().clone();
     assert!(script.ai.as_ref().is_some_and(|by| by.starts_with("fake, 20")), "{:?}", script.ai);
-    assert_eq!(script.folders(), ["AI Drafts"]);
     // The viewer writes who it is by, and nothing else of it.
     let text = std::fs::read_to_string(rig.app.script_file(&draft)).unwrap();
     assert_eq!(multi_viewer::ai::label::checked(&text), STOPS);
@@ -1800,43 +1803,34 @@ fn a_draft_is_written_run_and_saved() {
     assert!(rig.app.is_by_ai(made.file));
 
     // Only the last call that wrote it offers to save it.
-    let [(entry, button)] = rig.app.ai.last.save_as[..] else {
-        panic!("{:?}", rig.app.ai.last.save_as)
-    };
+    let [(entry, button)] = rig.app.ai.last.save[..] else { panic!("{:?}", rig.app.ai.last.save) };
     assert!(matches!(&rig.entries()[entry], Entry::Did(did) if did.returned.contains("below")));
-    rig.click(button.center());
-    let saving = rig.app.ai.saving.clone().unwrap();
-    assert_eq!((saving.name.as_str(), saving.folder.as_str()), ("slow", ""));
-    // Nothing is written over, and nothing goes anywhere else.
+    // Until then it is in no list of scripts, though what it made is there.
+    let listed = |rig: &Rig| -> Vec<String> {
+        rig.app.scripts_for(speed).iter().map(|s| s.key.clone()).collect()
+    };
+    assert!(!listed(&rig).is_empty() && listed(&rig).iter().all(|key| !key.contains("slow")));
+    // A click saves it, right in the folder of its kind. Nothing is written over there.
     let scripts = rig.folder.join("scripts/highlights");
-    for (name, folder, says) in [
-        ("peaks", "Standard Tools", "There is a script highlights/Standard Tools/peaks already"),
-        ("../slow", "", "cannot"),
-        ("slow", "../..", "cannot begin with"),
-        ("slow", "_mine", "cannot begin with"),
-        ("", "", "needs a name"),
-    ] {
-        let saving = rig.app.ai.saving.as_mut().unwrap();
-        (saving.name, saving.folder) = (name.into(), folder.into());
-        rig.act(Act::Save);
-        let wrong = rig.app.ai.saving.as_ref().unwrap().wrong.clone().unwrap();
-        assert!(wrong.contains(says), "{says}: {wrong}");
-    }
-    assert!(!scripts.join("slow.py").exists() && rig.app.script_file(&draft).exists());
-    let saving = rig.app.ai.saving.as_mut().unwrap();
-    (saving.name, saving.folder) = ("slow_parts".into(), "vehicle/speed".into());
-    rig.frame_with(Vec::new());
-    let [_, _, save, _] = rig.app.ai.last.saving.unwrap();
-    rig.click(save.center());
-    assert_eq!(rig.app.ai.saving, None);
-    let key = "highlights/vehicle/speed/slow_parts";
-    assert_eq!(std::fs::read_to_string(scripts.join("vehicle/speed/slow_parts.py")).unwrap(), text);
+    std::fs::write(scripts.join("slow.py"), "mine").unwrap();
+    std::fs::write(scripts.join("slow_2.py"), "mine too").unwrap();
+    rig.click(button.center());
+    let read = |name: &str| std::fs::read_to_string(scripts.join(name)).unwrap();
+    assert_eq!((read("slow.py").as_str(), read("slow_2.py").as_str()), ("mine", "mine too"));
+    // With who wrote it.
+    assert_eq!(read("slow_3.py"), text);
+    assert!(text.contains("\nAI_GENERATED = \"fake, 20"), "{text}");
+    let key = "highlights/slow_3";
+    assert!(listed(&rig).iter().any(|listed| listed == key), "{:?}", listed(&rig));
+    assert!(rig.app.post.script(key).unwrap().ai.is_some());
+    let entries = rig.entries();
+    assert!(matches!(&entries[entry], Entry::Did(did) if did.saved.as_deref() == Some(key)));
     assert!(!rig.app.script_file(&draft).exists() && rig.app.post.script(&draft).is_none());
     // What it made is its own now, still marked, and not made again.
     let d = rig.app.result(made.file).unwrap();
     assert_eq!((d.script.as_str(), d.failure.is_none(), d.highlights().len()), (key, true, 1));
     assert!(rig.app.is_by_ai(made.file));
-    assert!(rig.app.ai.last.save_as.is_empty());
+    assert!(rig.app.ai.last.save.is_empty());
 
     // The model is told, and is understood where it says it the old way.
     let again = rig.call("run_script", json!({"script": draft, "on": [id(speed)]})).unwrap();
@@ -1915,9 +1909,18 @@ fn drafts_go_with_their_chat() {
         (rig.app.script_file(&draft), rig.app.ai.chat.as_ref().unwrap().head.id.clone());
     rig.act(Act::New);
     assert!(path.exists() && rig.app.post.script(&draft).is_some());
-    // Of a chat that is read again they can still be saved.
+    // Of a chat that is read again they can still be saved. That there is no such file any more is
+    // said, and the button stays.
     rig.act(Act::Open(id.clone()));
-    assert_eq!(rig.app.ai.last.save_as.len(), 1);
+    assert_eq!(rig.app.ai.last.save.len(), 1);
+    let entry = rig.app.ai.last.save[0].0;
+    let away = path.with_extension("away");
+    std::fs::rename(&path, &away).unwrap();
+    rig.act(Act::Save(entry));
+    let notice = rig.app.notices.last().map(|n| n.text.clone()).unwrap_or_default();
+    assert!(notice.starts_with("The script was not saved: "), "{notice}");
+    assert_eq!(rig.app.ai.last.save.len(), 1);
+    std::fs::rename(&away, &path).unwrap();
     rig.act(Act::Delete(id));
     assert!(!path.exists() && rig.app.post.script(&draft).is_none());
 }

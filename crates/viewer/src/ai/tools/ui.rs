@@ -1609,6 +1609,16 @@ fn set_series(app: &mut App, input: &Input) -> Result<Step, String> {
     if known.iter().all(|name| input.get(name).is_none()) {
         return Err(format!("Say what is to change: {}", known.join(", ")));
     }
+    let moves = ["unit", "show_in", "shift", "offset", "scale", "reset"];
+    if let Some(name) = moves.iter().find(|name| input.get(name).is_some()) {
+        if let Some(&key) = keys.iter().find(|&&key| !app.has_values(key)) {
+            return Err(format!(
+                "{} has no values of its own, so \"{name}\" does nothing to it. Highlights follow \
+                 the series they were found in: change that one",
+                id_of(key)
+            ));
+        }
+    }
     // All of it is looked at before any of it is done.
     let mut acts: Vec<Action> = Vec::new();
     if let Some(Value::String(alias)) = input.get("alias") {

@@ -686,6 +686,84 @@ mod tests {
         }
     }
 
+    /// Maps with bytes changed and cut short, in what is the database and in what are the tiles.
+    #[test]
+    fn a_damaged_map_is_no_panic() {
+        let made = |name: &str| {
+            let geo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/generated/geo");
+            std::fs::read(geo.join(name)).unwrap()
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut damaged = |whole: &[u8]| {
+            let mut bytes = whole.to_vec();
+            for _ in 0..=random(5) {
+                let at = random(bytes.len());
+                let end = (at + 1 + random(6)).min(bytes.len());
+                match random(5) {
+                    0 if at > 0 => bytes.truncate(at),
+                    1 => bytes[at..end].fill(0xFF),
+                    2 => bytes[at..end].fill(0),
+                    _ => bytes[at] = random(256) as u8,
+                }
+            }
+            bytes
+        };
+        let folder = crate::sample::Folder::new();
+        let path = folder.0.join("damaged.mbtiles");
+        let place = crate::world([11.575917355922689, 48.13816522449532]);
+        let (mut opened, mut drawn, mut failed) = (0, 0, 0);
+        let mut look = |path: &Path| {
+            let Ok(about) = inspect(path) else { return };
+            let Ok(mut reader) = Reader::open(path, &about) else { return };
+            opened += 1;
+            for zoom in 11..=16 {
+                let [x, y] = place.map(|v| (v * f64::from(1u32 << zoom)) as u32);
+                match reader.tile(TileId { zoom, x, y }, PEN) {
+                    Ok(Some(_)) => drawn += 1,
+                    Ok(None) => {}
+                    Err(_) => failed += 1,
+                }
+            }
+        };
+        for name in ["made_up.mbtiles", "made_up_vector.mbtiles"] {
+            let whole = made(name);
+            for _ in 0..60 {
+                std::fs::write(&path, damaged(&whole)).unwrap();
+                look(&path);
+            }
+            // The database as it was, so that it comes to the tiles.
+            for _ in 0..60 {
+                std::fs::write(&path, &whole).unwrap();
+                let mut db = Connection::open(&path).unwrap();
+                let db = db.transaction().unwrap();
+                let get = "SELECT rowid, tile_data FROM tiles";
+                let tiles: Vec<(i64, Vec<u8>)> = (db.prepare(get).unwrap())
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                for (row, tile) in tiles {
+                    // In what is packed: else it cannot be unpacked, mostly.
+                    let tile = match name.contains("vector") {
+                        true => damaged(&crate::shortbread::unpack(&tile).unwrap()),
+                        false => damaged(&tile),
+                    };
+                    db.execute("UPDATE tiles SET tile_data = ?1 WHERE rowid = ?2", (tile, row))
+                        .unwrap();
+                }
+                db.commit().unwrap();
+                look(&path);
+            }
+        }
+        assert!(opened > 60 && drawn > 100 && failed > 20, "{opened} {drawn} {failed}");
+    }
+
     #[test]
     fn reading_a_map_leaves_nothing_beside_it() {
         // One that a program left in the mode in which it writes to a file beside it.

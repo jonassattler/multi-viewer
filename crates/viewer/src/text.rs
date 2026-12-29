@@ -129,11 +129,15 @@ pub fn reading(x: f64) -> String {
     localised(trimmed(&format!("{x:.decimals$}")).to_owned())
 }
 
+/// Seconds that are no time any more, some thirty million years: they are what a broken channel says,
+/// and would have hundreds of digits on a clock.
+const NO_TIME: f64 = 1e15;
+
 /// A time in seconds as the app writes times: as a clock, `1:02:05.5`, which under a minute is
 /// seconds with their unit, `5.25 s`; or, with `only_seconds`, as such seconds however many.
 /// plotcore numbers the time axes by the same rule (its `clockText`).
 pub fn time(seconds: f64, only_seconds: bool) -> String {
-    if only_seconds || !seconds.is_finite() {
+    if only_seconds || !seconds.is_finite() || seconds.abs() >= NO_TIME {
         return format!("{} s", number(seconds));
     }
     clock(seconds, 6, true)
@@ -145,6 +149,9 @@ pub fn time_about(seconds: f64, only_seconds: bool, apart: f64, trim: bool) -> S
     let decimals = if apart > 0.0 { (-apart.log10()).ceil().clamp(0.0, 9.0) as usize } else { 9 };
     if !seconds.is_finite() {
         return format!("{seconds}");
+    }
+    if seconds.abs() >= NO_TIME {
+        return format!("{} s", number(seconds));
     }
     if !only_seconds {
         return clock(seconds, decimals, trim);
@@ -281,6 +288,15 @@ mod tests {
                 assert_eq!((seconds(&time(t, false)), seconds(&time(t, true))), (Some(t), Some(t)));
             }
         });
+    }
+
+    #[test]
+    fn what_is_no_time_is_short_all_the_same() {
+        for only_seconds in [false, true] {
+            assert_eq!(time(-1.5e300, only_seconds), "-1.5e300 s");
+            assert_eq!(time_about(1.5e300, only_seconds, 1.0, true), "1.5e300 s");
+        }
+        assert_eq!(time(3.6e14, false), "100000000000:00:00");
     }
 
     #[test]

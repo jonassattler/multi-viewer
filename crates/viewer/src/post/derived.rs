@@ -17,7 +17,7 @@ use super::made::{
     self, blank, nothing, time_unit, unit_text, Analysis, Highlight, Kpi, Made, Output,
 };
 use super::place::Placed;
-use super::python::{Config, Nobody, Python, Stopper};
+use super::python::{Config, Python, Stopper};
 use super::{
     file_of, shown, spoken, Changed, Failure, Input, Kind, Registry, Script, ScriptKind, Setting,
     Translations, ValueKind,
@@ -324,7 +324,11 @@ struct Request {
 fn process_job(jobs: &Jobs, host: &Arc<super::python::Host>, config: Config, request: Request) {
     let host = host.clone();
     let stops = host.stops();
-    jobs.spawn(move |send| {
+    let (id, stamp) = (request.id, request.stamp);
+    let failed = move |why: String, send: &dyn Fn(Msg)| {
+        send(Msg::Post { id, stamp, result: Err(Failure::new(why)) });
+    };
+    jobs.spawn_or(failed, move |send| {
         let Request { id, stamp, kind, header, mut asked, source, blank, words } = request;
         let result = host.call(&config, stops, &header, &mut asked).and_then(|answer| {
             let time = || {
@@ -341,9 +345,11 @@ fn process_job(jobs: &Jobs, host: &Arc<super::python::Host>, config: Config, req
 fn describe_job(jobs: &Jobs, host: &Arc<super::python::Host>, config: Config, stamp: u64) {
     let host = host.clone();
     let stops = host.stops();
-    jobs.spawn(move |send| {
-        let header = [("op".to_owned(), json!("describe"))].into_iter().collect();
-        let result = host.call(&config, stops, &header, &mut Nobody).map(|m| {
+    let failed = move |why: String, send: &dyn Fn(Msg)| {
+        send(Msg::Scripts { stamp, result: Err(Failure::new(why)) });
+    };
+    jobs.spawn_or(failed, move |send| {
+        let result = host.describe(&config, stops).map(|m| {
             let scripts = m.header.get("scripts").and_then(Value::as_array);
             let scripts = scripts.map(|s| s.iter().filter_map(Script::from_json).collect());
             let mut scripts: Vec<Script> = scripts.unwrap_or_default();
@@ -356,7 +362,11 @@ fn describe_job(jobs: &Jobs, host: &Arc<super::python::Host>, config: Config, st
 
 /// See which Python a setting names and whether it has numpy, in a process of its own.
 pub fn check_job(jobs: &Jobs, config: Config, stopper: Stopper) {
-    jobs.spawn(move |send| {
+    let python = config.python.clone();
+    let failed = move |why: String, send: &dyn Fn(Msg)| {
+        send(Msg::Python { python, result: Err(Failure::new(why)) });
+    };
+    jobs.spawn_or(failed, move |send| {
         let python = config.python.clone();
         let stops = stopper.stops();
         let result = Python::new(config, stopper).hello(stops);
@@ -496,47 +506,40 @@ impl App {
         describe_job(&self.jobs, &self.post.host, config, self.post.stamp);
     }
 
-    /// Save a draft of the AI's among the scripts of its kind, in a folder there or in none. Its
-    /// results are of the script that it is then; its key. Nothing that is there is written over.
-    pub fn save_draft(&mut self, draft: &str, folder: &str, name: &str) -> Result<String, String> {
-        let odd =
-            |c: char| c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
-        let part = |text: &str| {
-            let text = text.trim();
-            match text {
-                "" => Err(tr!("post-name-missing").to_owned()),
-                // Those are left out when the scripts are read.
-                _ if text.starts_with(['_', '.']) => {
-                    Err(tr!("post-name-begins", text = text, sign = &text[..1]))
-                }
-                _ if text.contains(odd) || text.contains('/') || text.ends_with('.') => {
-                    Err(tr!("post-name-invalid", text = text))
-                }
-                _ => Ok(text.to_owned()),
-            }
-        };
-        let name = part(name.trim().strip_suffix(".py").unwrap_or(name))?;
-        let kind = super::bare(draft).split('/').next().unwrap_or_default().to_owned();
-        let mut key = vec![kind];
-        for folder in folder.split(['/', '\\']).filter(|part| !part.trim().is_empty()) {
-            key.push(part(folder)?);
-        }
-        key.push(name);
-        let key = key.join("/");
-        let (from, to) = (self.script_file(draft), self.script_file(&key));
+    /// Save a draft of the AI's among the scripts, right in the folder of its kind, under its name
+    /// there: with a number after it, if there is a script with that. Its results are of the script
+    /// that it is then; its key.
+    pub fn save_draft(&mut self, draft: &str) -> Result<String, String> {
+        let from = self.script_file(draft);
         let failed = |path: &std::path::Path, e: std::io::Error| format!("{}: {e}", path.display());
         let text = std::fs::read(&from).map_err(|e| failed(&from, e))?;
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| failed(parent, e))?;
-        }
-        let written = std::fs::File::create_new(&to)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, &text));
-        written.map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => {
-                tr!("post-name-taken", key = key)
+        // Between the two there is the chat that it is of.
+        let mut parts = super::bare(draft).split('/');
+        let kind = parts.next().unwrap_or_default();
+        let name = parts.next_back().ok_or_else(|| format!("{draft} is no script"))?;
+        let mut number = 1;
+        let key = loop {
+            let key = match number {
+                1 => format!("{kind}/{name}"),
+                n => format!("{kind}/{name}_{n}"),
+            };
+            let to = self.script_file(&key);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| failed(parent, e))?;
             }
-            _ => failed(&to, e),
-        })?;
+            match std::fs::File::create_new(&to) {
+                Ok(mut file) => {
+                    if let Err(e) = std::io::Write::write_all(&mut file, &text) {
+                        // The half of a script is none.
+                        let _ = std::fs::remove_file(&to);
+                        return Err(failed(&to, e));
+                    }
+                    break key;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+                Err(e) => return Err(failed(&to, e)),
+            }
+        };
         // It is there: that the draft is left is no reason to say that it is not.
         let _ = std::fs::remove_file(&from);
         self.post.results.iter_mut().for_each(|d| d.renamed(draft, &key));
@@ -549,7 +552,14 @@ impl App {
     /// make every result anew.
     pub(crate) fn restart_python(&mut self) {
         self.post.host.stop();
+        self.post.host.forget_broken();
         self.post.results.iter_mut().for_each(Derived::spoil);
+        self.read_scripts();
+    }
+
+    /// Read the scripts because the user wants it: also those that Python did not come back from.
+    pub(crate) fn reload_scripts(&mut self) {
+        self.post.host.forget_broken();
         self.read_scripts();
     }
 
@@ -637,7 +647,8 @@ impl App {
         input && self.holds_for(source, script)
     }
 
-    /// The scripts that take something; and those that cannot be used, to say why.
+    /// The scripts that take something; and those that cannot be used, to say why. Not the drafts
+    /// of the AI: they are among the scripts once the user saved them.
     pub fn scripts_for(&self, source: impl Into<MadeOf>) -> Vec<&Script> {
         let source = source.into();
         let mut held = std::collections::HashMap::new();
@@ -647,7 +658,7 @@ impl App {
             *held.entry(of).or_insert_with(|| self.holds_for(source, s))
         };
         let Some(input) = self.input_of(source) else { return Vec::new() };
-        self.post.scripts().iter().filter(|s| s.takes(input) && holds(s)).collect()
+        self.post.saved().filter(|s| s.takes(input) && holds(s)).collect()
     }
 
     /// Whether what a script of this kind makes of something can be of the time window alone.

@@ -389,3 +389,41 @@ fn a_value_between_two_ranges_is_in_the_one_that_begins_there() {
     assert_eq!(table.lookup(25.0), Some("else"));
     assert_eq!(table.lookup(f64::NAN), Some("else"));
 }
+
+/// A reader that a damaged file makes panic.
+struct Panics;
+
+impl Source for Panics {
+    fn read_series(
+        &self,
+        _ctx: &dyn Context,
+        id: SeriesId,
+        _range: Option<Range<u64>>,
+    ) -> Result<Values> {
+        match id.0 {
+            1 => panic!("a value nobody thought of"),
+            2 => Ok(Data::strings(["x", "y", "z"]).into()),
+            _ => Ok(Data::F64(vec![0.0, 0.5, 1.0, 2.0, 4.0]).into()),
+        }
+    }
+
+    fn read_metadata(&self, _ctx: &dyn Context, _of: Item) -> Result<Option<Metadata>> {
+        panic!("nor of this")
+    }
+}
+
+#[test]
+fn a_reader_that_panics_fails_for_what_was_asked_and_nothing_else() {
+    let handle = DatasetHandle::new(dataset(), Arc::new(Panics));
+    let failed = handle.load_all();
+    assert_eq!(failed.iter().map(|(id, _)| id.0).collect::<Vec<_>>(), [1]);
+    assert!(handle.is_cached(SeriesId(0)) && handle.is_cached(SeriesId(2)));
+    assert!(handle.series(SeriesId(1)).is_err());
+    assert!(handle.series_range(SeriesId(1), 0..2).is_err());
+    assert!(handle.metadata(Item::Series(SeriesId(0))).is_err());
+    // Nor is the handle of no use after one while it is changed.
+    let build = || handle.add_overlay(|_, _| panic!("in a DBC"));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).is_err());
+    assert_eq!(handle.dataset().series.len(), 3);
+    assert!(handle.series(SeriesId(0)).is_ok());
+}

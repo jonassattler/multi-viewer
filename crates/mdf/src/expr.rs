@@ -116,9 +116,11 @@ impl fmt::Display for ParseError {
 
 /// Nesting deeper than this is refused rather than risking the stack.
 const MAX_DEPTH: usize = 1000;
+/// So are more operators than this, each of which is a level of its own: `X+X+X` is `(X+X)+X`.
+const MAX_OPERATORS: usize = 2000;
 
 pub fn parse(src: &str) -> Result<Expr, ParseError> {
-    let mut p = Parser { s: src.as_bytes(), pos: 0, depth: 0 };
+    let mut p = Parser { s: src.as_bytes(), pos: 0, depth: 0, operators: 0 };
     let e = p.expr(0)?;
     p.ws();
     if p.pos < p.s.len() {
@@ -131,6 +133,7 @@ struct Parser<'a> {
     s: &'a [u8],
     pos: usize,
     depth: usize,
+    operators: usize,
 }
 
 /// Binary operators by precedence level (lowest first).
@@ -204,6 +207,10 @@ impl Parser<'_> {
         let mut lhs = self.expr(level + 1)?;
         while let Some((len, op)) = self.peek_op(level) {
             self.pos += len;
+            self.operators += 1;
+            if self.operators > MAX_OPERATORS {
+                return Err(self.error("formula has too many operators"));
+            }
             let rhs = self.expr(level + 1)?;
             lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
         }

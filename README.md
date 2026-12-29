@@ -286,8 +286,8 @@ names, folders, descriptions and settings, finds what is written a little wrong 
 best first; the arrow keys go through what it found and Enter takes it. Under it are the kinds of
 scripts: pick one or several to see only these. A click closes a folder and opens it again, as the
 left and the right arrow key do. *Options ▸ Post Processing Settings* has the same list of all scripts,
-with what there is to set of each. It is also where the scripts are read again and Python is started
-again.
+with what there is to set of each. It is also where the scripts are read again, Python is started
+again, and the time limit is set after which a script that does not end is stopped.
 
 *Range* says what times an analysis or highlights are made of: the *Whole Series*; the *Time Window*, which are the
 times the *Time Series* tab shows, and it is made again when those change; or a *Fixed Range*, which
@@ -365,7 +365,8 @@ on a file, a series, a plot or a KPI, points at that.
   chose while it is closed too. For opening and closing files and for writing to its knowledge base
   it always asks.
 - **Scripts it writes** are drafts at first, and above the code is why none of those that are there
-  would do. *Save to Scripts…* puts one into your scripts folder.
+  would do. They are in no menu until *Save to Scripts* puts them into your scripts folder, right
+  into the folder of their kind.
 - **What an AI made has the AI label:** scripts, what they made, and what was derived from that,
   in the list, on plots, in tables and in pictures. A click on it says which model it was and
   when. Where nearly all of something is by an AI, it is lit in blue from below as well: the chat,
@@ -421,6 +422,18 @@ in German. What a file's reader says is wrong with a file is
 in English.
 
 How a language is added is said in [crates/viewer/i18n/README.md](crates/viewer/i18n/README.md).
+
+### Several windows, and when something goes wrong
+
+The viewer can be open more than once. The windows share the settings, the maps, the scripts and the
+chats: each keeps what was set in it, and of a setting that was changed in two of them the last one
+counts. A chat that is gone on with in two windows is kept as two.
+
+A file that is damaged is an error or a warning, and what can be read of it is there. One that another
+program makes shorter while it is open can no longer be read, and says so. Should something fail inside
+the viewer itself, it says that and goes on, and writes what it was to `crash.log` in its cache folder:
+`~/.cache/multi-viewer` on Linux, `%LOCALAPPDATA%\multi-viewer\cache` on Windows and
+`~/Library/Caches/multi-viewer` on macOS. That file stays on your computer.
 
 ### Getting a map
 
@@ -478,6 +491,7 @@ that needs is said in `packaging/windows/build-cross.sh`. The test data is descr
 | `rpc3` | Reader and writer for MTS RPC III |
 | `dbc` | DBC parser, and CAN and CAN FD frame decoder |
 | `basemap` | The map of the Earth that paths are drawn on, and the library of maps under them |
+| `mapped` | Files mapped into memory that another program may shorten |
 | `tsmodel` | The model every format is read into: series, shared time bases, units |
 | `tsio` | Opens files of every format as that model |
 | `llm` | Talks to language models over the OpenAI and the Anthropic API, and has them call tools |

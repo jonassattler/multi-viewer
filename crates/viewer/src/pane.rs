@@ -60,9 +60,8 @@ use crate::figure::{
     axis_seen, base_figure, boxes_in, build_cost, crossed, fit_shown, free_axes, hairs, in_time,
     keep_axis, line_of, make, new_fig, numbered, overlay, paint_band_marks, paint_marks, put_axes,
     recipe, same_series, same_window, say, say_why, series_at, series_meant, show_x, signature,
-    time_in, told_at, under, unit_shown, view_of, Built, Dress, Fig, Look, Made, Makers, Paint,
-    Pin, Room, RowId, RowRects, Said, Samples, Taken, Told, Under, BUILD_BUDGET_NS, GUTTERS,
-    INLINE_NS,
+    time_in, told_at, under, unit_shown, view_of, Built, Dress, Fig, Look, Makers, Paint, Pin,
+    Room, RowId, RowRects, Said, Samples, Taken, Told, Under, BUILD_BUDGET_NS, GUTTERS, INLINE_NS,
 };
 use crate::files::{FileId, SeriesKey};
 use crate::geo;
@@ -574,7 +573,7 @@ fn window_times(window: Rect, track: Rect, [a, b, both]: [Vec2; 3]) -> Vec<Vec<(
     let mut ways: Vec<_> = ways.into_iter().filter(fits).collect();
     // Where there is room for none of it, over an edge of the window: that is seen beside it.
     let x = match both.x <= room.span() {
-        true => (window.center().x - both.x / 2.0).clamp(room.min, room.max - both.x),
+        true => carbon::between(window.center().x - both.x / 2.0, room.min, room.max - both.x),
         false => track.center().x - both.x / 2.0,
     };
     ways.push(vec![at(2, both, x)]);
@@ -927,8 +926,6 @@ impl PaneState {
                     self.waiting += 1;
                 } else if cost > INLINE_NS {
                     let recipe = recipe(app, &members, shared, &offsets);
-                    let tx = self.makers.tx.clone();
-                    let ctx = ui.ctx().clone();
                     let look = Look {
                         paint,
                         fit: self.extent,
@@ -939,19 +936,7 @@ impl PaneState {
                             .find(|r| r.id == row)
                             .map(|r| (r.figure.size(), ui.ctx().pixels_per_point())),
                     };
-                    let spawned =
-                        std::thread::Builder::new().name("plot lines".into()).spawn(move || {
-                            let mut figure = base_figure();
-                            let lines = make(&mut figure, &recipe);
-                            look.apply(&mut figure);
-                            let _ = tx.send(Made { row, built: sig, figure, lines, look });
-                            ctx.request_repaint();
-                        });
-                    if spawned.is_ok() {
-                        self.makers.running.insert(row);
-                    } else {
-                        ui.ctx().request_repaint();
-                    }
+                    self.makers.start(ui.ctx(), row, sig, look, move |f| make(f, &recipe));
                     self.waiting += 1;
                 } else if built_now > 0 && built_now + cost > BUILD_BUDGET_NS {
                     // Next frame: this one has made enough lines.
@@ -1847,7 +1832,7 @@ impl PaneState {
         let ruler = self.ruler.get_or_insert_with(base_figure);
         let _ = ruler.set_bool("xClock", !only_seconds);
         numbered(ruler, i18n::current().decimal);
-        let steps = ruler.ticks_between(Axis::X, e0, e1, f64::from(width)).unwrap_or_default();
+        let steps = crate::figure::steps(ruler, Axis::X, e0, e1, f64::from(width));
 
         // The window: Carbon's highlight, its edges the handles in the interactive blue.
         let p = ui.painter();

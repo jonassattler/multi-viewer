@@ -22,7 +22,7 @@ use arrow_array::{
 };
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, TimeUnit};
-use memmap2::Mmap;
+use mapped::Mapped;
 use regex::Regex;
 use tsmodel::timeguess::{self, Monotonic};
 use tsmodel::{Confidence, Dataset, Error, MetaValue, Origin, Result, Source};
@@ -45,7 +45,7 @@ const ODD_MOST: usize = 10;
 
 /// The bytes of a file as they are, or made UTF-8 of UTF-16.
 enum Text {
-    Mapped(Mmap),
+    Mapped(Mapped),
     Made(Vec<u8>),
 }
 
@@ -99,10 +99,7 @@ pub fn open(
     names: Option<&Regex>,
     progress: &Progress,
 ) -> Result<(Dataset, Arc<dyn Source>)> {
-    let file = std::fs::File::open(path)?;
-    // SAFETY: as for the other formats: the map is only read, and a file that another program
-    // shortens meanwhile is not something this one can guard against.
-    let map = unsafe { Mmap::map(&file)? };
+    let map = Mapped::open(path)?;
     let text = from_utf16(&map).map_or(Text::Mapped(map), Text::Made);
     open_text(text, Origin::from_path(path, "CSV"), has_extension(path), layout, names, progress)
 }
@@ -668,6 +665,13 @@ fn join(day: &ArrayRef, clock: &ArrayRef) -> Result<ArrayRef> {
 }
 
 impl Table for CsvTable {
+    fn check(&self) -> Result<()> {
+        match &self.text {
+            Text::Mapped(map) => Ok(map.check()?),
+            Text::Made(_) => Ok(()),
+        }
+    }
+
     fn fields(&self) -> &Fields {
         &self.fields
     }

@@ -605,3 +605,102 @@ fn a_connection_that_cannot_be_used_says_why() {
     let wrong = Connection { address: "127.0.0.1:1".into(), ..here };
     assert!(matches!(models(wrong), Err(Error::Address(_))));
 }
+
+/// Whatever answers instead of a model, or loses half of what one says, it is an error or a reply.
+#[test]
+fn a_stream_with_anything_in_it_is_no_panic() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    // What there may be where something else is meant.
+    let values = [
+        "null",
+        "-1",
+        "1e300",
+        "18446744073709551615",
+        "\"\"",
+        "[]",
+        "{}",
+        "true",
+        "[[[]]]",
+        "\"\\ud83d\"",
+        "\"text\"",
+        "\"tool_use\"",
+    ];
+    let mut replies = 0;
+    for (api, stream) in BOTH
+        .into_iter()
+        .zip([include_str!("streams/openai.sse"), include_str!("streams/anthropic.sse")])
+    {
+        let fake = Fake::new().unwrap();
+        let provider = Provider::new(fake.connection(api));
+        let history = History::new(api, "Be brief.", &tools());
+        for _ in 0..120 {
+            let mut lines: Vec<String> = stream.lines().map(str::to_owned).collect();
+            for _ in 0..=random(4) {
+                let at = random(lines.len());
+                match random(5) {
+                    0 => {
+                        lines.remove(at);
+                    }
+                    1 => {
+                        let line = lines[random(lines.len())].clone();
+                        lines.insert(at, line);
+                    }
+                    2 => lines.truncate(at + 1),
+                    // One value is another one.
+                    _ => {
+                        let line = &lines[at];
+                        let colons: Vec<usize> =
+                            line.match_indices("\":").map(|m| m.0 + 2).collect();
+                        if colons.is_empty() {
+                            continue;
+                        }
+                        let from = colons[random(colons.len())];
+                        let mut rest =
+                            serde_json::Deserializer::from_str(&line[from..]).into_iter();
+                        let value: Option<Result<Value, _>> = rest.next();
+                        if !matches!(value, Some(Ok(_))) {
+                            continue;
+                        }
+                        let to = from + rest.byte_offset();
+                        let value = values[random(values.len())];
+                        lines[at] = format!("{}{value}{}", &line[..from], &line[to..]);
+                    }
+                }
+                if lines.is_empty() {
+                    break;
+                }
+            }
+            fake.answers([Answer::recorded(&(lines.join("\n") + "\n\n"))]);
+            let stopper = Stopper::default();
+            let reply = provider.reply(&Model::called("fake"), &history, &stopper, &mut |_| {});
+            replies += usize::from(reply.is_ok());
+        }
+    }
+    assert!((20..240).contains(&replies), "{replies}");
+}
+
+#[test]
+fn a_thread_that_fails_is_no_reply_that_is_waited_for_for_ever() {
+    let fake = Fake::new().unwrap();
+    fake.answers([Answer::reply(Api::OpenAi, "Hello.", &[])]);
+    let failed = Arc::new(AtomicUsize::new(0));
+    let once = failed.clone();
+    // The only thing of others that is called on that thread.
+    let wake = move || {
+        let there = std::thread::current().name() == Some("llm");
+        assert!(!there || once.fetch_add(1, Ordering::SeqCst) > 0, "a bug");
+    };
+    let history = History::new(Api::OpenAi, "Be brief.", &tools());
+    let provider = Provider::new(fake.connection(Api::OpenAi));
+    let mut agent = Agent::new(provider, Model::called("fake"), history, limits(), Arc::new(wake));
+    agent.say(&text("Hi"), "Hi");
+    let events = wait(&mut agent);
+    assert!(failed.load(Ordering::SeqCst) > 0);
+    assert!(matches!(finish(&events), Finish::Failed(Error::Broken(_))), "{events:?}");
+}

@@ -91,12 +91,8 @@ pub fn run(job: &Job, stop: &Stop) -> Result<Ran, String> {
     if let Some(name) = &job.without {
         command.env_remove(name);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // What it starts itself is ended with it.
-        command.process_group(0);
-    }
+    // What it starts itself is ended with it.
+    python::in_a_group(&mut command);
     let since = Instant::now();
     let mut child = command.spawn().map_err(|e| {
         tr!("post-python-not-started", shown = command.get_program().to_string_lossy(), e = e)
@@ -138,7 +134,7 @@ pub fn run(job: &Job, stop: &Stop) -> Result<Ran, String> {
     let late = Instant::now();
     while !(out.is_over() && err.is_over()) {
         if late.elapsed() > Duration::from_secs(1) {
-            end_group(child.id());
+            python::end_group(child.id());
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -148,24 +144,9 @@ pub fn run(job: &Job, stop: &Stop) -> Result<Ran, String> {
 
 /// End a process and all that it started, and wait until it is gone.
 fn end_all(child: &mut Child) {
-    end_group(child.id());
+    python::end_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
-}
-
-#[cfg(unix)]
-fn end_group(id: u32) {
-    let Ok(id) = i32::try_from(id) else { return };
-    // SAFETY: a call with two numbers, of which the first names the group that was made for it.
-    unsafe { libc::kill(-id, libc::SIGKILL) };
-}
-
-#[cfg(windows)]
-fn end_group(id: u32) {
-    use std::os::windows::process::CommandExt;
-    let mut end = std::process::Command::new("taskkill");
-    end.args(["/T", "/F", "/PID", &id.to_string()]).creation_flags(python::CREATE_NO_WINDOW);
-    let _ = end.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 /// What a process wrote: how it began and how it ends, however much there is between.

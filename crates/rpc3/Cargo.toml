@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-memmap2.workspace = true
+mapped.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

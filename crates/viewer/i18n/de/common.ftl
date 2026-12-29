@@ -6,3 +6,7 @@ common-ai = KI
 common-alias = Alias
 common-clear-search =
     .hint = Suche löschen
+common-bug = Fehler im Viewer selbst (Programmfehler)
+common-no-thread = Das System hat dem Viewer keinen Thread dafür gegeben: {$why}
+common-no-file = Das ist keine Datei
+common-file-too-large = Die Datei ist größer als {$most}

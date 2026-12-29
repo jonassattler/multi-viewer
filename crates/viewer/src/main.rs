@@ -13,7 +13,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use multi_viewer::{about, app, carbon, console, i18n, self_test, settings};
+use multi_viewer::{about, app, carbon, console, crash, files, i18n, self_test, settings};
 
 /// The logo, for the window's entry in a task bar: `packaging/multi-viewer.svg` at 256 px.
 const ICON: &[u8] = include_bytes!("../../../packaging/multi-viewer.png");
@@ -50,7 +50,9 @@ fn keep_memory() {}
 fn main() -> eframe::Result {
     keep_memory();
     console::attach();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    crash::keep_log();
+    // Files may have names that are no text.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{USAGE}");
         return Ok(());
@@ -68,8 +70,8 @@ fn main() -> eframe::Result {
         let dir = args.get(1).map(PathBuf::from).unwrap_or_else(self_test::default_dir);
         std::process::exit(i32::from(self_test::run(&dir) != 0));
     }
-    if let Some(bad) = args.iter().find(|a| a.starts_with("--")) {
-        eprintln!("multi-viewer: unknown option {bad}\n\n{USAGE}");
+    if let Some(bad) = args.iter().find(|a| a.as_encoded_bytes().starts_with(b"--")) {
+        eprintln!("multi-viewer: unknown option {}\n\n{USAGE}", bad.display());
         std::process::exit(2);
     }
     i18n::set_system();
@@ -91,9 +93,8 @@ fn main() -> eframe::Result {
         // Before the first frame, so that it is set in IBM Plex already.
         carbon::install(&cc.egui_ctx);
         let mut app = app::App::new();
-        if let Some(s) = cc.storage.and_then(|s| eframe::get_value(s, settings::KEY)) {
-            app.set_settings(settings::Settings::updated(s));
-        }
+        let kept = cc.storage.and_then(|s| s.get_string(settings::KEY));
+        app.take_settings(settings::Kept::in_folder(files::data_folder(false)), kept);
         let scripts = app.settings.post.folder();
         if let Err(e) = multi_viewer::post::first_start(&scripts) {
             eprintln!("multi-viewer: {}: {e}", scripts.display());

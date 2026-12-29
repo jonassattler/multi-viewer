@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, Error, ErrorKind};
 
-/// A line longer than this is no event: something else answered.
+/// A line longer than this is no event, nor are lines that are together: something else answered.
 const MOST: usize = 64 << 20;
 
 /// The data of the next event, with its lines joined; None at the end. What a server sends only to
@@ -38,6 +38,9 @@ pub fn next(from: &mut impl BufRead) -> std::io::Result<Option<String>> {
         let text = String::from_utf8_lossy(&line);
         if let Some(rest) = text.strip_prefix("data:") {
             let rest = rest.strip_prefix(' ').unwrap_or(rest);
+            if data.as_ref().map_or(0, String::len) + rest.len() >= MOST {
+                return Err(Error::new(ErrorKind::InvalidData, "an event without an end"));
+            }
             match &mut data {
                 Some(data) => {
                     data.push('\n');
@@ -67,5 +70,26 @@ mod tests {
         assert_eq!(all(": keep-alive\n\ndata: x\n\n"), ["", "x"]);
         assert_eq!(all(""), [""; 0]);
         assert_eq!(all("data: Größe\n\n"), ["Größe"]);
+    }
+
+    #[test]
+    fn a_line_or_an_event_without_an_end_is_an_error() {
+        use std::io::{BufReader, Read};
+        struct Again(&'static [u8], usize);
+        impl Read for Again {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                for b in buf.iter_mut() {
+                    *b = self.0[self.1 % self.0.len()];
+                    self.1 += 1;
+                }
+                Ok(buf.len())
+            }
+        }
+        let more = "data: more and more and more and more and more\n".as_bytes();
+        for part in [&b"x"[..], more] {
+            // It ends in the test, or a mistake would take all the memory there is.
+            let mut from = BufReader::new(Again(part, 0).take(2 * MOST as u64));
+            assert!(next(&mut from).is_err());
+        }
     }
 }

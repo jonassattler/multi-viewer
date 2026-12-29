@@ -374,7 +374,10 @@ impl Hdf5Source {
     fn read(&self, ds: &Dataset, id: SeriesId, range: Option<Range<u64>>) -> Result<Values> {
         guarded(|| {
             let files = Files::default();
-            Ok(self.dataset(&files, ds, id)?.read(&files, range)?.into())
+            let read = self.dataset(&files, ds, id).and_then(|stored| stored.read(&files, range));
+            // The main one is asked by who reads this.
+            files.check()?;
+            Ok(read?.into())
         })
     }
 }
@@ -426,6 +429,10 @@ fn unreadable(
 }
 
 impl Source for Hdf5Source {
+    fn check(&self) -> Result<()> {
+        self.main.bytes.check()
+    }
+
     fn read_series(
         &self,
         ctx: &dyn Context,

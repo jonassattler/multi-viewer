@@ -355,6 +355,9 @@ pub struct App {
     /// What is dropped onto the window, where winit does not say it.
     #[cfg(target_os = "linux")]
     pub drops: Option<crate::wayland::Drops>,
+    /// The copy of the settings; None where they are not kept, as in a test.
+    pub kept: Option<crate::settings::Kept>,
+    frames: crate::crash::Frames,
     /// What is written in Options ▸ Advanced while it is open.
     pub advanced_draft: Option<advanced::Draft>,
     /// The search terms that were set there, ready to be searched with.
@@ -449,6 +452,8 @@ impl App {
             pointer_taken: false,
             #[cfg(target_os = "linux")]
             drops: None,
+            kept: None,
+            frames: Default::default(),
             advanced_draft: None,
             terms: advanced::Terms::default(),
             about: false,
@@ -505,7 +510,7 @@ impl App {
             (Some(new), Some(old)) => !new.is(old),
             (new, old) => new.is_some() != old.is_some(),
         };
-        let other_scripts = settings.post != self.settings.post || drafts;
+        let other_scripts = !settings.post.same_scripts(&self.settings.post) || drafts;
         if settings.terms != self.settings.terms {
             self.terms = settings.terms.read();
             self.options.time_names = self.terms.time.clone();
@@ -534,6 +539,23 @@ impl App {
     /// Have this thread speak the language that is set, and write numbers as is set.
     fn speak(&self) {
         i18n::set(self.settings.locale.into());
+    }
+
+    /// Have the settings of the last run, which eframe kept or `kept` has a copy of, and keep them
+    /// there from now on.
+    pub fn take_settings(&mut self, mut kept: crate::settings::Kept, eframes: Option<String>) {
+        use crate::settings::Found;
+        let file = eframe::storage_dir("multi-viewer").map(|folder| folder.join("app.ron"));
+        let written = file.and_then(|file| std::fs::metadata(file).ok()?.modified().ok());
+        match kept.read(eframes, written) {
+            Found::None => {}
+            Found::Settings(settings) => self.set_settings(*settings),
+            Found::Unread(aside) => {
+                self.notify(tr!("chrome-settings-unread", path = aside.display()), true);
+            }
+        }
+        kept.begin(&self.settings);
+        self.kept = Some(kept);
     }
 
     pub fn act(&mut self, action: Action) {
@@ -731,6 +753,11 @@ impl App {
     pub(crate) fn mark_looks(&self, key: SeriesKey) -> [carbon::Mark; 2] {
         let colour = self.colours.get(&key).copied().unwrap_or(LineColour::Mark(0));
         [false, true].map(|dark| colour.mark(dark))
+    }
+
+    /// Whether a series has values of its own, which what a highlight or a KPI script makes has not.
+    pub fn has_values(&self, key: SeriesKey) -> bool {
+        self.result(key.file).is_none_or(|d| d.kind.has_values())
     }
 
     /// Whether the colours of these are what their script says, and nobody else's to choose.
@@ -1051,6 +1078,7 @@ impl App {
             Msg::Export(done) => self.exported(done),
             Msg::Maps(done) => self.maps_done(done),
             Msg::Ai(done) => self.ai_done(done),
+            Msg::NoDialog => self.notify(tr!("chrome-no-dialog").to_owned(), true),
             Msg::Picked { paths, purpose } => {
                 for p in paths {
                     let name = p
@@ -1441,6 +1469,11 @@ impl App {
                     item.mode = mode;
                 }
             }
+            // What has no values has nothing that could be moved, converted or be in a unit.
+            Action::SetTransform(key, _)
+            | Action::SetConvert(key, _)
+            | Action::SetUnit(key, Some(_))
+                if !self.has_values(key) => {}
             Action::SetTransform(key, t) => {
                 if t.is_identity() {
                     self.transforms.remove(&key);
@@ -1630,7 +1663,7 @@ impl App {
                     self.forget(&self.with_results(id));
                 }
             }
-            Action::ReloadScripts => self.read_scripts(),
+            Action::ReloadScripts => self.reload_scripts(),
             Action::RestartPython => self.restart_python(),
             Action::StopScripts => self.stop_scripts(),
             Action::AddStandard => {
@@ -1681,6 +1714,9 @@ impl App {
         self.post.last = post::ui::Last::default();
         self.poll();
         self.ai_work(ui.ctx());
+        if self.jobs.dialogs().is_open() {
+            crate::dialogs::hold_input(ui);
+        }
         let dropped: Vec<PathBuf> = ui.input(|i| {
             i.raw
                 .dropped_files
@@ -1863,6 +1899,8 @@ impl App {
             }
             self.chrome.watermark = Some(geom);
         }
+        // Over all of them: the system's own, wherever it is.
+        self.chrome.asks = crate::dialogs::window(ui, self);
         crate::chrome::window_edges(ui, self);
         crate::toasts::show(ui, self);
         // Wherever in the window files are dropped, they are opened: all of it says so.
@@ -1963,8 +2001,20 @@ pub fn palette_names() -> Vec<String> {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.draw(ui);
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.jobs.dialogs().belong_to(frame);
+        let mut frames = std::mem::take(&mut self.frames);
+        let save = |app: &mut App| {
+            if let Some(storage) = frame.storage_mut() {
+                app.save(storage);
+                storage.flush();
+            }
+        };
+        if frames.draw(self, |app| app.draw(ui), save) == crate::crash::Frame::Failed {
+            let log = crate::crash::log();
+            self.notify(tr!("chrome-notice-crash", path = log.display()), true);
+        }
+        self.frames = frames;
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
@@ -1973,19 +2023,24 @@ impl eframe::App for App {
         }
         #[cfg(target_os = "linux")]
         if let Some(drops) = &self.drops {
+            let waits = self.jobs.dialogs().is_open();
             // As where winit says it: there is something over the window, whatever it is called.
-            if drops.over() {
+            if drops.over() && !waits {
                 input.hovered_files.push(egui::HoveredFile::default());
             }
             let dropped = drops.take();
-            if !dropped.is_empty() {
+            if !dropped.is_empty() && !waits {
                 self.act(Action::Open(dropped));
             }
         }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, crate::settings::KEY, &self.settings);
+        let settings = match &mut self.kept {
+            Some(kept) => &kept.write(&self.settings),
+            None => &self.settings,
+        };
+        eframe::set_value(storage, crate::settings::KEY, settings);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

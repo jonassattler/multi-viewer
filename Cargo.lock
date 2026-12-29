@@ -2379,13 +2379,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mapped"
+version = "0.14.0"
+dependencies = [
+ "libc",
+ "memmap2",
+]
+
+[[package]]
 name = "mdf"
 version = "0.14.0"
 dependencies = [
  "encoding_rs",
  "flate2",
  "lz4_flex 0.11.7",
- "memmap2",
+ "mapped",
  "proptest",
  "ruzstd",
  "serde_json",
@@ -3179,7 +3187,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plotcore"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=3572dd5#3572dd59874cbb6cd4ee2a3d1e7ee501d33681ac"
+source = "git+https://github.com/jonassattler/plotcore?rev=52fbac8#52fbac8463204bfba38ffbd1a4e4fcc2a40e0aa4"
 dependencies = [
  "plotcore-sys",
 ]
@@ -3187,7 +3195,7 @@ dependencies = [
 [[package]]
 name = "plotcore-egui"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=3572dd5#3572dd59874cbb6cd4ee2a3d1e7ee501d33681ac"
+source = "git+https://github.com/jonassattler/plotcore?rev=52fbac8#52fbac8463204bfba38ffbd1a4e4fcc2a40e0aa4"
 dependencies = [
  "egui",
  "plotcore",
@@ -3196,7 +3204,7 @@ dependencies = [
 [[package]]
 name = "plotcore-sys"
 version = "0.4.0"
-source = "git+https://github.com/jonassattler/plotcore?rev=3572dd5#3572dd59874cbb6cd4ee2a3d1e7ee501d33681ac"
+source = "git+https://github.com/jonassattler/plotcore?rev=52fbac8#52fbac8463204bfba38ffbd1a4e4fcc2a40e0aa4"
 dependencies = [
  "cc",
 ]
@@ -3580,7 +3588,7 @@ dependencies = [
 name = "rpc3"
 version = "0.14.0"
 dependencies = [
- "memmap2",
+ "mapped",
  "proptest",
  "serde_json",
  "thiserror 2.0.24",
@@ -4414,8 +4422,8 @@ dependencies = [
  "dbc",
  "encoding_rs",
  "hdf5-pure",
+ "mapped",
  "mdf",
- "memmap2",
  "parquet",
  "proptest",
  "regex",

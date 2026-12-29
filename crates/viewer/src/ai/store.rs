@@ -1,6 +1,7 @@
 //! The folder of the AI: what it is to know, which tools it can use, and the chats.
 
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -333,16 +334,68 @@ fn to_write() -> MutexGuard<'static, BTreeMap<PathBuf, (Head, Kept)>> {
     TO_WRITE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What this viewer knows to be said in the files of the chats that it read or wrote, as a hash: if it
+/// is something else, another viewer has gone on with the chat. Taken after [`TO_WRITE`].
+static KNOWN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+fn known() -> MutexGuard<'static, BTreeMap<PathBuf, u64>> {
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What is said in the file of a chat, but not what it is called.
+fn said_in(text: &str) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    text.split_once('\n').map_or("", |(_, said)| said.trim_end()).hash(&mut h);
+    h.finish()
+}
+
+/// Have what the AI wrote in a chat in another one as well.
+fn copy_made(folder: &Path, from: &str, to: &str) -> std::io::Result<()> {
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        let there = match std::fs::read_dir(from) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            there => there?,
+        };
+        std::fs::create_dir_all(to)?;
+        for entry in there {
+            let entry = entry?;
+            let (is, to) = (entry.file_type()?, to.join(entry.file_name()));
+            // A link may lead anywhere, and back.
+            if is.is_dir() {
+                copy(&entry.path(), &to)?;
+            } else if is.is_file() {
+                std::fs::copy(entry.path(), &to)?;
+            }
+        }
+        Ok(())
+    }
+    let drafts = crate::post::ScriptKind::ALL.map(|kind| folder.join("drafts").join(kind.folder()));
+    let mut places = drafts.to_vec();
+    places.push(folder.join("scratch"));
+    places.iter().try_for_each(|place| copy(&place.join(from), &place.join(to)))
+}
+
 /// Have a chat written as it is now. [`write`] does it, which takes a while for a long one.
 pub fn keep(folder: &Path, head: Head, kept: Kept) {
     to_write().insert(chat_file(folder, &head.id), (head, kept));
 }
 
-/// Write the last there is of a chat, unless that was done or it was deleted.
-pub fn write(folder: &Path, id: &str) -> Result<(), String> {
-    let path = chat_file(folder, id);
+/// Write the last there is of a chat, unless that was done or it was deleted. If another viewer has
+/// gone on with it, both are kept: this one as another chat, whose id is returned.
+pub fn write(folder: &Path, id: &str) -> Result<Option<String>, String> {
+    let mut path = chat_file(folder, id);
     let mut all = to_write();
-    let Some((head, kept)) = all.remove(&path) else { return Ok(()) };
+    let Some((mut head, kept)) = all.remove(&path) else { return Ok(None) };
+    let mut moved = None;
+    let there = std::fs::read_to_string(&path).ok();
+    if there.is_some_and(|text| known().get(&path) != Some(&said_in(&text))) {
+        let mut ids = (2..).map(|n| format!("{id}_{n}"));
+        let to = ids.find(|id| !chat_file(folder, id).exists()).unwrap_or_default();
+        copy_made(folder, id, &to).map_err(|e| said(folder, &e))?;
+        path = chat_file(folder, &to);
+        head.id.clone_from(&to);
+        moved = Some(to);
+    }
     let line = |v: serde_json::Result<String>| v.map_err(|e| format!("{}: {e}", path.display()));
     let text = format!(
         "{}\n{}\n",
@@ -352,7 +405,9 @@ pub fn write(folder: &Path, id: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| said(parent, &e))?;
     }
-    replace(&path, text.as_bytes()).map_err(|e| said(&path, &e))
+    replace(&path, text.as_bytes()).map_err(|e| said(&path, &e))?;
+    known().insert(path, said_in(&text));
+    Ok(moved)
 }
 
 /// Call a chat something else, as [`Head::call`] does. One that has no file is not kept, or was
@@ -385,17 +440,23 @@ pub fn load(folder: &Path, id: &str) -> Result<(Head, Kept), String> {
     let text = std::fs::read_to_string(&path).map_err(|e| said(&path, &e))?;
     let (head, kept) = text.split_once('\n').unwrap_or((&text, ""));
     let odd = |e: serde_json::Error| format!("{}: {e}", path.display());
-    Ok((serde_json::from_str(head).map_err(odd)?, serde_json::from_str(kept).map_err(odd)?))
+    let read = (serde_json::from_str(head).map_err(odd)?, serde_json::from_str(kept).map_err(odd)?);
+    known().insert(path.clone(), said_in(&text));
+    Ok(read)
 }
 
 /// The chats there are, the last one first.
 pub fn chats(folder: &Path) -> Vec<Head> {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
+    /// The line with what a chat is called is short; something else may have put a file there.
+    const LINE_MOST: u64 = 1 << 20;
     let Ok(entries) = std::fs::read_dir(folder.join("chats")) else { return Vec::new() };
     let head = |path: PathBuf| {
         let id = path.file_name()?.to_str()?.strip_suffix(".jsonl")?.to_owned();
         let mut line = String::new();
-        BufReader::new(std::fs::File::open(&path).ok()?).read_line(&mut line).ok()?;
+        std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
+        let file = std::fs::File::open(&path).ok()?.take(LINE_MOST);
+        BufReader::new(file).read_line(&mut line).ok()?;
         // Its file is what it is known by, wherever that was copied from.
         Some(Head { id, ..serde_json::from_str(&line).ok()? })
     };
@@ -556,6 +617,30 @@ mod tests {
         }
     }
 
+    /// To open a pipe waits until somebody writes to it, and a file of something else may have no line.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_no_chat_is_passed_over() {
+        let folder = Folder::new("llm no chats");
+        let folder = folder.0.as_path();
+        prepare(folder).unwrap();
+        let id = new_id(folder);
+        let head = Head { id: id.clone(), title: "First".into(), changed: 5, provisional: true };
+        keep(folder, head.clone(), Kept { entries: Vec::new(), history: None });
+        write(folder, &id).unwrap();
+        let at = |name: &str| folder.join("chats").join(name);
+        let made = std::process::Command::new("mkfifo").arg(at("pipe.jsonl")).status();
+        assert!(made.unwrap().success());
+        std::fs::write(at("long.jsonl"), vec![b'{'; 3 << 20]).unwrap();
+        std::fs::write(at("odd.jsonl"), b"\xff\xfe\n").unwrap();
+        std::fs::create_dir(at("folder.jsonl")).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        let there = folder.to_owned();
+        std::thread::spawn(move || tell.send(chats(&there)));
+        let found = told.recv_timeout(std::time::Duration::from_secs(5)).expect("it waits");
+        assert_eq!(found, [head]);
+    }
+
     #[test]
     fn chats_are_listed_read_and_deleted_with_what_was_made_in_them() {
         let folder = Folder::new("llm chats");
@@ -608,6 +693,40 @@ mod tests {
         assert_eq!(chats(folder).len(), 1);
         call(folder, &id, "Mine", By::User).unwrap();
         assert_eq!(chats(folder).len(), 1, "a name does not bring back what was deleted");
+    }
+
+    #[test]
+    fn a_chat_that_two_viewers_go_on_with_is_kept_as_two() {
+        let folder = Folder::new("llm chat of two");
+        let folder = folder.0.as_path();
+        prepare(folder).unwrap();
+        let said = |texts: &[&str]| Kept {
+            entries: texts.iter().map(|text| Entry::note(*text)).collect(),
+            history: None,
+        };
+        let head = Head { id: "a".into(), title: "Oil".into(), changed: 5, provisional: false };
+        keep(folder, head.clone(), said(&["Hello"]));
+        assert_eq!(write(folder, "a"), Ok(None));
+        let draft = folder.join("drafts/kpi/a/peaks.py");
+        std::fs::create_dir_all(draft.parent().unwrap()).unwrap();
+        std::fs::write(&draft, "1").unwrap();
+        // The other one gives it a name, which is no reason, and then goes on with it.
+        let file = folder.join("chats/a.jsonl");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("Oil", "Water")).unwrap();
+        keep(folder, head.clone(), said(&["Hello", "mine"]));
+        assert_eq!(write(folder, "a"), Ok(None));
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("mine", "theirs")).unwrap();
+        keep(folder, head.clone(), said(&["Hello", "mine", "more"]));
+        assert_eq!(write(folder, "a"), Ok(Some("a_2".into())));
+        assert_eq!(load(folder, "a").unwrap().1.entries, said(&["Hello", "theirs"]).entries);
+        let (mine, in_it) = load(folder, "a_2").unwrap();
+        assert_eq!((mine.id.as_str(), in_it.entries.len()), ("a_2", 3));
+        assert!(folder.join("drafts/kpi/a_2/peaks.py").exists() && draft.exists());
+        // From then on each has its own.
+        keep(folder, mine, said(&["Hello", "mine", "more", "and more"]));
+        assert_eq!(write(folder, "a_2"), Ok(None));
     }
 
     #[test]

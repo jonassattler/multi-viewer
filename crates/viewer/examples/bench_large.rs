@@ -359,7 +359,8 @@ fn main() {
         };
         let python = std::env::var("MULTI_VIEWER_PYTHON").ok();
         let python = python.unwrap_or_else(|| post::default_python().to_owned());
-        let post = PostSettings { python, folder: folder.display().to_string() };
+        let post =
+            PostSettings { python, folder: folder.display().to_string(), ..Default::default() };
         b.app.set_settings(Settings { post, ai, ..Settings::default() });
         b.app.want_scripts();
     }

@@ -100,6 +100,11 @@ pub(crate) trait Table: Send + Sync {
     fn at_once(&self) -> bool {
         false
     }
+
+    /// As [`Source::check`].
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) struct TableSource<T> {
@@ -122,11 +127,11 @@ impl<T: Table> TableSource<T> {
 
     /// A whole column, kept for the long layout's repeated gathers.
     fn cached_column(&self, col: &ColumnRef) -> Result<ArrayRef> {
-        if let Some(a) = self.cache.lock().expect("cache").get(&col.root) {
+        if let Some(a) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&col.root) {
             return Ok(a.clone());
         }
         let a = self.read_column(col, None)?;
-        self.cache.lock().expect("cache").insert(col.root, a.clone());
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(col.root, a.clone());
         Ok(a)
     }
 }
@@ -702,6 +707,10 @@ fn to_values(array: &ArrayRef, origin_ns: i64) -> Result<Values> {
 }
 
 impl<T: Table> Source for TableSource<T> {
+    fn check(&self) -> Result<()> {
+        self.table.check()
+    }
+
     fn read_series(
         &self,
         _ctx: &dyn Context,

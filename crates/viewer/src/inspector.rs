@@ -29,6 +29,7 @@ use tsmodel::{
 use crate::app::{groups_to, Action, App, Selection, Transform};
 use crate::files::{DbcSource, FileId, FileKind, OpenFile, SeriesKey, Status};
 use crate::geo::{dialog, distance};
+use crate::highlights::Listed;
 use crate::names::{Name, Named, WITHIN};
 use crate::post::{Failure, MadeOf, ScriptKind};
 use crate::sides::Gives;
@@ -90,6 +91,8 @@ pub struct Drawn {
     pub folds: [Option<(egui::Rect, bool)>; 3],
     /// And where it was recorded.
     pub position: Option<(egui::Rect, bool)>,
+    /// What a highlight script found: the row, and the list while it is open.
+    pub highlights: Option<(egui::Rect, Option<egui::Rect>)>,
     /// How far what is in it reaches past its width, where it is cut off.
     pub over: f32,
     /// What sets Shift, Offset and Scale back, and whether there is something to set back.
@@ -475,6 +478,9 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     let Some(s) = ds.series(key.series) else { return };
     let name = app.series_name(key);
     let title = title(ui, app, &name);
+    if app.kind_of(key) == ScriptKind::Highlight {
+        return highlights(ui, app, &ds, key, s);
+    }
     if s.dtype.is_plottable() {
         // A right click on the name, as on its plot: its Plot Settings.
         let title = title.interact(egui::Sense::click());
@@ -513,13 +519,110 @@ fn series(ui: &mut Ui, app: &mut App, key: SeriesKey) {
     app.inspector.transform = Some((taken, shown.content_size.y));
     ui.add_space(4.0);
     section_header(ui, tr!("info-information"));
-    let scroll = egui::ScrollArea::vertical().id_salt(("information", key)).auto_shrink(false);
-    let shown = scroll.show(ui, |ui| {
+    scrolled(ui, app, key, |ui, app| {
         information(ui, app, &ds, key, s);
         ui.add_space(4.0);
         issues(ui, app, &ds, key, s);
     });
+}
+
+/// What is under the header of the Information: it takes the rest of the panel, and scrolls.
+fn scrolled(ui: &mut Ui, app: &mut App, key: SeriesKey, add: impl FnOnce(&mut Ui, &mut App)) {
+    let scroll = egui::ScrollArea::vertical().id_salt(("information", key)).auto_shrink(false);
+    let shown = scroll.show(ui, |ui| add(ui, app));
     app.inspector.information = Some((shown.inner_rect, shown.content_size.y));
+}
+
+/// What a highlight script found: where, and what each says. They are at the values of what they
+/// were found in, and have none of their own: no unit, nothing to transform, and no samples.
+fn highlights(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesInfo) {
+    let Some(d) = app.result(key.file) else { return };
+    let (source, waits, failed) = (d.source, d.keeps_waiting(), d.failure.is_some());
+    let listed = app.highlights_listed(key.file);
+    // The first section has the line of the name above it.
+    section_title(ui, tr!("info-information"));
+    scrolled(ui, app, key, |ui, app| {
+        table(ui, |ui| {
+            row(ui, tr!("info-name"), s.name.as_str());
+            alias_row(ui, app, Named::Series(key));
+            name_row(ui, tr!("info-file"), &app.file_name(app.root(key.file)));
+            made_from(ui, app, source);
+            match &listed {
+                Some(all) => nrow(ui, tr!("info-found"), &all.len().to_string()),
+                None if waits => row(ui, tr!("info-state"), tr!("info-state-running")),
+                None if failed => row(ui, tr!("info-state"), tr!("info-kpis-failed")),
+                None => {}
+            }
+        });
+        ui.add_space(2.0);
+        if let Some(all) = listed.filter(|all| all.len() > 0) {
+            let title = tr!("info-highlights", n = all.len());
+            let accordion = carbon::accordion(title).shared("highlights");
+            let (row, body) = accordion.show(ui, |ui| highlight_list(ui, key, &all));
+            app.inspector.highlights = Some((row.rect, body));
+        }
+        made_by(ui, app, key.file);
+        ui.add_space(4.0);
+        issues(ui, app, ds, key, s);
+    });
+}
+
+/// How tall the list of highlights is before it scrolls.
+const HIGHLIGHTS_H: f32 = 288.0;
+
+/// All of them, each with where it is, and under that what it says. Those that are drawn.
+fn highlight_list(ui: &mut Ui, key: SeriesKey, all: &Listed) -> egui::Rect {
+    const DOT: f32 = 8.0;
+    const LINE: f32 = 18.0;
+    let t = carbon::of(ui);
+    // Of one height, or a long list could not be scrolled without all of it being laid out.
+    let tall = if all.is_labelled() { 2.0 * LINE + 6.0 } else { LINE + 4.0 };
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let area = egui::ScrollArea::vertical().id_salt(("highlights", key)).max_height(HIGHLIGHTS_H);
+    let shown = area.auto_shrink([false, true]).show_rows(ui, tall, all.len(), |ui, range| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for line in range.filter_map(|n| all.line(n, t.dark)) {
+            let size = egui::vec2(ui.available_width(), tall);
+            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let middle = egui::pos2(rect.left() + DOT / 2.0, rect.top() + LINE / 2.0 + 1.0);
+            ui.painter().circle_filled(middle, DOT / 2.0, line.ink);
+            let room = rect.with_min_x(rect.left() + DOT + 8.0);
+            let mut write = |top: f32, x: egui::Rangef, align, text: egui::text::LayoutJob| {
+                let line = egui::Rect::from_x_y_ranges(x, top..=top + LINE);
+                let layout = egui::Layout::left_to_right(egui::Align::Center)
+                    .with_main_align(align)
+                    .with_main_justify(true);
+                let mut at = ui.new_child(egui::UiBuilder::new().max_rect(line).layout(layout));
+                at.add(egui::Label::new(text).selectable(false).truncate().halign(align)).rect
+            };
+            let said = |text: &str, colour| carbon::numbers_in(text, VALUE, colour);
+            let half = room.left() + room.width() * 0.55;
+            let (start, end) = (egui::Align::Min, egui::Align::Max);
+            let (at, value) = match line.at.is_empty() {
+                true => (&line.value, &line.at),
+                false => (&line.at, &line.value),
+            };
+            let wide = if value.is_empty() { room.right() } else { half - 8.0 };
+            let first = rect.top() + 1.0;
+            write(first, egui::Rangef::new(room.left(), wide), start, said(at, t.text_primary));
+            if !value.is_empty() {
+                let x = egui::Rangef::new(half, room.right());
+                write(first, x, end, said(value, t.text_primary));
+            }
+            let says = [&*line.label, &*line.note].map(str::trim);
+            let says = says.into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>();
+            if !says.is_empty() {
+                let text = says.join(" · ").replace('\n', " ");
+                let font = carbon::sans(VALUE);
+                let text = egui::text::LayoutJob::simple_singleline(text, font, t.text_secondary);
+                write(first + LINE, room.x_range(), start, text);
+                let whole = [&[at.as_str(), value.as_str()], &says[..]].concat();
+                let whole: Vec<&str> = whole.into_iter().filter(|text| !text.is_empty()).collect();
+                response.hint(whole.join("\n"));
+            }
+        }
+    });
+    shown.inner_rect
 }
 
 /// The values a KPI script returned, in the units they are shown in.
@@ -556,9 +659,12 @@ fn kpi_values(ui: &mut Ui, app: &App, id: FileId) {
 /// What is wrong with a series, or missing, and how it is set right. Nothing, if nothing is.
 fn issues(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesInfo) {
     let failure = app.result(key.file).and_then(|d| d.failure.clone());
-    let unclear = ds.time_base(s.time_base).filter(|t| t.confidence.needs_attention());
+    // What has no values of its own is at the times and the places of what it was found in.
+    let own = app.has_values(key);
+    let time = ds.time_base(s.time_base).filter(|_| own);
+    let unclear = time.filter(|t| t.confidence.needs_attention());
     let no_unit = lacks_unit(app, key, s);
-    let no_place = app.unplaced(key).is_some();
+    let no_place = own && app.unplaced(key).is_some();
     if failure.is_none() && unclear.is_none() && !no_unit && !no_place {
         return;
     }
@@ -590,8 +696,7 @@ fn issues(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &SeriesIn
 /// be read, nor the user. What a script has not made yet has nothing a unit could be missing
 /// from.
 fn lacks_unit(app: &App, key: SeriesKey, s: &SeriesInfo) -> bool {
-    // Each KPI has its own.
-    if app.result(key.file).is_some_and(|d| d.kind == ScriptKind::Kpi) {
+    if !app.has_values(key) {
         return false;
     }
     let there = app.handle_of(key.file).is_some() || app.result(key.file).is_none();
@@ -904,6 +1009,20 @@ fn made_by(ui: &mut Ui, app: &mut App, id: FileId) {
     app.inspector.folds[0] = Some((row.rect, body.is_some()));
 }
 
+/// The row for what a result was made from, which leads there.
+fn made_from(ui: &mut Ui, app: &mut App, source: MadeOf) {
+    let from = named(&app.source_name(source));
+    let key = carbon::key(ui, tr!("info-made-from"));
+    let (hint, there) = match source {
+        MadeOf::Series(key) => (tr!("info-made-from-series"), Selection::Series(key)),
+        MadeOf::Group(file, group) => (tr!("info-made-from-group"), Selection::Group(file, group)),
+        MadeOf::File(file) => (tr!("info-made-from-file"), Selection::File(file)),
+    };
+    if cells(ui, key, 1.0, |ui| ui.link(from)).1.hint(hint).clicked() {
+        app.act(Action::Select(there));
+    }
+}
+
 fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
     let Some(d) = app.result(id) else { return };
     let (script, source, waits) = (d.name.clone(), d.source, d.keeps_waiting());
@@ -914,7 +1033,6 @@ fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
         .map(|s| (s.title.to_string(), s.shown(d.settings.get(&s.name).unwrap_or(&s.default))))
         .collect();
     let file = app.script_file(&d.script);
-    let from = named(&app.source_name(source));
     row(ui, tr!("info-script"), script.as_str());
     if let Some(mark) = app.ai_mark(id) {
         let mut acts = Vec::new();
@@ -937,15 +1055,7 @@ fn made_by_rows(ui: &mut Ui, app: &mut App, id: FileId) {
     if let Some(text) = description.filter(|d| !d.is_empty()) {
         row(ui, tr!("info-description"), text.as_str());
     }
-    let key = carbon::key(ui, tr!("info-made-from"));
-    let (hint, there) = match source {
-        MadeOf::Series(key) => (tr!("info-made-from-series"), Selection::Series(key)),
-        MadeOf::Group(file, group) => (tr!("info-made-from-group"), Selection::Group(file, group)),
-        MadeOf::File(file) => (tr!("info-made-from-file"), Selection::File(file)),
-    };
-    if cells(ui, key, 1.0, |ui| ui.link(from)).1.hint(hint).clicked() {
-        app.act(Action::Select(there));
-    }
+    made_from(ui, app, source);
     for (name, value) in settings {
         nrow(ui, &name, &value);
     }
@@ -965,7 +1075,7 @@ fn information(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, s: &Ser
     let stats = handle.as_ref().and_then(|h| h.stats(key.series));
     // There is nothing to say of the samples and the time of a result there is not.
     let result = app.result(key.file);
-    let missing = result.is_some_and(|d| handle.is_none() || d.kind == ScriptKind::Kpi);
+    let missing = result.is_some_and(|d| handle.is_none() || !d.kind.has_values());
     table(ui, |ui| {
         row(ui, tr!("info-name"), s.name.as_str());
         alias_row(ui, app, Named::Series(key));

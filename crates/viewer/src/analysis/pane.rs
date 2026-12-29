@@ -27,7 +27,7 @@ use crate::figure::{
     boxes_in, build_cost, crossed, feet_of, fit_shown, free_axes, hairs, in_time, line_of, make,
     new_fig, overlay, paint_band_marks, paint_marks, recipe, reset_along, same_window, say,
     say_why, series_at, show_x, signature, time_in, told_at, view_of, x_between, Dress, Fig,
-    LineRecipe, Look, Made, Makers, Named, OwnX, Paint, RowId, RowRects, Said, Samples, Told,
+    LineRecipe, Look, Makers, Named, OwnX, Paint, RowId, RowRects, Said, Samples, Told,
     BUILD_BUDGET_NS, FEET, GUTTERS, INLINE_NS,
 };
 use crate::files::{FileId, SeriesKey};
@@ -511,21 +511,8 @@ impl AnalysisState {
                     self.waiting += 1;
                 } else if cost > INLINE_NS {
                     let recipe = recipe(app, members, *shared, offsets);
-                    let (tx, ctx) = (self.makers.tx.clone(), ui.ctx().clone());
                     let look = Look { paint, fit: None, x_view: None, size: None };
-                    let row = *row;
-                    let spawned =
-                        std::thread::Builder::new().name("plot lines".into()).spawn(move || {
-                            let mut figure = crate::figure::base_figure();
-                            let lines = make(&mut figure, &recipe);
-                            look.apply(&mut figure);
-                            let _ = tx.send(Made { row, built: sig, figure, lines, look });
-                            ctx.request_repaint();
-                        });
-                    match spawned {
-                        Ok(_) => _ = self.makers.running.insert(row),
-                        Err(_) => ui.ctx().request_repaint(),
-                    }
+                    self.makers.start(ui.ctx(), *row, sig, look, move |f| make(f, &recipe));
                     self.waiting += 1;
                 } else if built_now > 0 && built_now + cost > BUILD_BUDGET_NS {
                     // Next frame: this one has made enough lines.

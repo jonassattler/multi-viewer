@@ -72,7 +72,8 @@ impl Rig {
             std::fs::write(folder.join(placed(name)), text).unwrap();
         }
         let mut app = App::new();
-        let post = PostSettings { python, folder: folder.display().to_string() };
+        let post =
+            PostSettings { python, folder: folder.display().to_string(), ..Default::default() };
         // Nor is anything read that the AI wrote for the person at this computer.
         let ai = AiSettings {
             folder: folder.join("llm").display().to_string(),
@@ -792,6 +793,27 @@ fn a_script_that_never_ends_is_stopped() {
     assert!(rig.samples(forever).is_ok());
 }
 
+/// The next one is not to wait for the user to notice.
+#[test]
+fn a_script_that_takes_longer_than_its_limit_makes_way_for_the_next() {
+    let endless = "NAME = 'Endless'\ndef process(series):\n    while True: pass\n";
+    let twice = "NAME = 'Twice'\ndef process(series):\n    return 2 * series.values\n";
+    let scripts = [("endless.py", endless), ("twice.py", twice)];
+    let Some(mut rig) = Rig::new("limit", &scripts) else { return };
+    let post = PostSettings { limit: 1, ..rig.app.settings.post.clone() };
+    rig.app.set_settings(Settings { post, ..rig.app.settings.clone() });
+    assert!(matches!(rig.app.post.registry, Registry::Loaded(_)), "the scripts are the same");
+    let source = rig.series(0);
+    for script in ["endless", "twice"] {
+        rig.app.act(Action::AddResult(source.into(), format!("timeseries/{script}")));
+    }
+    rig.settle();
+    let [endless, twice] = &rig.app.post.results[..] else { panic!("two results") };
+    let failed = endless.failure.as_ref().expect("it was ended");
+    assert!(failed.text.starts_with("stopped after 1 s, the time limit"), "{failed:?}");
+    assert!(twice.failure.is_none() && twice.handle.is_some(), "{:?}", twice.failure);
+}
+
 #[test]
 fn scripts_do_not_get_in_the_way_of_python_or_of_the_answers() {
     // Called like modules of Python's own, which numpy imports; one that uses a module beside
@@ -1072,6 +1094,71 @@ fn every_standard_tool_of_an_analysis_and_of_highlights_says_what_is_there() {
     let gaps = rig.run(sine_key, "highlights/Standard Tools/gaps");
     assert!(rig.result(gaps).failure.is_none() && rig.result(gaps).highlights().is_empty());
     assert!(rig.app.post.script("highlights/Standard Tools/gaps").is_some_and(|s| s.attach));
+}
+
+const MANY: &str = r#"
+NAME = "Many"
+SETTINGS = {"n": 10_000, "fail": False}
+
+def process(series, n, fail):
+    if fail:
+        raise ValueError("no luck")
+    named = [{"x": 1.5, "y": 2.0, "label": "First", "note": "It is\nthe first"}, {"x": [1, 2]}]
+    return named + [{"x": i / 100, "label": f"No. {i}"} for i in range(n - 2)]
+"#;
+
+#[test]
+fn the_panel_says_of_highlights_what_they_are_and_no_more() {
+    let Some(mut rig) = Rig::new("panel", &[("highlights/many.py", MANY)]) else { return };
+    let key = rig.series(0);
+    let id = rig.run(key, "highlights/many");
+    let marks = rig.result(id).key();
+    rig.act(Action::Select(Selection::Series(marks)));
+    let written = rig.written();
+    let has = |written: &[String], text: &str| written.iter().any(|line| line == text);
+    for text in ["Information", "Name", "Alias", "File", "Made from", "Found", "10000"] {
+        assert!(has(&written, text), "{text}: {written:?}");
+    }
+    assert!(has(&written, "Highlights (10000)") && has(&written, "Post Processing"));
+    // No unit, nothing to move or convert, no samples and no time of its own.
+    let not = ["Transform Data", "Unit", "UCUM", "Type", "Samples", "Statistics", "Time", "Issues"];
+    for text in not {
+        assert!(!has(&written, text), "{text}: {written:?}");
+    }
+    assert!(rig.app.inspector.transform.is_none() && rig.app.inspector.convert.is_none());
+    // The list says where each is, in the unit of the series, and only draws those in sight.
+    let (row, list) = rig.app.inspector.highlights.unwrap();
+    assert_eq!(list, None, "it is folded at first");
+    rig.click(row.center());
+    assert!(rig.app.inspector.highlights.unwrap().1.is_some());
+    let unit = units::shown(rig.app.unit_of(key).label());
+    let written = rig.written();
+    let value = format!("2 {unit}");
+    for text in ["1.5 s", value.as_str(), "1 s … 2 s", "First · It is the first", "No. 0"] {
+        assert!(has(&written, text), "{text}: {written:?}");
+    }
+    assert!(!has(&written, "No. 500"), "{written:?}");
+    // As it is drawn: moved with the series and in the unit that is in.
+    rig.act(Action::SetTransform(key, Transform { shift: 10.0, offset: 0.0, scale: 3.0 }));
+    let (written, value) = (rig.written(), format!("6 {unit}"));
+    assert!(has(&written, "11.5 s") && has(&written, &value), "{written:?}");
+
+    // Nothing else sets on them what they do not have.
+    rig.act(Action::SetTransform(marks, Transform { shift: 1.0, offset: 1.0, scale: 2.0 }));
+    rig.act(Action::SetUnit(marks, Some(Unit::from_raw("m"))));
+    let convert = units::UnitConvert { enabled: true, pick: units::UnitPick::default() };
+    rig.act(Action::SetConvert(marks, convert));
+    assert!(rig.app.transform(marks).is_identity());
+    assert!(rig.app.unit_overrides.is_empty() && rig.app.unit_picks.is_empty());
+
+    // Why there are none is said there as well.
+    rig.set(id, "fail", json!(true));
+    let written = rig.written();
+    assert!(has(&written, "Issues") && has(&written, "The script failed"), "{written:?}");
+    assert!(rig.app.inspector.highlights.is_none());
+    rig.set(id, "fail", json!(false));
+    rig.set(id, "n", json!(2));
+    assert!(has(&rig.written(), "Highlights (2)"));
 }
 
 #[test]

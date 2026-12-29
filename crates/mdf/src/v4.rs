@@ -36,16 +36,28 @@ pub(crate) struct Parsed {
 const MAX_NESTING: u32 = 16;
 /// Arrays with more elements than this are kept whole instead of split into element channels.
 const MAX_ARRAY_ELEMENTS: u64 = 1 << 16;
+/// So are those of more dimensions,
+const MAX_DIMENSIONS: usize = 16;
+/// and those whose elements would have more bytes of texts than this, all together.
+const MAX_ARRAY_TEXT: u64 = 1 << 28;
 
 struct P<'a> {
     file: &'a [u8],
     warnings: Vec<String>,
     ccs: HashMap<u64, Arc<Conversion>>,
     sources: HashMap<u64, SourceInfo>,
+    /// The channels of a group that were seen, those that could not be read as well.
+    seen: HashSet<u64>,
 }
 
 pub(crate) fn parse(file: &[u8]) -> Result<Parsed> {
-    let mut p = P { file, warnings: Vec::new(), ccs: HashMap::new(), sources: HashMap::new() };
+    let mut p = P {
+        file,
+        warnings: Vec::new(),
+        ccs: HashMap::new(),
+        sources: HashMap::new(),
+        seen: HashSet::new(),
+    };
     let (hd_links, hd_data) = block_parts(file, 64, b"##HD")?;
     let link = |i: usize| hd_links.get(i).copied().unwrap_or(0);
     let header = p.header(hd_data, link(5))?;
@@ -241,6 +253,7 @@ impl<'a> P<'a> {
         let mut vlsd = Vec::new();
         let mut mlsd = Vec::new();
         if flags & 1 == 0 {
+            self.seen.clear();
             self.channels(link(1), &mut channels, &mut addrs, &mut vlsd, &mut mlsd, None, 0);
         }
         let master =
@@ -280,7 +293,7 @@ impl<'a> P<'a> {
         }
         let mut next = first;
         while next != 0 {
-            if addrs.contains_key(&next) {
+            if !self.seen.insert(next) {
                 self.warnings.push(format!("channel list loops back to {next:#x}"));
                 break;
             }
@@ -292,9 +305,9 @@ impl<'a> P<'a> {
                 }
             };
             let idx = out.len();
-            addrs.insert(next, idx);
             match self.channel(&links, data) {
                 Ok((mut ch, pending)) => {
+                    addrs.insert(next, idx);
                     ch.parent = parent;
                     match pending {
                         Pending::None => {}
@@ -321,10 +334,7 @@ impl<'a> P<'a> {
                         }
                     }
                 }
-                Err(e) => {
-                    addrs.remove(&next);
-                    self.warnings.push(format!("channel at {next:#x}: {e}"));
-                }
+                Err(e) => self.warnings.push(format!("channel at {next:#x}: {e}")),
             }
             next = links.first().copied().unwrap_or(0);
         }
@@ -437,8 +447,24 @@ impl<'a> P<'a> {
             self.warnings.push(format!("array {name:?} has {count} elements; kept whole"));
             return;
         }
+        if info.dims.len() > MAX_DIMENSIONS {
+            let n = info.dims.len();
+            self.warnings.push(format!("array {name:?} has {n} dimensions; kept whole"));
+            return;
+        }
         let inverse = info.flags & (1 << 6) != 0;
-        let base = out[parent].clone();
+        let mut base = out[parent].clone();
+        let of_all = |bytes: usize| (bytes as u64).saturating_mul(count);
+        if of_all(base.name.len() + base.unit.len()) > MAX_ARRAY_TEXT {
+            self.warnings.push("an array with a very long name is kept whole".into());
+            return;
+        }
+        // What is long is only said of the array itself.
+        if of_all(about(&base)) > MAX_ARRAY_TEXT {
+            base.comment = String::new();
+            base.properties = Vec::new();
+            base.source = None;
+        }
         for k in 0..count {
             // Element index in row-major order, then its position in storage order.
             let mut rem = k;
@@ -506,7 +532,7 @@ impl<'a> P<'a> {
                 flags,
                 byte_offset_base,
                 inval_bit_base,
-                axes,
+                axes: Arc::new(axes),
             },
             storage,
             nested,
@@ -700,7 +726,7 @@ impl<'a> P<'a> {
                     let mask = u64::from_le_bytes(*b);
                     let part = refs.get(i).copied().and_then(|r| self.conversion(r, depth + 1));
                     match part {
-                        Some(cc) => parts.push((mask, (*cc).clone())),
+                        Some(cc) => parts.push((mask, cc)),
                         None => self
                             .warnings
                             .push(format!("bitfield conversion at {addr:#x} lacks part {i}")),
@@ -727,7 +753,7 @@ impl<'a> P<'a> {
         }
         match block_id(self.file, addr) {
             Ok(id) if &id == b"##CC" => match self.conversion(addr, depth + 1) {
-                Some(cc) => Target::Conversion(Box::new((*cc).clone())),
+                Some(cc) => Target::Conversion(cc),
                 None => Target::Identity,
             },
             Ok(_) => {
@@ -833,6 +859,17 @@ impl<'a> P<'a> {
         }
         out
     }
+}
+
+/// How many bytes the texts take that say something about a channel.
+fn about(ch: &Channel) -> usize {
+    let all =
+        |list: &[(String, String)]| list.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+    let source = ch
+        .source
+        .as_ref()
+        .map_or(0, |s| s.name.len() + s.path.len() + s.comment.len() + all(&s.properties));
+    ch.comment.len() + all(&ch.properties) + source
 }
 
 enum Pending {

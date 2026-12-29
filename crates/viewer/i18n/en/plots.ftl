@@ -136,6 +136,7 @@ plots-mode =
     .hint =
         How the plots of this group are drawn.
         {$name}: {$what}
+plots-times-differ = the file has {$values} values but {$times} times for it
 plots-no-values = {$dtype} values cannot be plotted
 plots-log-nothing-y = Nothing here is above zero, and a logarithmic y axis has no place to draw a value that is not.
 plots-log-nothing-x = No x here is above zero, and a logarithmic x axis has no place to draw a value that is not.

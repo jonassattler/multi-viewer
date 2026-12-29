@@ -547,7 +547,7 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
             ui.horizontal(|ui| {
                 let cancel = Button::ghost(tr!("common-cancel")).size(Size::Xs);
                 let wide = cancel.least_width(ui).max(72.0);
-                let size = vec2(ui.available_width() - wide - 8.0, 24.0);
+                let size = vec2((ui.available_width() - wide - 8.0).max(0.0), 24.0);
                 let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
                 let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
                 ui.painter().rect_filled(track, CornerRadius::ZERO, t.border_subtle_01);
@@ -594,7 +594,7 @@ fn contents(ui: &mut Ui, app: &mut App, dialog: &mut Dialog, geom: &mut Geom) {
             .map(|text| Button::ghost(text).size(Size::Xs))
             .map(|button| (button.least_width(ui).max(96.0), button))
             .map(|(wide, button)| (wide, button.width(wide)));
-        let room = ui.available_width() - show.0 - clear.0 - 2.0;
+        let room = (ui.available_width() - show.0 - clear.0 - 2.0).max(0.0);
         let (rect, response) = ui.allocate_exact_size(vec2(room, 24.0), Sense::hover());
         let fitted = Name::plain(says.as_str()).fitted(ui.ctx(), &font, room - 8.0);
         let galley = ui.fonts_mut(|f| f.layout_job(fitted.job(&font, t.text_helper)));
@@ -631,7 +631,7 @@ fn row(
         RowGeom { id: map.id, name: Rect::NOTHING, rename: Rect::NOTHING, remove: Rect::NOTHING };
     let rename = Button::ghost(tr!("analysis-tab-rename")).size(Size::Xs);
     let rename_w = rename.least_width(ui).max(72.0);
-    let width = ui.available_width() - rename_w - REMOVE_W - 16.0;
+    let width = (ui.available_width() - rename_w - REMOVE_W - 16.0).max(0.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let size = vec2(width, 24.0);

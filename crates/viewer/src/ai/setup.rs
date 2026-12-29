@@ -155,7 +155,7 @@ pub fn show(ui: &mut Ui, app: &mut App) -> Drawn {
     let mut acts = Vec::new();
     egui::ScrollArea::vertical().id_salt("ai setup").auto_shrink(false).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        let width = ui.available_width() - 8.0;
+        let width = (ui.available_width() - 8.0).max(0.0);
         ui.set_max_width(width);
         ui.add_space(12.0);
         ui.label(RichText::new(tr!("ai-connect-title")).font(carbon::sans(carbon::HEADING)));

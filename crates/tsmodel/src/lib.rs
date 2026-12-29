@@ -24,7 +24,7 @@ pub use dataset::{
     TimeBase, TimeBaseId, TimeKind, ValueTable,
 };
 pub use error::{check_range, Error, Result};
-pub use handle::{parallel, parallel_map, reader_threads, DatasetHandle, TimeOverride};
+pub use handle::{guarded, parallel, parallel_map, reader_threads, DatasetHandle, TimeOverride};
 pub use meta::{MetaValue, Metadata};
 pub use records::Records;
 pub use source::{Context, Item, Source, TimeData};

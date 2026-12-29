@@ -63,6 +63,10 @@ pub fn sniff_bytes(head: &[u8]) -> Option<Format> {
 }
 
 pub fn sniff(path: &Path) -> Result<Option<Format>> {
+    // To open a pipe waits for somebody who writes to it.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(Error::Unsupported(format!("{}: not a file", path.display())));
+    }
     let mut head = [0u8; 128];
     let mut f = std::fs::File::open(path)?;
     let mut n = 0;
@@ -147,6 +151,11 @@ pub fn open_watched(
     options: &OpenOptions,
     progress: &Progress,
 ) -> Result<Arc<DatasetHandle>> {
+    // The libraries for some of the formats fall over files that are damaged.
+    tsmodel::guarded(|| opened(path, options, progress))
+}
+
+fn opened(path: &Path, options: &OpenOptions, progress: &Progress) -> Result<Arc<DatasetHandle>> {
     let format = sniff(path)?.ok_or_else(|| {
         let formats = "MDF, RPC III, Parquet, HDF5, CSV or TSV";
         Error::Unsupported(format!("{}: not an {formats} file", path.display()))
@@ -159,6 +168,7 @@ pub fn open_watched(
         Format::Hdf5 => hdf5_source::open(path, names, progress)?,
         Format::Csv => csv_source::open(path, &options.layout, names, progress)?,
     };
+    source.check()?;
     Ok(DatasetHandle::new(dataset, source))
 }
 

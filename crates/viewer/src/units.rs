@@ -849,7 +849,7 @@ pub(crate) fn pick_menu<V: PartialEq + Clone>(
     items: &[(V, String)],
     width: f32,
     geom: Option<&mut ComboGeom>,
-) {
+) -> egui::Response {
     let selected =
         items.iter().find(|(v, _)| *v == *current).map_or_else(String::new, |(_, t)| t.clone());
     let mut shown_items: Vec<(String, egui::Rect)> = Vec::new();
@@ -866,6 +866,7 @@ pub(crate) fn pick_menu<V: PartialEq + Clone>(
         g.button = response.rect;
         g.items = shown_items;
     }
+    response
 }
 
 /// Items for a choice list: the value and its text.
@@ -874,7 +875,7 @@ fn items_of<T: Clone + PartialEq>(list: &[(T, &'static str)]) -> Vec<(T, String)
 }
 
 /// The pickers for one of the six, inline as the Units menu draws it: `mm ▾ / h ▾` for a
-/// speed, the base-or-g choice for an acceleration. Greyed unless `active`. Every quantity
+/// speed, `m ▾ / s ▾ ^2` or `g ▾` for an acceleration. Greyed unless `active`. Every quantity
 /// picks under its own id, so two of them in one pass never share a dropdown's state.
 pub fn picker(
     ui: &mut Ui,
@@ -907,19 +908,13 @@ pub fn picker(
                 }
                 Measure::Acceleration => {
                     if let UnitPick::Acceleration(mode, l, t) = pick {
-                        // "() [m] / [s]²  () g": the first names itself.
-                        carbon::radio_value(ui, mode, AccelMode::Base, "")
-                            .hint(tr!("units-base.hint"));
+                        acceleration_menu(ui, mode, l, geom.as_deref_mut().map(next));
+                        // A g is all of a unit; what it was in before is there again after it.
                         if *mode == AccelMode::Base {
-                            length_menu(ui, "len", l, geom.as_deref_mut().map(next));
                             ui.label("/");
                             time_menu(ui, "time", t, geom.as_deref_mut().map(next));
                             ui.label("^2");
-                            // Or the button would seem to be of what is before it.
-                            ui.add_space(8.0);
                         }
-                        carbon::radio_value(ui, mode, AccelMode::G, "g")
-                            .hint(tr!("units-gravity.hint"));
                     }
                 }
                 Measure::Force => {
@@ -955,9 +950,31 @@ fn next(geoms: &mut Vec<ComboGeom>) -> &mut ComboGeom {
 /// A unit's dropdown: the longest of them, `min`, beside the chevron.
 const UNIT_W: f32 = 66.0;
 
+const LENGTHS: [(LengthUnit, &str); 3] =
+    [(LengthUnit::M, "m"), (LengthUnit::Mm, "mm"), (LengthUnit::Km, "km")];
+
 fn length_menu(ui: &mut Ui, id: &str, cur: &mut LengthUnit, geom: Option<&mut ComboGeom>) {
-    let items = items_of(&[(LengthUnit::M, "m"), (LengthUnit::Mm, "mm"), (LengthUnit::Km, "km")]);
-    pick_menu(ui, id, cur, &items, UNIT_W, geom);
+    pick_menu(ui, id, cur, &items_of(&LENGTHS), UNIT_W, geom);
+}
+
+/// The lengths an acceleration can be in, and after them g, which is one by itself.
+fn acceleration_menu(
+    ui: &mut Ui,
+    mode: &mut AccelMode,
+    length: &mut LengthUnit,
+    geom: Option<&mut ComboGeom>,
+) {
+    let mut items = items_of(&LENGTHS.map(|(l, text)| (Some(l), text)));
+    items.push((None, "g".to_owned()));
+    let mut picked = (*mode == AccelMode::Base).then_some(*length);
+    let button = pick_menu(ui, "len", &mut picked, &items, UNIT_W, geom);
+    match picked {
+        Some(l) => (*mode, *length) = (AccelMode::Base, l),
+        None => {
+            *mode = AccelMode::G;
+            button.hint(tr!("units-gravity.hint"));
+        }
+    }
 }
 
 fn time_menu(ui: &mut Ui, id: &str, cur: &mut TimeUnit, geom: Option<&mut ComboGeom>) {
@@ -1131,7 +1148,7 @@ pub fn says_nothing(unit: &Unit) -> bool {
 /// The width [`convert_to`] draws in, about.
 pub fn convert_width(m: Option<Measure>) -> f32 {
     match m {
-        Some(Measure::Acceleration) => 3.5 * UNIT_W + 32.0,
+        Some(Measure::Acceleration) => 2.5 * UNIT_W + 24.0,
         Some(Measure::Speed | Measure::Torque) => 2.5 * UNIT_W,
         _ => 1.5 * UNIT_W,
     }

@@ -2532,7 +2532,8 @@ impl Dropdown {
     }
 
     pub fn width(mut self, width: f32) -> Dropdown {
-        self.width = width;
+        // What is left of a row that something else is in may be less than nothing.
+        self.width = width.max(0.0);
         self
     }
 
@@ -2683,6 +2684,12 @@ impl Dropdown {
         }
         response
     }
+}
+
+/// A value within bounds, as [`f32::clamp`] has it, but for that panicking where the least is over the
+/// most: where a window is that small, it is the least.
+pub fn between(value: f32, least: f32, most: f32) -> f32 {
+    value.min(most).max(least)
 }
 
 /// The `n` entries of a long list in a [`Dropdown`]: `add` makes those in sight, each as tall
@@ -3161,7 +3168,8 @@ fn field(
     name: Option<&dyn Fn(&str) -> Name>,
 ) -> Response {
     let t = of(ui);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    // As for a dropdown, there may be less than nothing left for it.
+    let (rect, _) = ui.allocate_exact_size(size.max(Vec2::ZERO), Sense::hover());
     let widgets = &ui.visuals().widgets;
     let fill = if ui.is_enabled() && ui.rect_contains_pointer(rect) {
         widgets.hovered.weak_bg_fill
@@ -3501,7 +3509,7 @@ pub fn modal<R>(
         .frame(egui::Frame::new().fill(t.layer_01).stroke(edge).outer_margin(-1))
         .backdrop_color(t.overlay)
         .show(ctx, |ui| {
-            ui.set_width(width);
+            ui.set_width(width.max(MODAL_CLOSE));
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             on_layer(ui);
             add(ui)
@@ -3541,7 +3549,7 @@ pub fn modal_close(ui: &mut Ui) {
 pub fn modal_heading(ui: &mut Ui, heading: &str) {
     ui.scope(|ui| {
         // The × reaches as far into the margin as that is wide.
-        ui.set_max_width(ui.available_width() - MODAL_CLOSE + 16.0);
+        ui.set_max_width((ui.available_width() - MODAL_CLOSE + 16.0).max(0.0));
         ui.add(egui::Label::new(RichText::new(heading).font(sans(HEADING))).truncate());
     });
     ui.add_space(16.0 - ui.spacing().item_spacing.y);

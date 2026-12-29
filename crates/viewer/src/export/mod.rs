@@ -446,11 +446,21 @@ struct Ask {
 }
 
 impl Ask {
-    fn ask(self) -> Option<PathBuf> {
-        if let Some(answer) = self.answer {
-            return answer;
+    /// Ask, and go on with what was chosen.
+    fn then(
+        self,
+        jobs: &Jobs,
+        work: impl FnOnce(Option<PathBuf>) -> Result<Option<Vec<PathBuf>>, String> + Send + 'static,
+    ) {
+        let done = |result| Msg::Export(Done::Saved(result));
+        match self.answer.clone() {
+            Some(answer) => jobs.spawn(move |send| send(done(work(answer)))),
+            None => jobs
+                .ask(move |dialog| self.ask(dialog), move |chosen, send| send(done(work(chosen)))),
         }
-        let mut dialog = rfd::FileDialog::new();
+    }
+
+    fn ask(self, mut dialog: rfd::FileDialog) -> Option<PathBuf> {
         if let Some(start) = &self.start {
             dialog = dialog.set_directory(start);
         }
@@ -483,14 +493,7 @@ fn save_text_job(jobs: &Jobs, text: String, ask: Ask) {
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Some(vec![path]))
     };
-    let done = |result| Msg::Export(Done::Saved(result));
-    // macOS wants its dialogs on the main thread.
-    if cfg!(target_os = "macos") {
-        let chosen = ask.ask();
-        jobs.spawn(move |send| send(done(work(chosen))));
-    } else {
-        jobs.spawn(move |send| send(done(work(ask.ask()))));
-    }
+    ask.then(jobs, work);
 }
 
 fn save_job(jobs: &Jobs, order: Order, ask: Ask) {
@@ -521,14 +524,7 @@ fn save_job(jobs: &Jobs, order: Order, ask: Ask) {
             Ok(Some(written))
         })
     };
-    let done = |result| Msg::Export(Done::Saved(result));
-    // macOS wants its dialogs on the main thread.
-    if cfg!(target_os = "macos") {
-        let chosen = ask.ask();
-        jobs.spawn(move |send| send(done(work(chosen))));
-    } else {
-        jobs.spawn(move |send| send(done(work(ask.ask()))));
-    }
+    ask.then(jobs, work);
 }
 
 /// Draw a page as `size` pixels, however many it has.

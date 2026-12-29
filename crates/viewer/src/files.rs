@@ -9,14 +9,16 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use tsmodel::{
     Dataset, DatasetHandle, F64s, Item, Metadata, SeriesId, TimeBaseId, TimeData, TimeKind, Values,
 };
 
+use crate::dialogs::Dialogs;
 use crate::text::quoted;
 use crate::tr;
 
@@ -117,6 +119,13 @@ pub fn name_of(path: &Path) -> String {
         .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
+/// What `work` makes, for work that something waits for. A panic is a bug, but no reason to wait for
+/// ever.
+pub(crate) fn surely<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(tr!("common-bug").to_owned()))
+}
+
 /// The folder the platform has for a program's data, and in it the viewer's. On Windows there are
 /// two: one that is carried to the other computers of a user, and one that is only on this one.
 pub fn data_folder(only_here: bool) -> PathBuf {
@@ -154,6 +163,21 @@ pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&part);
     }
     written
+}
+
+/// All of a file that is no larger than `most`. A pipe would be waited for, and a device may have no
+/// end: neither is what somebody means who chose it.
+pub fn read_whole(path: &Path, most: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, Read};
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(Error::other(tr!("common-no-file")));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(most + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Err(Error::other(tr!("common-file-too-large", most = crate::text::bytes(most))));
+    }
+    Ok(bytes)
 }
 
 /// The folder the platform has for what a program keeps only to be faster the next time, and in
@@ -519,6 +543,8 @@ pub enum Msg {
     Maps(crate::geo::maps::Done),
     /// What a job for the AI came to.
     Ai(crate::ai::Done),
+    /// The system has no dialog to choose files in.
+    NoDialog,
     /// Files chosen in a dialog, and what for.
     Picked {
         paths: Vec<PathBuf>,
@@ -576,6 +602,16 @@ pub struct Runner {
     /// How many of them nothing is said of.
     quiet: Arc<AtomicUsize>,
     repaint: Option<egui::Context>,
+    dialogs: Dialogs,
+}
+
+/// Counts a job as one that nothing is said of, until it is dropped.
+struct Quiet(Arc<AtomicUsize>);
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Something that a job makes, for whoever had it made to look for in every frame.
@@ -601,7 +637,8 @@ impl<T> Later<T> {
 impl Default for Jobs {
     fn default() -> Self {
         let (tx, rx) = channel();
-        let run = Runner { tx, busy: Arc::default(), quiet: Arc::default(), repaint: None };
+        let (busy, quiet, dialogs) = Default::default();
+        let run = Runner { tx, busy, quiet, repaint: None, dialogs };
         Jobs { run, rx }
     }
 }
@@ -632,48 +669,123 @@ impl Runner {
         self.clone()
     }
 
+    /// The system's file dialogs, one of which may be open.
+    pub fn dialogs(&self) -> &Dialogs {
+        &self.dialogs
+    }
+
     /// Run `work` on a thread of its own; it sends what it finds through the sender.
     pub fn spawn(&self, work: impl FnOnce(&(dyn Fn(Msg) + Sync)) + Send + 'static) {
-        let tx = self.tx.clone();
-        let busy = self.busy.clone();
-        let repaint = self.repaint.clone();
-        // What it finds may be said to the user.
-        let locale = crate::i18n::current();
-        busy.fetch_add(1, Ordering::SeqCst);
-        std::thread::spawn(move || {
-            crate::i18n::set(locale);
-            let send = |msg: Msg| {
-                let _ = tx.send(msg);
-                if let Some(ctx) = &repaint {
+        self.spawn_or(|_, _| (), work);
+    }
+
+    /// The same for work that something waits for: if it panics, or there can be no thread for it,
+    /// `failed` is told why, to send that instead of what there would have been. A panic is a bug,
+    /// but must not leave a file opening for ever.
+    pub fn spawn_or(
+        &self,
+        failed: impl FnOnce(String, &dyn Fn(Msg)) + Send + 'static,
+        work: impl FnOnce(&(dyn Fn(Msg) + Sync)) + Send + 'static,
+    ) {
+        fn fail<F>(failed: &Mutex<Option<F>>, why: String, send: &dyn Fn(Msg))
+        where
+            F: FnOnce(String, &dyn Fn(Msg)),
+        {
+            let failed = failed.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(failed) = failed {
+                failed(why, send);
+            }
+        }
+        /// Counts a job as busy until it is dropped, on whichever thread.
+        struct Busy(Arc<AtomicUsize>, Option<egui::Context>);
+        impl Drop for Busy {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+                if let Some(ctx) = &self.1 {
                     ctx.request_repaint();
                 }
-            };
-            // A panic in a reader is a bug, but must not leave the job counted as busy.
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&send)));
-            if outcome.is_err() {
-                eprintln!("multi-viewer: a background job panicked");
             }
-            busy.fetch_sub(1, Ordering::SeqCst);
+        }
+        // What it finds may be said to the user.
+        let locale = crate::i18n::current();
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let busy = Busy(self.busy.clone(), self.repaint.clone());
+        let (tx, repaint) = (self.tx.clone(), self.repaint.clone());
+        let send = move |msg: Msg| {
+            let _ = tx.send(msg);
             if let Some(ctx) = &repaint {
                 ctx.request_repaint();
             }
+        };
+        let failed = Arc::new(Mutex::new(Some(failed)));
+        let (at_work, sends) = (failed.clone(), send.clone());
+        let thread = std::thread::Builder::new().name("job".into()).spawn(move || {
+            let _busy = busy;
+            crate::i18n::set(locale);
+            let work = std::panic::AssertUnwindSafe(|| work(&sends));
+            if std::panic::catch_unwind(work).is_err() {
+                eprintln!("multi-viewer: a background job panicked");
+                fail(&at_work, tr!("common-bug").to_owned(), &sends);
+            }
         });
+        if let Err(e) = thread {
+            eprintln!("multi-viewer: there can be no thread for a job: {e}");
+            fail(&failed, tr!("common-no-thread", why = e.to_string()), &send);
+        }
     }
 
     /// The same for work that is not worth a card that says so.
     pub fn spawn_quietly(&self, work: impl FnOnce(&(dyn Fn(Msg) + Sync)) + Send + 'static) {
-        struct Quiet(Arc<AtomicUsize>);
-        impl Drop for Quiet {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        self.quiet.fetch_add(1, Ordering::SeqCst);
-        let quiet = Quiet(self.quiet.clone());
+        let quiet = self.hush();
         self.spawn(move |send| {
             let _quiet = quiet;
             work(send);
         });
+    }
+
+    /// One of the jobs is not worth a card, for as long as there is this.
+    fn hush(&self) -> Quiet {
+        self.quiet.fetch_add(1, Ordering::SeqCst);
+        Quiet(self.quiet.clone())
+    }
+
+    /// Have the user choose in a dialog of the system's, and go on with that: with None if nothing
+    /// was chosen, or the dialog was given up. The app waits for it (see [`crate::dialogs`]), and
+    /// only what is done `then` has a card that says so.
+    pub fn ask<T: Send + 'static>(
+        &self,
+        ask: impl FnOnce(rfd::FileDialog) -> Option<T> + Send + 'static,
+        then: impl FnOnce(Option<T>, &(dyn Fn(Msg) + Sync)) + Send + 'static,
+    ) {
+        let Some((dialog, asking)) = self.dialogs.begin() else {
+            // There is one already, and what this one was for is not to be waited for.
+            return self.spawn_quietly(move |send| then(None, send));
+        };
+        let quiet = self.hush();
+        let ask = move || {
+            let since = std::time::Instant::now();
+            // One that panics chose nothing.
+            let ask = std::panic::AssertUnwindSafe(move || ask(dialog));
+            let chosen = std::panic::catch_unwind(ask).unwrap_or_default();
+            // Nobody is as fast as that: there was nothing to choose in.
+            let none = chosen.is_none() && since.elapsed() < Duration::from_millis(50);
+            let given_up = asking.given_up();
+            drop((asking, quiet));
+            (chosen.filter(|_| !given_up), none && cfg!(target_os = "linux"))
+        };
+        let then = move |(chosen, none): (Option<T>, bool), send: &(dyn Fn(Msg) + Sync)| {
+            if none {
+                send(Msg::NoDialog);
+            }
+            then(chosen, send);
+        };
+        // macOS wants its dialogs on the main thread.
+        if cfg!(target_os = "macos") {
+            let chosen = ask();
+            self.spawn(move |send| then(chosen, send));
+        } else {
+            self.spawn(move |send| then(ask(), send));
+        }
     }
 
     /// Have something made, without a card that says so.
@@ -708,12 +820,15 @@ pub fn open_job(
     options: tsio::OpenOptions,
     progress: Arc<tsio::Progress>,
 ) {
-    jobs.spawn(move |send| {
-        let open = || tsio::open_watched(&path, &options, &progress).map_err(quoted);
-        // A panic is a bug, but must not leave the file "opening" for ever.
-        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open))
-            .unwrap_or_else(|_| Err(tr!("chrome-file-bug").to_owned()));
-        let handle = match opened {
+    // Once it is open it is only not known what is in it.
+    let there = Arc::new(AtomicBool::new(false));
+    let opened = there.clone();
+    let failed = move |why: String, send: &dyn Fn(Msg)| match opened.load(Ordering::SeqCst) {
+        true => send(Msg::Loaded { file, errors: vec![why] }),
+        false => send(Msg::Opened { file, result: Err(why) }),
+    };
+    jobs.spawn_or(failed, move |send| {
+        let handle = match tsio::open_watched(&path, &options, &progress).map_err(quoted) {
             Ok(h) => h,
             Err(e) => {
                 send(Msg::Opened { file, result: Err(e) });
@@ -732,6 +847,7 @@ pub fn open_job(
             file,
             result: Ok(Opened { handle: handle.clone(), embedded_dbcs, has_can }),
         });
+        there.store(true, Ordering::SeqCst);
         if small {
             let errors = handle
                 .load_all()
@@ -756,8 +872,17 @@ pub fn series_job(
     file: FileId,
     wanted: Vec<(SeriesId, u64)>,
 ) {
-    jobs.spawn(move |send| {
-        let stamps: HashMap<SeriesId, u64> = wanted.iter().copied().collect();
+    // Those that nothing was said of yet.
+    let stamps: HashMap<SeriesId, u64> = wanted.iter().copied().collect();
+    let left = Arc::new(Mutex::new(stamps.clone()));
+    let open = left.clone();
+    let failed = move |why: String, send: &dyn Fn(Msg)| {
+        for (&id, &stamp) in open.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let key = SeriesKey { file, series: id };
+            send(Msg::Series { key, stamp, result: Err(why.clone()) });
+        }
+    };
+    jobs.spawn_or(failed, move |send| {
         let mut ids: Vec<SeriesId> = wanted.iter().map(|(id, _)| *id).collect();
         let mut there: HashSet<SeriesId> = ids.iter().copied().collect();
         // The series that are their x as well (an MDF master channel, an index): read in the same
@@ -811,6 +936,7 @@ pub fn series_job(
                 if let Some(of) = result.as_ref().ok().filter(|of| !of.in_order()) {
                     out_of_order.lock().unwrap_or_else(|e| e.into_inner()).push(of.clone());
                 }
+                left.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 send(Msg::Series { key, stamp, result });
             });
         });
@@ -845,6 +971,10 @@ fn prepare(handle: &DatasetHandle, id: SeriesId) -> Result<Arc<Prepared>, String
         return Err(tr!("plots-no-values", dtype = values.dtype().to_string()));
     }
     let time = handle.time_of(id).map_err(quoted)?;
+    // Those of a series are looked up by the number of the sample.
+    if time.len() != values.len() as u64 {
+        return Err(tr!("plots-times-differ", values = values.len(), times = time.len()));
+    }
     // Reckoned when they were read.
     let stats = handle.stats(id).or_else(|| values.stats());
     let ds = handle.dataset();
@@ -870,7 +1000,10 @@ fn without_empty(values: Arc<Values>, time: TimeData) -> (Arc<Values>, TimeData)
 
 /// Read what a file says about one of its groups or series.
 pub fn attributes_job(jobs: &Jobs, handle: Arc<DatasetHandle>, file: FileId, of: Item) {
-    jobs.spawn(move |send| {
+    let failed = move |why, send: &dyn Fn(Msg)| {
+        send(Msg::Attributes { file, of, result: Err(why) });
+    };
+    jobs.spawn_or(failed, move |send| {
         let result = handle.metadata(of).map(Option::unwrap_or_default).map_err(quoted);
         send(Msg::Attributes { file, of, result });
     });
@@ -884,11 +1017,15 @@ pub fn dbc_job(
     name: String,
     source: DbcSource,
 ) {
-    jobs.spawn(move |send| {
+    let called = name.clone();
+    let failed = move |why, send: &dyn Fn(Msg)| {
+        send(Msg::Dbc { file, name: called, result: Err(why) });
+    };
+    jobs.spawn_or(failed, move |send| {
         let result = (|| {
             let bytes = match source {
                 DbcSource::Path(p) => {
-                    std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?
+                    read_whole(&p, DBC_MOST).map_err(|e| format!("{}: {e}", p.display()))?
                 }
                 DbcSource::Bytes(b) => b.as_ref().clone(),
             };
@@ -899,24 +1036,26 @@ pub fn dbc_job(
     });
 }
 
+/// A DBC file is text about messages: the largest there are have some megabytes.
+const DBC_MOST: u64 = 256 << 20;
+
 #[derive(Clone)]
 pub enum DbcSource {
     Path(PathBuf),
     Bytes(Arc<Vec<u8>>),
 }
 
-/// Ask for files in the system dialog without stopping the UI where the platform allows.
+/// Ask for files in the system's dialog.
 pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
     let start = start.map(Path::to_path_buf);
-    let ask = move || {
-        let mut dialog = rfd::FileDialog::new();
+    let ask = move |mut dialog: rfd::FileDialog| {
         if let Some(dir) = &start {
             dialog = dialog.set_directory(dir);
         }
         dialog = dialog.set_title(purpose.title());
         let all = |d: rfd::FileDialog| d.add_filter(tr!("chrome-filter-all"), &["*"]);
-        let one = |picked: Option<PathBuf>| picked.into_iter().collect();
-        let paths = match purpose {
+        let one = |picked: Option<PathBuf>| picked.map(|path| vec![path]);
+        match purpose {
             Pick::Open => {
                 let formats = [
                     "mf4", "MF4", "mdf", "MDF", "dat", "rsp", "tim", "drv", "rpc", "rpc3",
@@ -924,7 +1063,7 @@ pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
                     "tsv", "TSV", "tab",
                 ];
                 let dialog = all(dialog.add_filter(tr!("chrome-filter-data"), &formats));
-                dialog.pick_files().unwrap_or_default()
+                dialog.pick_files()
             }
             Pick::Dbc(_) | Pick::DbcAll => {
                 one(all(dialog.add_filter("DBC files", &["dbc", "DBC"])).pick_file())
@@ -942,16 +1081,11 @@ pub fn pick_job(jobs: &Jobs, purpose: Pick, start: Option<&Path>) {
             }
             Pick::Interpreter => one(dialog.pick_file()),
             Pick::Environment | Pick::Scripts => one(dialog.pick_folder()),
-        };
-        Msg::Picked { paths, purpose }
+        }
     };
-    // macOS wants its dialogs on the main thread.
-    if cfg!(target_os = "macos") {
-        let msg = ask();
-        jobs.spawn(move |send| send(msg));
-    } else {
-        jobs.spawn(move |send| send(ask()));
-    }
+    jobs.ask(ask, move |paths, send| {
+        send(Msg::Picked { paths: paths.unwrap_or_default(), purpose });
+    });
 }
 
 #[cfg(test)]
@@ -961,6 +1095,18 @@ mod tests {
     fn prepared(time: TimeData, n: usize) -> Prepared {
         let data = tsmodel::Data::I32((0..n as i32).collect());
         Prepared::new(Arc::new(tsmodel::Values::from(data)), time)
+    }
+
+    #[test]
+    fn a_file_is_read_whole_as_far_as_that_is_sensible() {
+        let path = std::env::temp_dir().join(format!("multi-viewer whole {}", std::process::id()));
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(read_whole(&path, 4).unwrap(), b"abcd");
+        assert!(read_whole(&path, 3).is_err());
+        assert!(read_whole(&std::env::temp_dir(), 100).is_err());
+        #[cfg(unix)]
+        assert!(read_whole(Path::new("/dev/zero"), 100).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -981,6 +1127,62 @@ mod tests {
         assert_eq!(p.within(0.2, 0.3), Some(3..3));
         let p = prepared(TimeData::Explicit(F64s::from(vec![0.0, 2.0, 1.0])), 3);
         assert_eq!(p.within(0.0, 1.0), None, "x out of order cannot be halved");
+    }
+
+    /// A job that fails, by a panic or since there is no thread for it, still says so.
+    #[test]
+    fn what_waits_for_a_job_that_panics_is_told() {
+        let jobs = Jobs::default();
+        let failed = |why, send: &dyn Fn(Msg)| {
+            send(Msg::Loaded { file: 7, errors: vec![why] });
+        };
+        jobs.spawn_or(failed, |_| panic!("a job that fails"));
+        let since = std::time::Instant::now();
+        let mut said = Vec::new();
+        while said.is_empty() || jobs.busy() > 0 {
+            said.extend(jobs.poll());
+            assert!(since.elapsed() < Duration::from_secs(20));
+        }
+        assert!(matches!(&said[..], [Msg::Loaded { file: 7, errors }] if errors.len() == 1));
+    }
+
+    /// What a file says of its series is not always so.
+    #[test]
+    fn a_series_with_more_values_than_times_is_an_error() {
+        struct Damaged;
+        impl tsmodel::Source for Damaged {
+            fn read_series(
+                &self,
+                _: &dyn tsmodel::Context,
+                _: SeriesId,
+                _: Option<std::ops::Range<u64>>,
+            ) -> tsmodel::Result<Values> {
+                Ok(Values::from(tsmodel::Data::F64(vec![1.0; 9])))
+            }
+
+            fn read_time(
+                &self,
+                _: &dyn tsmodel::Context,
+                _: TimeBaseId,
+                _: Option<std::ops::Range<u64>>,
+            ) -> tsmodel::Result<Vec<f64>> {
+                Ok(vec![0.0, 1.0])
+            }
+        }
+        let mut ds = Dataset::new(tsmodel::Origin {
+            path: "damaged".into(),
+            format: "damaged".into(),
+            format_version: None,
+            size: 0,
+            modified: None,
+        });
+        let mut base = tsmodel::TimeBase::index(TimeBaseId(0), "t", 2, "");
+        base.kind = TimeKind::Source;
+        let base = ds.add_time_base(base);
+        let of = tsmodel::SeriesInfo::new(SeriesId(0), "a", tsmodel::DType::F64, 9, base);
+        let id = ds.add_series(of);
+        let failed = prepare(&DatasetHandle::new(ds, Arc::new(Damaged)), id);
+        assert!(failed.is_err_and(|why| why.contains('9') && why.contains('2')));
     }
 
     #[test]

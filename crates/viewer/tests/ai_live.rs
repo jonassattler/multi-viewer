@@ -96,7 +96,11 @@ impl Live {
             ..AiSettings::default()
         };
         let python = var("MULTI_VIEWER_PYTHON");
-        let post = PostSettings { python, folder: folder.join("scripts").display().to_string() };
+        let post = PostSettings {
+            python,
+            folder: folder.join("scripts").display().to_string(),
+            ..Default::default()
+        };
         post::add_standard(&post.folder()).unwrap();
         let mut app = App::new();
         app.set_settings(Settings { post, ai, chat_open: true, ..Settings::default() });

@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hdf5_pure::{FormatError, MetadataBytes};
-use memmap2::Mmap;
 use tsmodel::{Error, Result};
 
 use super::err;
@@ -14,7 +13,7 @@ use super::err;
 /// The file, mapped into memory: the structure of it is read where it lies, from every
 /// thread at once.
 #[derive(Clone)]
-pub struct Mapped(Arc<Mmap>);
+pub struct Mapped(Arc<mapped::Mapped>);
 
 thread_local! {
     /// Where the first read of this thread was since it was last set to None.
@@ -25,10 +24,12 @@ thread_local! {
 
 impl Mapped {
     fn open(path: &Path) -> Result<Mapped> {
-        let file = std::fs::File::open(path)?;
-        // SAFETY: as for the other formats: the map is only read, and a file that another
-        // program shortens meanwhile is not something this one can guard against.
-        Ok(Mapped(Arc::new(unsafe { Mmap::map(&file)? })))
+        Ok(Mapped(Arc::new(mapped::Mapped::open(path)?)))
+    }
+
+    /// As [`tsmodel::Source::check`].
+    pub fn check(&self) -> Result<()> {
+        Ok(self.0.check()?)
     }
 
     pub fn size(&self) -> u64 {
@@ -144,6 +145,12 @@ impl Files {
         // A file that is not a plain one would not be read but waited for.
         let found = candidates(from, name).into_iter().find(|p| p.is_file());
         places.entry(key).or_insert(found).clone()
+    }
+
+    /// Whether what was read of any of them was in it.
+    pub fn check(&self) -> Result<()> {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.values().flatten().try_for_each(|file| file.bytes.check())
     }
 
     /// The file that `from` calls `name`, where it is there and is an HDF5 file.

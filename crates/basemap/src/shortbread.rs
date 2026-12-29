@@ -114,7 +114,7 @@ impl<'a> Said<'a> {
 }
 
 /// A tile out of what it is packed in, if it is.
-fn unpack(tile: &[u8]) -> Result<Bytes, String> {
+pub(crate) fn unpack(tile: &[u8]) -> Result<Bytes, String> {
     if !tile.starts_with(&[0x1f, 0x8b]) {
         return Ok(Bytes::copy_from_slice(tile));
     }

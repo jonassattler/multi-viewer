@@ -64,6 +64,8 @@ pub struct Last {
 pub struct Geom {
     pub python: Rect,
     pub folder: Rect,
+    /// How long a script may take.
+    pub limit: Rect,
     /// What starts the Python that is in force again, and what reads the scripts again.
     pub restart: Rect,
     pub reload: Rect,
@@ -138,7 +140,7 @@ pub fn kind_heading(ui: &mut Ui, kind: ScriptKind) {
 /// where they would have to be.
 fn no_scripts(app: &App, source: MadeOf) -> String {
     let holds = source.series().and_then(|key| app.info(key)).map(|s| ValueKind::of(s.dtype));
-    if app.post.scripts().is_empty() {
+    if app.post.saved().next().is_none() {
         let folders = ScriptKind::ALL.map(ScriptKind::folder);
         let [first @ .., last] = &folders;
         tr!("post-none", folders = first.join(", "), last = last)
@@ -153,7 +155,7 @@ fn no_scripts(app: &App, source: MadeOf) -> String {
 /// The same where only those of a category are asked for.
 pub(super) fn none_of(app: &App, source: MadeOf, only: Option<ScriptKind>) -> String {
     match only {
-        Some(kind) if app.post.scripts().iter().all(|s| s.kind != kind) => {
+        Some(kind) if app.post.saved().all(|s| s.kind != kind) => {
             tr!("post-none-in", folder = kind.folder())
         }
         _ => no_scripts(app, source),
@@ -530,6 +532,10 @@ fn step_of([e0, e1]: [f64; 2], width: f32) -> f64 {
 
 /// Times that a slider has them at, on the next steps, but for the ends of all there is.
 fn on_steps(moved: Moved, [a, b]: [f64; 2], [e0, e1]: [f64; 2], step: f64) -> [f64; 2] {
+    // The ends are too close to one another, or too far apart, for a number to say by how much.
+    if !(step > 0.0 && step.is_finite()) {
+        return [a, b];
+    }
     let near = |t: f64| {
         // Written with its decimals, or there would be some that nobody set.
         let decimals = (-step.log10()).round().max(0.0) as usize;
@@ -864,6 +870,8 @@ pub fn field(
 pub struct Draft {
     pub python: String,
     pub folder: String,
+    /// How many minutes a script may take, 0 for no limit.
+    pub limit: f64,
     /// The Python last asked what it is, and what it said.
     asked: Option<String>,
     pub answer: Option<Result<Hello, Failure>>,
@@ -903,6 +911,7 @@ impl Draft {
         Draft {
             python: s.python.clone(),
             folder: s.folder.clone(),
+            limit: f64::from(s.limit) / 60.0,
             asked: None,
             answer: None,
             stopper: Stopper::default(),
@@ -991,6 +1000,7 @@ impl Draft {
         PostSettings {
             python: self.python.trim().to_owned(),
             folder: self.folder.trim().to_owned(),
+            limit: (self.limit * 60.0).round() as u32,
         }
     }
 
@@ -1034,7 +1044,10 @@ const BUTTON_W: f32 = 128.0;
 /// The scripts, and what is seen of the one that is picked: how tall at the least and at the most,
 /// and how much of the window's height the rest of the dialog needs.
 const BODY_H: std::ops::RangeInclusive<f32> = 160.0..=400.0;
-const REST_H: f32 = 504.0;
+const REST_H: f32 = 504.0 + 4.0 + LIMIT_H + 4.0;
+/// The field of the time limit, and the most minutes there can be in it.
+const LIMIT_H: f32 = 24.0;
+const LIMIT_MOST: f64 = 24.0 * 60.0;
 /// Of that, what is said of the folder: only in a window that is at least so tall.
 const WHAT_H: f32 = 44.0;
 const ROOMY: f32 = 720.0;
@@ -1048,6 +1061,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     let mut geom = Geom {
         python: Rect::NOTHING,
         folder: Rect::NOTHING,
+        limit: Rect::NOTHING,
         restart: Rect::NOTHING,
         reload: Rect::NOTHING,
         list: browse::Drawn::default(),
@@ -1087,7 +1101,7 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             }
             // What is done with the Python and the scripts that are in force: at once, and not with
             // what is written here.
-            let in_force = draft.settings() == app.settings.post;
+            let in_force = draft.settings().same_scripts(&app.settings.post);
             let ((), restart) = beside(ui, tr!("post-restart"), in_force, |ui| {
                 says_python(ui, draft.answer.as_ref());
             });
@@ -1096,6 +1110,8 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
             if restart.hint_disabled(tr!("post-not-in-force")).clicked() {
                 app.act(Action::RestartPython);
             }
+            ui.add_space(4.0);
+            geom.limit = limit(ui, &mut draft.limit);
 
             ui.add_space(8.0);
             ui.label(carbon::key(ui, tr!("post-folder")));
@@ -1184,6 +1200,31 @@ pub fn dialog(ctx: &egui::Context, app: &mut App) {
     }
 }
 
+/// How long a script may take, in minutes: its field.
+fn limit(ui: &mut Ui, minutes: &mut f64) -> Rect {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        ui.label(carbon::key(ui, tr!("post-limit"))).hint(tr!("post-limit.hint"));
+        let unit = if *minutes > 0.0 { " min" } else { "" };
+        let value = carbon::number(minutes)
+            .range(0.0..=LIMIT_MOST)
+            .speed(0.1)
+            .max_decimals(2)
+            .suffix(unit)
+            .custom_formatter(|minutes, _| match minutes > 0.0 {
+                true => {
+                    let text = egui::emath::format_with_decimals_in_range(minutes, 0..=2);
+                    crate::i18n::localised(text)
+                }
+                false => tr!("post-limit-none").to_owned(),
+            })
+            .update_while_editing(false);
+        let field = carbon::number_field(ui, vec2(BUTTON_W, LIMIT_H), value);
+        field.hint(tr!("post-limit.hint")).rect
+    })
+    .inner
+}
+
 /// Something with a button at its right, in one line.
 fn beside<R>(
     ui: &mut Ui,
@@ -1194,7 +1235,7 @@ fn beside<R>(
     let button = Button::ghost(button).size(Size::Xs);
     let wide = button.least_width(ui);
     ui.horizontal(|ui| {
-        let room = vec2(ui.available_width() - wide - 8.0, 24.0);
+        let room = vec2((ui.available_width() - wide - 8.0).max(0.0), 24.0);
         let layout = egui::Layout::left_to_right(egui::Align::Center);
         let out = ui.allocate_ui_with_layout(room, layout, |ui| {
             ui.set_min_size(room);
@@ -1392,4 +1433,18 @@ fn says_python(ui: &mut Ui, answer: Option<&Result<Hello, Failure>>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_with_nothing_between_them_have_no_steps_to_be_on() {
+        let whole = [0.0, 5e-324];
+        let step = step_of(whole, 300.0);
+        assert_eq!(on_steps(Moved::Start, whole, whole, step), whole);
+        let whole = [-1.7e308, 1.7e308];
+        assert_eq!(on_steps(Moved::End, whole, whole, step_of(whole, 300.0)), whole);
+    }
 }

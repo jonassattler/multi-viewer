@@ -84,12 +84,14 @@ impl Stream {
                 Ok(Chunk::Borrowed(slice(&src.file, offset, f.len, "data block")?))
             }
             FragKind::Zipped { offset, zlen, zip, param } => {
-                if let Some(hit) = src.cache.lock().map_err(|_| poisoned())?.map.get(&offset) {
+                if let Some(hit) =
+                    src.cache.lock().unwrap_or_else(|e| e.into_inner()).map.get(&offset)
+                {
                     return Ok(Chunk::Shared(hit.clone()));
                 }
                 let zipped = slice(&src.file, offset, zlen, "compressed data block")?;
                 let data = Arc::new(inflate(zipped, zip, param, f.len)?);
-                let mut cache = src.cache.lock().map_err(|_| poisoned())?;
+                let mut cache = src.cache.lock().unwrap_or_else(|e| e.into_inner());
                 // Another thread may have been unpacking the same block meanwhile: counted twice,
                 // its bytes would never be given back.
                 if data.len() <= ZCACHE_BUDGET / 4 && !cache.map.contains_key(&offset) {
@@ -107,10 +109,6 @@ impl Stream {
             }
         }
     }
-}
-
-fn poisoned() -> Error {
-    Error::Format("a reader thread panicked while holding the block cache".into())
 }
 
 pub(crate) enum Chunk<'a> {
@@ -283,7 +281,7 @@ pub(crate) fn v4_streams(
             let mut c = Cursor::new(data, "LD block");
             let _flags = c.u32()?;
             let count = c.u32()? as usize;
-            let rest = &links[1..];
+            let rest = links.get(1..).unwrap_or(&[]);
             let (values, invals) = if rest.len() >= 2 * count {
                 (&rest[..count], Some(&rest[count..2 * count]))
             } else {
@@ -297,7 +295,7 @@ pub(crate) fn v4_streams(
                     b.add(v, &mut inval, 0)?;
                 }
             }
-            next = links[0];
+            next = links.first().copied().unwrap_or(0);
         }
         if !inval.frags.is_empty() {
             s.inval = Some(inval);

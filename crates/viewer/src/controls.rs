@@ -666,10 +666,11 @@ pub fn window(
                 (Tab::Geospatial, tr!("chrome-tab-map")),
             ];
             geom.tabs = carbon::tabs(ui, &mut showing.tab, &tabs);
-            let room = ui.ctx().content_rect().height();
+            // As far as the window has any.
+            let room = (ui.ctx().content_rect().height() - AROUND).max(0.0);
             if showing.tab == Tab::Geospatial {
                 ui.scope(|ui| {
-                    ui.set_min_height(showing.height.min(room - AROUND + 4.0 * ROW_H));
+                    ui.set_min_height(showing.height.min(room + 4.0 * ROW_H));
                     of_map(ui, draft, geom);
                 });
                 return;

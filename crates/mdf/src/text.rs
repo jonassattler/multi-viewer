@@ -252,7 +252,8 @@ fn unescape(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(end) = rest.find(';').filter(|&e| e <= 12) else {
+        // None is longer. Looking further each time would take for ever in a text full of `&`.
+        let Some(end) = rest.bytes().take(13).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;

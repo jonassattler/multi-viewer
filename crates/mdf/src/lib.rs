@@ -89,6 +89,12 @@ pub struct Mdf {
     state: Vec<OnceLock<std::result::Result<Arc<DgState>, String>>>,
 }
 
+/// The most records of a group that has no bytes for them.
+const MAX_WITHOUT_BYTES: u64 = 1 << 28;
+
+/// Attachments that are larger are not read.
+const MAX_ATTACHMENT: u64 = 1 << 30;
+
 struct DgState {
     streams: Streams,
     index: Option<DgIndex>,
@@ -108,13 +114,19 @@ impl std::fmt::Debug for Mdf {
 impl Mdf {
     pub fn open(path: impl AsRef<Path>) -> Result<Mdf> {
         let path = path.as_ref();
-        let file = std::fs::File::open(path)?;
-        // SAFETY: the map is read-only. Another process truncating the file while it is mapped
-        // would fault; that is the accepted cost of not reading gigabytes up front.
-        let map = unsafe { memmap2::Mmap::map(&file)? };
-        let mut mdf = Mdf::from_storage(FileBytes::Map(map))?;
+        let mut mdf = Mdf::from_storage(FileBytes::Map(mapped::Mapped::open(path)?))?;
         mdf.path = Some(path.to_path_buf());
+        mdf.check()?;
         Ok(mdf)
+    }
+
+    /// Whether the file is still there as it was when it was opened: what was read of one that
+    /// another program has made shorter since is not what was in it.
+    pub fn check(&self) -> Result<()> {
+        match &self.src.file {
+            FileBytes::Map(map) => Ok(map.check()?),
+            FileBytes::Owned(_) => Ok(()),
+        }
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Mdf> {
@@ -156,6 +168,17 @@ impl Mdf {
             _ => return Err(Error::Unsupported(format!("MDF version {ver_text:?}"))),
         };
         let mut warnings = parsed.warnings;
+        let mut groups = parsed.groups;
+        for (g, group) in groups.iter_mut().enumerate() {
+            // Where there is nothing of a record in the file, that cannot say how many there are.
+            if group.layout.data_bytes == 0 && group.cycles > MAX_WITHOUT_BYTES {
+                warnings.push(format!(
+                    "group {g}: {} records are stated, of which nothing is stored; only the first {MAX_WITHOUT_BYTES} are there",
+                    group.cycles
+                ));
+                group.cycles = MAX_WITHOUT_BYTES;
+            }
+        }
         if let Some(u) = unfinalized {
             warnings.push(format!(
                 "the file was not finalised (flags {:#06x}, custom {:#06x}); counts are recomputed from the data",
@@ -170,7 +193,7 @@ impl Mdf {
             program,
             unfinalized,
             header: parsed.header,
-            groups: parsed.groups,
+            groups,
             dgs: parsed.dgs,
             attachments: parsed.attachments,
             events: parsed.events,
@@ -272,7 +295,7 @@ impl Mdf {
             if at.compressed {
                 let mut out = Vec::new();
                 flate2::read::ZlibDecoder::new(bytes)
-                    .take(at.original_size.min(1 << 32) + 1)
+                    .take(at.original_size.min(MAX_ATTACHMENT) + 1)
                     .read_to_end(&mut out)?;
                 return Ok(out);
             }
@@ -284,7 +307,14 @@ impl Mdf {
             (Some(own), true) => own.parent().unwrap_or(Path::new(".")).join(p),
             _ => p.to_path_buf(),
         };
-        Ok(std::fs::read(full)?)
+        // It may be anything by that name: a device that never ends, or a pipe nobody writes to.
+        let is = std::fs::metadata(&full)?;
+        if !is.is_file() || is.len() > MAX_ATTACHMENT {
+            return Err(Error::Format(format!("{} is no attachment", full.display())));
+        }
+        let mut out = Vec::new();
+        std::fs::File::open(full)?.take(MAX_ATTACHMENT).read_to_end(&mut out)?;
+        Ok(out)
     }
 
     fn group(&self, g: usize) -> Result<&Group> {
@@ -551,9 +581,10 @@ impl Mdf {
                 let mut r = Reader::new(&streams.data, &self.src);
                 let n = offsets.len();
                 let mut items = Vec::with_capacity(n);
+                let mut left = most_of(streams.data.len);
                 for (i, &off) in offsets.iter().enumerate() {
                     match data::read_sd_value(&mut r, off) {
-                        Ok(b) => items.push(b.into_owned()),
+                        Ok(b) => items.push(count_in(&mut left, ch, &b)?),
                         Err(_) => {
                             items.push(Vec::new());
                             mark(invalid, i, n);
@@ -571,9 +602,12 @@ impl Mdf {
                 let mut r = Reader::new(&st.streams.data, &self.src);
                 let n = offsets.len();
                 let mut items = Vec::with_capacity(n);
+                let mut left = most_of(st.streams.data.len);
                 for (i, &off) in offsets.iter().enumerate() {
                     match recs.and_then(|v| v.find(off)) {
-                        Some((pos, len)) => items.push(r.get(pos, len as usize)?.to_vec()),
+                        Some((pos, len)) => {
+                            items.push(count_in(&mut left, ch, r.get(pos, len as usize)?)?);
+                        }
                         None => {
                             items.push(Vec::new());
                             mark(invalid, i, n);
@@ -607,12 +641,13 @@ impl Mdf {
                         bytes_ch.data_type = DataType::Bytes;
                         bytes_ch.storage = Storage::Record;
                         let plan = Plan::for_channel(&bytes_ch, grp.record_size(), None)?;
-                        let decode::Values::Bytes { width, data } =
-                            self.reread(grp, &plan, range, st)?
-                        else {
-                            unreachable!("byte plans fill Bytes")
-                        };
-                        data.chunks(width.max(1)).map(<[u8]>::to_vec).collect()
+                        match self.reread(grp, &plan, range, st)? {
+                            decode::Values::Bytes { width, data } => {
+                                data.chunks(width.max(1)).map(<[u8]>::to_vec).collect()
+                            }
+                            // Shorter than a byte: there is nothing in it.
+                            other => vec![Vec::new(); other.len()],
+                        }
                     }
                     other => return Ok(other),
                 };
@@ -644,13 +679,20 @@ impl Mdf {
             .index
             .as_ref()
             .map(|idx| idx.records.get(&grp.record_id).map(Vec::as_slice).unwrap_or(&[]));
-        let stride = self.stride(grp);
+        // By columns the invalidation bytes are somewhere else, and nothing that is read here is
+        // in them.
+        let (stride, skip, len) = match st.streams.column {
+            true => (grp.layout.data_bytes as u64, 0, grp.layout.data_bytes as usize),
+            false => (self.stride(grp), grp.layout.rec_id_size as u64, grp.record_size()),
+        };
+        let mut record = vec![0; grp.record_size()];
         for k in range.clone() {
             let pos = match positions {
                 Some(p) => p[k as usize],
-                None => k * stride + grp.layout.rec_id_size as u64,
+                None => k * stride + skip,
             };
-            plan.push(reader.get(pos, grp.record_size())?, k, &mut sink);
+            record[..len].copy_from_slice(reader.get(pos, len)?);
+            plan.push(&record, k, &mut sink);
         }
         Ok(sink)
     }
@@ -690,6 +732,19 @@ impl Mdf {
             })
             .collect()
     }
+}
+
+/// How many bytes the values of a channel can have together that are in `len` bytes. Several may be
+/// the same bytes, but in a damaged file that can be all of them, and those very long.
+fn most_of(len: u64) -> u64 {
+    len.max(1 << 29)
+}
+
+fn count_in(left: &mut u64, ch: &Channel, value: &[u8]) -> Result<Vec<u8>> {
+    *left = left.checked_sub(value.len() as u64).ok_or_else(|| {
+        Error::Format(format!("the values of channel {:?} are longer than the file", ch.name))
+    })?;
+    Ok(value.to_vec())
 }
 
 /// Bytes covered by a composed channel (structure or array), read as one byte value.

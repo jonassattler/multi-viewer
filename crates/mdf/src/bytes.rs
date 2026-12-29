@@ -6,7 +6,7 @@ use crate::{Error, Result};
 
 /// The bytes of an opened file: memory-mapped, or owned when read from memory.
 pub(crate) enum FileBytes {
-    Map(memmap2::Mmap),
+    Map(mapped::Mapped),
     Owned(Vec<u8>),
 }
 

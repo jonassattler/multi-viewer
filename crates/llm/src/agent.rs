@@ -5,6 +5,7 @@
 //! the calls with [`Agent::answer`], in their own time: a person may have to allow one first.
 
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -427,7 +428,16 @@ impl Agent {
         };
         self.at = At::Replying(Running { stopper, from, text: String::new(), to });
         let thread = std::thread::Builder::new().name("llm".to_owned());
-        if let Err(e) = thread.spawn(move || job.run()) {
+        let (says, wake) = (job.to.clone(), job.wake.clone());
+        let work = move || {
+            // A panic is a bug, and must not leave anybody waiting for a reply for ever.
+            if catch_unwind(AssertUnwindSafe(|| job.run())).is_err() {
+                let error = Error::Broken("something failed that should not (a bug)".to_owned());
+                let _ = says.send(Said::Done(Err(error)));
+                wake();
+            }
+        };
+        if let Err(e) = thread.spawn(work) {
             if self.is_aside() {
                 return self.unask();
             }

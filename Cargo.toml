@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tsmodel", "crates/rpc3", "crates/mdf", "crates/dbc", "crates/tsio", "crates/basemap", "crates/llm", "crates/viewer"]
+members = ["crates/tsmodel", "crates/mapped", "crates/rpc3", "crates/mdf", "crates/dbc", "crates/tsio", "crates/basemap", "crates/llm", "crates/viewer"]
 
 [workspace.package]
 version = "0.14.0"
@@ -13,6 +13,7 @@ publish = false
 
 [workspace.dependencies]
 tsmodel = { path = "crates/tsmodel" }
+mapped = { path = "crates/mapped" }
 rpc3 = { path = "crates/rpc3" }
 mdf = { path = "crates/mdf" }
 dbc = { path = "crates/dbc" }

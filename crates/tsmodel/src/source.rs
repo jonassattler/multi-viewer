@@ -114,4 +114,10 @@ pub trait Source: Send + Sync {
         let _ = (ctx, of);
         Ok(None)
     }
+
+    /// Whether what was read until now was in the file: an error where another program has made it
+    /// shorter since it was opened. It is asked for after everything that is read.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
 }

@@ -18,7 +18,7 @@ use super::chat::{Chat, Decision, Did, Entry, Note, Question, Stage, ASK};
 use super::settings::Server;
 use super::tools::{code::WRITE_SCRIPT, Kind};
 use super::undo::Can;
-use super::{markdown, setup, Act, AiSettings, Link, Renaming, Saving};
+use super::{markdown, setup, Act, AiSettings, Link, Renaming};
 use crate::analysis::tabs::select_all;
 use crate::app::{Action, App};
 use crate::carbon::{self, Button, Dropdown, Hint, Icon, Severity, Size};
@@ -64,10 +64,8 @@ pub struct Drawn {
     pub undo: Vec<(usize, Rect)>,
     /// The button that takes back more than was asked for, and the one that does not.
     pub sure: Option<[Rect; 2]>,
-    /// "Save to Scripts…" of the drafts, by the entry that wrote each.
-    pub save_as: Vec<(usize, Rect)>,
-    /// What is entered for one: its name, its folder, "Save" and "Cancel".
-    pub saving: Option<[Rect; 4]>,
+    /// "Save to Scripts" of the drafts, by the entry that wrote each.
+    pub save: Vec<(usize, Rect)>,
     /// How far something is drawn over the right edge.
     pub over: f32,
 }
@@ -379,7 +377,7 @@ fn entries(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
     area.show_viewport(ui, |ui, seen| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // Beside the scroll bar, not under it.
-        ui.set_max_width(ui.available_width() - 6.0);
+        ui.set_max_width((ui.available_width() - 6.0).max(0.0));
         let (width, top) = (ui.available_width(), ui.cursor().top());
         app.ai.heights.truncate(chat.entries.len());
         ui.add_space(12.0);
@@ -391,10 +389,8 @@ fn entries(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
             let undo = undo.and_then(|at| Some((at, chat.turns.can(at)?)));
             let asks = undo.is_some_and(|(at, _)| chat.undoes == Some(at));
             let draft = chat.unsaved(i);
-            let saving = app.ai.saving.clone().filter(|s| s.entry == i && draft.is_some());
             let under = (undo.map(|(_, can)| can as u8), asks, draft.is_some());
-            let form = saving.as_ref().map(|s| s.wrong.as_ref().map_or(0, String::len));
-            let is = stamp(entry, width, (under, form));
+            let is = stamp(entry, width, under);
             let from = ui.cursor().top();
             // What is out of sight only takes its room: a long chat costs no more than a short one.
             if let Some((tall, _)) = app.ai.heights.get(i).filter(|(_, was)| *was == is) {
@@ -409,10 +405,8 @@ fn entries(ui: &mut Ui, app: &mut App, drawn: &mut Drawn) {
                 ui.set_width(width);
                 let last = i + 1 == chat.entries.len();
                 self::entry(ui, app, &chat, entry, last, &mut acts, drawn);
-                match saving {
-                    Some(saving) => app.ai.saving = Some(save(ui, app, saving, &mut acts, drawn)),
-                    None if draft.is_some() => save_as(ui, i, &mut acts, drawn),
-                    None => {}
+                if draft.is_some() {
+                    save(ui, i, &mut acts, drawn);
                 }
                 if let Some((at, can)) = undo {
                     self::undo(ui, at, can, asks, &mut acts, drawn);
@@ -702,7 +696,13 @@ fn shown(ui: &mut Ui, png: &[u8]) {
     let id = egui::Id::unique(("picture of the chat", png.as_ptr() as usize, png.len()));
     let kept: Option<egui::TextureHandle> = ui.data(|d| d.get_temp(id));
     let texture = kept.or_else(|| {
-        let image = image::load_from_memory(png).ok()?.into_rgba8();
+        let mut image = image::load_from_memory(png).ok()?;
+        // A script can make one of any size, and the graphics card takes none that is larger.
+        let most = ui.input(|i| i.max_texture_side).try_into().unwrap_or(u32::MAX);
+        if image.width().max(image.height()) > most {
+            image = image.thumbnail(most, most);
+        }
+        let image = image.into_rgba8();
         let size = [image.width() as usize, image.height() as usize];
         let image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
         let texture = ui.ctx().load_texture("picture of the chat", image, Default::default());
@@ -830,85 +830,18 @@ fn asked(ui: &mut Ui, app: &App, question: &Question, acts: &mut Vec<Act>, drawn
 }
 
 /// What the AI wrote is a draft, until the user has it among their scripts.
-fn save_as(ui: &mut Ui, entry: usize, acts: &mut Vec<Act>, drawn: &mut Drawn) {
+fn save(ui: &mut Ui, entry: usize, acts: &mut Vec<Act>, drawn: &mut Drawn) {
     ui.horizontal(|ui| {
         ui.add_space(16.0);
         let button = Button::ghost(tr!("ai-save-script")).size(Size::Sm).icon(Icon::Save);
         let hint = tr!("ai-save-script.hint");
         let button = ui.add(button).hint(hint);
         if button.clicked() {
-            acts.push(Act::SaveAs(Some(entry)));
+            acts.push(Act::Save(entry));
         }
-        drawn.save_as.push((entry, button.rect));
+        drawn.save.push((entry, button.rect));
     });
     ui.add_space(4.0);
-}
-
-/// Where the draft is to be saved. What is entered then.
-fn save(
-    ui: &mut Ui,
-    app: &App,
-    mut saving: Saving,
-    acts: &mut Vec<Act>,
-    drawn: &mut Drawn,
-) -> Saving {
-    let kind = crate::post::bare(&saving.draft).split('/').next().unwrap_or_default().to_owned();
-    viewer_asks(ui, tr!("ai-save-script-title"), |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        let size = Vec2::new(ui.available_width(), 32.0);
-        ui.label(carbon::key(ui, tr!("ai-file-name")));
-        let name = carbon::text_field(ui, &mut saving.name, "save as name", "", size);
-        ui.add_space(4.0);
-        ui.label(carbon::key(ui, tr!("ai-folder-in", kind = kind)));
-        let folder = carbon::text_field(
-            ui,
-            &mut saving.folder,
-            "save as folder",
-            tr!("export-title-none"),
-            size,
-        );
-        // Those there are, to be picked.
-        // The Standard Tools are the viewer's: what is saved among them is lost with them.
-        let of =
-            |s: &&crate::post::Script| s.kind.folder() == kind && !s.is_draft() && !s.is_standard();
-        let folders = app.post.scripts().iter().filter(of).map(|s| s.folders().join("/"));
-        let folders: std::collections::BTreeSet<String> =
-            folders.filter(|f| !f.is_empty()).collect();
-        if !folders.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for folder in folders.iter().take(12) {
-                    let ink = carbon::of(ui).link_primary;
-                    let text = RichText::new(folder).size(carbon::LABEL).color(ink);
-                    let label = egui::Label::new(text).sense(Sense::click()).selectable(false);
-                    if ui.add(label).clicked() {
-                        saving.folder.clone_from(folder);
-                    }
-                }
-            });
-        }
-        if let Some(wrong) = &saving.wrong {
-            let text = RichText::new(wrong).color(carbon::of(ui).text_error);
-            ui.add(egui::Label::new(text).wrap());
-        }
-        carbon::helper(ui, tr!("ai-keeps-label"));
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let can = !saving.name.trim().is_empty();
-            let save = ui.add_enabled(can, Button::primary(tr!("export-save")));
-            let enter = (name.lost_focus() || folder.lost_focus())
-                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if save.clicked() || (enter && can) {
-                acts.push(Act::Save);
-            }
-            let cancel = ui.add(Button::secondary(tr!("common-cancel")));
-            if cancel.clicked() {
-                acts.push(Act::SaveAs(None));
-            }
-            drawn.saving = Some([name.rect, folder.rect, save.rect, cancel.rect]);
-        });
-    });
-    ui.add_space(12.0);
-    saving
 }
 
 /// What was changed of what is seen can be taken back, and had again.
@@ -1328,5 +1261,26 @@ fn models(ui: &mut Ui, app: &mut App, width: f32, drawn: &mut Drawn) {
     drawn.model = Some(field.inner.hint(hint).rect);
     if id != was {
         app.ai.act(Act::Pick(id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_wider_than_a_texture_can_be_is_shown_smaller() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        let wide = image::RgbaImage::new(5000, 10);
+        wide.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let ctx = egui::Context::default();
+        let most = 2048;
+        let input = egui::RawInput { max_texture_side: Some(most), ..Default::default() };
+        let out = ctx.run_ui(input, |ui| shown(ui, png.get_ref()));
+        let sizes: Vec<_> =
+            out.textures_delta.set.values().flatten().map(|d| d.image.resolution()).collect();
+        out.drop_without_applying_deltas();
+        assert!(sizes.iter().all(|size| size.iter().all(|&side| side <= most)), "{sizes:?}");
+        assert!(sizes.iter().any(|&[w, h]| w == most && h == 4), "{sizes:?}");
     }
 }

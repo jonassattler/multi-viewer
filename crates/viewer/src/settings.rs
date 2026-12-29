@@ -2,6 +2,7 @@
 //! last. Kept between runs.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -287,10 +288,159 @@ impl Settings {
 
     /// A file was opened: the first of the Recent menu from now on.
     pub fn opened(&mut self, path: &Path, kind: FileKind) {
+        // Settings are text: with a name in them that is none, nothing would be saved any more.
+        if path.to_str().is_none() {
+            return;
+        }
         self.recent.retain(|r| r.path != path);
         self.recent.insert(0, Recent { path: path.to_owned(), kind });
         self.recent.truncate(RECENT_MOST);
     }
+}
+
+/// The copy of the settings that the viewer keeps beside eframe's file, which that writes in place:
+/// the computer switched off meanwhile, it is cut short. It is also where the viewers that run at the
+/// same time find what the others have set: each writes what was changed in it, and no more.
+pub struct Kept {
+    folder: PathBuf,
+    /// The settings when they were read or written last.
+    base: Settings,
+}
+
+/// What was found of an earlier run.
+#[derive(Debug, PartialEq)]
+pub enum Found {
+    /// Nothing: this is the first.
+    None,
+    Settings(Box<Settings>),
+    /// Settings that cannot be read, and where they are kept now.
+    Unread(PathBuf),
+}
+
+impl Kept {
+    pub fn in_folder(folder: PathBuf) -> Kept {
+        Kept { folder, base: Settings::default() }
+    }
+
+    fn copy(&self) -> PathBuf {
+        self.folder.join("settings.ron")
+    }
+
+    /// The settings of the copy, or else those that eframe has. If there are only some that cannot be
+    /// read, as those of a later version, they are put aside, or they would be written over. `written`
+    /// is when eframe's file was: None if there is none.
+    pub fn read(&mut self, eframes: Option<String>, written: Option<SystemTime>) -> Found {
+        // Without eframe's file somebody has taken it away, to begin anew.
+        let Some(written) = written else { return Found::None };
+        let copied = std::fs::metadata(self.copy()).and_then(|m| m.modified()).ok();
+        // Both are written at once. Only a viewer from before there was a copy leaves it behind.
+        let behind = |copied: SystemTime| copied + Duration::from_secs(60) < written;
+        let copy = std::fs::read_to_string(self.copy()).ok();
+        let texts = match copied.is_none_or(behind) {
+            true => [eframes, copy],
+            false => [copy, eframes],
+        };
+        let read = |text: &String| ron::from_str::<Settings>(text).ok();
+        if let Some(settings) = texts.iter().flatten().find_map(read) {
+            return Found::Settings(Box::new(settings.updated()));
+        }
+        let Some(text) = texts.into_iter().flatten().next() else { return Found::None };
+        let aside = self.folder.join("settings-unread.ron");
+        let _ = std::fs::create_dir_all(&self.folder);
+        if let Err(e) = crate::files::replace(&aside, text.as_bytes()) {
+            eprintln!("multi-viewer: {}: {e}", aside.display());
+        }
+        Found::Unread(aside)
+    }
+
+    /// These are the settings from now on: what is another later was changed here.
+    pub fn begin(&mut self, settings: &Settings) {
+        self.base.clone_from(settings);
+    }
+
+    /// Write what was changed here, and leave what another viewer changed as it is; what is to be
+    /// kept of both.
+    pub fn write(&mut self, mine: &Settings) -> Settings {
+        let _ = std::fs::create_dir_all(&self.folder);
+        // Nobody else reads it until this has written it.
+        let lock = self.lock();
+        let was = std::fs::read_to_string(self.copy()).ok();
+        let theirs = was.as_ref().and_then(|text| ron::from_str::<Settings>(text).ok());
+        let both = theirs.map_or_else(|| mine.clone(), |theirs| merged(&self.base, mine, theirs));
+        self.begin(mine);
+        let written =
+            ron::to_string(&both).map_err(std::io::Error::other).and_then(|text| {
+                match was.as_ref() == Some(&text) {
+                    true => Ok(()),
+                    false => crate::files::replace(&self.copy(), text.as_bytes()),
+                }
+            });
+        if let Err(e) = written {
+            eprintln!("multi-viewer: {}: {e}", self.copy().display());
+        }
+        drop(lock);
+        both
+    }
+
+    /// Have the copy alone. Where that cannot be had soon, or not on such a drive, it goes on without:
+    /// this is on the thread of the window.
+    fn lock(&self) -> Option<std::fs::File> {
+        let mut open = std::fs::OpenOptions::new();
+        let open = open.create(true).truncate(false).write(true);
+        let file = open.open(self.folder.join("settings.lock")).ok()?;
+        for _ in 0..20 {
+            match file.try_lock() {
+                Ok(()) => return Some(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(_)) => return None,
+            }
+        }
+        None
+    }
+}
+
+/// What two viewers have set that began with `base`: of each of the settings what was changed here,
+/// or else what the other has.
+fn merged(base: &Settings, mine: &Settings, theirs: Settings) -> Settings {
+    let value = |settings: &Settings| match serde_json::to_value(settings) {
+        Ok(serde_json::Value::Object(all)) => Some(all),
+        _ => None,
+    };
+    let Some(((before, now), mut both)) = value(base).zip(value(mine)).zip(value(&theirs)) else {
+        return mine.clone();
+    };
+    for (name, is) in now {
+        if before.get(&name) != Some(&is) {
+            both.insert(name, is);
+        }
+    }
+    let Ok(mut both) = serde_json::from_value::<Settings>(both.into()) else { return mine.clone() };
+    both.recent = opened_in_both(&base.recent, &mine.recent, &theirs.recent);
+    both
+}
+
+/// The files opened last: here since `base`, and in the other viewer.
+fn opened_in_both(base: &[Recent], mine: &[Recent], theirs: &[Recent]) -> Vec<Recent> {
+    // What was opened here is before all that is as it was.
+    let as_it_was = |rest: &[Recent]| {
+        let mut left = base.iter();
+        rest.iter().all(|r| left.any(|b| b == r))
+    };
+    let new = (0..mine.len()).find(|&n| as_it_was(&mine[n..])).unwrap_or(mine.len());
+    // The list was cleared here.
+    if new == mine.len() && new < RECENT_MOST && !base.is_empty() {
+        return mine.to_vec();
+    }
+    let mut both = mine[..new].to_vec();
+    for r in theirs {
+        if both.iter().all(|b| b.path != r.path) {
+            both.push(r.clone());
+        }
+    }
+    both.truncate(RECENT_MOST);
+    both
 }
 
 /// What [`Settings::updated`] makes of older settings.
@@ -308,6 +458,123 @@ mod tests {
     use crate::layout::{Arrangement, GroupMode};
     use crate::names::{FilePart, SeriesPart};
 
+    /// A folder for the settings, and what is taken away in the end.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let folder = std::env::temp_dir().join(format!("mv {name} {}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            Folder(folder)
+        }
+
+        /// A viewer that is started now, and the settings it finds.
+        fn viewer(&self) -> (Kept, Settings) {
+            let mut kept = Kept::in_folder(self.0.clone());
+            let settings = match kept.read(None, Some(SystemTime::now())) {
+                Found::Settings(settings) => *settings,
+                _ => Settings::default(),
+            };
+            kept.begin(&settings);
+            (kept, settings)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn settings_that_are_damaged_are_those_of_the_copy_or_are_put_aside() {
+        let folder = Folder::new("settings");
+        let now = Some(SystemTime::now());
+        let kept = || Kept::in_folder(folder.0.clone());
+        assert_eq!(kept().read(None, now), Found::None);
+        let mine = Settings { few_values: 17, ..Settings::default() };
+        kept().write(&mine);
+        let text = ron::to_string(&mine).unwrap();
+        // Cut short, or all of eframe's file is.
+        for eframes in [Some(text[..text.len() / 2].to_owned()), None] {
+            assert_eq!(kept().read(eframes, now), Found::Settings(Box::new(mine.clone())));
+        }
+        assert_eq!(kept().read(None, None), Found::None, "eframe's was removed, to begin anew");
+        // An older viewer, which knows of no copy, ran since.
+        let later = now.map(|now| now + Duration::from_secs(3600));
+        let older = Settings { few_values: 18, ..Settings::default() };
+        let found = kept().read(ron::to_string(&older).ok(), later);
+        assert_eq!(found, Found::Settings(Box::new(older)));
+        // Of a later version, the copy too.
+        let odd = "(few_values: \"many\")";
+        std::fs::write(folder.0.join("settings.ron"), odd).unwrap();
+        let aside = folder.0.join("settings-unread.ron");
+        assert_eq!(kept().read(Some(odd.into()), now), Found::Unread(aside.clone()));
+        assert_eq!(std::fs::read_to_string(aside).unwrap(), odd);
+    }
+
+    #[test]
+    fn viewers_at_the_same_time_keep_what_was_set_in_each() {
+        let folder = Folder::new("settings of two");
+        let file = |i: u32| PathBuf::from(format!("/data/run_{i}.csv"));
+        let (mut kept, mut first) = folder.viewer();
+        first.opened(&file(0), FileKind::Csv);
+        first.opened(&file(1), FileKind::Csv);
+        kept.write(&first);
+
+        let ((mut one, mut a), (mut two, mut b)) = (folder.viewer(), folder.viewer());
+        assert_eq!((&a, &b), (&first, &first));
+        a.theme = Theme::Dark;
+        a.few_values = 7;
+        a.opened(&file(2), FileKind::Csv);
+        one.write(&a);
+        b.multi_cursor = true;
+        b.few_values = 8;
+        b.opened(&file(3), FileKind::Csv);
+        b.opened(&file(0), FileKind::Csv);
+        two.write(&b);
+        // The first is closed last, with nothing changed in it since.
+        let both = one.write(&a);
+        assert_eq!(both, folder.viewer().1);
+        assert_eq!((both.theme, both.multi_cursor), (Theme::Dark, true));
+        assert_eq!(both.few_values, 8, "of what both changed, what was changed last");
+        let recent: Vec<PathBuf> = both.recent.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(recent, [0, 3, 2, 1].map(file));
+        // Cleared in one of them it is not filled again.
+        b.recent.clear();
+        two.write(&b);
+        one.write(&a);
+        assert_eq!(folder.viewer().1.recent, []);
+    }
+
+    #[test]
+    fn viewers_that_are_closed_at_once_wait_for_one_another() {
+        let folder = Folder::new("settings of many");
+        let all: Vec<_> = (0..8).map(|_| folder.viewer()).collect();
+        std::thread::scope(|s| {
+            for (i, (mut kept, mut settings)) in all.into_iter().enumerate() {
+                s.spawn(move || {
+                    let path = PathBuf::from(format!("/data/{i}.csv"));
+                    settings.opened(&path, FileKind::Csv);
+                    kept.write(&settings);
+                });
+            }
+        });
+        assert_eq!(folder.viewer().1.recent.len(), 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_name_is_no_text_does_not_keep_the_settings_from_being_saved() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut s = Settings::default();
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"/data/run\xff.csv"));
+        s.opened(odd, FileKind::Csv);
+        assert!(ron::to_string(&s).is_ok());
+        s.opened(Path::new("/data/run.csv"), FileKind::Csv);
+        assert_eq!(s.recent.len(), 1);
+    }
+
     #[test]
     fn settings_survive_a_round_trip_and_fill_in_what_is_missing() {
         let python = r"C:\Users\me\.venv".to_owned();
@@ -318,7 +585,11 @@ mod tests {
             palette: "tol muted".into(),
             lines: LineWidths { one: 2.25, mapped: 4.0 },
             grouped: Grouped { over_time: GroupMode::Same, analysis: Arrangement::BesideCommonX },
-            post: crate::post::PostSettings { python, folder: "/home/me/my scripts".into() },
+            post: crate::post::PostSettings {
+                python,
+                folder: "/home/me/my scripts".into(),
+                ..Default::default()
+            },
             ..Settings::default()
         };
         let text = ron::to_string(&s).unwrap();

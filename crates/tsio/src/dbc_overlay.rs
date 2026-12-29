@@ -452,5 +452,6 @@ pub fn embedded_dbcs(path: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>> {
             }
         }
     }
+    m.check().map_err(|e| Error::format(e.to_string()))?;
     Ok(out)
 }

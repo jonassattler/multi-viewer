@@ -8,6 +8,7 @@
 
 use egui::{Pos2, Rect, Vec2};
 
+use crate::carbon;
 use crate::files::{FileId, SeriesKey};
 use crate::i18n::{self, Lang, Locale};
 use crate::layout::{Arrangement, Dragged, Item, ItemId};
@@ -485,7 +486,7 @@ impl Page {
         if free <= 0.0 || least[0] + least[1] > both {
             return;
         }
-        let first = (split.parts[i].0 + by / free).clamp(least[0], both - least[1]);
+        let first = carbon::between(split.parts[i].0 + by / free, least[0], both - least[1]);
         (split.parts[i].0, split.parts[i + 1].0) = (first, both - first);
     }
 

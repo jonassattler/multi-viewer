@@ -8,13 +8,17 @@
 //! and asks for what the script wants to know of the file: a [`Viewer`] hears the one and answers
 //! the other. What the process writes to stderr -- all that a script prints -- is read as it
 //! comes, and its last lines are kept for the errors they explain.
+//!
+//! Nothing it does may keep the viewer waiting for ever: it has its [`Limits`], and is ended with
+//! all that it started once it is over one.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -33,8 +37,13 @@ const STARTER: &str = "import sys; exec(compile(open(0, 'rb', closefd=False)\
 
 /// Lines of stderr kept.
 const STDERR_LINES: usize = 40;
+/// So much of a line there: what is longer counts as several.
+const STDERR_LINE: u64 = 1 << 14;
 /// Values read or written at a time.
 const CHUNK: usize = 1 << 16;
+/// The longest line of JSON that is taken from the process, in bytes: one of all that ten thousand
+/// highlights say is far shorter.
+const HEADER_MOST: u64 = 1 << 28;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // What these guard is whole after a panic too: a process, a list of lines.
@@ -100,11 +109,13 @@ pub fn write_message(
 /// Read a message; None at the end of the stream.
 pub fn read_message(r: &mut impl BufRead) -> io::Result<Option<Message>> {
     let mut line = String::new();
-    if r.read_line(&mut line)? == 0 {
+    if r.by_ref().take(HEADER_MOST).read_line(&mut line)? == 0 {
         return Ok(None);
     }
     let header: Map<String, Value> = serde_json::from_str(&line).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("not a message: {e}: {}", line.trim()))
+        // Of one that is long the beginning tells enough.
+        let line: String = line.trim().chars().take(400).collect();
+        io::Error::new(io::ErrorKind::InvalidData, format!("not a message: {e}: {line}"))
     })?;
     let lengths: Vec<usize> = header
         .get("arrays")
@@ -114,7 +125,8 @@ pub fn read_message(r: &mut impl BufRead) -> io::Result<Option<Message>> {
     let mut arrays = Vec::with_capacity(lengths.len());
     let mut bytes = vec![0u8; 8 * CHUNK];
     for n in lengths {
-        let mut values = Vec::with_capacity(n);
+        // It says how many there are before they are there: room is made for those that come.
+        let mut values = Vec::with_capacity(n.min(CHUNK));
         while values.len() < n {
             let take = (n - values.len()).min(CHUNK);
             r.read_exact(&mut bytes[..8 * take])?;
@@ -288,19 +300,27 @@ impl Heard {
 }
 
 /// Send a request, and serve what the process says and asks until there is the answer; None where
-/// the process ended instead.
+/// the process ended instead. What it says of the script that it reads is left in `reading`.
 fn converse(
     running: &mut Running,
     header: &Map<String, Value>,
     viewer: &mut dyn Viewer,
     heard: &Heard,
+    watch: &Watch,
+    reading: &mut Option<Reading>,
 ) -> io::Result<Option<Message>> {
     write_message(&mut running.stdin, header, &[])?;
     loop {
         let Some(m) = read_message(&mut running.stdout)? else { return Ok(None) };
         let text = |key: &str| m.header.get(key).and_then(Value::as_str);
         if let Some(note) = text("note") {
-            heard.note(note, &m.header);
+            if note == "reading" {
+                let [key, version] = ["what", "version"].map(|k| text(k).map(str::to_owned));
+                *reading = key.map(|key| Reading { key, version });
+                watch.tell(Tell::Again);
+            } else {
+                heard.note(note, &m.header);
+            }
             continue;
         }
         let Some(ask) = text("ask") else { return Ok(Some(m)) };
@@ -311,7 +331,10 @@ fn converse(
         if ask == "samples" {
             heard.counts.samples.fetch_add(1, Ordering::Relaxed);
         }
+        // The time that takes is not the script's.
+        watch.tell(Tell::Wait);
         let reply = viewer.answer(ask, &m.header);
+        watch.tell(Tell::GoOn);
         if let Some(stage) = before {
             heard.at(stage);
         }
@@ -328,6 +351,110 @@ fn converse(
     }
 }
 
+/// A script while it is read: which one, and once its text was, which version of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reading {
+    key: String,
+    version: Option<String>,
+}
+
+// --- how long it may take --------------------------------------------------------------------
+
+/// How long Python may take: what takes longer is taken for something that never ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// To start, and to import numpy.
+    pub start: Duration,
+    /// To read what one script declares. Most of them are not even imported for that.
+    pub read: Duration,
+    /// To run a script; None for as long as it likes.
+    pub run: Option<Duration>,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        let minute = Duration::from_secs(60);
+        Limits { start: minute, read: minute, run: None }
+    }
+}
+
+impl Limits {
+    /// Those with so many seconds for a script, 0 for no limit.
+    pub fn of(seconds: u32) -> Limits {
+        let run = (seconds > 0).then(|| Duration::from_secs(seconds.into()));
+        let all = Limits::default();
+        Limits { read: run.map_or(all.read, |run| run.min(all.read)), run, ..all }
+    }
+}
+
+/// A time as it is said of a limit: `5 min`, `90 s`.
+fn in_words(time: Duration) -> String {
+    match time.as_secs() {
+        s if s >= 60 && s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{s} s"),
+    }
+}
+
+/// What a [`Watch`] is told.
+enum Tell {
+    /// Its time stands still, while the process waits for the viewer.
+    Wait,
+    GoOn,
+    /// Its time begins again.
+    Again,
+}
+
+/// Ends the process once it took too long, on a thread of its own: whoever asked it something
+/// waits for the answer, and finds that there is none any more.
+struct Watch {
+    tell: Option<Sender<Tell>>,
+    thread: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl Watch {
+    fn new(stopper: &Stopper, most: Option<Duration>) -> Watch {
+        let Some(most) = most else { return Watch { tell: None, thread: None } };
+        let stopper = stopper.clone();
+        let (tell, told) = channel();
+        let thread = std::thread::Builder::new().name("python watch".into()).spawn(move || {
+            let mut left = most;
+            loop {
+                let since = Instant::now();
+                match told.recv_timeout(left) {
+                    Ok(Tell::Wait) => {
+                        left = left.saturating_sub(since.elapsed());
+                        // Whatever is told next, the time goes on.
+                        if told.recv().is_err() {
+                            return false;
+                        }
+                    }
+                    Ok(Tell::GoOn) => left = left.saturating_sub(since.elapsed()),
+                    Ok(Tell::Again) => left = most,
+                    Err(RecvTimeoutError::Disconnected) => return false,
+                    Err(RecvTimeoutError::Timeout) => {
+                        stopper.end_child();
+                        return true;
+                    }
+                }
+            }
+        });
+        // Without a thread there is no limit.
+        Watch { tell: Some(tell), thread: thread.ok() }
+    }
+
+    fn tell(&self, tell: Tell) {
+        if let Some(to) = &self.tell {
+            let _ = to.send(tell);
+        }
+    }
+
+    /// The process is done with what it was at: whether it had been ended before.
+    fn ended_it(mut self) -> bool {
+        self.tell = None;
+        self.thread.take().is_some_and(|thread| thread.join().unwrap_or(false))
+    }
+}
+
 // --- the interpreter -----------------------------------------------------------------------
 
 /// What runs the scripts, and where they are.
@@ -339,6 +466,14 @@ pub struct Config {
     pub folder: PathBuf,
     /// Those that the AI wrote and nobody saved yet; empty for none.
     pub drafts: PathBuf,
+    pub limits: Limits,
+}
+
+impl Config {
+    /// Whether both are for the same process: how long it may take is another matter.
+    fn is_same(&self, other: &Config) -> bool {
+        (&self.python, &self.folder, &self.drafts) == (&other.python, &other.folder, &other.drafts)
+    }
 }
 
 /// What Python is called where the settings name none.
@@ -458,7 +593,14 @@ pub struct Stopper {
 impl Stopper {
     pub fn stop(&self) {
         self.stops.fetch_add(1, Ordering::SeqCst);
+        self.end_child();
+    }
+
+    /// End the process that runs with all that it started, and count nothing.
+    fn end_child(&self) {
+        // Nobody has waited for the one that is in here: its number is still its own.
         if let Some(child) = lock(&self.child).as_mut() {
+            end_group(child.id());
             let _ = child.kill();
         }
     }
@@ -467,6 +609,35 @@ impl Stopper {
     pub fn stops(&self) -> u64 {
         self.stops.load(Ordering::SeqCst)
     }
+}
+
+/// Have a process started so that [`end_group`] ends what it starts itself with it.
+pub(crate) fn in_a_group(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    // There it goes by who started whom.
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+/// End a process that was started [`in_a_group`], and all that it started. It must not have been
+/// waited for yet, or its number may be another's.
+#[cfg(unix)]
+pub(crate) fn end_group(id: u32) {
+    let Ok(id) = i32::try_from(id) else { return };
+    // SAFETY: a call with two numbers, of which the first names the group that was made for it.
+    unsafe { libc::kill(-id, libc::SIGKILL) };
+}
+
+#[cfg(windows)]
+pub(crate) fn end_group(id: u32) {
+    use std::os::windows::process::CommandExt;
+    let mut end = Command::new("taskkill");
+    end.args(["/T", "/F", "/PID", &id.to_string()]).creation_flags(CREATE_NO_WINDOW);
+    let _ = end.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 struct Running {
@@ -485,12 +656,14 @@ pub struct Python {
     stopper: Stopper,
     stderr: Arc<Mutex<VecDeque<String>>>,
     heard: Heard,
+    /// The script that it was reading when it ended.
+    reading: Option<Reading>,
 }
 
 impl Python {
     pub fn new(config: Config, stopper: Stopper) -> Python {
         let (stderr, heard) = (Arc::default(), Heard::default());
-        Python { config, running: None, stopper, stderr, heard }
+        Python { config, running: None, stopper, stderr, heard, reading: None }
     }
 
     /// End the process.
@@ -498,6 +671,7 @@ impl Python {
         self.running = None;
         let child = lock(&self.stopper.child).take();
         if let Some(mut child) = child {
+            end_group(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -530,19 +704,42 @@ impl Python {
         header: &Map<String, Value>,
         viewer: &mut dyn Viewer,
     ) -> Result<Message, Failure> {
+        self.reading = None;
         if self.stopper.stops() != stops {
             return Err(Failure::stopped());
         }
         self.hello(stops)?;
+        let reads = header.get("op").is_some_and(|op| op == "describe");
+        let limits = self.config.limits;
+        let most = if reads { Some(limits.read) } else { limits.run };
         let running = self.running.as_mut().expect("started above");
-        let text = match converse(running, header, viewer, &self.heard) {
-            Ok(Some(m)) if m.header.get("ok") == Some(&Value::Bool(true)) => return Ok(m),
-            Ok(Some(m)) => return Err(Failure::of(&m)),
-            // A script that exits without a word, or crashes in a library of C.
-            Ok(None) => tr!("post-python-ended").to_owned(),
+        let watch = Watch::new(&self.stopper, most);
+        let mut reading = None;
+        let answer = converse(running, header, viewer, &self.heard, &watch, &mut reading);
+        let late = watch.ended_it();
+        let text = match answer {
+            Ok(Some(m)) => {
+                // It was just done when its time was over.
+                if late {
+                    self.end();
+                }
+                return match m.header.get("ok") == Some(&Value::Bool(true)) {
+                    true => Ok(m),
+                    false => Err(Failure::of(&m)),
+                };
+            }
+            _ if late => {
+                let most = in_words(most.unwrap_or_default());
+                match reads {
+                    true => tr!("post-read-too-long", most = most),
+                    false => tr!("post-too-long", most = most),
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::InvalidData => e.to_string(),
-            Err(_) => tr!("post-python-ended").to_owned(),
+            // A script that exits without a word, or crashes in a library of C.
+            Ok(None) | Err(_) => tr!("post-python-ended").to_owned(),
         };
+        self.reading = reading;
         self.end();
         if self.stopper.stops() != stops {
             return Err(Failure::stopped());
@@ -562,6 +759,7 @@ impl Python {
         if self.config.folder.is_dir() {
             command.current_dir(&self.config.folder);
         }
+        in_a_group(&mut command);
         let shown = command.get_program().to_string_lossy().into_owned();
         let mut child = command.spawn().map_err(|e| {
             Failure::new(match e.kind() {
@@ -583,8 +781,15 @@ impl Python {
         }
         // Nothing is asked before it has answered this. One that ended and takes nothing any more
         // is told by its answer, which is none, and by what it wrote to stderr.
+        let most = self.config.limits.start;
+        let watch = Watch::new(&self.stopper, Some(most));
         let _ = stdin.write_all(HOST.as_bytes()).and_then(|()| stdin.flush());
-        match read_message(&mut stdout) {
+        let answer = read_message(&mut stdout);
+        if watch.ended_it() {
+            let most = in_words(most);
+            return Err(self.with_stderr(tr!("post-python-silent", shown = shown, most = most)));
+        }
+        match answer {
             Ok(Some(m)) if m.header.get("ok") == Some(&Value::Bool(true)) => {
                 let text = |key: &str| {
                     m.header.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
@@ -625,7 +830,7 @@ fn keep_lines(stream: impl Read, lines: &Mutex<VecDeque<String>>) {
     let mut line = Vec::new();
     loop {
         line.clear();
-        match reader.read_until(b'\n', &mut line) {
+        match reader.by_ref().take(STDERR_LINE).read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
@@ -645,6 +850,25 @@ pub struct Host {
     heard: Heard,
     /// What the one that answered last said of itself.
     hello: Mutex<Option<Hello>>,
+    /// The scripts that Python did not come back from when it read them, by their keys, and why.
+    broken: Mutex<HashMap<String, Broken>>,
+}
+
+/// A script that cannot be read without losing Python.
+#[derive(Debug, Clone)]
+struct Broken {
+    /// Which version of it; None if not even its text could be read.
+    version: Option<String>,
+    why: Failure,
+}
+
+/// Python is at a request until this is dropped, also by a panic.
+struct AtRequest<'a>(&'a Heard);
+
+impl Drop for AtRequest<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.doing) = None;
+    }
 }
 
 impl Host {
@@ -682,23 +906,75 @@ impl Host {
         header: &Map<String, Value>,
         viewer: &mut dyn Viewer,
     ) -> Result<Message, Failure> {
-        let mut python = lock(&self.python);
+        self.ask(config, stops, header, viewer).0
+    }
+
+    /// Read what the scripts declare. One that never ends, or that Python does not survive, is
+    /// listed with that as its error, and the others are read without it.
+    pub fn describe(&self, config: &Config, stops: u64) -> Result<Message, Failure> {
+        // Of those that failed before, the ones that are still the same need not be tried again.
+        let mut broken = lock(&self.broken).clone();
+        broken.retain(|_, b| b.version.is_some());
+        loop {
+            let without: Map<String, Value> = broken
+                .iter()
+                .map(|(key, b)| {
+                    let (error, detail) = (&b.why.text, &b.why.detail);
+                    let told = json!({"version": b.version, "error": error, "traceback": detail});
+                    (key.clone(), told)
+                })
+                .collect();
+            let header = [("op".into(), json!("describe")), ("without".into(), without.into())];
+            let header = header.into_iter().collect();
+            let (answer, reading) = self.ask(config, stops, &header, &mut Nobody);
+            match (answer, reading) {
+                // Each script once: with more to say of it there is another.
+                (Err(why), Some(at))
+                    if broken.get(&at.key).is_none_or(|b| b.version != at.version) =>
+                {
+                    broken.insert(at.key, Broken { version: at.version, why });
+                    self.broken.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&broken);
+                }
+                (answer, _) => return answer,
+            }
+        }
+    }
+
+    /// Try the scripts again that Python did not come back from.
+    pub fn forget_broken(&self) {
+        lock(&self.broken).clear();
+    }
+
+    /// The answer; and where Python was lost instead, the script it was reading.
+    fn ask(
+        &self,
+        config: &Config,
+        stops: u64,
+        header: &Map<String, Value>,
+        viewer: &mut dyn Viewer,
+    ) -> (Result<Message, Failure>, Option<Reading>) {
+        let mut place = lock(&self.python);
         *lock(&self.heard.doing) = Some(Doing { stage: Stage::Asked, since: Instant::now() });
+        let _at = AtRequest(&self.heard);
         if header.get("op").is_some_and(|op| op == "process") {
             self.heard.counts.scripts.fetch_add(1, Ordering::Relaxed);
         }
-        if python.as_ref().is_none_or(|p| p.config != *config) {
-            // The old one ends before the new one takes its place in the stopper.
-            *python = None;
+        // The old one ends before the new one takes its place in the stopper. It is not in its
+        // place while it is at something: after a panic it would be in the middle of that.
+        let same = place.take().filter(|p| p.config.is_same(config));
+        let mut python = same.unwrap_or_else(|| {
             let mut new = Python::new(config.clone(), self.stopper.clone());
             new.heard = self.heard.clone();
-            *python = Some(new);
-        }
-        let python = python.as_mut().expect("made above");
+            new
+        });
+        python.config.limits = config.limits;
         let answer = python.call(stops, header, viewer);
         *lock(&self.hello) = python.running.as_ref().map(|r| r.hello.clone());
-        *lock(&self.heard.doing) = None;
-        answer
+        let reading = python.reading.take();
+        *place = Some(python);
+        // One that was stopped has no fault.
+        let reading = reading.filter(|_| self.stopper.stops() == stops);
+        (answer, reading)
     }
 }
 
@@ -740,6 +1016,69 @@ mod tests {
         bytes.truncate(bytes.len() - 3);
         assert!(read_message(&mut io::Cursor::new(bytes)).is_err());
         assert!(read_message(&mut io::Cursor::new(b"not json\n".to_vec())).is_err());
+    }
+
+    #[test]
+    fn a_length_that_is_only_said_takes_no_room() {
+        for n in ["1152921504606846976", "18446744073709551615", "99999999999"] {
+            let bytes = format!("{{\"arrays\": [{n}]}}\n12345678").into_bytes();
+            assert!(read_message(&mut io::Cursor::new(bytes)).is_err(), "{n}");
+        }
+    }
+
+    #[test]
+    fn of_a_line_without_an_end_only_so_much_is_kept() {
+        let lines = Mutex::new(VecDeque::new());
+        let much = 4 * STDERR_LINES as u64 * STDERR_LINE;
+        keep_lines(io::repeat(b'x').take(much).chain(&b"\nthe last one\n"[..]), &lines);
+        let lines = lines.into_inner().unwrap();
+        assert_eq!(lines.len(), STDERR_LINES);
+        assert!(lines.iter().all(|line| line.len() as u64 <= STDERR_LINE));
+        assert_eq!(lines.back().unwrap(), "the last one");
+    }
+
+    /// The viewer killed while a script loops: Python must not go on without it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn python_does_not_outlive_the_viewer() {
+        let numpy = Command::new(default_python()).args(["-c", "import numpy"]).output();
+        if !numpy.is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("mv outlive {}", std::process::id()));
+        std::fs::create_dir_all(folder.join("kpi")).unwrap();
+        let text = "NAME = 'a'\ndef process(series):\n    while True: pass\n";
+        std::fs::write(folder.join("kpi/a.py"), text).unwrap();
+        // The shell stands for the viewer.
+        let mut viewer = Command::new("sh")
+            .args(["-c", "\"$@\" <&0 & echo $!; wait", "sh", default_python()])
+            .args(arguments(&Config { folder: folder.clone(), ..Config::default() }))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = viewer.stdin.take().unwrap();
+        let mut stdout = BufReader::new(viewer.stdout.take().unwrap());
+        let mut id = String::new();
+        stdout.read_line(&mut id).unwrap();
+        let there = PathBuf::from(format!("/proc/{}/cmdline", id.trim()));
+        stdin.write_all(HOST.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        assert!(read_message(&mut stdout).unwrap().is_some());
+        let source = json!({"kind": "series", "token": "t", "is_number": true, "name": "x"});
+        let asked = json!({"op": "process", "script": "kpi/a", "epoch": 1, "source": source});
+        write_message(&mut stdin, &header(asked), &[]).unwrap();
+        assert_eq!(read_message(&mut stdout).unwrap().unwrap().header["note"], "running");
+        assert!(there.exists());
+        viewer.kill().unwrap();
+        viewer.wait().unwrap();
+        let since = Instant::now();
+        while std::fs::read(&there).is_ok_and(|line| !line.is_empty()) {
+            assert!(since.elapsed() < Duration::from_secs(10), "it runs on");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

@@ -425,9 +425,7 @@ fn scale(ruler: &Figure, panel: &Panel, height: f32) -> (Vec<(f64, String)>, [f6
     if lo == hi {
         hi = 1.0;
     }
-    let ticks = |lo: f64, hi: f64| {
-        ruler.ticks_between(Axis::Y, lo, hi, f64::from(height)).unwrap_or_default()
-    };
+    let ticks = |lo: f64, hi: f64| crate::figure::steps(ruler, Axis::Y, lo, hi, f64::from(height));
     let first = ticks(lo, hi);
     if let [(a, _), (b, _), ..] = &first[..] {
         let step = b - a;

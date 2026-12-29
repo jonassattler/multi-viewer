@@ -110,6 +110,10 @@ fn partitions(file: &Rpc3File, ds: &mut Dataset) -> Vec<(Range<usize>, GroupId)>
 }
 
 impl Source for Rpc3Source {
+    fn check(&self) -> Result<()> {
+        self.file.check().map_err(err)
+    }
+
     fn read_series(
         &self,
         _ctx: &dyn Context,

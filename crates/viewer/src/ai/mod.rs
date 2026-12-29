@@ -36,6 +36,7 @@ use llm::{Api, Error, Limits, Model, Provider};
 pub use settings::AiSettings;
 
 use crate::app::App;
+use crate::files::surely;
 use crate::post::MadeOf;
 use crate::tr;
 use chat::{Chat, Decision, ASK};
@@ -64,6 +65,8 @@ pub enum Done {
     Chats(Vec<Head>),
     /// One of them was read.
     Opened(Result<Box<(Head, Kept)>, String>),
+    /// Another viewer went on with a chat: what there is of it here is another one now.
+    Moved { from: String, to: String },
     /// The user's own tools were read.
     Own { stamp: u64, read: Result<Vec<own::Told>, String> },
     /// Something with the files of the chats failed.
@@ -100,10 +103,8 @@ pub enum Act {
     Undo(usize, bool),
     /// Leave it as it is.
     KeepChanges,
-    /// Ask where the draft that an entry of the chat wrote is to be saved, or no longer.
-    SaveAs(Option<usize>),
-    /// Save it as was entered.
-    Save,
+    /// Have the draft that an entry of the chat wrote among the scripts.
+    Save(usize),
     New,
     /// List the chats, or no longer.
     List(bool),
@@ -119,18 +120,6 @@ pub enum Act {
     Disconnect,
     Pick(String),
     Setup(bool),
-}
-
-/// What is entered to save a draft among the scripts.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Saving {
-    /// The entry of the chat that wrote it, and its key.
-    pub entry: usize,
-    pub draft: String,
-    pub name: String,
-    /// The folder in that of its kind, or none.
-    pub folder: String,
-    pub wrong: Option<String>,
 }
 
 /// A chat of the list that is given another name.
@@ -161,8 +150,6 @@ pub struct Ai {
     pub(crate) focus: bool,
     /// The options picked of a question that takes several.
     pub picked: Vec<String>,
-    /// The draft that the user is about to save.
-    pub saving: Option<Saving>,
     pub limits: Limits,
     /// The user's own tools.
     pub own: own::Owned,
@@ -342,8 +329,10 @@ impl App {
         }
         let (folder, id) = (self.settings.ai.folder(), chat.head.id.clone());
         store::keep(&folder, chat.head.clone(), chat.kept());
-        self.jobs.spawn_quietly(move |send| {
-            if let Err(why) = store::write(&folder, &id) {
+        self.jobs.spawn_quietly(move |send| match store::write(&folder, &id) {
+            Ok(None) => {}
+            Ok(Some(to)) => send(crate::files::Msg::Ai(Done::Moved { from: id, to })),
+            Err(why) => {
                 send(crate::files::Msg::Ai(Done::Failed(tr!("ai-chat-not-kept", why = why))));
             }
         });
@@ -363,7 +352,7 @@ impl App {
             self.jobs.spawn_quietly(move |_| store::tidy(&folder));
         }
         self.jobs.spawn_quietly(move |send| {
-            let result = link(&server, key::read(&server));
+            let result = surely(|| link(&server, key::read(&server)));
             send(crate::files::Msg::Ai(Done::Linked { stamp, result }));
         });
     }
@@ -376,26 +365,16 @@ impl App {
                 chat.undo(self, at, sure);
                 self.ai.chat = Some(chat);
             }
-            Act::SaveAs(None) => self.ai.saving = None,
-            Act::SaveAs(Some(entry)) => {
+            Act::Save(entry) => {
                 let draft = self.ai.chat.as_ref().and_then(|chat| chat.unsaved(entry));
-                self.ai.saving = draft.map(|draft| {
-                    let name = draft.rsplit('/').next().unwrap_or_default().to_owned();
-                    Saving { entry, draft, name, folder: String::new(), wrong: None }
-                });
-            }
-            Act::Save => {
-                let Some(mut saving) = self.ai.saving.take() else { return };
-                match self.save_draft(&saving.draft, &saving.folder, &saving.name) {
+                let Some(draft) = draft else { return };
+                match self.save_draft(&draft) {
                     Ok(key) => {
                         if let Some(chat) = &mut self.ai.chat {
-                            chat.was_saved(saving.entry, saving.draft, key);
+                            chat.was_saved(entry, draft, key);
                         }
                     }
-                    Err(why) => {
-                        saving.wrong = Some(why);
-                        self.ai.saving = Some(saving);
-                    }
+                    Err(why) => self.notify(tr!("ai-not-saved", why = why), true),
                 }
             }
             Act::KeepChanges => {
@@ -490,7 +469,6 @@ impl App {
         }
         self.ai.heights.clear();
         self.ai.picked.clear();
-        self.ai.saving = None;
         self.ai.saved.extend(to.iter().flat_map(Chat::all_saved));
         self.ai.chat = to;
     }
@@ -560,8 +538,9 @@ impl App {
         let stamp = self.ai.stamp;
         self.jobs.spawn_quietly(move |send| {
             // One that is not typed anew is where it was.
-            let is = key.clone().map_or_else(|| key::read(&server), |key| Ok(Some(key)));
-            let result = link(&server, is).and_then(|linked| {
+            let result = surely(|| {
+                let is = key.clone().map_or_else(|| key::read(&server), |key| Ok(Some(key)));
+                let linked = link(&server, is)?;
                 if let (Key::System, Some(key)) = (&server.key, &key) {
                     key::keep(&server, key)?;
                 }
@@ -617,6 +596,12 @@ impl App {
             }
             Done::Opened(Err(why)) => self.notify(tr!("ai-chat-unread", why = why), true),
             Done::Failed(why) => self.notify(why, true),
+            Done::Moved { from, to } => {
+                if let Some(chat) = self.ai.chat.as_mut().filter(|chat| chat.head.id == from) {
+                    chat.head.id = to;
+                }
+                self.notify(tr!("ai-chat-of-two").to_owned(), false);
+            }
         }
     }
 

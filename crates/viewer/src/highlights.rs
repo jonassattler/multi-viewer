@@ -23,6 +23,7 @@ use crate::names::Name;
 use crate::pixels::{self, Pixels};
 use crate::post::{Derived, Highlight, MadeOf, ScriptKind, Span};
 use crate::slider::{Slider, STEP_INSET};
+use crate::text;
 
 /// How far from what is marked the pointer may be to be on it, in points.
 const REACH: f64 = 5.0;
@@ -86,6 +87,63 @@ impl Group {
     }
 }
 
+/// The highlights of one result, as a list has them.
+pub(crate) struct Listed {
+    of: Group,
+    /// The unit of what they are over, where that is not time.
+    over: Option<String>,
+    /// That of their values.
+    unit: String,
+    only_seconds: bool,
+}
+
+/// One of them in words.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Line {
+    /// Where it is along x, and along y. Nothing for the one that it does not say.
+    pub at: String,
+    pub value: String,
+    pub label: String,
+    pub note: String,
+    pub ink: Color32,
+}
+
+impl Listed {
+    pub fn len(&self) -> usize {
+        self.of.all.len()
+    }
+
+    /// Whether any of them has a label or a note.
+    pub fn is_labelled(&self) -> bool {
+        self.of.all.iter().any(|h| !h.label.is_empty() || !h.note.is_empty())
+    }
+
+    pub fn line(&self, n: usize, dark: bool) -> Option<Line> {
+        let h = self.of.all.get(n)?;
+        let (x, y) = self.of.place(h);
+        let number = |v: f64, unit: &str| match unit {
+            "" => text::number(v),
+            unit => format!("{} {unit}", text::number(v)),
+        };
+        let along = |v: f64| match &self.over {
+            None => text::time(v, self.only_seconds),
+            Some(unit) => number(v, unit),
+        };
+        let written = |span: Option<Span>, one: &dyn Fn(f64) -> String| match span {
+            None => String::new(),
+            Some(Span::At(v)) => one(v),
+            Some(Span::From(a, b)) => format!("{} … {}", one(a), one(b)),
+        };
+        Some(Line {
+            at: written(x, &along),
+            value: written(y, &|v| number(v, &self.unit)),
+            label: in_text(&h.label).into_owned(),
+            note: in_text(&h.note).into_owned(),
+            ink: self.of.look(h, dark).ink,
+        })
+    }
+}
+
 impl App {
     /// The results whose highlights are shown.
     pub(crate) fn highlighting(&self) -> impl Iterator<Item = &Derived> {
@@ -103,44 +161,61 @@ impl App {
     ) -> Vec<Group> {
         let over = members.iter().any(|&key| self.is_grid(key));
         let group = |d: &Derived| {
-            let here = || members.iter().any(|&key| self.is_within(key, d.source));
-            let Some(source) = d.source.series() else {
-                // They are at the times of all that is in there, and at no value of any of it.
-                let all = d.all_highlights().filter(|_| (timed && d.attached()) || here())?;
-                return Some(Group {
-                    of: d.id,
-                    all: all.clone(),
-                    on: None,
-                    over,
-                    ai: self.is_by_ai(d.id),
-                    looks: self.mark_looks(d.key()),
-                    x: [1.0, offsets.get(&d.source.file()).copied().unwrap_or(0.0)],
-                    y: [1.0, 0.0],
-                });
-            };
-            let here = here();
-            if !(here || (timed && d.attached())) {
-                return None;
-            }
-            let t = self.transform(source);
-            let by = t.scale * self.conversion(source).map_or(1.0, |c| c.factor);
-            // What is over a heat map is where that has its y, and not at one of its values.
-            let y = match self.is_grid(source) {
-                true => [self.y_axis(source).by, 0.0],
-                false => [by, t.offset * by],
-            };
-            Some(Group {
-                of: d.id,
-                all: d.all_highlights()?.clone(),
-                on: here.then_some(source),
-                over,
-                ai: self.is_by_ai(d.id),
-                looks: self.mark_looks(d.key()),
-                x: [self.x_axis(source).by, self.time_shift(source, offsets)],
-                y,
-            })
+            let here = members.iter().any(|&key| self.is_within(key, d.source));
+            // Of a group or a file they are at the times of all that is in there, and at no value
+            // of any of it.
+            let on = d.source.series().filter(|_| here);
+            (here || (timed && d.attached())).then(|| self.group_of(d, on, over, offsets))?
         };
         self.highlighting().filter_map(group).collect()
+    }
+
+    /// The highlights of a result, on the axes that what they were found in is drawn on, and at
+    /// the values of `on`.
+    fn group_of(
+        &self,
+        d: &Derived,
+        on: Option<SeriesKey>,
+        over: bool,
+        offsets: &HashMap<FileId, f64>,
+    ) -> Option<Group> {
+        let (x, y) = match d.source.series() {
+            None => ([1.0, offsets.get(&d.source.file()).copied().unwrap_or(0.0)], [1.0, 0.0]),
+            Some(source) => {
+                let t = self.transform(source);
+                let by = t.scale * self.conversion(source).map_or(1.0, |c| c.factor);
+                // What is over a heat map is where that has its y, and not at one of its values.
+                let y = match self.is_grid(source) {
+                    true => [self.y_axis(source).by, 0.0],
+                    false => [by, t.offset * by],
+                };
+                ([self.x_axis(source).by, self.time_shift(source, offsets)], y)
+            }
+        };
+        Some(Group {
+            of: d.id,
+            all: d.all_highlights()?.clone(),
+            on,
+            over,
+            ai: self.is_by_ai(d.id),
+            looks: self.mark_looks(d.key()),
+            x,
+            y,
+        })
+    }
+
+    /// The highlights of a result, to be written one below the other: where they are on its plot.
+    pub(crate) fn highlights_listed(&self, id: FileId) -> Option<Listed> {
+        let d = self.result(id)?;
+        let on = d.source.series();
+        let offsets = self.file_offsets(self.pane.align_starts);
+        let x = on.map(|key| self.x_axis(key)).filter(|x| !x.time);
+        Some(Listed {
+            of: self.group_of(d, on, false, &offsets)?,
+            over: x.map(|x| x.unit),
+            unit: on.map(|key| self.y_axis(key).unit).unwrap_or_default(),
+            only_seconds: self.settings.only_seconds,
+        })
     }
 
     /// The highlights of a path, at its own times, which `offset` moves to those of the plots:

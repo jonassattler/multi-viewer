@@ -114,7 +114,8 @@ impl Rig {
             std::fs::write(folder.join(name), text).unwrap();
         }
         let mut app = App::new();
-        let post = PostSettings { python, folder: folder.display().to_string() };
+        let post =
+            PostSettings { python, folder: folder.display().to_string(), ..Default::default() };
         // Nor is anything read that the AI wrote for the person at this computer.
         let ai = AiSettings {
             folder: folder.join("llm").display().to_string(),

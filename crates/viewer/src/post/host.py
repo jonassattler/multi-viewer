@@ -11,7 +11,8 @@ never mixes with them.
 The viewer asks, one at a time:
   {"op": "describe"}        every script there is: its key, kind, name, description and settings,
                             what it takes, and all that in the other languages it has it in, or why
-                            it cannot be used
+                            it cannot be used. In "without" are those that this process ended with
+                            before, or never came back from, each with its version and why
   {"op": "process", ...}    a script on what "source" says: a series, or what an analysis made. In
                             "settings" what its settings are set to, in "range" the times it is
                             limited to, in "epoch" what the samples of the file are known by
@@ -19,6 +20,7 @@ The viewer asks, one at a time:
 and the last message back is the answer, {"ok": true, ...} or {"ok": false, "error": ...}. Until
 then this one may send notes, which nobody answers, of what it is at:
   {"note": "importing", "what": "scipy"}, {"note": "running"}, {"note": "progress", ...}
+  {"note": "reading", "what": "kpi/peaks"}, and again with its "version" before it is imported
 and questions, which the viewer answers before anything else. Nothing of a file is sent that a
 script did not touch:
   {"ask": "samples", "of": "source"} or {"ask": "samples", "series": 12}: where the values are no
@@ -51,6 +53,7 @@ import math
 import operator
 import os
 import re
+import signal
 import threading
 import time
 import traceback
@@ -191,11 +194,20 @@ def unpacked(np, what, arrays):
     return values, left_out
 
 
+def as_json(header):
+    """A line of JSON. What a script says may have halves of characters in it, which no text of the
+    viewer's can have."""
+    text = json.dumps(header, allow_nan=False, ensure_ascii=False)
+    return text.encode("utf-8", "replace") + b"\n"
+
+
 def write_message(stream, header, arrays=()):
-    header = dict(header, arrays=[len(a) for a in arrays])
-    stream.write(json.dumps(header, allow_nan=False).encode("utf-8") + b"\n")
-    for a in arrays:
-        stream.write(memoryview(a))
+    # Whatever is wrong with them is so before anything is written.
+    line = as_json(dict(header, arrays=[len(a) for a in arrays]))
+    views = [memoryview(a) for a in arrays]
+    stream.write(line)
+    for view in views:
+        stream.write(view)
     stream.flush()
 
 
@@ -236,6 +248,11 @@ class Viewer:
         # Samples by what they are known by, and those the run at work has used.
         self.held = {}
         self.used = set()
+
+    def reading(self, key, **more):
+        """Say which script is read next: if it never ends, the viewer goes on without it."""
+        with self.lock:
+            write_message(self.answers, dict(more, note="reading", what=key))
 
     def note(self, note, **more):
         with self.lock:
@@ -1418,6 +1435,7 @@ class Scripts:
     def __init__(self, folder, drafts, viewer):
         self.folder = folder
         self.drafts = drafts
+        self.viewer = viewer
         self.beside = Beside(folder, drafts)
         self.noticed = Noticed(viewer)
         sys.meta_path.insert(0, self.noticed)
@@ -1446,9 +1464,11 @@ class Scripts:
         with open(path, "rb") as f:
             return f.read()
 
-    def look(self, key):
+    def look(self, key, broken=None):
         """What a script declares, and its version: another one once its text is another, or that of
-        what it imports out of the folder. Whether it says that it is by an AI makes no other."""
+        what it imports out of the folder. Whether it says that it is by an AI makes no other.
+        `broken` is what is known of it if it is one that cannot be read, unless it is another by
+        now."""
         path = self.path_of(key)
         self.beside.at = os.path.dirname(path)
         try:
@@ -1477,6 +1497,9 @@ class Scripts:
         try:
             return dict(declared_in(kind_of(key), tree), version=version)
         except Unclear:
+            if broken and broken["version"] == version:
+                return dict(broken)
+            self.viewer.reading(key, version=version)
             return dict(self.script(key, version).declared, version=version)
 
     def own(self, name):
@@ -1528,10 +1551,15 @@ class Scripts:
             for file in sorted(files):
                 name, suffix = os.path.splitext(file)
                 if suffix.lower() == ".py" and not name.startswith(("_", ".")):
-                    yield inside + "/" + name
+                    key = inside + "/" + name
+                    # The viewer has no name for one that is no text, nor does it list it.
+                    with contextlib.suppress(UnicodeEncodeError):
+                        key.encode("utf-8")
+                        yield key
 
-    def describe(self):
-        """Every script of the folders. None is imported that says in plain text what it is."""
+    def describe(self, without):
+        """Every script of the folders. None is imported that says in plain text what it is, and none
+        read of those in `without` that have no version."""
         importlib.invalidate_caches()
         found = []
         for kind in KINDS:
@@ -1540,11 +1568,18 @@ class Scripts:
                 keys += [DRAFT + key for key in self.keys(self.drafts, kind)]
             for key in keys:
                 entry = {"key": key, "name": key.split("/")[-1], "kind": kind}
+                broken = without.get(key)
+                if broken and broken["version"] is None:
+                    found.append(dict(broken, **entry))
+                    continue
+                self.viewer.reading(key)
                 with contextlib.suppress(OSError):
                     entry["ai"] = by_ai(self.read(self.path_of(key)))
                 try:
-                    entry.update(self.look(key))
-                except (Exception, SystemExit) as e:
+                    told = self.look(key, broken)
+                    as_json(told)
+                    entry.update(told)
+                except BaseException as e:
                     self.imported.pop(key, None)
                     failed = failure(e)
                     entry.update(error=failed["error"], traceback=failed.get("traceback", ""))
@@ -1919,6 +1954,25 @@ def built_in(viewer):
     sys.modules["multi_viewer"] = module
 
 
+def end_with(parent):
+    """End this process, and what it started, once the viewer is gone: a script that never ends would
+    run on without it. A thread of its own does, as nothing else gets to do anything then."""
+    if os.name == "nt":
+        import _winapi
+
+        try:
+            handle = _winapi.OpenProcess(0x00100000, False, parent)  # SYNCHRONIZE
+        except OSError:
+            return
+        _winapi.WaitForSingleObject(handle, _winapi.INFINITE)
+        os._exit(1)
+    while os.getppid() == parent:
+        time.sleep(1.0)
+    if os.getpgrp() == os.getpid():
+        os.killpg(os.getpid(), signal.SIGKILL)
+    os._exit(1)
+
+
 def main():
     global COLORS
     folder, drafts, names = sys.argv[1:4]
@@ -1951,6 +2005,7 @@ def main():
             "numpy": np.__version__,
         },
     )
+    threading.Thread(target=end_with, args=(os.getppid(),), daemon=True).start()
     viewer = Viewer(np, requests, answers)
     built_in(viewer)
     scripts = Scripts(folder, drafts, viewer)
@@ -1961,15 +2016,20 @@ def main():
         out = []
         try:
             if header.get("op") == "describe":
-                reply = scripts.describe()
+                reply = scripts.describe(header.get("without", {}))
             elif header.get("op") == "process":
                 with viewer.run():
                     reply, out = process(np, viewer, scripts, header)
             else:
                 reply = {"ok": False, "error": "unknown request %r" % header.get("op")}
-        except (Exception, SystemExit) as e:
-            reply = failure(e)
-        write_message(answers, reply, out)
+        # Whatever a script raises, this goes on: also what is no Exception, as KeyboardInterrupt.
+        except BaseException as e:
+            reply, out = failure(e), []
+        try:
+            write_message(answers, reply, out)
+        except (TypeError, ValueError, BufferError) as e:
+            # What the script says is nothing that can be written.
+            write_message(answers, failure(e))
 
 
 main()

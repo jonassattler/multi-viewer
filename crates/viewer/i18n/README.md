@@ -57,7 +57,7 @@ marks are straight, as in English.
 | quantity, unit | Größe, Einheit |
 | displacement, torque | Weg, Drehmoment |
 | message (CAN) | Botschaft |
-| AI, AI Chat, AI Drafts | KI, KI-Chat, KI-Entwürfe |
+| AI, AI Chat | KI, KI-Chat |
 | tool, knowledge base (AI) | Werkzeug, Wissensbasis |
 | Options, Controls, Theme | Optionen, Steuerung, Design |
 | tab | Registerkarte |

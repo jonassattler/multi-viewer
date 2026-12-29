@@ -21,11 +21,10 @@ pub mod header;
 pub mod writer;
 
 use std::fmt;
-use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 
-use memmap2::Mmap;
+use mapped::Mapped;
 
 pub use header::Header;
 pub use writer::{write, WriteChannel, WriteOptions};
@@ -135,7 +134,7 @@ impl Default for ReadOptions {
 }
 
 enum Storage {
-    Map(Mmap),
+    Map(Mapped),
     Bytes(Vec<u8>),
 }
 
@@ -180,11 +179,18 @@ pub enum Raw {
 
 impl Rpc3File {
     pub fn open(path: impl AsRef<Path>, options: ReadOptions) -> Result<Rpc3File> {
-        let file = File::open(path.as_ref())?;
-        // SAFETY: the map is read-only; a file changed underneath while open is the same
-        // hazard every mmap-based reader accepts.
-        let map = unsafe { Mmap::map(&file)? };
-        Rpc3File::from_storage(Storage::Map(map), options)
+        let file = Rpc3File::from_storage(Storage::Map(Mapped::open(path)?), options)?;
+        file.check()?;
+        Ok(file)
+    }
+
+    /// Whether the file is still there as it was when it was opened: what was read of one that
+    /// another program has made shorter since is not what was in it.
+    pub fn check(&self) -> Result<()> {
+        match &self.storage {
+            Storage::Map(map) => Ok(map.check()?),
+            Storage::Bytes(_) => Ok(()),
+        }
     }
 
     pub fn from_bytes(bytes: Vec<u8>, options: ReadOptions) -> Result<Rpc3File> {

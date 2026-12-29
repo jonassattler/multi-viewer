@@ -639,6 +639,10 @@ impl MdfSource {
 }
 
 impl Source for MdfSource {
+    fn check(&self) -> Result<()> {
+        self.mdf.check().map_err(err)
+    }
+
     fn read_series(
         &self,
         _ctx: &dyn Context,

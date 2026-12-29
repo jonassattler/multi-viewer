@@ -1,5 +1,7 @@
 //! Conversions from raw to physical values (MDF 4 CC block, MDF 3 CC block).
 
+use std::sync::Arc;
+
 use crate::expr::{self, Expr};
 
 /// A conversion with its descriptive fields.
@@ -60,7 +62,7 @@ pub enum ConversionKind {
         default: Option<String>,
     },
     /// MDF 4.2 bitfield text table: each mask's bits converted by their own table.
-    Bitfield(Vec<(u64, Conversion)>),
+    Bitfield(Vec<(u64, Arc<Conversion>)>),
     /// Known but not applied (MDF 3 date and time); raw values pass through.
     Unsupported(String),
 }
@@ -69,7 +71,7 @@ pub enum ConversionKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Text(String),
-    Conversion(Box<Conversion>),
+    Conversion(Arc<Conversion>),
     /// A nil link: the raw value is kept.
     Identity,
 }
@@ -134,6 +136,12 @@ impl Conversion {
     /// Convert one raw number. `integer` tells range lookups whether the raw type is an integer:
     /// integer ranges include their upper bound, floating-point ranges do not.
     pub fn convert(&self, x: f64, integer: bool) -> Phys {
+        self.convert_within(x, integer, false)
+    }
+
+    /// Convert a number that is a part of a bit field, or none. A bit field within another is not in
+    /// the standard, and a few levels of them would take for ever: the part stays as it is.
+    fn convert_within(&self, x: f64, integer: bool, in_field: bool) -> Phys {
         use ConversionKind::*;
         match &self.kind {
             Identity | Unsupported(_) => Phys::Num(x),
@@ -171,14 +179,15 @@ impl Conversion {
                 .find(|(k, _)| *k == x)
                 .map(|(_, t)| t)
                 .unwrap_or(default)
-                .apply(x, integer),
+                .apply(x, integer, in_field),
             RangeToText { entries, default } => entries
                 .iter()
                 .find(|(lo, hi, _)| in_range(x, *lo, *hi, integer))
                 .map(|(_, _, t)| t)
                 .unwrap_or(default)
-                .apply(x, integer),
+                .apply(x, integer, in_field),
             TextToValue { .. } | TextToText { .. } => Phys::Num(x),
+            Bitfield(_) if in_field => Phys::Num(x),
             Bitfield(parts) => {
                 if x.fract() != 0.0 || x < 0.0 {
                     return Phys::Text(String::new());
@@ -186,7 +195,7 @@ impl Conversion {
                 let v = x as u64;
                 let mut out: Vec<String> = Vec::new();
                 for (mask, conv) in parts {
-                    let text = match conv.convert((v & mask) as f64, true) {
+                    let text = match conv.convert_within((v & mask) as f64, true, true) {
                         Phys::Text(t) => t,
                         Phys::Num(n) => format_num(n),
                     };
@@ -290,10 +299,10 @@ impl Conversion {
 }
 
 impl Target {
-    fn apply(&self, x: f64, integer: bool) -> Phys {
+    fn apply(&self, x: f64, integer: bool, in_field: bool) -> Phys {
         match self {
             Target::Text(s) => Phys::Text(s.clone()),
-            Target::Conversion(c) => c.convert(x, integer),
+            Target::Conversion(c) => c.convert_within(x, integer, in_field),
             Target::Identity => Phys::Num(x),
         }
     }
@@ -329,9 +338,11 @@ fn interpolate(t: &[(f64, f64)], x: f64) -> f64 {
     if x >= last.0 {
         return last.1;
     }
+    // Keys that are no numbers have nothing before or after them.
     let i = t.partition_point(|(k, _)| *k <= x);
-    let (k0, v0) = t[i - 1];
-    let (k1, v1) = t[i];
+    let (Some(&(k0, v0)), Some(&(k1, v1))) = (t[..i].last(), t.get(i)) else {
+        return f64::NAN;
+    };
     if k1 == k0 {
         return v0;
     }
@@ -414,7 +425,7 @@ mod tests {
     fn texts_and_nested_conversions() {
         let c = Conversion::new(ValueToText {
             entries: vec![(3.0, Target::Text("three".into())), (4.0, Target::Identity)],
-            default: Target::Conversion(Box::new(Conversion::new(Linear { a: 10.0, b: 1.0 }))),
+            default: Target::Conversion(Arc::new(Conversion::new(Linear { a: 10.0, b: 1.0 }))),
         });
         assert_eq!(c.convert(3.0, true), Phys::Text("three".into()));
         assert_eq!(c.convert(4.0, true), Phys::Num(4.0));
@@ -447,8 +458,8 @@ mod tests {
             c
         };
         let c = Conversion::new(Bitfield(vec![
-            (0b1, part("", vec![(1.0, "on")])),
-            (0b110, part("mode", vec![(2.0, "a"), (4.0, "b")])),
+            (0b1, part("", vec![(1.0, "on")]).into()),
+            (0b110, part("mode", vec![(2.0, "a"), (4.0, "b")]).into()),
         ]));
         assert_eq!(c.convert(5.0, true), Phys::Text("on|mode=b".into()));
         assert_eq!(c.convert(0.0, true), Phys::Text("mode=".into()));

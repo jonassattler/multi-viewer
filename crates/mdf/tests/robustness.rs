@@ -162,9 +162,33 @@ fn damage(base: &[u8]) {
     }
 }
 
+/// A file whose values are stored by columns, with a value of each length.
+fn columns_v4() -> Vec<u8> {
+    let mut text = ChannelSpec::new("text", 7, 8, 32);
+    text.kind = 5;
+    text.signal = Signal::MaxLength(2);
+    let group = GroupSpec {
+        data_bytes: 13,
+        inval_bytes: 1,
+        channels: vec![
+            ChannelSpec::time(0),
+            text.invalid_bit(1),
+            ChannelSpec::new("len", 0, 12, 8),
+        ],
+        records: (0..20u8)
+            .map(|k| [&(k as f64).to_le_bytes()[..], b"abcd", &[k % 5, 2 * (k % 2)]].concat())
+            .collect(),
+        ..Default::default()
+    };
+    let layout = DataLayout::Column { per_block: 7 };
+    let data_groups = vec![DataGroupSpec { rec_id_size: 0, groups: vec![group], layout }];
+    write(&FileSpec { version: 420, data_groups, ..Default::default() })
+}
+
 #[test]
 fn damaged_writer_files() {
     damage(&rich_v4());
+    damage(&columns_v4());
     damage(&rich_v3());
 }
 
@@ -184,7 +208,7 @@ fn damaged_asammdf_files() {
 
 #[test]
 fn the_undamaged_files_read_cleanly() {
-    for bytes in [rich_v4(), rich_v3()] {
+    for bytes in [rich_v4(), columns_v4(), rich_v3()] {
         let mdf = Mdf::from_bytes(bytes).unwrap();
         assert!(mdf.warnings().is_empty(), "{:?}", mdf.warnings());
         for g in 0..mdf.groups().len() {
@@ -228,4 +252,270 @@ fn metadata_nested_without_end_is_read_without_going_down_all_the_way() {
     assert_eq!(comment, "hello");
     let closed = format!("{}{}", "<a>".repeat(200_000), "</a>".repeat(200_000));
     assert!(mdf::parse_xml(&closed).is_some());
+}
+
+// --- files made to be wrong in one way ----------------------------------------------------------
+
+/// Where the blocks of a kind are.
+fn blocks(file: &[u8], id: &[u8; 4]) -> Vec<usize> {
+    (0..file.len().saturating_sub(24)).step_by(8).filter(|&i| &file[i..i + 4] == id).collect()
+}
+
+fn put(file: &mut [u8], at: usize, value: u64) {
+    file[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Put another block at the end of a file. Where it is.
+fn add_block(file: &mut Vec<u8>, id: &[u8; 4], links: &[u64], data: &[u8]) -> u64 {
+    file.resize(file.len().next_multiple_of(8), 0);
+    let at = file.len() as u64;
+    file.extend_from_slice(id);
+    file.extend_from_slice(&[0; 4]);
+    file.extend_from_slice(&(24 + 8 * links.len() as u64 + data.len() as u64).to_le_bytes());
+    file.extend_from_slice(&(links.len() as u64).to_le_bytes());
+    links.iter().for_each(|link| file.extend_from_slice(&link.to_le_bytes()));
+    file.extend_from_slice(data);
+    at
+}
+
+/// A file of one group with three records.
+fn one_group(channels: Vec<ChannelSpec>, record: &[u8]) -> Vec<u8> {
+    let group = GroupSpec {
+        data_bytes: record.len() as u32,
+        channels,
+        records: vec![record.to_vec(); 3],
+        ..Default::default()
+    };
+    write(&FileSpec { data_groups: vec![DataGroupSpec::sorted(group)], ..Default::default() })
+}
+
+fn with_conversion(cc: Cc) -> ChannelSpec {
+    ChannelSpec { conversion: Some(cc), ..ChannelSpec::new("a", 0, 0, 8) }
+}
+
+/// Read a channel of the first group, and convert it.
+fn converted(file: Vec<u8>, channel: usize) -> Vec<mdf::Phys> {
+    let mdf = Mdf::from_bytes(file).unwrap();
+    let samples = mdf.read(0, channel, None).unwrap();
+    Mdf::physical(&mdf.groups()[0].channels[channel], &samples)
+}
+
+#[test]
+fn a_ring_of_broken_channels_ends() {
+    let mut file =
+        one_group(vec![ChannelSpec::new("a", 0, 0, 8), ChannelSpec::new("b", 0, 1, 8)], &[1, 2]);
+    let at = blocks(&file, b"##CN");
+    for (i, &cn) in at.iter().enumerate() {
+        // Nothing is left of it but its links, the first of which leads to the other.
+        let links = u64::from_le_bytes(file[cn + 16..cn + 24].try_into().unwrap());
+        put(&mut file, cn + 8, 24 + 8 * links);
+        put(&mut file, cn + 24, at[1 - i] as u64);
+    }
+    let mdf = Mdf::from_bytes(file).unwrap();
+    assert!(mdf.groups()[0].channels.is_empty());
+    assert!(mdf.warnings().iter().any(|w| w.contains("loops back")), "{:?}", mdf.warnings());
+}
+
+#[test]
+fn a_formula_with_any_number_of_operators_does_not_take_the_stack() {
+    for (part, n) in [("+X", 1_000_000), ("-(X)", 300_000), ("+X*X", 300_000)] {
+        let file =
+            one_group(vec![with_conversion(Cc::Formula(format!("X{}", part.repeat(n))))], &[1]);
+        converted(file, 0);
+    }
+    let sum = format!("X{}", "+X".repeat(500));
+    let file = one_group(vec![with_conversion(Cc::Formula(sum))], &[2]);
+    assert_eq!(converted(file, 0)[0], mdf::Phys::Num(1002.0));
+}
+
+#[test]
+fn a_table_with_keys_that_are_no_numbers_is_no_panic() {
+    let keys = [f64::NAN, 10.0, 0.0, f64::INFINITY];
+    for a in keys {
+        for b in keys {
+            for c in keys {
+                let table = vec![(a, 1.0), (b, 2.0), (c, 3.0)];
+                for cc in [Cc::TableInterp(table.clone()), Cc::Table(table)] {
+                    converted(one_group(vec![with_conversion(cc)], &[5]), 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn column_storage_without_links_is_an_error() {
+    let group = GroupSpec {
+        data_bytes: 1,
+        channels: vec![ChannelSpec::new("a", 0, 0, 8)],
+        records: vec![vec![1]; 3],
+        ..Default::default()
+    };
+    let layout = DataLayout::Column { per_block: 2 };
+    let data_groups = vec![DataGroupSpec { rec_id_size: 0, groups: vec![group], layout }];
+    let mut file = write(&FileSpec { version: 420, data_groups, ..Default::default() });
+    for ld in blocks(&file, b"##LD") {
+        put(&mut file, ld + 16, 0);
+    }
+    exercise(file);
+}
+
+#[test]
+fn a_text_shorter_than_a_byte_with_a_length_of_its_own_is_no_panic() {
+    let mut text = ChannelSpec::new("text", 7, 0, 4);
+    text.kind = 5;
+    text.signal = Signal::MaxLength(1);
+    exercise(one_group(vec![text, ChannelSpec::new("len", 0, 1, 8)], &[1, 2]));
+}
+
+#[test]
+fn a_group_without_record_bytes_has_no_endless_number_of_records() {
+    let mut index = ChannelSpec::new("index", 0, 0, 0);
+    index.kind = 6;
+    let group = |cycles| GroupSpec {
+        channels: vec![index.clone()],
+        cycles: Some(cycles),
+        ..Default::default()
+    };
+    let file = |cycles| {
+        let data_groups = vec![DataGroupSpec::sorted(group(cycles))];
+        write(&FileSpec { data_groups, ..Default::default() })
+    };
+    let mdf = Mdf::from_bytes(file(u64::MAX / 2)).unwrap();
+    assert!(mdf.groups()[0].cycles <= 1 << 28 && !mdf.warnings().is_empty());
+    let mdf = Mdf::from_bytes(file(1000)).unwrap();
+    assert_eq!((mdf.read(0, 0, None).unwrap().len(), mdf.warnings().len()), (1000, 0));
+}
+
+#[test]
+fn signal_data_that_is_referred_to_again_and_again_is_not_read_for_ever() {
+    let mut text = ChannelSpec::new("text", 10, 0, 64);
+    text.kind = 1;
+    text.signal = Signal::SignalData { values: vec![vec![7; 4 << 20]], block_size: 0, zip: false };
+    let group = GroupSpec {
+        data_bytes: 8,
+        channels: vec![text],
+        records: vec![vec![0; 8]; 20_000],
+        ..Default::default()
+    };
+    let data_groups = vec![DataGroupSpec::sorted(group)];
+    let mdf = Mdf::from_bytes(write(&FileSpec { data_groups, ..Default::default() })).unwrap();
+    assert!(mdf.read(0, 0, None).is_err());
+    assert_eq!(mdf.read(0, 0, Some(5..7)).unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_attachment_that_is_no_file_or_too_large_is_an_error() {
+    let folder = std::env::temp_dir().join(format!("mdf attachments {}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let large = std::fs::File::create(folder.join("large.dbc")).unwrap();
+    large.set_len(200 << 30).unwrap();
+    let attachments = ["/dev/zero", "large.dbc", ".", "none.dbc"].map(|name| AttachmentSpec {
+        file_name: name.into(),
+        mime: String::new(),
+        data: None,
+        compress: false,
+    });
+    let file = write(&FileSpec { attachments: attachments.to_vec(), ..Default::default() });
+    std::fs::write(folder.join("a.mf4"), file).unwrap();
+    let mdf = Mdf::open(folder.join("a.mf4")).unwrap();
+    let read: Vec<bool> = (0..4).map(|i| mdf.attachment_data(i).is_ok()).collect();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(read, [false; 4]);
+}
+
+/// A file with an array of `n` elements, the axis of which has a value for each.
+fn array(n: u64, comment: &str) -> Vec<u8> {
+    let mut a = ChannelSpec::new("a", 0, 0, 8);
+    a.comment = comment.into();
+    a.array =
+        Some(ArraySpec { dims: vec![2], byte_offset_base: 0, inval_bit_base: 0, inverse: false });
+    let mut file = one_group(vec![a], &[1]);
+    let mut data = vec![0u8, 0, 1, 0];
+    data.extend_from_slice(&(1u32 << 5).to_le_bytes());
+    data.extend_from_slice(&[0; 8]);
+    data.extend_from_slice(&n.to_le_bytes());
+    (0..n).for_each(|i| data.extend_from_slice(&(i as f64).to_le_bytes()));
+    let ca = add_block(&mut file, b"##CA", &[0], &data);
+    let cn = blocks(&file, b"##CN")[0];
+    put(&mut file, cn + 24 + 8, ca);
+    file
+}
+
+#[test]
+fn the_axes_of_an_array_are_not_there_for_each_of_its_elements() {
+    let mdf = Mdf::from_bytes(array(60_000, "")).unwrap();
+    assert_eq!(mdf.groups()[0].channels.len(), 60_001);
+}
+
+#[test]
+fn the_comment_of_an_array_is_not_there_for_each_of_its_elements() {
+    let mdf = Mdf::from_bytes(array(60_000, &"long ".repeat(100_000))).unwrap();
+    assert_eq!(mdf.groups()[0].channels.len(), 60_001);
+    let mdf = Mdf::from_bytes(array(3, "short")).unwrap();
+    assert_eq!(mdf.groups()[0].channels[2].comment, "short");
+}
+
+#[test]
+fn an_array_of_very_many_dimensions_is_kept_whole() {
+    let mut a = ChannelSpec::new("a", 0, 0, 8);
+    let mut dims = vec![1; 60_000];
+    dims[0] = 60_000;
+    a.array = Some(ArraySpec { dims, byte_offset_base: 0, inval_bit_base: 0, inverse: false });
+    let mdf = Mdf::from_bytes(one_group(vec![a], &[1])).unwrap();
+    assert_eq!(mdf.groups()[0].channels.len(), 1);
+}
+
+#[test]
+fn conversions_that_refer_to_the_same_ones_again_and_again_are_there_once() {
+    // Each of eight levels refers a hundred times to the one below it.
+    let mut file = one_group(vec![with_conversion(Cc::Linear { a: 1.0, b: 0.0 })], &[1]);
+    let text = add_block(&mut file, b"##TX", &[], b"one\0");
+    let mut below = text;
+    for _ in 0..8 {
+        let mut links = vec![0u64; 4];
+        links.extend([below; 101]);
+        let mut data = vec![7u8, 0, 0, 0];
+        data.extend_from_slice(&101u16.to_le_bytes());
+        data.extend_from_slice(&100u16.to_le_bytes());
+        data.extend_from_slice(&[0; 16]);
+        (0..100).for_each(|i| data.extend_from_slice(&(i as f64).to_le_bytes()));
+        below = add_block(&mut file, b"##CC", &links, &data);
+    }
+    let cn = blocks(&file, b"##CN")[0];
+    put(&mut file, cn + 24 + 8 * 4, below);
+    assert_eq!(converted(file, 0)[0], mdf::Phys::Text("one".into()));
+}
+
+#[test]
+fn bit_fields_within_bit_fields_are_not_followed_for_ever() {
+    let mut file = one_group(vec![with_conversion(Cc::Linear { a: 1.0, b: 0.0 })], &[1]);
+    let mut below = add_block(&mut file, b"##TX", &[], b"one\0");
+    for level in 0..8 {
+        let n: u16 = 60;
+        let (kind, links) = match level {
+            0 => (7u8, vec![0, 0, 0, 0, below]),
+            _ => (11, [vec![0u64; 4], vec![below; n as usize]].concat()),
+        };
+        let mut data = vec![kind, 0, 0, 0];
+        data.extend_from_slice(&(links.len() as u16 - 4).to_le_bytes());
+        data.extend_from_slice(&if level == 0 { 0 } else { n }.to_le_bytes());
+        data.extend_from_slice(&[0; 16]);
+        if level > 0 {
+            (0..n).for_each(|_| data.extend_from_slice(&u64::MAX.to_le_bytes()));
+        }
+        below = add_block(&mut file, b"##CC", &links, &data);
+    }
+    let cn = blocks(&file, b"##CN")[0];
+    put(&mut file, cn + 24 + 8 * 4, below);
+    converted(file, 0);
+}
+
+#[test]
+fn a_text_full_of_what_begins_an_entity_is_read_at_once() {
+    let start = std::time::Instant::now();
+    let text = format!("<CNcomment><TX>{}</TX></CNcomment>", "&".repeat(3_000_000));
+    assert_eq!(mdf::comment_and_properties(&text).0.len(), 3_000_000);
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }

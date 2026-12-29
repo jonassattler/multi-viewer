@@ -1387,7 +1387,7 @@ impl MapState {
         let steps = if stood {
             vec![(0.0, "0".to_owned())]
         } else {
-            ruler.ticks_between(Axis::Y, 0.0, far * per, height).unwrap_or_default()
+            figure::steps(ruler, Axis::Y, 0.0, far * per, height)
         };
         let marks = steps.iter().map(|(v, _)| v / per);
         let fill = t.field_01.lerp_to_gamma(path.colour, 0.25);
@@ -1423,7 +1423,8 @@ impl MapState {
                 }
             };
             for ((text, size), y) in mark.says.iter().zip(sizes).zip(ys) {
-                let y = y.clamp(track.top() + high / 2.0, track.bottom() - high / 2.0);
+                let half = high / 2.0;
+                let y = carbon::between(y, track.top() + half, track.bottom() - half);
                 let right = track.right() + 3.0;
                 let x = match right + size.x <= ui.clip_rect().right() {
                     true => right,
@@ -1441,14 +1442,14 @@ impl MapState {
             let x = track.right() + 4.0;
             let galley = |s: &str, ink| p.layout_no_wrap(s.to_owned(), font.clone(), ink);
             let h = galley("0", weak).size().y;
-            let place = |at: f32| (at - h / 2.0).clamp(track.top(), track.bottom() - h);
+            let place = |at: f32| carbon::between(at - h / 2.0, track.top(), track.bottom() - h);
             let mut taken: Vec<f32> = Vec::new();
             if let Some([a, b]) = &said {
                 // The two of a narrow window move apart, the same way both.
                 let (mut ya, mut yb) = (place(slider.at(window[0])), place(slider.at(window[1])));
                 if ya - yb < h {
-                    let middle =
-                        ((ya + yb) / 2.0).clamp(track.top() + h / 2.0, track.bottom() - 1.5 * h);
+                    let (least, most) = (track.top() + h / 2.0, track.bottom() - 1.5 * h);
+                    let middle = carbon::between((ya + yb) / 2.0, least, most);
                     (ya, yb) = (middle + h / 2.0, middle - h / 2.0);
                 }
                 for (y, text) in [(ya, a), (yb, b)] {
@@ -1838,7 +1839,8 @@ fn times_of(
         Moved::Both if to[1] - to[0] <= no_way => {
             let width = (v1 - v0).min(e1 - e0);
             let at = track.time_at(to[0], Stay::Reached) + offset - width / 2.0;
-            let at = at.clamp(e0, e1 - width);
+            // Not as `clamp`: rounded, the end can be a hair before the start.
+            let at = at.min(e1 - width).max(e0);
             [at, at + width]
         }
         Moved::Both => [start(to[0]), end(to[1])],

@@ -310,6 +310,16 @@ pub(crate) fn build_cost(app: &App, members: &[SeriesKey]) -> u64 {
 /// in one that stalls.
 pub(crate) const BUILD_BUDGET_NS: u64 = 12_000_000;
 
+/// The steps of an axis between two values, each with what it is called, where it is so long. There
+/// are none where the values are so far apart that no number says how far: plotcore looks for them
+/// for a fifth of a second, and this is asked for in every frame.
+pub(crate) fn steps(ruler: &Figure, axis: Axis, a: f64, b: f64, long: f64) -> Vec<(f64, String)> {
+    if !(b - a).is_finite() {
+        return Vec::new();
+    }
+    ruler.ticks_between(axis, a, b, long).unwrap_or_default()
+}
+
 /// A figure as every row's starts.
 pub(crate) fn base_figure() -> Figure {
     let mut figure = Figure::new();
@@ -374,7 +384,7 @@ impl Room {
         let _ = ruler.set_bool("xClock", clock);
         let _ = ruler.set_bool("xLog", log);
         numbered(ruler, decimal);
-        let steps = ruler.ticks_between(Axis::X, a, b, Self::EXTENT).unwrap_or_default();
+        let steps = steps(ruler, Axis::X, a, b, Self::EXTENT);
         let wide = |text: String| {
             let font = font_of(TextRole::Tick);
             ctx.fonts_mut(|f| f.layout_no_wrap(text, font, Color32::WHITE)).size().x
@@ -1074,6 +1084,38 @@ impl Default for Makers {
     }
 }
 
+impl Makers {
+    /// Have a figure made on another thread: `make` puts its lines in. Where there can be no thread
+    /// it is asked for again in the next frame.
+    pub fn start(
+        &mut self,
+        ctx: &Context,
+        row: RowId,
+        built: Built,
+        look: Look,
+        make: impl FnOnce(&mut Figure) -> Vec<(SeriesKey, i32)> + Send + 'static,
+    ) {
+        let (tx, again) = (self.tx.clone(), ctx.clone());
+        let work = move || {
+            let made = std::panic::AssertUnwindSafe(|| {
+                let mut figure = base_figure();
+                let lines = make(&mut figure);
+                look.apply(&mut figure);
+                (figure, lines)
+            });
+            // A panic is a bug: the plot is empty then, and not being made for ever.
+            let made = std::panic::catch_unwind(made);
+            let (figure, lines) = made.unwrap_or_else(|_| (base_figure(), Vec::new()));
+            let _ = tx.send(Made { row, built, figure, lines, look });
+            again.request_repaint();
+        };
+        match std::thread::Builder::new().name("plot lines".into()).spawn(work) {
+            Ok(_) => _ = self.running.insert(row),
+            Err(_) => ctx.request_repaint(),
+        }
+    }
+}
+
 /// Lines that take longer than this to make are made on another thread, the figure shown
 /// as it was until they are there; shorter ones in the frame, under [`BUILD_BUDGET_NS`].
 pub(crate) const INLINE_NS: u64 = 6_000_000;
@@ -1503,6 +1545,38 @@ mod tests {
         let l = &scene.lines[0];
         let px = l.runs.iter().flatten().map(|p| Vec2::new(p[0] as f32, p[1] as f32)).collect();
         (px, l.values.iter().flatten().copied().collect())
+    }
+
+    #[test]
+    fn a_plot_that_fails_on_its_thread_is_empty_and_not_made_for_ever() {
+        let mut makers = Makers::default();
+        let row = RowId { item: 7, member: None };
+        let built = Built { members: Vec::new(), shared: None };
+        let paint = Paint {
+            dark: false,
+            drawing: LineMode::default(),
+            clock: false,
+            ground: Color32::WHITE,
+            pane: Color32::WHITE,
+            crosshair: false,
+            decimal: Decimal::Point,
+        };
+        let look = Look { paint, fit: None, x_view: None, size: None };
+        makers.start(&Context::default(), row, built.clone(), look, |_| panic!("a bug"));
+        assert!(makers.running.contains(&row));
+        let made = makers.rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(made.row == row && made.built == built && made.lines.is_empty());
+    }
+
+    #[test]
+    fn values_that_no_number_tells_apart_have_no_steps() {
+        let ruler = base_figure();
+        assert!(steps(&ruler, Axis::Y, -1.0, 1.0, 300.0).len() > 2);
+        assert!(steps(&ruler, Axis::Y, -1e307, 1e307, 300.0).len() > 2);
+        let start = std::time::Instant::now();
+        assert!(steps(&ruler, Axis::X, -1.7e308, 1.7e308, 300.0).is_empty());
+        assert!(steps(&ruler, Axis::X, f64::NAN, 1.0, 300.0).is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_millis(50));
     }
 
     #[test]

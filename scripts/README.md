@@ -401,8 +401,10 @@ is checked, and what is wrong with it is said the same way.
 ## Long calculations
 
 What takes longer than a moment is said at the bottom left: what is being made and what it is at, which
-module is being imported, which script is running, and for how long. *Stop* is there as well. A script can
-say how far it is:
+module is being imported, which script is running, and for how long. *Stop* is there as well. A script that
+takes longer than the time limit under *Options ▸ Post Processing Settings* is stopped, with everything it
+started, and the next one goes on. That is 5 minutes unless you set another; 0 is no limit. A script can say
+how far it is:
 
 ```python
 # analysis/slowly.py

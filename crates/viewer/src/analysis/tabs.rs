@@ -127,7 +127,9 @@ impl Bar {
             self.seen = Some(open);
             let at = pages.all.iter().position(|page| page.id == open).unwrap_or(0);
             let left: f32 = widths[..at].iter().sum();
-            self.along = self.along.clamp((left + widths[at] - strip.width()).max(0.0), left);
+            // Of one that is wider than there is room for, its beginning.
+            let least = (left + widths[at] - strip.width()).max(0.0).min(left);
+            self.along = self.along.clamp(least, left);
         }
         if hidden {
             for (right, at) in [(false, room.left()), (true, strip.right())] {

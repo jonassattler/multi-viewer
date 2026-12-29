@@ -542,6 +542,8 @@ pub struct Last {
     /// The "Controls" item, and the dialog it opens.
     pub controls_item: Option<egui::Rect>,
     pub controls: Option<controls::Geom>,
+    /// The button that goes on without the system's file dialog, while that is waited for.
+    pub asks: Option<egui::Rect>,
     /// The "Post Processing" item; its dialog is in [`crate::post::ui::Last`].
     pub post_item: Option<egui::Rect>,
     /// The "Maps" item; its dialog is in [`crate::geo::maps::Maps::last`].
@@ -577,6 +579,7 @@ impl Default for Last {
             table_settings: None,
             recent: RecentGeom::default(),
             units_item: None,
+            asks: None,
             units: None,
             controls_item: None,
             controls: None,
