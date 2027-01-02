@@ -137,13 +137,14 @@ plots that raw name from every open file.
 | Alt + drag | Move the plot itself: its shift and offset |
 | Alt + wheel | Change the plot's scale |
 | On a y axis, drag | Move that axis |
-| On a y axis, right drag | Scale that axis: down enlarges the span, up shrinks it |
+| On a y axis, right drag | Scale that axis: up magnifies, down shows more of it |
 | On a y axis, wheel | Move that axis |
 | On a y axis, Ctrl + wheel | Scale that axis around the pointer |
 | On a y axis, Alt + drag | Take that axis, if the plot has more than one, and drop it on another y axis of the same plot |
 
-Ctrl confines a drag or a zoom to the vertical, Shift to the horizontal; with the wheel,
-Shift zooms both. The keys can be changed, and are all listed, under *Options ▸ Controls*, where
+Ctrl confines a drag or a zoom to the vertical, Shift to the horizontal. The wheel alone zooms
+in time, or both ways if that is set there; with both keys held it always zooms both.
+The keys can be changed, and are all listed, under *Options ▸ Controls*, where
 a flat or a narrow region can be had as it is drawn, too. Brackets on the edges of such a region say
 how far the pointer can go before it becomes a box, and a box has its corners marked.
 

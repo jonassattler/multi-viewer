@@ -312,7 +312,7 @@ fn the_common_y_axis_takes_the_gestures() {
     let after = window(&mut rig, key);
     assert!(
         span(after) > span(before) * 1.01,
-        "a right drag down enlarges the span: {before:?} -> {after:?}"
+        "a right drag down shows more of the axis, as one up magnifies: {before:?} -> {after:?}"
     );
     same_x(x, x_of(&rig));
 }

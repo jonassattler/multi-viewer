@@ -186,8 +186,8 @@ pub struct Controls {
     pub transform: Key,
     /// The wheel the other way round, on the plots and on the timeline.
     pub reverse_scroll: bool,
-    /// The wheel alone zooms both axes, and with the horizontal modifier only time; off, it
-    /// is the other way round.
+    /// The wheel alone zooms both axes; off, only time. A key held says otherwise, whatever
+    /// this is.
     pub scroll_both: bool,
     /// A zoom region that is hardly high is of all of y, and one that is hardly wide of all of x.
     pub box_zoom: bool,
@@ -342,13 +342,15 @@ impl Controls {
     }
 
     /// The axes the wheel zooms with these keys held. Time alone is what it zooms most, so
-    /// that is the wheel alone, unless `scroll_both`.
+    /// that is the wheel alone, unless `scroll_both`. A key is the axis it is for, and both
+    /// keys are both axes, whatever the wheel alone does.
     pub fn wheel_axes(&self, m: Modifiers) -> Axes {
         match (self.vertical_held(m), self.horizontal_held(m)) {
-            (true, false) => Axes::Y,
             (true, true) => Axes::Both,
-            (false, horizontal) if horizontal == self.scroll_both => Axes::X,
-            (false, _) => Axes::Both,
+            (true, false) => Axes::Y,
+            (false, true) => Axes::X,
+            (false, false) if self.scroll_both => Axes::Both,
+            (false, false) => Axes::X,
         }
     }
 
@@ -844,7 +846,7 @@ mod tests {
         for (keys, axes, wheel, wheel_both) in [
             (Modifiers::NONE, Axes::Both, Axes::X, Axes::Both),
             (V, Axes::Y, Axes::Y, Axes::Y),
-            (H, Axes::X, Axes::Both, Axes::X),
+            (H, Axes::X, Axes::X, Axes::X),
             (V | H, Axes::Both, Axes::Both, Axes::Both),
         ] {
             assert_eq!(c.axes(keys), axes, "{keys:?}");
@@ -1031,7 +1033,7 @@ Ctrl + Left Mouse | Drag View only in Vertical Direction
 Shift + Left Mouse | Drag View only in Horizontal Direction
 Scrollwheel | Zoom View only in Horizontal Direction
 Ctrl + Scrollwheel | Zoom View only in Vertical Direction
-Shift + Scrollwheel | Zoom View
+Shift + Scrollwheel | Zoom View only in Horizontal Direction
 Right Mouse | Select Zoom Region
 Ctrl + Right Mouse | Select Zoom Region only in Vertical Direction
 Shift + Right Mouse | Select Zoom Region only in Horizontal Direction
@@ -1066,15 +1068,17 @@ Shift + Alt + Left Mouse | Drag Plot, changing only Shift";
         let c = Controls { reverse_scroll: true, ..Controls::default() };
         let at = Pos2::new(50.0, 60.0);
         let right = |m| press(at, PointerButton::Secondary, true, m);
-        let events =
-            [wheel(1.0, Modifiers::NONE), wheel(1.0, V), wheel(1.0, H), right(V), right(H)];
+        let wheels = [Modifiers::NONE, V, H, V | H].map(|m| wheel(1.0, m));
+        let events = wheels.into_iter().chain([right(V), right(H)]).collect::<Vec<_>>();
         let (out, now) = c.translate(&events, V, false, &mut Pressed::default());
         // Control is x to plotcore and Shift is y; reversed, the wheel turns the other way.
+        // The wheel alone is of time, each key of its axis, and both keys of both.
         assert_eq!(
             out,
             [
                 wheel(-1.0, Modifiers::CTRL),
                 wheel(-1.0, Modifiers::SHIFT),
+                wheel(-1.0, Modifiers::CTRL),
                 wheel(-1.0, Modifiers::NONE),
                 right(Modifiers::SHIFT),
                 right(Modifiers::CTRL),
