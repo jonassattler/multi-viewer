@@ -1518,6 +1518,7 @@ fn kpis_are_of_a_series_a_group_or_a_file() {
 
 /// The scripts that a page of the guide has, by the names it gives them.
 fn written_in(page: &str) -> Vec<(String, String)> {
+    let page = page.replace("\r\n", "\n");
     let blocks = page.split("```python\n").skip(1).map(|b| b.split("```").next().unwrap());
     let named = |block: &str| {
         let name = block.lines().next()?.strip_prefix("# ")?.to_owned();
@@ -2808,7 +2809,7 @@ fn highlights_of_a_group_or_a_file_are_at_the_time_that_all_of_it_has() {
 }
 
 #[test]
-fn in_the_inverted_tree_the_top_is_the_file_and_the_bottom_the_series() {
+fn grouped_by_channel_scripts_stay_under_the_focused_series() {
     let of = ["group", "file"].map(|of| ENDS.replace('%', of));
     let kpis = "NAME = 'Mean'\nINPUT = 'file'\ndef process(dataset): return {'Mean': 1.0}\n";
     let scripts = [
@@ -2817,7 +2818,7 @@ fn in_the_inverted_tree_the_top_is_the_file_and_the_bottom_the_series() {
         ("highlights/file.py", &of[1]),
         ("kpi/mean.py", kpis),
     ];
-    let Some(mut rig) = Rig::new("inverted", &scripts) else { return };
+    let Some(mut rig) = Rig::new("by channel", &scripts) else { return };
     // Two files with the same in them but for one group, and a third that has none of the names.
     let time: Vec<f64> = (0..100).map(|i| f64::from(i) * 0.1).collect();
     let [one, two] = [("one.h5", &["a", "b"][..]), ("two.h5", &["a"])].map(|(name, groups)| {
@@ -2840,126 +2841,36 @@ fn in_the_inverted_tree_the_top_is_the_file_and_the_bottom_the_series() {
     };
     let [one_a, two_a, one_b] =
         [(one, "a"), (two, "a"), (one, "b")].map(|(file, name)| group(&rig, file, name));
-    rig.app.tree.filters.inverted = true;
-    rig.app.tree.filters.sort_by_name = true;
+    let _ = (one_a, two_a, one_b, one, two);
+    rig.app.tree.view.group_by = vec![multi_viewer::channels::Dimension::Channel];
+    rig.app.tree.open_groups.clear();
     rig.app.tree.search = "speed".into();
     rig.settle();
-    let named = |rig: &Rig, name: &str, depth: usize| {
-        let mut rows = rig.app.tree.drawn.named.iter();
-        let row = rows.find(|(is, deep, _)| (is.as_str(), *deep) == (name, depth));
-        row.unwrap_or_else(|| panic!("no {name}")).2.center()
-    };
-    let adds = |rig: &Rig| -> Vec<ScriptKind> {
-        rig.app.post.last.adds.iter().map(|(kind, _)| *kind).collect()
-    };
-    // Add something with the line under the row that is selected; what all the new ones are of.
-    let add = |rig: &mut Rig, kind: ScriptKind, script: &str| -> Vec<MadeOf> {
-        let before = rig.app.post.results.len();
-        let all = rig.app.post.last.adds.clone();
-        rig.click(all.iter().find(|(is, _)| *is == kind).expect("a line").1.center());
-        let items = rig.app.post.last.items.clone();
-        let item = items.iter().find(|(name, _)| name == script);
-        rig.click(item.unwrap_or_else(|| panic!("{script}: {items:?}")).1.center());
-        rig.app.post.results[before..].iter().map(|d| d.source).collect()
-    };
-
-    // At the top it is as if it were added to the file, of which each has its own.
-    let at = named(&rig, "speed", 0);
-    rig.click(at);
-    assert_eq!(adds(&rig), [ScriptKind::TimeSeries, ScriptKind::Highlight]);
-    let files = [MadeOf::File(one), MadeOf::File(two)];
-    assert_eq!(add(&mut rig, ScriptKind::Highlight, "Ends"), files);
-    assert!(rig.app.post.results.iter().all(|d| d.script == "highlights/file"));
-    // Below that to the groups on the way: those that are called the same in either file.
-    let at = named(&rig, "a", 1);
-    rig.click(at);
-    assert_eq!(add(&mut rig, ScriptKind::Highlight, "Ends"), [one_a, two_a]);
-    let at = named(&rig, "b", 1);
-    rig.click(at);
-    assert_eq!(add(&mut rig, ScriptKind::Highlight, "Ends"), [one_b]);
-    // And at the bottom, where the files are, to the one series there.
     let ds = rig.app.dataset(two).unwrap();
     let speed = ds.series.iter().find(|s| s.name == "speed").unwrap().id;
     let speed = SeriesKey { file: two, series: speed };
-    let mut rows = rig.app.tree.drawn.rows.iter();
-    let at = rows.find(|(of, _)| *of == speed.into()).expect("in sight").1.center();
+    let mut rows = rig.app.tree.drawn.series.iter();
+    let at = rows.find(|(of, ..)| *of == speed).expect("in sight").1.right_center()
+        + Vec2::new(40.0, 0.0);
     rig.click(at);
     assert_eq!(rig.app.selection, Selection::Series(speed));
-    assert_eq!(adds(&rig), [ScriptKind::TimeSeries, ScriptKind::Highlight]);
-    assert_eq!(add(&mut rig, ScriptKind::TimeSeries, "Double"), [speed.into()]);
-
-    // What was made of a file or a group is a name of its own, at the top, and what was made of a
-    // series is under that.
+    let adds: Vec<_> = rig.app.post.last.adds.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(adds, [ScriptKind::TimeSeries, ScriptKind::Highlight]);
+    let made = rig.run(speed, "double");
     rig.app.tree.search.clear();
-    rig.app.tree.filters.file = Some(two);
     rig.settle();
-    let results: Vec<(FileId, MadeOf)> =
-        rig.app.post.results.iter().map(|d| (d.id, d.source)).collect();
-    let made = |of: MadeOf| {
-        let (id, _) = results.iter().find(|(_, source)| *source == of).unwrap();
-        SeriesKey { file: *id, series: SeriesId(0) }
-    };
-    let rows = |rig: &Rig| -> Vec<(usize, Result<SeriesKey, String>)> {
-        let row = |row: &Row| match row {
-            Row::Named { called, depth, .. } => Some((*depth, Err(rig.app.called(*called).0))),
-            Row::Series { key, depth, .. } => Some((*depth, Ok(*key))),
+    let listed: Vec<_> = rig
+        .app
+        .tree
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Series { key, .. } => Some(*key),
             _ => None,
-        };
-        rig.app.tree.rows.iter().filter_map(row).collect()
-    };
-    let name = |depth: usize, name: &str| (depth, Err(name.to_owned()));
-    let listed = rows(&rig);
-    assert_eq!(
-        listed[..4],
-        [name(0, "Ends"), (1, Ok(made(files[1]))), name(1, "a"), (2, Ok(made(two_a)))]
-    );
-    let at = listed.iter().position(|row| *row == name(0, "speed")).expect("the name");
-    assert_eq!(
-        listed[at..at + 4],
-        [name(0, "speed"), name(1, "a"), (2, Ok(speed)), (3, Ok(made(speed.into())))]
-    );
-    // Nothing can be added to what a script made of a file by its name.
-    let at = named(&rig, "Ends", 0);
-    rig.click(at);
-    assert!(rig.app.tree.picked.is_some() && adds(&rig).is_empty());
-
-    // With the dialog it is the same.
-    rig.app.tree.filters.file = None;
-    rig.settle();
-    let before = rig.app.post.results.len();
-    let at = named(&rig, "speed", 0);
-    rig.click_with(at, egui::PointerButton::Secondary);
-    let menu = rig.app.tree.drawn.menu.clone();
-    let item = menu.iter().find(|(name, _)| name == "Detailed Post Processing").expect("the item");
-    rig.click(item.1.center());
-    let draft = rig.app.post.derive.as_mut().expect("the dialog");
-    draft.browse.pick("highlights/file".to_owned());
-    rig.settle();
-    let button = rig.app.post.last.derive.as_ref().unwrap().add.center();
-    rig.click(button);
-    let sources: Vec<MadeOf> = rig.app.post.results[before..].iter().map(|d| d.source).collect();
-    assert_eq!(sources, files);
-
-    // In the KPIs tab it is these that are added.
-    rig.act(Action::ShowTab(Tab::Kpi));
-    let at = named(&rig, "speed", 0);
-    rig.click(at);
-    assert_eq!(adds(&rig), [ScriptKind::Kpi]);
-    assert_eq!(add(&mut rig, ScriptKind::Kpi, "Mean"), files);
-
-    // The other way round again all is where it always is.
-    rig.app.tree.filters.inverted = false;
-    rig.settle();
-    let listed = rows(&rig);
-    for (id, source) in results {
-        let at = listed.iter().position(|(_, of)| matches!(of, Ok(key) if key.file == id));
-        let at = at.expect("listed");
-        match source {
-            MadeOf::File(_) => assert_eq!(listed[at].0, 1),
-            MadeOf::Group(..) => assert_eq!(listed[at].0, 2),
-            MadeOf::Series(key) => assert_eq!(listed[at - 1].1, Ok(key)),
-        }
-    }
+        })
+        .collect();
+    let at = listed.iter().position(|k| *k == speed).expect("listed");
+    assert_eq!(listed.get(at + 1).copied(), Some(rig.result(made).key()));
 }
 
 fn run_selected(of: MadeOf) -> Selection {

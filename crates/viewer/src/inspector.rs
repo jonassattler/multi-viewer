@@ -30,11 +30,10 @@ use crate::app::{groups_to, Action, App, Selection, Transform};
 use crate::files::{DbcSource, FileId, FileKind, OpenFile, SeriesKey, Status};
 use crate::geo::{dialog, distance};
 use crate::highlights::Listed;
-use crate::names::{Name, Named, WITHIN};
+use crate::names::{Name, Named};
 use crate::post::{Failure, MadeOf, ScriptKind};
 use crate::sides::Gives;
 use crate::text;
-use crate::tree::inverted::{Called, Picked};
 use crate::units;
 
 /// What the time-base editor holds between frames.
@@ -301,11 +300,7 @@ fn details(ui: &mut Ui, app: &mut App) {
     let styles = &mut ui.style_mut().text_styles;
     styles.insert(egui::TextStyle::Body, carbon::sans(VALUE));
     styles.insert(egui::TextStyle::Button, carbon::sans(VALUE));
-    // A row of the inverted tree is selected in the list alone.
-    let picked = app.tree.picked.clone().filter(|_| app.selection == Selection::None);
-    if let Some(picked) = picked {
-        return together(ui, app, &picked);
-    }
+
     match app.selection {
         Selection::None => {
             title(ui, app, &tr!("info-nothing").into());
@@ -1847,32 +1842,5 @@ fn plot_members(ui: &mut Ui, app: &mut App, members: &[SeriesKey]) {
                 app.act(Action::Plot(*k));
             }
         }
-    });
-}
-
-/// The series of several files that are called the same, or those of them in the same groups, as the
-/// inverted tree has them under one row.
-fn together(ui: &mut Ui, app: &mut App, picked: &Picked) {
-    let Some(&first) = picked.below.first() else { return };
-    title(ui, app, &app.called(Called::Series(first)).0.as_str().into());
-    below_heading(ui, ("together", picked.node), |ui| {
-        table(ui, |ui| {
-            // As far as the way there goes: the innermost are the first on it.
-            let groups = app.groups_of(first.into());
-            let from = groups.len().saturating_sub(picked.depth);
-            if from < groups.len() {
-                row(ui, tr!("info-group"), groups[from..].join(WITHIN));
-            }
-            nrow(ui, tr!("info-series"), &picked.below.len().to_string());
-            let mut files: Vec<FileId> = picked.below.iter().map(|k| app.root(k.file)).collect();
-            files.sort_unstable();
-            files.dedup();
-            let files: Vec<Name> = files.into_iter().map(|id| app.file_name(id)).collect();
-            name_row(ui, tr!("info-files"), &Name::list(&files, 8));
-        });
-        let info = |key: &SeriesKey| app.info(*key).is_some_and(|s| !s.is_master);
-        let members = picked.below.iter().copied().filter(|k| app.drawable(*k) && info(k));
-        let members: Vec<SeriesKey> = members.collect();
-        plot_members(ui, app, &members);
     });
 }

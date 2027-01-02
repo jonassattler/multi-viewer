@@ -191,13 +191,63 @@ impl App {
             Act::Move(id, to) => pages.move_page(id, to),
             Act::Link(id, yes) => self.analysis.link(id, yes),
             Act::Put(what, page, place) => {
+                let keys = match what {
+                    Dragged::Series(key)
+                        if self.tree.drag_keys.len() > 1 && self.tree.drag_keys.contains(&key) =>
+                    {
+                        self.tree.drag_keys.clone()
+                    }
+                    Dragged::Series(key) => vec![key],
+                    _ => Vec::new(),
+                };
+                if !keys.is_empty() {
+                    let mut axis_place = place;
+                    for key in keys {
+                        if !self.drawable(key) {
+                            continue;
+                        }
+                        let one = Dragged::Series(key);
+                        let made = match axis_place {
+                            Place::Join(onto)
+                            | Place::JoinPlot(onto)
+                            | Place::JoinAxis { item: onto, .. } => {
+                                self.analysis.pages.arrangement_joined(one, onto, usual)
+                            }
+                            _ => None,
+                        };
+                        match self.analysis.pages.drop(one, page, axis_place, room) {
+                            Ok(id) => {
+                                if let Some(made) = made {
+                                    self.arrange_joined(id, made);
+                                }
+                                self.tell_x_apart(id);
+                                if let Place::JoinAxis { item, side, .. } = axis_place {
+                                    if side != crate::layout::AxisSide::Middle {
+                                        axis_place = Place::JoinAxis {
+                                            item,
+                                            onto: Some(key),
+                                            side: crate::layout::AxisSide::Middle,
+                                        };
+                                    }
+                                }
+                            }
+                            Err(why) => self.notify(why.says(Holds::Plots), false),
+                        }
+                    }
+                    self.tree.drag_keys.clear();
+                    return;
+                }
                 if let Dragged::Series(key) = what {
                     if !self.drawable(key) {
                         return;
                     }
                 }
                 let made = match place {
-                    Place::Join(onto) => self.analysis.pages.arrangement_joined(what, onto, usual),
+                    Place::Join(onto)
+                    | Place::JoinPlot(onto)
+                    | Place::JoinAxis { item: onto, .. } => {
+                        self.analysis.pages.arrangement_joined(what, onto, usual)
+                    }
                     _ => None,
                 };
                 match self.analysis.pages.drop(what, page, place, room) {

@@ -751,7 +751,7 @@ fn chips(
             hint = hint.with("\n").with(tr!("plots-chip-unclear"));
         }
         if response.clicked() && !on_button {
-            acts.push(Action::Select(Selection::Series(key)));
+            acts.push(Action::Pick(key));
         }
         if response.drag_started() {
             let what = if item.is_group() {
@@ -871,6 +871,15 @@ pub(crate) fn paint_target(p: &egui::Painter, t: &carbon::Tokens, rect: Rect) {
 
 /// What is dragged, as a Carbon popover by the pointer at `p`.
 pub(crate) fn paint_dragged(ui: &Ui, painter: &egui::Painter, drag: &Drag, p: Pos2) {
+    if matches!(drag.what, Dragged::Axis(..)) {
+        let t = carbon::of(ui);
+        let at = p + Vec2::new(14.0, 10.0);
+        let r = Rect::from_min_size(at, Vec2::splat(28.0));
+        painter.add(ui.visuals().popup_shadow.as_shape(r, CornerRadius::ZERO));
+        painter.rect_filled(r, CornerRadius::ZERO, t.layer_01);
+        carbon::paint_icon(painter, r.shrink(6.0), Icon::Draggable, t.icon_primary);
+        return;
+    }
     paint_held(ui, painter, &drag.label, drag.colour, p);
 }
 

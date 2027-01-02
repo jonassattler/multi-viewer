@@ -55,7 +55,7 @@ type Rank = (u8, usize);
 
 /// The best matches among names that are offered one after the other, each name once.
 pub(super) struct Found<T> {
-    kept: Vec<(Rank, String, T)>,
+    pub(super) kept: Vec<(Rank, String, T)>,
 }
 
 impl<T> Default for Found<T> {
@@ -93,16 +93,6 @@ impl<T> Found<T> {
         self.kept.insert(at, (rank, name, of));
         self.kept.truncate(MOST);
     }
-
-    /// Those of another part of the names, that came after these.
-    pub fn and(&mut self, other: Found<T>, again: impl Fn(&mut T, T)) {
-        for (rank, name, of) in other.kept {
-            match self.kept.iter_mut().find(|(_, is, _)| *is == name) {
-                Some((.., same)) => again(same, of),
-                None => self.put(rank, name, of),
-            }
-        }
-    }
 }
 
 /// What an alias is of: the name of the first series that has it, unless others that have it are
@@ -129,12 +119,6 @@ impl Matches {
         if alias.is_none() || pattern.matches(name) {
             self.series.offer(pattern, name, || alias.map(str::to_owned), |_| {});
         }
-    }
-
-    pub fn and(&mut self, other: Matches) {
-        self.series.and(other.series, |_, _| {});
-        self.aliases
-            .and(other.aliases, |of, too| *of = of.take().filter(|of| Some(of) == too.as_ref()));
     }
 
     /// The best of these and of the `files` and their groups. Each kind that there is any of has a
@@ -419,13 +403,9 @@ mod tests {
         for i in 0..5000 {
             found.offer(&pattern, &format!("airspeed number {i}"), || 1, |n| *n += 1);
         }
-        for name in ["VehicleSpeed", "Speed", "SpeedLimit", "Speed"] {
+        for name in ["VehicleSpeed", "Speed", "SpeedLimit", "Speed", "Speed", "Speedy"] {
             found.offer(&pattern, name, || 1, |n| *n += 1);
         }
-        let mut other = Found::default();
-        other.offer(&pattern, "Speed", || 1, |n: &mut usize| *n += 1);
-        other.offer(&pattern, "Speedy", || 1, |_| {});
-        found.and(other, |n, more| *n += more);
         let names: Vec<(&str, usize)> = found.kept.iter().map(|k| (k.1.as_str(), k.2)).collect();
         assert_eq!(names.len(), MOST);
         let first = [("Speed", 3), ("Speedy", 1), ("SpeedLimit", 1), ("VehicleSpeed", 1)];
@@ -462,11 +442,9 @@ mod tests {
         let pattern = Pattern::new("v", false);
         let mut all = Matches::default();
         all.offer(&pattern, Some("v"), "Speed");
-        let mut others = Matches::default();
-        others.offer(&pattern, Some("v"), "Torque");
-        others.offer(&pattern, Some("v0"), "Force");
-        others.offer(&pattern, Some("v0"), "Force");
-        all.and(others);
+        all.offer(&pattern, Some("v"), "Torque");
+        all.offer(&pattern, Some("v0"), "Force");
+        all.offer(&pattern, Some("v0"), "Force");
         let best = all.best(&pattern, "", &[], None, None);
         let names: Vec<&str> = best.iter().map(|s| s.name.text()).collect();
         assert_eq!(names, ["v", "v0 • Force"]);

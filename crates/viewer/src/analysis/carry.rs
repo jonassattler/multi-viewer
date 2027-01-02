@@ -52,6 +52,11 @@ pub struct Room<'a> {
     pub tabs: &'a [(PageId, Rect, Rect)],
     /// What is on the page, and where.
     pub items: &'a [(ItemId, Rect)],
+    /// The plots as drawn, for the plot area and the y axes; empty for tables.
+    pub(crate) drawn: &'a [crate::plot_header::ItemRects],
+    /// The figures of those plots, for the y axes of the last scene.
+    pub(crate) figs:
+        Option<&'a std::collections::HashMap<crate::figure::RowId, crate::figure::Fig>>,
 }
 
 /// What is between two things on a page or more: dragged, it gives those on one side of it room
@@ -111,6 +116,9 @@ impl Room<'_> {
             (*id, Place::Anywhere)
         } else if !room.contains(p) {
             return None;
+        } else if let Dragged::Axis(id, _) = what {
+            let place = self.axis_place(p, id)?;
+            (page.id, place)
         } else if self.items.is_empty() {
             (page.id, Place::Anywhere)
         } else {
@@ -136,8 +144,13 @@ impl Room<'_> {
                     ];
                     let near = near.into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
                     match near.filter(|(part, _)| *part < QUARTER) {
-                        Some((_, side)) => Place::Beside(*it, side),
-                        None => Place::Join(*it),
+                        Some((_, side)) => {
+                            self.axis_place(p, *it).unwrap_or(Place::Beside(*it, side))
+                        }
+                        None => self
+                            .axis_place(p, *it)
+                            .or_else(|| self.pane_place(p, *it))
+                            .unwrap_or(Place::Join(*it)),
                     }
                 }
             };
@@ -145,10 +158,89 @@ impl Room<'_> {
         };
         let refused = match (self.pages.dropped(what, id, place, room.size()), place) {
             (Err(why), _) => Some(why),
-            (Ok(_), Place::Join(onto)) => refuse(what, onto),
+            (
+                Ok(_),
+                Place::Join(onto) | Place::JoinPlot(onto) | Place::JoinAxis { item: onto, .. },
+            ) => refuse(what, onto),
             (Ok(_), _) => None,
         };
         Some(Aim { page: id, place, refused })
+    }
+
+    fn axis_place(&self, p: Pos2, item: ItemId) -> Option<Place> {
+        let figs = self.figs?;
+        let drawn = self.drawn.iter().find(|it| it.id == item)?;
+        for row in &drawn.rows {
+            if !row.figure.contains(p) {
+                continue;
+            }
+            let fig = figs.get(&row.id)?;
+            let scene = fig.view.last_scene()?;
+            let (axis, rect) = crate::figure::y_axis_hit(scene, p - row.figure.min)?;
+            let onto = match axis {
+                crate::figure::YAxisHit::Common => fig.lines.first().map(|(k, _)| *k),
+                crate::figure::YAxisHit::Line(line) => {
+                    fig.lines.iter().find(|(_, l)| *l == line).map(|(k, _)| *k)
+                }
+            };
+            let side = crate::figure::axis_side(rect, (p - row.figure.min).x);
+            return Some(Place::JoinAxis { item, onto, side });
+        }
+        None
+    }
+
+    fn pane_place(&self, p: Pos2, item: ItemId) -> Option<Place> {
+        let drawn = self.drawn.iter().find(|it| it.id == item)?;
+        drawn
+            .rows
+            .iter()
+            .any(|row| row.pane.is_some_and(|pane| pane.contains(p)))
+            .then_some(Place::JoinPlot(item))
+    }
+
+    fn pane_rect(&self, item: ItemId) -> Option<Rect> {
+        let drawn = self.drawn.iter().find(|it| it.id == item)?;
+        let mut rect = Rect::NOTHING;
+        for row in &drawn.rows {
+            if let Some(pane) = row.pane {
+                rect = rect.union(pane);
+            }
+        }
+        rect.is_positive().then_some(rect)
+    }
+
+    fn axis_rect(&self, item: ItemId, onto: Option<crate::files::SeriesKey>) -> Option<Rect> {
+        let figs = self.figs?;
+        let drawn = self.drawn.iter().find(|it| it.id == item)?;
+        for row in &drawn.rows {
+            let Some(fig) = figs.get(&row.id) else { continue };
+            let Some(scene) = fig.view.last_scene() else { continue };
+            let hit = match onto {
+                None => scene.y_axes.iter().find(|a| a.line < 0),
+                Some(key) => {
+                    let Some(line) = fig.lines.iter().find(|(k, _)| *k == key).map(|(_, l)| *l)
+                    else {
+                        continue;
+                    };
+                    scene
+                        .y_axes
+                        .iter()
+                        .find(|a| {
+                            a.line == line
+                                || (a.group > 0
+                                    && fig.lines.iter().any(|(k, l)| *k == key && *l == a.line))
+                        })
+                        .or_else(|| scene.y_axes.iter().find(|a| a.line < 0))
+                }
+            };
+            let Some(hit) = hit else { continue };
+            let r = hit.rect;
+            return Some(Rect::from_min_size(
+                row.figure.min + egui::Vec2::new(r.x as f32, r.y as f32),
+                egui::Vec2::new(r.width as f32, r.height as f32),
+            ));
+        }
+        None
     }
 }
 
@@ -227,6 +319,20 @@ impl Hand {
                 }
                 Place::Edge(side) => (Some(side.of(area, 0.25)), all),
                 Place::Join(id) => (of(id), join),
+                Place::JoinPlot(id) => (room.pane_rect(id).or_else(|| of(id)), join),
+                Place::JoinAxis { item, onto, side } => {
+                    let rect = room
+                        .axis_rect(item, onto)
+                        .map(|rect| crate::figure::axis_side_rect(rect, side))
+                        .or_else(|| of(item));
+                    let says = match side {
+                        crate::layout::AxisSide::Middle => tr!("plots-drop-axis"),
+                        crate::layout::AxisSide::Left | crate::layout::AxisSide::Right => {
+                            tr!("plots-drop-axis-new")
+                        }
+                    };
+                    (rect, says)
+                }
                 Place::Anywhere if room.items.is_empty() && aim.page == room.pages.active().id => {
                     (Some(area), here)
                 }

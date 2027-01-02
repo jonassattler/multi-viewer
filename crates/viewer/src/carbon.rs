@@ -972,6 +972,8 @@ pub enum Icon {
     ChevronDown,
     ChevronRight,
     Close,
+    /// Nested frames drawn smaller: every group closed.
+    CollapseAll,
     /// Angle brackets: a program.
     Code,
     Copy,
@@ -1021,6 +1023,14 @@ pub enum Icon {
     RightPanelOpen,
     Save,
     Search,
+    /// A polyline: search channel names.
+    SearchChannel,
+    /// A disk, kept for later: the file search uses the folder.
+    SearchFile,
+    /// A folder: search file names.
+    SearchFolder,
+    /// A ruler: search units.
+    SearchUnit,
     Send,
     SendFilled,
     Settings,
@@ -1077,6 +1087,7 @@ impl Icon {
             Icon::CheckmarkFilled => icon!("checkmark--filled"),
             Icon::ChevronDown => icon!("chevron--down"),
             Icon::Close => icon!("close"),
+            Icon::CollapseAll => icon!("collapse-all"),
             Icon::Draggable => icon!("draggable"),
             Icon::Edit => icon!("edit"),
             Icon::Email => icon!("email"),
@@ -1100,6 +1111,10 @@ impl Icon {
             Icon::RightPanelClose => icon!("right-panel--close"),
             Icon::RightPanelOpen => icon!("right-panel--open"),
             Icon::Search => icon!("search"),
+            Icon::SearchChannel => icon!("search--channel"),
+            Icon::SearchFile => icon!("search--file"),
+            Icon::SearchFolder => icon!("search--folder"),
+            Icon::SearchUnit => icon!("search--unit"),
             Icon::Settings => icon!("settings"),
             Icon::Square => icon!("checkbox"),
             Icon::Subtract => icon!("subtract"),
@@ -3064,6 +3079,28 @@ pub fn menu_divider(ui: &mut Ui) {
 /// what it is in once there is nothing to clear. The text edit is given `id_salt`, so that what is
 /// around it cannot change its id and take its focus.
 pub fn search(ui: &mut Ui, text: &mut String, id_salt: &str, hint: &str, height: f32) -> Response {
+    search_field(ui, text, id_salt, hint, height, true)
+}
+
+/// The same field, without Carbon's close: the caller draws its own `×`.
+pub fn search_plain(
+    ui: &mut Ui,
+    text: &mut String,
+    id_salt: &str,
+    hint: &str,
+    height: f32,
+) -> Response {
+    search_field(ui, text, id_salt, hint, height, false)
+}
+
+fn search_field(
+    ui: &mut Ui,
+    text: &mut String,
+    id_salt: &str,
+    hint: &str,
+    height: f32,
+    clearable: bool,
+) -> Response {
     let t = of(ui);
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -3078,7 +3115,7 @@ pub fn search(ui: &mut Ui, text: &mut String, id_salt: &str, hint: &str, height:
     let icon =
         Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(16.0));
     paint_icon(ui.painter(), icon, Icon::Search, t.icon_secondary);
-    let clear = height;
+    let clear = if clearable { height } else { 0.0 };
     let mut text_rect = rect;
     text_rect.min.x += 32.0;
     text_rect.max.x -= clear;
@@ -3098,7 +3135,7 @@ pub fn search(ui: &mut Ui, text: &mut String, id_salt: &str, hint: &str, height:
         response.mark_changed();
         response.request_focus();
     }
-    if !text.is_empty() {
+    if clearable && !text.is_empty() {
         let r = Rect::from_min_max(Pos2::new(rect.right() - clear, rect.top()), rect.max);
         let id = ui.scope_id().with((id_salt, "clear"));
         if icon_button_at(ui, r, id, Icon::Close).hint(tr!("common-clear-search.hint")).clicked() {
@@ -4051,6 +4088,7 @@ mod tests {
             Icon::CheckmarkFilled,
             Icon::ChevronDown,
             Icon::Close,
+            Icon::CollapseAll,
             Icon::Draggable,
             Icon::Edit,
             Icon::Email,
@@ -4078,6 +4116,10 @@ mod tests {
             Icon::RightPanelOpen,
             Icon::RotateFit,
             Icon::Search,
+            Icon::SearchChannel,
+            Icon::SearchFile,
+            Icon::SearchFolder,
+            Icon::SearchUnit,
             Icon::Settings,
             Icon::Square,
             Icon::Subtract,

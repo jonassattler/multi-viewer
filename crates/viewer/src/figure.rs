@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-use egui::{Color32, Context, Pos2, Rect, Ui, Vec2};
-use plotcore::{Axis, Figure, TextRole};
+use egui::{Color32, Context, Event, Pos2, Rect, Ui, Vec2};
+use plotcore::{Axis, Figure, Scene, TextRole};
 use plotcore_egui::PlotView;
 use tsmodel::TimeData;
 
@@ -194,6 +194,10 @@ pub(crate) struct Built {
     pub members: Vec<Member>,
     /// Several series in one figure, and how.
     pub shared: Option<GroupMode>,
+    /// Curves that share an own axis.
+    pub axes: Vec<Vec<SeriesKey>>,
+    /// One series of each y axis, left to right.
+    pub axis_order: Vec<SeriesKey>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -235,10 +239,12 @@ pub(crate) fn show_x(figure: &mut Figure, [a, b]: [f64; 2], keep_y: bool) {
 }
 
 /// Whether a figure made again draws the series it drew before: then it can keep its y.
+/// The order of the lines may change.
 pub(crate) fn same_series(before: &[(SeriesKey, i32)], now: &[(SeriesKey, i32)]) -> bool {
     !before.is_empty()
         && before.len() == now.len()
-        && before.iter().zip(now).all(|((a, _), (b, _))| a == b)
+        && before.iter().map(|(k, _)| *k).collect::<HashSet<_>>()
+            == now.iter().map(|(k, _)| *k).collect::<HashSet<_>>()
 }
 
 pub(crate) fn close(a: f64, b: f64, span: f64) -> bool {
@@ -279,7 +285,21 @@ pub(crate) fn signature(
             }
         })
         .collect();
-    Built { members, shared }
+    Built { members, shared, axes: Vec::new(), axis_order: Vec::new() }
+}
+
+pub(crate) fn signature_ordered(
+    app: &App,
+    members: &[SeriesKey],
+    shared: Option<GroupMode>,
+    offsets: &HashMap<FileId, f64>,
+    axes: &[Vec<SeriesKey>],
+    axis_order: &[SeriesKey],
+) -> Built {
+    let mut built = signature(app, members, shared, offsets);
+    built.axes = axes.to_vec();
+    built.axis_order = axis_order.to_vec();
+    built
 }
 
 /// About what making a figure's lines takes, in nanoseconds: plotcore folds a line into its
@@ -423,6 +443,16 @@ pub(crate) const EDGE_W: f64 = 0.75;
 
 pub(crate) const EDGE: f64 = 0.4;
 
+/// How far the casing of a chosen line reaches past its stroke, in points.
+/// Thin enough that a folded envelope keeps its columns.
+pub(crate) const HALO_W: f64 = 0.75;
+
+/// The line's colour, lifted towards white so the casing stays of that line.
+fn light_of(colour: plotcore::Rgba) -> plotcore::Rgba {
+    let lift = |c: f64| c + (1.0 - c) * 0.78;
+    plotcore::Rgba::new(lift(colour.red), lift(colour.green), lift(colour.blue), 1.0)
+}
+
 /// What a line is drawn in.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Dress {
@@ -431,6 +461,11 @@ pub(crate) struct Dress {
     pub scale: Option<Scale>,
     pub width: f32,
     pub dark: bool,
+    /// The series is chosen in the channel browser: drawn in front, with a thin
+    /// casing in a light tone of the line under it. The width stays as it is: a
+    /// wider stroke makes plotcore fold neighbouring columns together, and a
+    /// folded line then looks like thicker pixel bars.
+    pub lit: bool,
     /// What the colours of a heat map say, which has them beside its plot.
     pub map: Option<String>,
 }
@@ -440,7 +475,8 @@ impl Dress {
         let map = app.is_grid(key).then(|| app.value_axis(key).name());
         let scale = app.plot_scale(key);
         let width = app.settings.lines.of(scale.is_some());
-        Dress { colour: app.colour_rgba(key), scale, width, dark: app.dark, map }
+        let lit = app.tree.chosen.contains(&key);
+        Dress { colour: app.colour_rgba(key), scale, width, dark: app.dark, map, lit }
     }
 
     pub fn put_on(&self, f: &mut Figure, line: i32) {
@@ -466,7 +502,22 @@ impl Dress {
         let _ = f.set_line_bool(line, "valueBar", mapped);
         let _ = f.set_line_number(line, "width", f64::from(self.width));
         let edge = || (rgba(ink, EDGE), EDGE_W);
-        let _ = f.set_line_casing(line, mapped.then(edge));
+        let halo = || {
+            let base = self
+                .colour
+                .or_else(|| f.line_colour(line).ok().flatten())
+                .unwrap_or_else(|| rgba(ink, 1.0));
+            (light_of(base), HALO_W)
+        };
+        let casing = if mapped {
+            Some(edge())
+        } else if self.lit {
+            Some(halo())
+        } else {
+            None
+        };
+        let _ = f.set_line_casing(line, casing);
+        let _ = f.set_line_bool(line, "front", self.lit);
     }
 }
 
@@ -519,6 +570,16 @@ pub(crate) fn padded((lo, hi): (f64, f64)) -> [f64; 2] {
     [lo - air, hi + air]
 }
 
+/// The y span of a line as it is drawn: its samples after `set_line_transform`.
+pub(crate) fn drawn_extent(f: &Figure, line: i32) -> plotcore::Result<(f64, f64)> {
+    let (lo, hi) = f.line_extent(line)?;
+    let factor = f.line_number(line, "yFactor").unwrap_or(1.0);
+    let offset = f.line_number(line, "yOffset").unwrap_or(0.0);
+    let a = lo * factor + offset;
+    let b = hi * factor + offset;
+    Ok(if a <= b { (a, b) } else { (b, a) })
+}
+
 /// Keep a series' own y axis as it is, from before the series is moved. Only a line of a group
 /// with an axis each has one: on a common axis the view is what holds still.
 pub(crate) fn keep_axis(fig: &mut Fig, key: SeriesKey) {
@@ -526,8 +587,10 @@ pub(crate) fn keep_axis(fig: &mut Fig, key: SeriesKey) {
         return;
     }
     let Some(&(_, line)) = fig.lines.iter().find(|(k, _)| *k == key) else { return };
-    if let Ok(extent) = fig.view.figure.line_extent(line) {
-        fig.own.entry(key).or_insert(padded(extent));
+    if let Some(seen) = axis_seen(fig, line) {
+        for mate in axis_mates(fig, line) {
+            fig.own.entry(mate).or_insert(seen);
+        }
     }
 }
 
@@ -537,32 +600,136 @@ pub(crate) fn put_axes(fig: &mut Fig) {
     own_axes(&mut fig.view.figure, &fig.lines, &fig.own);
 }
 
+/// Where the camera's y window sits in the common axis, from 0 at its foot to 1 at its top.
+fn camera_y_share(f: &Figure) -> (f64, f64) {
+    let [_, _, y0, y1] = f.view();
+    let zoom = f.zoom()[1];
+    let pan = f
+        .state()
+        .ok()
+        .and_then(|state| serde_json::from_str::<serde_json::Value>(&state).ok())
+        .and_then(|state| state.get("view")?.get("panY")?.as_f64())
+        .unwrap_or(0.0);
+    let log = f.get_bool("yLog").unwrap_or(false);
+    let base = f.get_number("yLogBase").unwrap_or(10.0);
+    let pos = |v: f64| if log { v.max(f64::MIN_POSITIVE).log(base) } else { v };
+    let (low, high) = (pos(y0), pos(y1));
+    let span = high - low;
+    if !(span > 0.0) || !(zoom > 0.0) {
+        return (0.0, 1.0);
+    }
+    let full = span * zoom;
+    let mid = (low + high) / 2.0 - pan;
+    let from = mid - full / 2.0;
+    let to = mid + full / 2.0;
+    if !(to > from) {
+        return (0.0, 1.0);
+    }
+    ((low - from) / (to - from), (high - from) / (to - from))
+}
+
 /// Give the lines of a figure these windows as their own axes.
+///
+/// The windows are what is seen. After a pan in the plot the camera is no longer on the
+/// whole y range, so scale and shift take that share into account, as plotcore does.
 pub(crate) fn own_axes(
     f: &mut Figure,
     lines: &[(SeriesKey, i32)],
     own: &HashMap<SeriesKey, [f64; 2]>,
 ) {
+    let (bottom, top) = camera_y_share(f);
+    let share = top - bottom;
+    let mut done = Vec::new();
     for (key, line) in lines {
-        let Some(&[lo, hi]) = own.get(key) else { continue };
-        let Ok(extent) = f.line_extent(*line) else { continue };
+        if done.contains(line) {
+            continue;
+        }
+        let mates = mates_of(f, lines, *line);
+        let window =
+            mates.iter().find_map(|(k, _)| own.get(k).copied()).or_else(|| own.get(key).copied());
+        let Some([lo, hi]) = window else { continue };
+        let mut extent: Option<(f64, f64)> = None;
+        for (_, mate) in &mates {
+            let Ok((a, b)) = f.line_extent(*mate) else { continue };
+            extent = Some(match extent {
+                Some((lo, hi)) => (lo.min(a), hi.max(b)),
+                None => (a, b),
+            });
+        }
+        let Some(extent) = extent else { continue };
         let [a, b] = padded(extent);
-        let (scale, shift) = ((b - a) / (hi - lo), (lo + hi) / 2.0 - (a + b) / 2.0);
+        if !(hi > lo) || !(share > 0.0) {
+            continue;
+        }
+        let home_span = (hi - lo) / share;
+        let home_low = lo - bottom * home_span;
+        let scale = (b - a) / home_span;
+        let shift = home_low + home_span / 2.0 - (a + b) / 2.0;
         if scale > 0.0 && scale.is_finite() && shift.is_finite() {
-            let _ = f.set_line_number(*line, "scale", scale);
-            let _ = f.set_line_number(*line, "shift", shift);
+            for (_, mate) in &mates {
+                let _ = f.set_line_number(*mate, "scale", scale);
+                let _ = f.set_line_number(*mate, "shift", shift);
+                done.push(*mate);
+            }
         }
     }
 }
 
-/// Every own axis fitted to its line again.
+fn axis_group_of(f: &Figure, line: i32) -> i32 {
+    f.line_number(line, "axisGroup").unwrap_or(0.0).round() as i32
+}
+
+fn mates_of(f: &Figure, lines: &[(SeriesKey, i32)], line: i32) -> Vec<(SeriesKey, i32)> {
+    let group = axis_group_of(f, line);
+    if group <= 0 {
+        return lines.iter().copied().filter(|(_, l)| *l == line).collect();
+    }
+    lines.iter().copied().filter(|(_, l)| axis_group_of(f, *l) == group).collect()
+}
+
+fn axis_mates(fig: &Fig, line: i32) -> Vec<SeriesKey> {
+    mates_of(&fig.view.figure, &fig.lines, line).into_iter().map(|(k, _)| k).collect()
+}
+
+/// Every own axis fitted to its line again, as it is drawn.
 pub(crate) fn free_axes(fig: &mut Fig) {
-    for key in std::mem::take(&mut fig.own).into_keys() {
-        if let Some((_, line)) = fig.lines.iter().find(|(k, _)| *k == key) {
+    fig.own.clear();
+    fit_own_to_drawn(fig);
+}
+
+/// plotcore fits an own axis to the samples as stored. Shift, offset and scale
+/// move what is drawn, so the axis is put on the drawn range.
+pub(crate) fn fit_own_to_drawn(fig: &mut Fig) {
+    if fig.built.as_ref().and_then(|b| b.shared) != Some(GroupMode::Shared) {
+        for (_, line) in &fig.lines {
             let _ = fig.view.figure.set_line_number(*line, "scale", 1.0);
             let _ = fig.view.figure.set_line_number(*line, "shift", 0.0);
         }
+        return;
     }
+    let mut drawn = HashMap::new();
+    let mut seen = Vec::new();
+    for (_, line) in &fig.lines {
+        if seen.contains(line) {
+            continue;
+        }
+        let mates = mates_of(&fig.view.figure, &fig.lines, *line);
+        let mut extent: Option<(f64, f64)> = None;
+        for (_, mate) in &mates {
+            let Ok((a, b)) = drawn_extent(&fig.view.figure, *mate) else { continue };
+            extent = Some(match extent {
+                Some((lo, hi)) => (lo.min(a), hi.max(b)),
+                None => (a, b),
+            });
+            seen.push(*mate);
+        }
+        let Some(extent) = extent else { continue };
+        let window = padded(extent);
+        for (mate, _) in &mates {
+            drawn.insert(*mate, window);
+        }
+    }
+    own_axes(&mut fig.view.figure, &fig.lines, &drawn);
 }
 
 /// The series whose line is drawn at `local`, from the figure's corner.
@@ -617,6 +784,274 @@ pub(crate) fn reset_along(figure: &mut Figure, axes: Axes) {
 /// of the pane to its top.
 pub(crate) fn axis_seen(fig: &mut Fig, line: i32) -> Option<[f64; 2]> {
     fig.view.figure.line_view(line).map(|[_, _, lo, hi]| [lo, hi])
+}
+
+/// Which y axis a gesture is of: the common one, or a line's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum YAxisHit {
+    Common,
+    Line(i32),
+}
+
+/// A drag that began on a y axis.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct YHold {
+    pub row: RowId,
+    pub axis: YAxisHit,
+    pub scale: bool,
+    pub last_y: f32,
+}
+
+/// What the y-axis gestures of a pane remember from frame to frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct YGesture {
+    pub hold: Option<YHold>,
+    /// Where a button went down, and whether that was the secondary one.
+    pub press: Option<(Pos2, bool)>,
+}
+
+/// The y axis under `local`, from the figure's corner.
+pub(crate) fn y_axis_at(scene: &Scene, local: Vec2) -> Option<YAxisHit> {
+    y_axis_hit(scene, local).map(|(hit, _)| hit)
+}
+
+/// The series of the y axis `hit`, if the figure has it.
+pub(crate) fn axis_key(fig: &Fig, hit: YAxisHit) -> Option<SeriesKey> {
+    match hit {
+        YAxisHit::Common => fig.lines.first().map(|(k, _)| *k),
+        YAxisHit::Line(line) => fig.lines.iter().find(|(_, l)| *l == line).map(|(k, _)| *k),
+    }
+}
+
+/// Whether the figure draws more than one y axis.
+pub(crate) fn several_y_axes(fig: &Fig) -> bool {
+    fig.view.last_scene().is_some_and(|scene| scene.y_axes.len() > 1)
+}
+
+/// The y axis under `local`, and where it is drawn.
+pub(crate) fn y_axis_hit(scene: &Scene, local: Vec2) -> Option<(YAxisHit, plotcore::Rect)> {
+    let (x, y) = (f64::from(local.x), f64::from(local.y));
+    scene.y_axes.iter().find_map(|axis| {
+        let r = axis.rect;
+        (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).then_some({
+            let hit = if axis.line < 0 { YAxisHit::Common } else { YAxisHit::Line(axis.line) };
+            (hit, r)
+        })
+    })
+}
+
+/// Which fifth of a y axis `x` is in, in the same pixels as `rect`.
+pub(crate) fn axis_side(rect: plotcore::Rect, x: f32) -> crate::layout::AxisSide {
+    let w = rect.width as f32;
+    if w <= 0.0 {
+        return crate::layout::AxisSide::Middle;
+    }
+    let left = rect.x as f32;
+    if x < left + w * 0.2 {
+        crate::layout::AxisSide::Left
+    } else if x >= left + w * 0.8 {
+        crate::layout::AxisSide::Right
+    } else {
+        crate::layout::AxisSide::Middle
+    }
+}
+
+/// The part of a y axis that a drop on `side` highlights.
+pub(crate) fn axis_side_rect(rect: Rect, side: crate::layout::AxisSide) -> Rect {
+    let fifth = rect.width() * 0.2;
+    match side {
+        crate::layout::AxisSide::Middle => rect,
+        crate::layout::AxisSide::Left => rect.with_max_x(rect.left() + fifth),
+        crate::layout::AxisSide::Right => rect.with_min_x(rect.right() - fifth),
+    }
+}
+
+fn axis_window(fig: &mut Fig, axis: YAxisHit) -> Option<[f64; 2]> {
+    match axis {
+        YAxisHit::Common => {
+            let v = fig.view.figure.view();
+            Some([v[2], v[3]])
+        }
+        YAxisHit::Line(line) => axis_seen(fig, line),
+    }
+}
+
+fn set_axis_window(fig: &mut Fig, axis: YAxisHit, lo: f64, hi: f64) {
+    if !(hi > lo) || !lo.is_finite() || !hi.is_finite() {
+        return;
+    }
+    match axis {
+        YAxisHit::Common => {
+            let v = fig.view.figure.view();
+            let _ = fig.view.figure.set_view(v[0], v[1], lo, hi);
+        }
+        YAxisHit::Line(line) => {
+            if !fig.lines.iter().any(|(_, of)| *of == line) {
+                return;
+            }
+            for key in axis_mates(fig, line) {
+                fig.own.insert(key, [lo, hi]);
+            }
+            own_axes(&mut fig.view.figure, &fig.lines, &fig.own);
+        }
+    }
+}
+
+/// Move one y axis by `pixels` of the pane, x held.
+pub(crate) fn pan_y_axis(fig: &mut Fig, axis: YAxisHit, pixels: f64) {
+    let Some(scene) = fig.view.last_scene() else { return };
+    let h = scene.area.height;
+    if !(h > 0.0) {
+        return;
+    }
+    let Some([lo, hi]) = axis_window(fig, axis) else { return };
+    let dy = pixels / h * (hi - lo);
+    set_axis_window(fig, axis, lo + dy, hi + dy);
+}
+
+/// Scale one y axis by `factor`, keeping the value under `p`.
+pub(crate) fn scale_y_axis(fig: &mut Fig, figure: Rect, axis: YAxisHit, p: Pos2, factor: f64) {
+    if !(factor > 0.0) || !factor.is_finite() {
+        return;
+    }
+    let local = p - figure.min;
+    let line = match axis {
+        YAxisHit::Common => None,
+        YAxisHit::Line(line) => Some(line),
+    };
+    let Some([_, y]) = fig.view.figure.data_at(f64::from(local.x), f64::from(local.y), line) else {
+        return;
+    };
+    let Some([lo, hi]) = axis_window(fig, axis) else { return };
+    let y0 = y - (y - lo) / factor;
+    let y1 = y + (hi - y) / factor;
+    set_axis_window(fig, axis, y0, y1);
+}
+
+/// A left drag with Alt held takes a y axis, to drop it on another. While one is pressed its
+/// pointer events go nowhere else, wherever the pointer goes from there, and whether or not
+/// there is another axis to drop it on; the axis a drag that is decided takes up is returned
+/// once, unless something is `held` already.
+pub(crate) fn drag_axis(
+    ui: &Ui,
+    figure: egui::Rect,
+    fig: &Fig,
+    events: &mut Vec<egui::Event>,
+    held: bool,
+) -> Option<SeriesKey> {
+    let several = several_y_axes(fig);
+    let (down, origin, dragging, hover) = ui.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.press_origin(),
+            i.pointer.is_decidedly_dragging(),
+            i.pointer.latest_pos(),
+        )
+    });
+    if let Some(p) = hover.filter(|&p| several && figure.contains(p)) {
+        if fig.view.last_scene().and_then(|s| y_axis_at(s, p - figure.min)).is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+    }
+    let press = origin.filter(|&p| figure.contains(p) && down)?;
+    let hit = y_axis_at(fig.view.last_scene()?, press - figure.min)?;
+    if !held && !reaches(ui, press) {
+        return None;
+    }
+    events.retain(|e| {
+        !matches!(
+            e,
+            egui::Event::PointerMoved(_)
+                | egui::Event::PointerButton { .. }
+                | egui::Event::MouseWheel { .. }
+        )
+    });
+    if several {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    (several && dragging && !held).then(|| axis_key(fig, hit)).flatten()
+}
+
+/// Whether `p` is on a y axis of the figure drawn at `figure`.
+pub(crate) fn on_y_axis(fig: &Fig, figure: egui::Rect, p: Pos2) -> bool {
+    fig.view.last_scene().is_some_and(|scene| y_axis_at(scene, p - figure.min).is_some())
+}
+
+/// Whether the pointer at `p` gets to what is drawn here: no menu or dialog is over it.
+pub(crate) fn reaches(ui: &Ui, p: Pos2) -> bool {
+    ui.is_enabled() && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id())
+}
+
+/// Gestures on a y axis: left drag and the wheel shift it, right drag and Ctrl+wheel scale it.
+/// Returns whether the axis moved, so the pane can keep its y.
+pub(crate) fn y_axis_gesture(
+    ui: &Ui,
+    row: RowId,
+    figure: Rect,
+    fig: &mut Fig,
+    events: &mut Vec<Event>,
+    gesture: &mut YGesture,
+) -> bool {
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    let (primary, secondary) = ui.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down()));
+    if ui.input(|i| i.pointer.primary_pressed() || i.pointer.secondary_pressed()) {
+        let scale = ui.input(|i| i.pointer.secondary_pressed());
+        gesture.press = pointer.filter(|&p| reaches(ui, p)).map(|p| (p, scale));
+    }
+    if !primary && !secondary {
+        *gesture = YGesture::default();
+    }
+    let axis_at = |fig: &Fig, p: Pos2| {
+        figure.contains(p).then(|| y_axis_at(fig.view.last_scene()?, p - figure.min)).flatten()
+    };
+    let alt = ui.input(|i| i.modifiers.alt);
+    if gesture.hold.is_none() && (primary || secondary) {
+        if let Some((press, scale)) = gesture.press {
+            if !alt || scale {
+                // Where it began, not where it is: a drag of the plot can go over an axis.
+                if let Some(axis) = axis_at(fig, press) {
+                    gesture.hold = Some(YHold { row, axis, scale, last_y: press.y });
+                }
+            }
+        }
+    }
+    let mut moved = false;
+    if let Some(hold) = gesture.hold.filter(|hold| hold.row == row) {
+        if let Some(p) = pointer {
+            let dy = p.y - hold.last_y;
+            if dy != 0.0 {
+                if hold.scale {
+                    scale_y_axis(fig, figure, hold.axis, p, (1.0 - f64::from(dy) * 0.01).max(0.05));
+                } else {
+                    pan_y_axis(fig, hold.axis, f64::from(dy));
+                }
+                moved = true;
+            }
+            gesture.hold = Some(YHold { last_y: p.y, ..hold });
+        }
+        events.retain(|e| {
+            !matches!(
+                e,
+                Event::PointerMoved(_) | Event::PointerButton { .. } | Event::MouseWheel { .. }
+            )
+        });
+    }
+    let Some(p) = pointer.filter(|&p| reaches(ui, p)) else { return moved };
+    let Some(axis) = axis_at(fig, p) else { return moved };
+    let (notches, scale) = ui.input(|i| {
+        let notches: f32 = i.events.iter().map(crate::controls::notches).sum();
+        (f64::from(notches), i.modifiers.ctrl || i.modifiers.command)
+    });
+    if notches == 0.0 {
+        return moved;
+    }
+    if scale {
+        scale_y_axis(fig, figure, axis, p, 1.1f64.powf(notches));
+    } else {
+        pan_y_axis(fig, axis, -notches * 20.0);
+    }
+    events.retain(|e| !matches!(e, Event::MouseWheel { .. }));
+    true
 }
 
 /// What is seen of its x axis, from the left to the right.
@@ -809,6 +1244,10 @@ pub(crate) fn set_time(f: &mut Figure, line: i32, time: &TimeData, by: f64, shif
 pub(crate) struct Recipe {
     pub lines: Vec<LineRecipe>,
     pub shared: Option<GroupMode>,
+    /// Curves that share an own axis; empty: each its own, when `shared` is Shared.
+    pub axes: Vec<Vec<SeriesKey>>,
+    /// One series of each y axis, left to right.
+    pub axis_order: Vec<SeriesKey>,
 }
 
 pub(crate) struct LineRecipe {
@@ -859,46 +1298,41 @@ impl LineRecipe {
         Some(Samples { of: prepared, transform: *transform, factor: *factor, shift: *shift, by })
     }
 
-    /// Make its line in a figure.
+    /// Make its line in a figure. Shift, offset and scale are plotcore's line transform;
+    /// the samples stay as they were read.
     fn add(&self, f: &mut Figure) -> plotcore::Result<i32> {
-        let (y, t) = (self.prepared.y(), self.transform);
-        let moved: Vec<f64>;
-        let y: &[f64] = if t.offset == 0.0 && t.scale == 1.0 && self.factor == 1.0 {
-            &y
-        } else {
-            moved = y.iter().map(|&v| t.y(v) * self.factor).collect();
-            &moved
-        };
-        let along = |of: &[f64], by: f64, shift: f64| -> Vec<f64> {
-            of.iter().map(|x| x * by + shift).collect()
-        };
+        let y = self.prepared.y();
         let over = self.over.as_ref();
-        let by = over.map_or(1.0, |o| o.x);
-        match over.map(|o| &o.analysis.shape) {
-            Some(Shape::Bins { edges }) => {
-                f.add_bins(&along(edges, by, self.shift), y, &self.label)
-            }
-            Some(Shape::Grid { x, y: rows, .. }) => {
-                let rows = along(rows, over.map_or(1.0, |o| o.y), 0.0);
-                f.add_grid(&along(x, by, self.shift), &rows, y, &self.label)
-            }
+        let line = match over.map(|o| &o.analysis.shape) {
+            Some(Shape::Bins { edges }) => f.add_bins(edges, &y, &self.label)?,
+            Some(Shape::Grid { x, y: rows, .. }) => f.add_grid(x, rows, &y, &self.label)?,
             Some(Shape::Points) => {
-                let x: Vec<f64> =
-                    (0..y.len()).map(|i| self.prepared.x_at(i) * by + self.shift).collect();
-                f.add_points(&x, y, &self.label)
+                let x: Vec<f64> = (0..y.len()).map(|i| self.prepared.x_at(i)).collect();
+                f.add_points(&x, &y, &self.label)?
             }
             // One whose x turns back is a path: no line over an axis can.
             Some(Shape::Line) if !self.prepared.in_order() => {
-                let x: Vec<f64> =
-                    (0..y.len()).map(|i| self.prepared.x_at(i) * by + self.shift).collect();
-                f.add_path(&x, y, &self.label)
+                let x: Vec<f64> = (0..y.len()).map(|i| self.prepared.x_at(i)).collect();
+                f.add_path(&x, &y, &self.label)?
             }
             Some(Shape::Line) | None => {
-                let line = f.add_line(y, &self.label)?;
-                set_time(f, line, &self.prepared.time, by, self.shift);
-                Ok(line)
+                let line = f.add_line(&y, &self.label)?;
+                set_time(f, line, &self.prepared.time, 1.0, 0.0);
+                line
             }
-        }
+        };
+        self.place(f, line);
+        Ok(line)
+    }
+
+    /// Put its line where its shift, offset and scale have it. The samples and what plotcore
+    /// folded of them stay: this is all a move by hand takes, frame after frame.
+    fn place(&self, f: &mut Figure, line: i32) {
+        let by = self.over.as_ref().map_or(1.0, |o| o.x);
+        let t = self.transform;
+        let y_factor = t.scale * self.factor;
+        let y_offset = t.offset * y_factor;
+        let _ = f.set_line_transform(line, by, self.shift, y_factor, y_offset);
     }
 }
 
@@ -909,11 +1343,34 @@ pub(crate) fn unit_shown(app: &App, key: SeriesKey) -> String {
     units::shown(&converted.unwrap_or_else(|| app.unit_of(key).label().to_owned()))
 }
 
+#[cfg(test)]
 pub(crate) fn recipe(
     app: &App,
     members: &[SeriesKey],
     shared: Option<GroupMode>,
     offsets: &HashMap<FileId, f64>,
+) -> Recipe {
+    recipe_on(app, members, shared, offsets, &[])
+}
+
+#[cfg(test)]
+pub(crate) fn recipe_on(
+    app: &App,
+    members: &[SeriesKey],
+    shared: Option<GroupMode>,
+    offsets: &HashMap<FileId, f64>,
+    axes: &[Vec<SeriesKey>],
+) -> Recipe {
+    recipe_ordered(app, members, shared, offsets, axes, &[])
+}
+
+pub(crate) fn recipe_ordered(
+    app: &App,
+    members: &[SeriesKey],
+    shared: Option<GroupMode>,
+    offsets: &HashMap<FileId, f64>,
+    axes: &[Vec<SeriesKey>],
+    axis_order: &[SeriesKey],
 ) -> Recipe {
     let lines = members
         .iter()
@@ -938,8 +1395,61 @@ pub(crate) fn recipe(
                 over,
             })
         })
-        .collect();
-    Recipe { lines, shared }
+        .collect::<Vec<_>>();
+    Recipe { lines, shared, axes: axes.to_vec(), axis_order: axis_order.to_vec() }
+}
+
+fn axis_group(axes: &[Vec<SeriesKey>], key: SeriesKey) -> i32 {
+    axes.iter()
+        .enumerate()
+        .find(|(_, g)| g.len() > 1 && g.contains(&key))
+        .map(|(i, _)| (i + 1) as i32)
+        .unwrap_or(0)
+}
+
+pub(crate) fn apply_axis_order(
+    fig: &mut Fig,
+    axes: &[Vec<SeriesKey>],
+    axis_order: &[SeriesKey],
+    shared: Option<GroupMode>,
+) {
+    let recipe =
+        Recipe { lines: Vec::new(), shared, axes: axes.to_vec(), axis_order: axis_order.to_vec() };
+    put_axes_on(&mut fig.view.figure, &recipe, &fig.lines);
+}
+
+fn axis_order_of(recipe: &Recipe, key: SeriesKey) -> i32 {
+    let rep = recipe
+        .axes
+        .iter()
+        .find(|g| g.contains(&key))
+        .and_then(|g| g.first().copied())
+        .unwrap_or(key);
+    recipe
+        .axis_order
+        .iter()
+        .position(|&k| {
+            let other = recipe
+                .axes
+                .iter()
+                .find(|g| g.contains(&k))
+                .and_then(|g| g.first().copied())
+                .unwrap_or(k);
+            other == rep
+        })
+        .map(|i| (i + 1) as i32)
+        .unwrap_or(0)
+}
+
+fn put_axes_on(f: &mut Figure, recipe: &Recipe, lines: &[(SeriesKey, i32)]) {
+    let own = recipe.shared == Some(GroupMode::Shared);
+    for &(key, line) in lines {
+        let group = if own { axis_group(&recipe.axes, key) } else { 0 };
+        let order = if own { axis_order_of(recipe, key) } else { 0 };
+        let _ = f.set_line_number(line, "axisGroup", f64::from(group));
+        let _ = f.set_line_number(line, "axisOrder", f64::from(order));
+        let _ = f.set_line_bool(line, "ownAxis", own);
+    }
 }
 
 /// Make a figure's lines again from its series' samples; the lines made, by series.
@@ -947,16 +1457,110 @@ pub(crate) fn make(f: &mut Figure, recipe: &Recipe) -> Vec<(SeriesKey, i32)> {
     let _ = f.clear();
     let mut lines = Vec::new();
     for r in &recipe.lines {
-        let Ok(line) = r.add(f) else { continue };
-        // Each value held until the next sample, the step drawn by plotcore: its points are
-        // the samples and nothing else, so what is read off it and marked on it is data.
-        let _ = f.set_line_bool(line, "steps", r.stairs);
-        if recipe.shared.is_some() {
-            let _ = f.set_line_text(line, "axisLabel", &r.axis);
-            let _ = f.set_line_bool(line, "ownAxis", recipe.shared == Some(GroupMode::Shared));
+        if let Some(line) = put_line(f, r, recipe.shared) {
+            lines.push((r.key, line));
         }
-        lines.push((r.key, line));
     }
+    put_axes_on(f, recipe, &lines);
+    let _ = f.set_text("yLabel", recipe.common_name().unwrap_or_default());
+    lines
+}
+
+fn put_line(f: &mut Figure, r: &LineRecipe, shared: Option<GroupMode>) -> Option<i32> {
+    let line = r.add(f).ok()?;
+    // Each value held until the next sample, the step drawn by plotcore: its points are
+    // the samples and nothing else, so what is read off it and marked on it is data.
+    let _ = f.set_line_bool(line, "steps", r.stairs);
+    if shared.is_some() {
+        let _ = f.set_line_text(line, "axisLabel", &r.axis);
+        let _ = f.set_line_bool(line, "ownAxis", shared == Some(GroupMode::Shared));
+        let _ = f.set_line_number(line, "axisGroup", f64::from(axis_group(&[], r.key)));
+    }
+    Some(line)
+}
+
+/// Whether a line is of the same samples, drawn the same way: then it is the same line, moved
+/// at the most.
+fn same_line(before: &Member, now: &Member) -> bool {
+    before.of == now.of && before.stairs == now.stairs && before.over == now.over
+}
+
+/// Whether the figure already drawn can take `now` by adding, dropping or replacing lines,
+/// rather than folding every series again.
+fn can_amend(before: &Built, now: &Built) -> bool {
+    before.shared == now.shared && !before.members.is_empty()
+}
+
+/// What it costs to bring a drawn figure to `now`: only the lines that are new or changed. One
+/// that is only moved costs nothing.
+fn amend_cost(app: &App, before: &Built, now: &Built) -> u64 {
+    let old: HashMap<_, _> = before.members.iter().map(|m| (m.key, m)).collect();
+    let keys: Vec<_> = now
+        .members
+        .iter()
+        .filter(|m| old.get(&m.key).is_none_or(|b| !same_line(b, m)))
+        .map(|m| m.key)
+        .collect();
+    build_cost(app, &keys)
+}
+
+/// What a figure was made of and what it costs to bring it to `now` in this frame, where only some
+/// of its lines are others and these are short. Longer ones are made on another thread.
+pub(crate) fn amendable(app: &App, fig: &Fig, now: &Built) -> Option<(Built, u64)> {
+    let before = fig.built.as_ref().filter(|b| can_amend(b, now) && !fig.lines.is_empty())?;
+    let cost = amend_cost(app, before, now);
+    (cost <= INLINE_NS).then(|| (before.clone(), cost))
+}
+
+/// Keep the lines whose samples are as they were, drop the others, and add what is missing.
+/// A line that is shifted, offset or scaled otherwise is kept and moved.
+/// The existing figure stays: folding every series again is what made a highlight or one
+/// more channel wait on the whole plot.
+pub(crate) fn amend(
+    f: &mut Figure,
+    recipe: &Recipe,
+    had: &[(SeriesKey, i32)],
+    before: &Built,
+    now: &Built,
+) -> Vec<(SeriesKey, i32)> {
+    let old: HashMap<_, _> = before.members.iter().map(|m| (m.key, m)).collect();
+    let next: HashMap<_, _> = now.members.iter().map(|m| (m.key, m)).collect();
+    let want: HashSet<_> = recipe.lines.iter().map(|r| r.key).collect();
+    let mut lines: Vec<(SeriesKey, i32)> = had.to_vec();
+    let mut drop: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, (key, _))| {
+            let keep = want.contains(key)
+                && old.get(key).zip(next.get(key)).is_some_and(|(b, n)| same_line(b, n));
+            !keep
+        })
+        .map(|(i, _)| i)
+        .collect();
+    drop.sort_unstable_by(|a, b| b.cmp(a));
+    for i in drop {
+        let (_, line) = lines.remove(i);
+        let _ = f.remove_line(line);
+        for (_, held) in &mut lines {
+            if *held > line {
+                *held -= 1;
+            }
+        }
+    }
+    let have: HashSet<_> = lines.iter().map(|(key, _)| *key).collect();
+    for r in &recipe.lines {
+        if have.contains(&r.key) {
+            let moved = old.get(&r.key).zip(next.get(&r.key)).is_some_and(|(b, n)| b.by != n.by);
+            if let Some(&(_, line)) = lines.iter().find(|(key, _)| moved && *key == r.key) {
+                r.place(f, line);
+            }
+            continue;
+        }
+        if let Some(line) = put_line(f, r, recipe.shared) {
+            lines.push((r.key, line));
+        }
+    }
+    put_axes_on(f, recipe, &lines);
     let _ = f.set_text("yLabel", recipe.common_name().unwrap_or_default());
     lines
 }
@@ -1120,6 +1724,57 @@ impl Makers {
 /// as it was until they are there; shorter ones in the frame, under [`BUILD_BUDGET_NS`].
 pub(crate) const INLINE_NS: u64 = 6_000_000;
 
+/// Whether `at`, from the figure's corner, lies in a bar of `line`.
+fn in_bar(line: &plotcore::DrawnLine, at: Vec2) -> bool {
+    let (x, y) = (f64::from(at.x), f64::from(at.y));
+    line.bars.chunks_exact(2).any(|c| {
+        let (x0, x1) = (c[0][0].min(c[1][0]), c[0][0].max(c[1][0]));
+        let (y0, y1) = (c[0][1].min(c[1][1]), c[0][1].max(c[1][1]));
+        x >= x0 && x <= x1 && y >= y0 && y <= y1
+    })
+}
+
+/// The front line whose bar covers `at`, from the figure's corner.
+pub(crate) fn bar_under(scene: &plotcore::Scene, at: Vec2) -> Option<i32> {
+    let mut hit = None;
+    for line in scene.lines.iter().filter(|l| !l.casing) {
+        if in_bar(line, at) {
+            hit = Some(line.line);
+        }
+    }
+    hit
+}
+
+/// Whether a later line's bar covers `at`, so a sample of `line` there is hidden.
+pub(crate) fn covered_by_front(scene: &plotcore::Scene, line: i32, at: Vec2) -> bool {
+    let mut seen = false;
+    for drawn in scene.lines.iter().filter(|l| !l.casing) {
+        if drawn.line == line {
+            seen = true;
+            continue;
+        }
+        if seen && in_bar(drawn, at) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What `told` still shows: a sample under a front fill is left out.
+pub(crate) fn shown_told(
+    scene: &plotcore::Scene,
+    corner: Pos2,
+    lines: &[(SeriesKey, i32)],
+    told: Vec<Told>,
+) -> Vec<Told> {
+    told.into_iter()
+        .filter(|(key, _, note)| {
+            let Some(&(_, line)) = lines.iter().find(|(k, _)| k == key) else { return true };
+            !covered_by_front(scene, line, note.at - corner)
+        })
+        .collect()
+}
+
 /// The line of a scene drawn within `reach` of `at`, the nearest: plotcore's `line_at` finds
 /// samples, and between two that are far apart -- along the tread of a staircase -- there is
 /// a line and no sample.
@@ -1207,6 +1862,21 @@ pub(crate) fn in_time(
     row.pane.filter(|pane| pane.contains(pointer))?;
     let local = pointer - row.figure.min;
     let (px, py) = (f64::from(local.x), f64::from(local.y));
+    if let Some(scene) = fig.view.last_scene() {
+        if let Some(line) = bar_under(scene, local) {
+            if let Some(picked) = fig.view.figure.point_at(px, py, 1e6, false) {
+                if picked.line == line {
+                    let at = fig
+                        .view
+                        .figure
+                        .pixel_at(picked.x, picked.y, Some(line))
+                        .map(|[x, y]| Vec2::new(x as f32, y as f32))
+                        .unwrap_or(local);
+                    return Some(Taken { line, x: picked.x, y: picked.y, at });
+                }
+            }
+        }
+    }
     let mut best: Option<Taken> = None;
     for &(key, line) in &fig.lines {
         let Some(s) = Samples::plotted(app, key, offsets) else { continue };
@@ -1530,7 +2200,10 @@ mod tests {
             axis: String::new(),
         };
         let mut f = base_figure();
-        let lines = make(&mut f, &Recipe { lines: vec![line], shared: None });
+        let lines = make(
+            &mut f,
+            &Recipe { lines: vec![line], shared: None, axes: Vec::new(), axis_order: Vec::new() },
+        );
         assert_eq!(lines.len(), 1);
         // A staircase's line is its samples and nothing more.
         assert_eq!(f.line_length(lines[0].1), n as i64);
@@ -1551,7 +2224,8 @@ mod tests {
     fn a_plot_that_fails_on_its_thread_is_empty_and_not_made_for_ever() {
         let mut makers = Makers::default();
         let row = RowId { item: 7, member: None };
-        let built = Built { members: Vec::new(), shared: None };
+        let built =
+            Built { members: Vec::new(), shared: None, axes: Vec::new(), axis_order: Vec::new() };
         let paint = Paint {
             dark: false,
             drawing: LineMode::default(),
@@ -1778,9 +2452,18 @@ mod tests {
         let mut fig = new_fig("two");
         let make_with = |fig: &mut Fig, offset, scale| {
             let lines = vec![line(1, 0.0, 1.0), line(2, offset, scale)];
-            fig.lines = make(&mut fig.view.figure, &Recipe { lines, shared });
-            fig.built = Some(Built { members: Vec::new(), shared });
+            fig.lines = make(
+                &mut fig.view.figure,
+                &Recipe { lines, shared, axes: Vec::new(), axis_order: Vec::new() },
+            );
+            fig.built = Some(Built {
+                members: Vec::new(),
+                shared,
+                axes: Vec::new(),
+                axis_order: Vec::new(),
+            });
             let _ = fig.view.figure.set_size(400.0, 200.0, 1.0);
+            fit_own_to_drawn(fig);
         };
         let height = |fig: &mut Fig, y: f64| {
             let (_, line) = fig.lines[1];
@@ -1804,8 +2487,299 @@ mod tests {
         free_axes(&mut fig);
         assert!((height(&mut fig, 5.0) - at).abs() < 1e-6, "a reset fits it to the line again");
         // A line on the common axis has none to keep.
-        fig.built = Some(Built { members: Vec::new(), shared: Some(GroupMode::Same) });
+        fig.built = Some(Built {
+            members: Vec::new(),
+            shared: Some(GroupMode::Same),
+            axes: Vec::new(),
+            axis_order: Vec::new(),
+        });
         keep_axis(&mut fig, key(2));
         assert!(fig.own.is_empty());
+    }
+
+    #[test]
+    fn an_own_axis_keeps_its_window_after_the_camera_has_moved() {
+        let key = |n| SeriesKey { file: 1, series: tsmodel::SeriesId(n) };
+        let line = |n: u32, y: Vec<f64>| LineRecipe {
+            key: key(n),
+            label: "s".into(),
+            unit: String::new(),
+            prepared: Arc::new(Prepared::new(
+                Arc::new(tsmodel::Values::from(tsmodel::Data::F64(y))),
+                TimeData::Uniform { start: 0.0, step: 1.0, len: 3 },
+            )),
+            transform: Transform::default(),
+            factor: 1.0,
+            shift: 0.0,
+            stairs: false,
+            over: None,
+            axis: String::new(),
+        };
+        let mut fig = new_fig("own");
+        let lines = vec![line(1, vec![1.0, 2.0, 3.0]), line(2, vec![10.0, 20.0, 30.0])];
+        fig.lines = make(
+            &mut fig.view.figure,
+            &Recipe {
+                lines,
+                shared: Some(GroupMode::Shared),
+                axes: Vec::new(),
+                axis_order: Vec::new(),
+            },
+        );
+        fig.built = Some(Built {
+            members: Vec::new(),
+            shared: Some(GroupMode::Shared),
+            axes: Vec::new(),
+            axis_order: Vec::new(),
+        });
+        let _ = fig.view.figure.set_size(400.0, 200.0, 1.0);
+        fit_own_to_drawn(&mut fig);
+        let first = fig.lines[0];
+        let want = axis_seen(&mut fig, first.1).expect("an axis");
+        let v = fig.view.figure.view();
+        let _ = fig.view.figure.set_view(v[0], v[1], 0.2, 0.7);
+        fig.own.insert(first.0, want);
+        put_axes(&mut fig);
+        let seen = axis_seen(&mut fig, first.1).expect("an axis");
+        assert!(
+            (seen[0] - want[0]).abs() < 1e-6 && (seen[1] - want[1]).abs() < 1e-6,
+            "the own axis stays on {want:?} after the camera moved, not {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_scene_names_the_axis_under_a_place() {
+        let (mut f, _, _) =
+            drawn(vec![1.0, 2.0, 3.0], TimeData::Uniform { start: 0.0, step: 1.0, len: 3 }, false);
+        let scene = f.scene().unwrap();
+        assert_eq!(scene.y_axes.len(), 1);
+        let r = scene.y_axes[0].rect;
+        let at = Vec2::new((r.x + r.width * 0.5) as f32, (r.y + r.height * 0.5) as f32);
+        assert_eq!(y_axis_at(&scene, at), Some(YAxisHit::Common));
+        let pane = Vec2::new(
+            (scene.area.x + scene.area.width * 0.5) as f32,
+            (scene.area.y + scene.area.height * 0.5) as f32,
+        );
+        assert_eq!(y_axis_at(&scene, pane), None);
+    }
+
+    #[test]
+    fn shift_offset_and_scale_are_the_line_transform() {
+        let even = TimeData::Uniform { start: 0.0, step: 1.0, len: 3 };
+        let (mut f, _, line) = drawn(vec![1.0, 2.0, 3.0], even, false);
+        assert_eq!(f.line_extent(line).unwrap(), (1.0, 3.0));
+        // y' = (y + 10) * 2
+        f.set_line_transform(line, 1.0, 0.0, 2.0, 20.0).unwrap();
+        assert_eq!(f.line_extent(line).unwrap(), (1.0, 3.0), "the samples stay as they were");
+        assert_eq!(drawn_extent(&f, line).unwrap(), (22.0, 26.0));
+        f.reset_view().unwrap();
+        let (_, values) = runs(&mut f);
+        let got: Vec<f64> = values.iter().map(|p| p[1]).collect();
+        let want = [22.0, 24.0, 26.0];
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-9, "{got:?}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_line_keeps_its_width_and_wears_a_thin_casing() {
+        let (mut f, _, line) =
+            drawn(vec![1.0, 2.0, 3.0], TimeData::Uniform { start: 0.0, step: 1.0, len: 3 }, false);
+        let line_colour = plotcore::Rgba::new(0.8, 0.1, 0.1, 1.0);
+        let dress = Dress {
+            colour: Some(line_colour),
+            scale: None,
+            width: 1.5,
+            dark: false,
+            lit: true,
+            map: None,
+        };
+        dress.put_on(&mut f, line);
+        assert_eq!(f.line_number(line, "width").unwrap(), 1.5);
+        assert_eq!(f.line_number(line, "casingWidth").unwrap(), HALO_W);
+        assert!(f.line_bool(line, "front").unwrap());
+        let scene = f.scene().unwrap();
+        let casing = scene.lines.iter().find(|drawn| drawn.casing).expect("casing");
+        let drawn = scene.lines.iter().find(|drawn| !drawn.casing).expect("line");
+        assert!(
+            casing.colour.red > drawn.colour.red
+                && casing.colour.green > drawn.colour.green
+                && casing.colour.blue > drawn.colour.blue,
+            "the casing is lighter than the line: {:?} vs {:?}",
+            casing.colour,
+            drawn.colour
+        );
+        assert!(
+            casing.colour.red < 0.999 || casing.colour.green < 0.999 || casing.colour.blue < 0.999,
+            "the casing keeps the line's tone: {:?}",
+            casing.colour
+        );
+        let plain = Dress { lit: false, ..dress };
+        plain.put_on(&mut f, line);
+        assert_eq!(f.line_number(line, "width").unwrap(), 1.5);
+        assert_eq!(f.line_number(line, "casingWidth").unwrap(), 0.0);
+        assert!(!f.line_bool(line, "front").unwrap());
+    }
+
+    #[test]
+    fn a_folded_casing_reaches_past_the_sides_of_the_bars() {
+        let y: Vec<f64> = (0..8000).map(|i| (i as f64 * 0.07).sin()).collect();
+        let (mut f, _, line) =
+            drawn(y, TimeData::Uniform { start: 0.0, step: 1.0, len: 8000 }, false);
+        f.set_text("drawing", "bars").unwrap();
+        let dress = Dress {
+            colour: Some(plotcore::Rgba::new(0.2, 0.4, 0.8, 1.0)),
+            scale: None,
+            width: 1.5,
+            dark: false,
+            lit: true,
+            map: None,
+        };
+        dress.put_on(&mut f, line);
+        let scene = f.scene().unwrap();
+        let casing = scene.lines.iter().find(|drawn| drawn.casing).expect("casing");
+        let drawn = scene.lines.iter().find(|drawn| !drawn.casing).expect("line");
+        assert!(!drawn.bars.is_empty(), "the dense line is folded into bars");
+        assert_eq!(casing.bars.len(), drawn.bars.len());
+        assert!(
+            casing.bars[0][0] < drawn.bars[0][0],
+            "the casing reaches past the left of the first bar"
+        );
+        assert!(
+            casing.bars[1][0] > drawn.bars[1][0],
+            "the casing reaches past the right of the first bar"
+        );
+        assert!(casing.bars[0][1] < drawn.bars[0][1], "and above its top");
+        assert!(casing.bars[1][1] > drawn.bars[1][1], "and below its foot");
+    }
+
+    #[test]
+    fn a_chosen_line_with_markers_wears_larger_casing_markers() {
+        let (mut f, _, line) =
+            drawn(vec![1.0, 2.0, 3.0], TimeData::Uniform { start: 0.0, step: 1.0, len: 3 }, false);
+        f.set_bool("markers", true).unwrap();
+        let dress = Dress {
+            colour: Some(plotcore::Rgba::new(0.8, 0.1, 0.1, 1.0)),
+            scale: None,
+            width: 1.5,
+            dark: false,
+            lit: true,
+            map: None,
+        };
+        dress.put_on(&mut f, line);
+        let scene = f.scene().unwrap();
+        let casing = scene.lines.iter().find(|drawn| drawn.casing).expect("casing");
+        let drawn = scene.lines.iter().find(|drawn| !drawn.casing).expect("line");
+        assert!(!drawn.markers.is_empty(), "the chosen line shows its markers");
+        assert_eq!(casing.markers, drawn.markers);
+        assert!(
+            (casing.marker_radius - (drawn.marker_radius + HALO_W)).abs() < 1e-9,
+            "casing markers {} vs line markers {} + {HALO_W}",
+            casing.marker_radius,
+            drawn.marker_radius
+        );
+    }
+
+    #[test]
+    fn a_pointer_in_a_filled_bar_reads_the_front_line_on_its_envelope() {
+        let noisy: Vec<f64> = (0..8000).map(|i| 40.0 * ((i as f64 * 0.37).sin())).collect();
+        let quiet = vec![0.0; 8000];
+        let mut f = base_figure();
+        f.set_size(400.0, 200.0, 1.0).unwrap();
+        f.set_text("drawing", "adaptive").unwrap();
+        f.set_bool("cursor", true).unwrap();
+        let a = f.add_line(&noisy, "noisy").unwrap();
+        let b = f.add_line(&quiet, "quiet").unwrap();
+        f.reset_view().unwrap();
+        let scene = f.scene().unwrap();
+        let filled = scene.lines.iter().find(|l| l.line == a && !l.casing).expect("bars");
+        assert!(filled.bars.len() >= 4, "the dense line is folded");
+        let mid = filled.bars.len() / 2;
+        let top = filled.bars[mid];
+        let foot = filled.bars[mid + 1];
+        let at = Vec2::new(((top[0] + foot[0]) / 2.0) as f32, ((top[1] + foot[1]) / 2.0) as f32);
+        assert!(bar_under(&scene, at) == Some(a) || bar_under(&scene, at) == Some(b));
+        f.hover(f64::from(at.x), f64::from(at.y)).unwrap();
+        let read = f.scene().unwrap();
+        let reading = read.reading.as_ref().expect("reading");
+        assert_eq!(reading.line, bar_under(&read, at).unwrap());
+        let edge =
+            (reading.py - top[1].min(foot[1])).abs().min((reading.py - top[1].max(foot[1])).abs());
+        assert!(edge < 3.0, "the cursor sits on the envelope, not {edge} px off");
+        let picked = f.line_at(f64::from(at.x), f64::from(at.y), 8.0);
+        assert_eq!(picked, Some(reading.line));
+        let _ = b;
+    }
+
+    fn recipe_of(n: u32, y: Vec<f64>) -> LineRecipe {
+        let len = y.len() as u64;
+        LineRecipe {
+            key: SeriesKey { file: 1, series: tsmodel::SeriesId(n) },
+            label: format!("s{n}"),
+            unit: String::new(),
+            prepared: Arc::new(Prepared::new(
+                Arc::new(tsmodel::Values::from(tsmodel::Data::F64(y))),
+                TimeData::Uniform { start: 0.0, step: 1.0, len },
+            )),
+            transform: Transform::default(),
+            factor: 1.0,
+            shift: 0.0,
+            stairs: false,
+            over: None,
+            axis: String::new(),
+        }
+    }
+
+    fn built_of(lines: &[LineRecipe]) -> Built {
+        Built {
+            members: lines
+                .iter()
+                .map(|line| Member {
+                    key: line.key,
+                    of: MadeOf::Samples(Same::of(&line.prepared)),
+                    by: [0.0, 0.0, 1.0, 1.0].map(f64::to_bits),
+                    stairs: line.stairs,
+                    over: None,
+                })
+                .collect(),
+            shared: None,
+            axes: Vec::new(),
+            axis_order: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn adding_a_line_keeps_the_one_already_drawn() {
+        let mut figure = base_figure();
+        let before = built_of(&[recipe_of(0, vec![1.0, 2.0, 3.0])]);
+        let had = make(
+            &mut figure,
+            &Recipe {
+                lines: vec![recipe_of(0, vec![1.0, 2.0, 3.0])],
+                shared: None,
+                axes: Vec::new(),
+                axis_order: Vec::new(),
+            },
+        );
+        assert_eq!(had.len(), 1);
+        let kept = had[0].1;
+        let now = built_of(&[recipe_of(0, vec![1.0, 2.0, 3.0]), recipe_of(1, vec![3.0, 2.0, 1.0])]);
+        let lines = amend(
+            &mut figure,
+            &Recipe {
+                lines: vec![recipe_of(0, vec![1.0, 2.0, 3.0]), recipe_of(1, vec![3.0, 2.0, 1.0])],
+                shared: None,
+                axes: Vec::new(),
+                axis_order: Vec::new(),
+            },
+            &had,
+            &before,
+            &now,
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], (had[0].0, kept), "the first line is the one already folded");
+        assert_ne!(lines[1].1, kept);
+        assert_eq!(figure.line_length(kept), 3);
     }
 }

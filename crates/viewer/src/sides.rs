@@ -61,7 +61,11 @@ impl Sides {
     /// as wide as it was not: nothing opens or closes while the edge of a panel is dragged.
     pub fn share(&mut self, ui: &Ui, collapsed: bool, chat: bool) {
         let all = ui.available_rect_before_wrap().width();
-        let was = [FILES, INFO, CHAT].map(|side| side.width(ui, Self::most(all)));
+        let was = [
+            FILES.width(ui, Self::files_cap(all)),
+            INFO.width(ui, Self::most(all)),
+            CHAT.width(ui, Self::most(all)),
+        ];
         self.decide(all, was, chat);
         self.open = [!self.collapsed(collapsed), chat];
     }
@@ -107,9 +111,14 @@ impl Sides {
         }
     }
 
-    /// How wide any of them may be at most.
+    /// How wide the details or the chat may be at most.
     fn most(all: f32) -> f32 {
         (all / 3.0).max(200.0)
+    }
+
+    /// How wide the list of files and channels may be at most: two thirds, so the plots keep a third.
+    fn files_cap(all: f32) -> f32 {
+        (all * 2.0 / 3.0).max(FILES.least)
     }
 
     /// What all of them may have together.
@@ -121,9 +130,9 @@ impl Sides {
     /// The most `side` may have, beside others that have `taken`, if those that are not there yet
     /// have `later` and need `needed` of that. It stops there when it is dragged; it only gets
     /// narrower than it was where they could not even have what they need.
-    fn at_most(&self, side: &Side, was: f32, taken: f32, later: f32, needed: f32) -> f32 {
+    fn at_most(&self, side: &Side, was: f32, taken: f32, later: f32, needed: f32, cap: f32) -> f32 {
         let free = self.room() - taken;
-        let most = was.max(free - later).min(free - needed).min(Self::most(self.all));
+        let most = was.max(free - later).min(free - needed).min(cap);
         most.max(side.least)
     }
 
@@ -147,18 +156,25 @@ impl Sides {
     /// The most the list of files may have, which is the first one there.
     pub fn files_most(&self) -> f32 {
         let ([info, info_least], [chat, chat_least]) = (self.info(), self.chat());
-        self.at_most(&FILES, self.was[0], 0.0, info + chat, info_least + chat_least)
+        self.at_most(
+            &FILES,
+            self.was[0],
+            0.0,
+            info + chat,
+            info_least + chat_least,
+            Self::files_cap(self.all),
+        )
     }
 
     /// The most the chat may have, beside `files` that are so wide.
     pub fn chat_most(&self, files: f32) -> f32 {
         let [info, least] = self.info();
-        self.at_most(&CHAT, self.was[2], files, info, least)
+        self.at_most(&CHAT, self.was[2], files, info, least, Self::most(self.all))
     }
 
     /// And the details, beside both.
     pub fn info_most(&self, files: f32, chat: f32) -> f32 {
-        self.at_most(&INFO, self.was[1], files + chat, 0.0, 0.0)
+        self.at_most(&INFO, self.was[1], files + chat, 0.0, 0.0, Self::most(self.all))
     }
 }
 
@@ -170,8 +186,11 @@ mod tests {
 
     /// How wide the files, the details and the chat are, and what is left of `all`.
     fn widths(sides: &mut Sides, all: f32, collapsed: bool, chat: bool) -> [f32; 4] {
-        let was = FIRST.map(|w| w.min(Sides::most(all)));
-        let was = [was[0], was[1].max(INFO.least), was[2].max(CHAT.least)];
+        let was = [
+            FIRST[0].min(Sides::files_cap(all)),
+            FIRST[1].min(Sides::most(all)).max(INFO.least),
+            FIRST[2].min(Sides::most(all)).max(CHAT.least),
+        ];
         sides.decide(all, was, chat);
         sides.open = [!sides.collapsed(collapsed), chat];
         let files = was[0].min(sides.files_most());
@@ -232,5 +251,16 @@ mod tests {
         // And nothing gives way for having been dragged there.
         sides.decide(1920.0, [540.0, 340.0, 400.1], true);
         assert_eq!(sides.gives, Gives::No);
+    }
+
+    #[test]
+    fn the_files_may_take_two_thirds_where_the_plots_keep_a_third() {
+        let mut sides = Sides::default();
+        widths(&mut sides, 1920.0, true, false);
+        assert_eq!(sides.files_most(), 1280.0 - crate::inspector::COLLAPSED_W);
+        widths(&mut sides, 1920.0, false, false);
+        assert_eq!(sides.files_most(), 1280.0 - 340.0);
+        assert!(sides.files_most() > Sides::most(1920.0));
+        assert!(sides.files_most() <= 1920.0 * 2.0 / 3.0 + 0.5);
     }
 }

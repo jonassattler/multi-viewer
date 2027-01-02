@@ -894,27 +894,27 @@ fn the_scripts_and_what_there_is_to_set_of_them_are_seen_in_the_options() {
 fn what_is_ticked_is_on_the_page_that_is_open() {
     let Some(mut rig) = Rig::new("tick") else { return };
     let (a, b) = (rig.series(0), rig.series(1));
-    rig.click(rig.row(a).0.center());
+    rig.double_click(rig.row(a).0.center());
     assert_eq!(rig.items(), [vec![a]]);
     assert!(rig.app.pane.model.is_empty(), "the plots over time are others");
     let first = rig.active();
     rig.click(rig.app.analysis.last.bar.add.center());
     assert_ne!(rig.active(), first);
     assert!(rig.items().is_empty());
-    rig.click(rig.row(b).0.center());
-    rig.click(rig.row(a).0.center());
+    rig.double_click(rig.row(b).0.center());
+    rig.double_click(rig.row(a).0.center());
     assert_eq!(rig.items(), [vec![b], vec![a]], "one can be on several");
-    rig.click(rig.row(a).0.center());
+    rig.double_click(rig.row(a).0.center());
     assert_eq!(rig.items(), [vec![b]]);
     rig.act(Action::RemoveAll);
     assert!(rig.items().is_empty());
     rig.click(rig.tab(first));
     assert_eq!(rig.items(), [vec![a]]);
-    // A result is only ticked here: elsewhere there is no axis for it.
+    // A result is only plotted here: elsewhere there is no axis for it.
     let count = rig.run(a, "analysis/count");
     rig.act(Action::ShowTab(Tab::TimeSeries));
-    rig.click(rig.row(count).0.center());
-    rig.click(rig.row(b).0.center());
+    rig.double_click(rig.row(count).0.center());
+    rig.double_click(rig.row(b).0.center());
     assert!(!rig.app.pane.model.contains(count) && rig.app.pane.model.contains(b));
     // Closed, a file is on no page.
     rig.act(Action::ShowTab(Tab::Analysis));
@@ -1681,4 +1681,47 @@ fn only_what_is_seen_somewhere_is_made() {
     rig.act(Action::Plot(count));
     assert_eq!(runs(&rig), before + 1);
     assert!(rig.made_by(count).contains("bins = 6"));
+}
+
+#[test]
+fn a_y_axis_on_the_analysis_page_takes_the_gestures() {
+    let Some(mut rig) = Rig::new("y axis") else { return };
+    let key = rig.series(0);
+    rig.act(Action::Plot(key));
+    let row = rig.app.analysis.row_of(&rig.app, key).expect("a plot");
+    let figure = rig.app.analysis.last.rows().find(|r| r.id == row).expect("it is drawn").figure;
+    let scene = rig.app.analysis.scene(row).expect("a scene");
+    assert!(!scene.y_axes.is_empty(), "the scene names its y axes");
+    let axis = scene.y_axes[0];
+    let at = Pos2::new(
+        figure.left() + (axis.rect.x + axis.rect.width * 0.5) as f32,
+        figure.top() + (axis.rect.y + axis.rect.height * 0.5) as f32,
+    );
+    let window = |rig: &Rig| {
+        let scene = rig.app.analysis.scene(row).expect("a scene");
+        [scene.y_axes[0].low, scene.y_axes[0].high]
+    };
+    let x = |rig: &Rig| {
+        let v = rig.app.analysis.figure(row).expect("a figure").view();
+        [v[0], v[1]]
+    };
+    let before = window(&rig);
+    let x0 = x(&rig);
+    rig.hover(at);
+    let event = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    rig.frame_with(vec![event], Modifiers::NONE);
+    rig.settle();
+    let after = window(&rig);
+    assert!(
+        (before[0] - after[0]).abs() > 1e-9 || (before[1] - after[1]).abs() > 1e-9,
+        "the wheel shifts y: {before:?} -> {after:?}"
+    );
+    let x1 = x(&rig);
+    assert!((x0[0] - x1[0]).abs() < 1e-9 && (x0[1] - x1[1]).abs() < 1e-9, "x stays {x0:?}");
 }

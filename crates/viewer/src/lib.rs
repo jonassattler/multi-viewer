@@ -30,6 +30,7 @@ pub mod ai;
 pub mod analysis;
 pub mod app;
 pub mod carbon;
+pub mod channels;
 pub mod chrome;
 pub mod code;
 pub mod colourmap;

@@ -32,7 +32,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 
 # Work on plotcore and this viewer at once: plotcore checked out beside this repository.
-# [patch."https://github.com/jonassattler/plotcore"]
+# [patch."https://github.com/a-ma72/plotcore"]
 # plotcore = { path = "../plotcore/rust/plotcore" }
 # plotcore-egui = { path = "../plotcore/rust/plotcore-egui" }
 

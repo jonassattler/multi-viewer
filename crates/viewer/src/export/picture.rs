@@ -640,7 +640,8 @@ impl Studio {
             let scale = of.scale.clone();
             let width = look.lines.of(scale.is_some());
             let map = of.map.as_ref().map(|name| if units { name.clone() } else { String::new() });
-            let dress = Dress { colour: Some(colour), scale, width, dark: look.dark, map };
+            let dress =
+                Dress { colour: Some(colour), scale, width, dark: look.dark, map, lit: false };
             dress.put_on(f, *line);
         }
         let common = row.recipe.common_name().filter(|_| units).unwrap_or_default();
