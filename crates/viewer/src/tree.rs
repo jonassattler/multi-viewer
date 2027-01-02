@@ -668,47 +668,56 @@ impl TreeState {
             self.suggest.list.clear();
             return;
         }
+        use crate::typeahead::Kind;
         let scope = self.view.search;
-        if scope.unit {
+        // With none of the three chosen the text is sought in all of them, and so is what
+        // it could be.
+        let everywhere = !(scope.channel || scope.file || scope.unit);
+        let units = |records: &[ChannelRecord]| -> Vec<suggest::Suggestion> {
             let mut found = suggest::Found::<()>::default();
             for record in records {
                 found.offer(pattern, &record.unit, || (), |_| {});
             }
-            self.suggest.list = found
-                .kept
-                .into_iter()
-                .filter_map(|(_, name, ())| {
-                    let marks = pattern.find(&name)?;
-                    Some(suggest::Suggestion {
-                        kind: crate::typeahead::Kind::Unit,
-                        name: crate::names::Name::plain(&name),
-                        marks,
-                        does: suggest::Does::Search(name),
-                    })
+            let named = |(_, name, ()): (_, String, ())| {
+                let marks = pattern.find(&name)?;
+                let (kind, does) = (Kind::Unit, suggest::Does::Search(name.clone()));
+                Some(suggest::Suggestion {
+                    kind,
+                    name: crate::names::Name::plain(&name),
+                    marks,
+                    does,
                 })
-                .collect();
-            return;
-        }
-        if scope.file {
-            let listed: Vec<&OpenFile> = files.iter().collect();
-            let aliases = by_alias.then_some(aliases);
-            self.suggest.list =
-                suggest::Matches::default().best(pattern, &self.search, &listed, None, aliases);
-            self.suggest.list.retain(|s| s.kind == crate::typeahead::Kind::File);
+            };
+            found.kept.into_iter().filter_map(named).collect()
+        };
+        if scope.unit {
+            self.suggest.list = units(records);
             return;
         }
         let mut matching = suggest::Matches::default();
-        for record in records {
-            matching.offer(pattern, record.alias.as_deref().filter(|_| by_alias), &record.raw_name);
+        if scope.channel || everywhere {
+            for record in records {
+                let alias = record.alias.as_deref().filter(|_| by_alias);
+                matching.offer(pattern, alias, &record.raw_name);
+            }
         }
         let listed: Vec<&OpenFile> = files.iter().collect();
         let aliases = by_alias.then_some(aliases);
-        self.suggest.list = matching.best(pattern, &self.search, &listed, None, aliases);
-        self.suggest.list.retain(|s| {
-            matches!(s.kind, crate::typeahead::Kind::Series | crate::typeahead::Kind::Alias)
+        let mut list = matching.best(pattern, &self.search, &listed, None, aliases);
+        list.retain(|s| match s.kind {
+            Kind::File => scope.file || everywhere,
+            Kind::Series | Kind::Alias => scope.channel || everywhere,
+            _ => false,
         });
+        if everywhere {
+            // Some of the units too, in the room the others leave or give up.
+            let mut units = units(records);
+            units.truncate(UNITS_AMONG_ALL.max(suggest::MOST.saturating_sub(list.len())));
+            list.truncate(suggest::MOST - units.len().min(suggest::MOST));
+            list.extend(units);
+        }
+        self.suggest.list = list;
     }
-
     fn nest_file_groups(
         &self,
         rows: Vec<Row>,
@@ -947,6 +956,9 @@ fn listed_as(d: &Derived, elsewhere: &HashSet<FileId>) -> String {
         false => d.label(),
     }
 }
+
+/// How many units are suggested at the least where a search looks everywhere, if that many match.
+const UNITS_AMONG_ALL: usize = 3;
 
 /// Take in the results under something that matched, or have something under them that did.
 fn keep(

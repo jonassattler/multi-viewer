@@ -11,7 +11,7 @@ Diese Datei hält die geltenden Anforderungen an die Kanalauswahl in multi-viewe
 - In der Liste ist alles offen: Dimensionsknoten, Dateien und MDF-Gruppen zeigen immer ihren Inhalt, haben keinen Klapp-Pfeil und klappen nicht per Doppelklick. **Aufklappen**, **Einklappen** und **Alle aufklappen** stehen im Kontextmenü deaktiviert. Der Klappzustand des Baums bleibt gespeichert und gilt wieder, sobald der Baum gezeigt wird.
 - Liste oder Baum. Suche mit den Schaltern für Kanal, Einheit und Datei: Kurve, Lineal, Ordner. Die Schalter sind 80 % der Höhe des Suchfelds. Das × sitzt im Suchfeld und erscheint, sobald dort Text steht. Suchfeld, × und die Zeile darunter bleiben frei.
 - Klick auf den gewählten Schalter für Kanal, Datei oder Einheit schaltet alle drei aus. Der Suchtext gilt dann für Kanal, Einheit und Datei. Ein anderer Schalter sucht weiter nur in diesem Feld.
-- Die Vorschläge der Suche folgen dem Schalter: Serie und Alias bei Kanälen, Datei bei Dateien, Einheit bei Einheiten. Eine Datei aus den Vorschlägen begrenzt die Liste auf diese Datei.
+- Die Vorschläge der Suche folgen dem Schalter: Serie und Alias bei Kanälen, Datei bei Dateien, Einheit bei Einheiten. Ist kein Schalter gewählt, wird der Text in Kanal, Einheit und Datei gesucht, und die Vorschläge zeigen alle drei Arten. Eine Datei aus den Vorschlägen begrenzt die Liste auf diese Datei.
 - Reiter tragen den Titel im Dropdown, etwa `Reiter: keine`. Ein Klick auf den schon gewählten Reiter hebt die Reiterfilterung auf. Strg nimmt Reiter dazu oder heraus. **Alle** zeigt wieder alle Werte.
 - Filterchips ohne ×. Ein Klick auf den Chip nimmt genau diesen Filter weg.
 - **Filter zurücksetzen** erscheint, sobald ein Filter greift. Im Kontextmenü steht **Alle Filter aufheben**.

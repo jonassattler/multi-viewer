@@ -795,3 +795,36 @@ fn a_list_has_nothing_closed() {
     run.click(button.center(), egui::PointerButton::Primary);
     assert!(run.outline().iter().all(|line| line.ends_with(" +")), "{:?}", run.outline());
 }
+
+/// With none of channel, unit and file chosen beside the search, the text is sought in all three:
+/// in the list, and in what the search suggests.
+#[test]
+fn a_search_with_nothing_chosen_looks_everywhere() {
+    use multi_viewer::typeahead::Kind;
+    let mut run = Run::new();
+    let [mon, tue] = twins(&mut run, "everywhere");
+    let count = |run: &Run, file: FileId| run.app.dataset(file).unwrap().series.len();
+    let found = |run: &mut Run, text: &str| {
+        run.app.tree.search = text.into();
+        run.settle();
+        let kinds: Vec<Kind> = run.app.tree.suggest.list.iter().map(|s| s.kind).collect();
+        (run.app.tree.matches, kinds)
+    };
+    // As it starts, only the names of channels are searched.
+    assert_eq!(found(&mut run, "tue").0, 0);
+    run.app.tree.view.clear_search_dimension();
+    let (matches, kinds) = found(&mut run, "tue");
+    assert_eq!(matches, count(&run, tue), "the channels of the file that is called so");
+    assert!(kinds.contains(&Kind::File), "{kinds:?}");
+    let (matches, kinds) = found(&mut run, "spe");
+    assert_eq!(matches, 6, "by their names");
+    assert!(kinds.contains(&Kind::Series), "{kinds:?}");
+    // A unit, set by hand as these files have none.
+    let torque = run.series(mon, "Engine", "torque");
+    run.act(Action::SetUnit(torque, Some(tsmodel::Unit::from_raw("Nm"))));
+    let (matches, kinds) = found(&mut run, "Nm");
+    assert_eq!(matches, 1, "by its unit");
+    assert!(kinds.contains(&Kind::Unit), "{kinds:?}");
+    let series = |row: &&Row| matches!(row, Row::Series { .. });
+    assert_eq!(run.app.tree.rows.iter().filter(series).count(), 1);
+}
