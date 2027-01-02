@@ -605,7 +605,7 @@ fn camera_y_share(f: &Figure) -> (f64, f64) {
     let [_, _, y0, y1] = f.view();
     let zoom = f.zoom()[1];
     let pan = f
-        .state()
+        .state_without_lines()
         .ok()
         .and_then(|state| serde_json::from_str::<serde_json::Value>(&state).ok())
         .and_then(|state| state.get("view")?.get("panY")?.as_f64())
