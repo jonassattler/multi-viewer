@@ -2429,22 +2429,13 @@ fn remove_kpis_button(ui: &mut Ui, app: &mut App, rect: Rect, of: MadeOf) {
     }
 }
 
-/// The dot of a series at `at`: in its colour while it is `drawn`, with a thin edge where that is
-/// hardly to be told from the ground, and faint while it is not.
+/// The dot of a series at `at`: in its colour while it is `drawn`, and faint while it is not. None has an
+/// edge, as in the legends.
 fn series_dot(ui: &Ui, at: egui::Pos2, swatch: Option<Swatch>, drawn: bool) {
     const R: f32 = 4.5;
-    /// What Carbon asks for of a mark beside its ground.
-    const LEAST: f32 = 3.0;
     let (t, p) = (carbon::of(ui), ui.painter());
     match swatch {
-        Some(swatch) => {
-            swatch.dot(p, at, R);
-            let plain = matches!(swatch, Swatch::One(colour)
-                if carbon::contrast(colour, t.background) >= LEAST);
-            if !plain {
-                p.circle_stroke(at, R, Stroke::new(1.0, t.border_strong_01));
-            }
-        }
+        Some(swatch) => swatch.dot(p, at, R),
         // It has no colour of its own.
         None if drawn => _ = p.circle_filled(at, R, t.icon_secondary),
         None => _ = p.circle_filled(at, R, t.border_subtle_01),

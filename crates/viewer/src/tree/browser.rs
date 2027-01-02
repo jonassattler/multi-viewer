@@ -159,7 +159,6 @@ pub fn arranges(ui: &mut Ui, app: &mut App) {
         ui.add_space(GAP);
         let (by, drawn) = (&mut app.tree.view.by, &mut app.tree.drawn.arrange);
         arrange::levels(ui, Which::Sort, &mut by.sort_custom, groups, drawn);
-        ui.add_space(GAP);
     }
     if app.tree.view.by.tabs != was.tabs {
         // Those are values of something else.
@@ -168,6 +167,8 @@ pub fn arranges(ui: &mut Ui, app: &mut App) {
         ui.ctx().request_repaint();
     }
     values(ui, app);
+    // What is next has a ground under the pointer, which is not to touch any of this.
+    ui.add_space(GAP);
 }
 
 /// The button that closes all groups, and once all are closed opens them.
@@ -292,7 +293,6 @@ fn values(ui: &mut Ui, app: &mut App) {
         }
         ui.ctx().request_repaint();
     }
-    ui.add_space(GAP);
 }
 
 /// The tabs the channels are listed by, and under the last of them what the user puts together there.

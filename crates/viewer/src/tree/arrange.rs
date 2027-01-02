@@ -40,6 +40,8 @@ pub struct Drawn {
     pub blocks: Vec<(Which, Dimension, Rect)>,
     /// What says of a block that it can be dragged.
     pub grips: Vec<(Which, Dimension, Rect)>,
+    /// Between each two blocks: whether that is a step from one that is on to the next.
+    pub steps: Vec<(Which, bool, Rect)>,
 }
 
 impl Drawn {
@@ -281,6 +283,13 @@ fn paint_block(
     grip
 }
 
+/// Whether what is before the block at `i` leads on in the order of those that are `on`: not before the
+/// first of them, nor after the last, nor between two that are off.
+fn is_step(on: &[bool], i: usize) -> bool {
+    let (before, after) = on.split_at(i);
+    before.contains(&true) && after.contains(&true) && (on[i - 1] || on[i])
+}
+
 /// The dimensions as blocks: a click switches one on or off, and they are dragged into an order. The
 /// arrows do that for the one that has the focus. Between two that are on is a chevron. They take what
 /// room there is, and never more: the less there is the less is on them.
@@ -316,17 +325,19 @@ pub fn levels(ui: &mut Ui, which: Which, levels: &mut Levels, groups: bool, draw
         })
         .collect();
     let (mut clicked, mut moved, mut aim) = (None, None, None);
-    let mut before = false;
+    let all_on: Vec<bool> = places.iter().map(|i| levels.0[*i].1).collect();
     for (i, (name, &rect)) in names.iter().zip(&rects).enumerate() {
         let (dimension, on) = levels.0[places[i]];
         drawn.blocks.push((which, dimension, rect));
         let response = ui.interact(rect, id.with(dimension), Sense::click_and_drag());
-        if before && on {
+        if i > 0 {
             let at = Pos2::new(rect.left() - between / 2.0, rect.center().y);
             let at = Rect::from_center_size(at, Vec2::splat(ICON));
-            carbon::paint_icon(ui.painter(), at, Icon::ChevronRight, t.icon_secondary);
+            let step = is_step(&all_on, i);
+            let ink = if step { t.icon_primary } else { t.icon_disabled };
+            carbon::paint_icon(ui.painter(), at, Icon::ChevronRight, ink);
+            drawn.steps.push((which, step, at));
         }
-        before |= on;
 
         let mut p = ui.painter().clone();
         if response.dragged() {
@@ -398,5 +409,26 @@ pub fn levels(ui: &mut Ui, which: Which, levels: &mut Levels, groups: bool, draw
     }
     if clicked.is_some() || moved.is_some() {
         ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_step;
+
+    #[test]
+    fn a_chevron_is_faint_where_it_leads_from_nothing_or_to_nothing() {
+        let steps = |on: [u8; 4]| {
+            let on = on.map(|on| on == 1);
+            let all: String = (1..4).map(|i| if is_step(&on, i) { '>' } else { '.' }).collect();
+            all
+        };
+        assert_eq!(steps([1, 1, 1, 1]), ">>>");
+        assert_eq!(steps([0, 0, 0, 0]), "...");
+        assert_eq!(steps([0, 1, 1, 0]), ".>.");
+        assert_eq!(steps([0, 1, 0, 1]), ".>>");
+        assert_eq!(steps([1, 0, 0, 1]), ">.>", "between two that are off");
+        assert_eq!(steps([1, 0, 0, 0]), "...");
+        assert_eq!(steps([0, 0, 0, 1]), "...");
     }
 }
