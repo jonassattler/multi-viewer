@@ -238,7 +238,7 @@ pub struct Settings {
     pub ai: crate::ai::AiSettings,
     /// Options > Advanced: what a time and a position are called in the user's files.
     pub terms: crate::advanced::SearchTerms,
-    /// Options > Left Panel Settings: what is in that, and how it is at the start.
+    /// Options > Channel Browser: what is in that, and how it is at the start.
     pub left_panel: LeftPanel,
     /// Additional Options, over the list of files: whether a search finds a series by its alias
     /// too, not only by its name.

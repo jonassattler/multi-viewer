@@ -1897,7 +1897,7 @@ impl App {
             }
             self.chrome.plot_settings = Some(geom);
         }
-        // Options ▸ Left Panel Settings: what is in it, and how it is at the start.
+        // Options ▸ Channel Browser: what is in it, and how it is at the start.
         self.chrome.left_panel_settings = None;
         if let Some(mut draft) = self.left_panel_draft.take() {
             let (mut geom, groups) = (left_panel_settings::Geom::default(), self.has_groups());

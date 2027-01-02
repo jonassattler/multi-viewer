@@ -1,6 +1,6 @@
 //! What arranges the channels: the tabs they are listed by, and what they are sorted, chosen and
-//! colored by. It is over the list in the left panel, and in Options > Left Panel Settings, where the
-//! same controls set what each is at the start. Files, groups, units and channels each have a color and
+//! colored by, and what their rows say. It is over the list in the left panel, and in Options > Channel
+//! Browser, where the same controls set what each is at the start. Files, groups, units and channels each have a color and
 //! an icon of their own, in these as in the search. Groups are there where a file that is open has some.
 
 use std::sync::Arc;
@@ -21,12 +21,13 @@ const BLOCK_H: f32 = 24.0;
 const FIELD_PAD: f32 = 8.0;
 const ICON: f32 = 16.0;
 
-/// Which of the three that the user puts together.
+/// Which of those that the user puts together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Which {
     View,
     Sort,
     Color,
+    Label,
 }
 
 /// Where the controls were drawn, for the tests.
@@ -291,8 +292,9 @@ fn is_step(on: &[bool], i: usize) -> bool {
 }
 
 /// The dimensions as blocks: a click switches one on or off, and they are dragged into an order. The
-/// arrows do that for the one that has the focus. Between two that are on is a chevron. They take what
-/// room there is, and never more: the less there is the less is on them.
+/// arrows do that for the one that has the focus. Between any two is a chevron, which is faint where it is
+/// no step of the order. They take what room there is, and never more: the less there is the less is on
+/// them.
 pub fn levels(ui: &mut Ui, which: Which, levels: &mut Levels, groups: bool, drawn: &mut Drawn) {
     let t = carbon::of(ui);
     let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), BLOCK_H), Sense::hover());

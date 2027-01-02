@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 
 use tsmodel::GroupId;
 
+use super::label::Label;
 use super::{Arranged, ChannelRecord, Dimension};
 use crate::files::{FileId, SeriesKey};
 use crate::names::WITHIN;
@@ -124,60 +125,60 @@ pub fn sort(records: &mut [ChannelRecord<'_>], by: &Arranged) {
     }
 }
 
-/// What a series is called at the end of a branch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Leaf {
-    /// By its own name.
-    #[default]
-    Channel,
-    /// By its own name, and its file's after that.
-    WithFile,
-    /// By its file's: the group it is in has its own.
-    File,
-}
-
 /// Whether the tree is of files with the groups that each has itself in it, as the file has them.
 pub fn of_own_groups(groups: &[Dimension]) -> bool {
     use Dimension::{Channel, File, Group};
     matches!(groups, [File, Group] | [File, Group, Channel])
 }
 
-/// What of the `groups` is one in the tree, and what a series in the last of them is called, where
-/// there are so many `files`.
-fn levels(groups: &[Dimension], files: usize) -> (&[Dimension], Leaf) {
+/// What of the `groups` is one in the tree.
+fn levels(groups: &[Dimension]) -> &[Dimension] {
     use Dimension::{Channel, File};
-    if let [above @ .., File] = groups {
-        if above.last() == Some(&Channel) {
-            return (above, Leaf::File);
-        }
-    }
-    // In a group of its name, as it is not where that would be the last of several.
-    let named =
-        groups == [Channel] || groups.split_last().is_some_and(|(_, a)| a.contains(&Channel));
-    let leaf = match files < 2 || groups.contains(&File) {
-        true => Leaf::Channel,
-        false if named => Leaf::File,
-        false => Leaf::WithFile,
-    };
     match groups {
         // The groups of a file are those it has itself, which are not made here.
-        _ if of_own_groups(groups) => (&groups[..1], leaf),
-        // In a group a channel is there itself, and not in one of its name.
-        [above @ .., Channel] if !above.is_empty() => (above, leaf),
-        _ => (groups, leaf),
+        _ if of_own_groups(groups) => &groups[..1],
+        // In a group a channel is there itself, and not in one of its name; and in one of its name the
+        // files it is in are.
+        [above @ .., Channel] if !above.is_empty() => above,
+        [above @ .., File] if above.last() == Some(&Channel) => above,
+        _ => groups,
     }
 }
 
-/// The `records` as they are arranged, and what a series is called there. They are of these `files`,
-/// by what those are called: at the top of a tree each of them is there, whether a search finds
-/// something in it or not.
+/// What a series is in, from the outermost on: what of the tree is made here and, where those are
+/// `nested`, the groups of its file.
+pub fn above(by: &Arranged, nested: bool) -> Vec<Dimension> {
+    let groups = by.groups();
+    let own = (nested && !levels(&groups).contains(&Dimension::Group)).then_some(Dimension::Group);
+    levels(&groups).iter().copied().chain(own).collect()
+}
+
+/// What the row of a series says, of what is set for that: nothing that it is in, be that made here or,
+/// where those are `nested`, the groups of its file; and not its file where there are no others of these
+/// `files`.
+pub fn label(by: &Arranged, files: usize, nested: bool) -> Label {
+    use Dimension::{Channel, File};
+    let (groups, above) = (by.groups(), above(by, nested));
+    // What is in the tree as these rows and not as groups.
+    let rows = &groups[levels(&groups).len()..];
+    let itself = rows.iter().copied().find(|d| matches!(d, Channel | File));
+    let says =
+        |d: &Dimension| itself == Some(*d) || !above.contains(d) && (*d != File || files > 1);
+    let mut parts: Vec<Dimension> = by.label.on().into_iter().filter(says).collect();
+    if let Some(itself) = itself.filter(|itself| !parts.contains(itself)) {
+        parts.insert(0, itself);
+    }
+    Label::of(&parts)
+}
+
+/// The `records` as they are arranged. They are of these `files`, by what those are called: at the top of
+/// a tree each of them is there, whether a search finds something in it or not.
 pub fn arranged<'a>(
     records: &[ChannelRecord<'a>],
     by: &Arranged,
     files: &[(FileId, &'a str)],
-) -> (Branch, Leaf) {
+) -> Branch {
     let (groups, sorts) = (by.groups(), by.sorts());
-    let (levels, leaf) = levels(&groups, files.len());
     // Groups are sorted by what they are called. Files are as they were opened, and their groups as
     // they have them, unless they are what is sorted by.
     let level = |&dimension: &Dimension| {
@@ -190,12 +191,12 @@ pub fn arranged<'a>(
         };
         Level { dimension, ranks, sorted, turned: sorted && by.descending }
     };
-    let levels: Vec<Level<'_>> = levels.iter().map(level).collect();
+    let levels: Vec<Level<'_>> = levels(&groups).iter().map(level).collect();
     let at_top = match levels.first() {
         Some(level) if level.dimension == Dimension::File => files,
         _ => &[],
     };
-    (branch(records.iter().collect(), &levels, 0, at_top), leaf)
+    branch(records.iter().collect(), &levels, 0, at_top)
 }
 
 /// A level of groups.
@@ -388,25 +389,24 @@ mod tests {
         };
         let mut records: Vec<_> = all.iter().filter(found).copied().collect();
         sort(&mut records, &spec.by);
-        let (branch, leaf) = arranged(&records, &spec.by, &FILES);
-        fn lines(branch: &Branch, leaf: Leaf, depth: usize, out: &mut Vec<String>) {
+        let branch = arranged(&records, &spec.by, &FILES);
+        let label = label(&spec.by, FILES.len(), false);
+        fn lines(branch: &Branch, label: Label, depth: usize, out: &mut Vec<String>) {
             let all = two_files();
             let dots = ".".repeat(depth);
             for group in branch.groups() {
                 out.push(format!("{dots}{} {}", group.name, group.count));
-                lines(&group.below, leaf, depth + 1, out);
+                lines(&group.below, label, depth + 1, out);
             }
             for key in branch.series() {
                 let r = all.iter().find(|r| r.key == *key).unwrap();
-                out.push(match leaf {
-                    Leaf::Channel => format!("{dots}{}", r.name),
-                    Leaf::WithFile => format!("{dots}{} · {}", r.name, r.file_name),
-                    Leaf::File => format!("{dots}{}", r.file_name),
-                });
+                let says = label.said(|part| part != Dimension::Group);
+                let says = says.into_iter().filter(|part| *part != Unit).map(|part| r.value(part));
+                out.push(format!("{dots}{}", says.collect::<Vec<_>>().join(" · ")));
             }
         }
         let mut out = Vec::new();
-        lines(&branch, leaf, 0, &mut out);
+        lines(&branch, label, 0, &mut out);
         out
     }
 
@@ -423,9 +423,8 @@ mod tests {
         assert_eq!(outline(&spec, ""), all);
         assert_eq!(outline(&spec, "f?"), all[..3]);
         // Of one file there is nothing to say.
-        let records = &two_files()[..2];
-        assert_eq!(arranged(records, &spec.by, &FILES[..1]).1, Leaf::Channel);
-        assert_eq!(arranged(records, &spec.by, &FILES).1, Leaf::WithFile);
+        assert!(!label(&spec.by, 1, false).has(File));
+        assert!(label(&spec.by, 2, false).has(File));
         // The search is for names, unless it is for something else.
         assert!(outline(&spec, "lauf_a").is_empty());
         spec.search = Some(File);
@@ -450,6 +449,37 @@ mod tests {
             outline(&by(&[File, Unit]), "fx"),
             ["lauf_b.rsp 1", ".N 1", "..FX", "lauf_a.mf4 1", ".kN 1", "..FX"]
         );
+    }
+
+    /// What is clear from where a series is in the tree is not in its row, and all else is, in the order
+    /// that is set.
+    #[test]
+    fn a_row_says_what_nothing_above_it_does() {
+        use Dimension::Group;
+        let says = |groups: &[Dimension], order: Levels, files: usize, nested: bool| {
+            let by = Arranged { label: order, ..by(groups).by };
+            label(&by, files, nested).parts().collect::<Vec<_>>()
+        };
+        let usual = Arranged::default().label;
+        assert_eq!(says(&[], usual, 2, false), [Channel, File, Group, Unit]);
+        assert_eq!(says(&[], usual, 1, false), [Channel, Group, Unit]);
+        assert_eq!(says(&[Unit], usual, 2, false), [Channel, File, Group]);
+        assert_eq!(says(&[Group], usual, 2, false), [Channel, File, Unit]);
+        assert_eq!(says(&[Group, Unit], usual, 2, false), [Channel, File]);
+        assert_eq!(says(&[Channel], usual, 2, false), [File, Group, Unit]);
+        assert_eq!(says(&[Unit, Channel], usual, 2, false), [Channel, File, Group]);
+        // The groups of a file are in the tree with it, unless they are not shown there.
+        assert_eq!(says(&[File], usual, 2, true), [Channel, Unit]);
+        assert_eq!(says(&[File], usual, 2, false), [Channel, Group, Unit]);
+        assert_eq!(says(&[File, Group], usual, 2, true), [Channel, Unit]);
+        assert_eq!(says(&[File, Group, Channel], usual, 2, true), [Channel, Unit]);
+        // In the order that is set, without what is switched off there; but for what the rows are of.
+        let order = Levels::of(&[Unit, Group, Channel]);
+        assert_eq!(says(&[], order, 2, false), [Unit, Group, Channel]);
+        assert_eq!(says(&[Unit], order, 2, false), [Group, Channel]);
+        assert_eq!(says(&[Channel, File], order, 2, false), [File, Unit, Group]);
+        assert_eq!(says(&[Unit, Channel], Levels::NONE, 2, false), [Channel]);
+        assert_eq!(says(&[], Levels::NONE, 2, false), []);
     }
 
     #[test]
@@ -522,7 +552,7 @@ mod tests {
         arrange(&mut by);
         sort(&mut records, &by);
         let files = [(1, "a.h5"), (2, "b.h5"), (3, "c.rsp")];
-        let (branch, _) = arranged(&records, &by, &files);
+        let branch = arranged(&records, &by, &files);
         fn lines(branch: &Branch, of: &[ChannelRecord], depth: usize, out: &mut Vec<String>) {
             let dots = ".".repeat(depth);
             let name = |key| of.iter().find(|r| r.key == key).unwrap().name;
@@ -579,19 +609,19 @@ mod tests {
             ..rec(file, series, "a.h5", "oil", "K")
         };
         let by = by(&[Dimension::Group]).by;
-        let (branch, _) = arranged(&[of(1, 0), of(1, 1)], &by, &FILES[..1]);
+        let branch = arranged(&[of(1, 0), of(1, 1)], &by, &FILES[..1]);
         let run = &branch.groups()[0];
         assert_eq!((run.own, run.path.as_deref()), (Some((1, GroupId(3))), Some("run")));
         let engine = &run.below.groups()[0];
         let path = Some("run › Engine");
         assert_eq!((engine.own, engine.path.as_deref()), (Some((1, GroupId(4))), path));
-        let (branch, _) = arranged(&[of(1, 0), of(2, 0)], &by, &FILES);
+        let branch = arranged(&[of(1, 0), of(2, 0)], &by, &FILES);
         assert_eq!(branch.groups()[0].own, None);
     }
 
     #[test]
     fn a_group_is_known_by_what_it_is_in() {
-        let (branch, _) = arranged(&two_files(), &by(&[File, Unit]).by, &FILES);
+        let branch = arranged(&two_files(), &by(&[File, Unit]).by, &FILES);
         let mut ids = HashSet::new();
         branch.ids(&mut ids);
         assert_eq!(ids.len(), 5, "two files, and three units in them");
@@ -602,7 +632,7 @@ mod tests {
         assert_eq!(unit.below.keys().len(), 2);
         // Two files of one name are two.
         let same = [rec(1, 0, "a.h5", "x", "N"), rec(2, 0, "a.h5", "x", "N")];
-        let (branch, _) = arranged(&same, &by(&[File]).by, &[(1, "a.h5"), (2, "a.h5")]);
+        let branch = arranged(&same, &by(&[File]).by, &[(1, "a.h5"), (2, "a.h5")]);
         assert_eq!(branch.groups().len(), 2);
     }
 

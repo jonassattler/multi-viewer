@@ -13,6 +13,7 @@ use crate::files::{FileId, SeriesKey};
 use crate::names::{Name, WITHIN};
 use crate::search::Pattern;
 
+pub mod label;
 pub mod list;
 
 /// What the browser groups, sorts, colors and searches by.
@@ -116,8 +117,8 @@ impl By {
     }
 }
 
-/// How the channels are arranged: what the controls over the list set, and Options > Left Panel
-/// Settings what they are set to at first.
+/// How the channels are arranged: what the controls over the list set, and Options > Channel Browser
+/// what they are set to at first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Arranged {
@@ -131,6 +132,8 @@ pub struct Arranged {
     /// The dimension whose values are there to choose from.
     pub tabs: Option<Dimension>,
     pub color: Levels,
+    /// What the row of a series says, as far as nothing above it does.
+    pub label: Levels,
 }
 
 impl Default for Arranged {
@@ -148,6 +151,12 @@ impl Default for Arranged {
             descending: false,
             tabs: None,
             color: Levels::NONE,
+            label: Levels([
+                (Dimension::Channel, true),
+                (Dimension::File, true),
+                (Dimension::Group, true),
+                (Dimension::Unit, true),
+            ]),
         }
     }
 }
@@ -180,6 +189,7 @@ impl Arranged {
             descending: self.descending,
             tabs: self.tabs.filter(|tabs| *tabs != Dimension::Group),
             color: levels(self.color),
+            label: levels(self.label),
         }
     }
 
@@ -190,6 +200,7 @@ impl Arranged {
             view_custom: self.view_custom.checked(default.view_custom),
             sort_custom: self.sort_custom.checked(default.sort_custom),
             color: self.color.checked(default.color),
+            label: self.label.checked(default.label),
             ..self
         }
     }
@@ -743,7 +754,8 @@ mod tests {
     #[test]
     fn what_was_read_has_each_dimension_once() {
         let twice = Levels([(Dimension::File, true); 4]);
-        let read = Arranged { view_custom: twice, color: twice, ..Arranged::default() };
+        let read =
+            Arranged { view_custom: twice, color: twice, label: twice, ..Arranged::default() };
         assert_eq!(read.checked(), Arranged::default());
         let fine = Arranged { color: Levels::of(&[Dimension::Unit]), ..Arranged::default() };
         assert_eq!(fine.checked(), fine);
@@ -762,11 +774,13 @@ mod tests {
             descending: true,
             tabs: Some(Group),
             color: Levels::of(&[Group]),
+            label: Levels::of(&[Group, Channel]),
         };
         spec.tab_selection = vec!["run".into()];
         let by = spec.arranged();
         assert_eq!((by.view, by.sorts()), (By::Nothing, vec![File, Unit, Channel]));
         assert_eq!((by.tabs, by.color.on(), by.descending), (None, vec![], true));
+        assert_eq!(by.label.on(), [Channel]);
         assert_eq!((spec.scope(), spec.open_tabs()), (Some(Channel), None));
         assert!(!spec.is_tree() && spec.accepts_tab(&record("a.rsp", "v", "km/h")));
         spec.by.view = By::Custom;

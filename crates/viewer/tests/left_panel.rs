@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 use multi_viewer::app::{Action, App, Selection, SeriesData};
+use multi_viewer::carbon;
 use multi_viewer::channels::{Arranged, By, Dimension, FilterChipKind, Levels};
 use multi_viewer::files::{FileId, SeriesKey, Status};
-use multi_viewer::settings::{LeftPanel, Settings};
+use multi_viewer::settings::{LeftPanel, Settings, Theme};
 use multi_viewer::tree::arrange::Which;
 use multi_viewer::tree::Row;
 
@@ -22,6 +23,8 @@ struct Rig {
     files: Vec<FileId>,
     time: f64,
     size: Vec2,
+    /// What was painted last.
+    shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 /// A file with these series, each with a unit, in a group.
@@ -30,16 +33,22 @@ fn file(test: &str, name: &str, series: &[(&str, &str)]) -> PathBuf {
 }
 
 fn file_of(test: &str, name: &str, group: &str, series: &[(&str, &str)]) -> PathBuf {
+    file_with(test, name, &[(group, series)])
+}
+
+fn file_with(test: &str, name: &str, groups: &[(&str, &[(&str, &str)])]) -> PathBuf {
     let mut file = hdf5_pure::FileBuilder::new();
     let times: Vec<f64> = (0..50).map(|i| f64::from(i) * 0.1).collect();
-    let mut group = file.create_group(group);
-    group.create_dataset("time").with_f64_data(&times);
-    for (name, unit) in series {
-        let samples: Vec<f64> = times.iter().map(|t| t.sin()).collect();
-        let made = group.create_dataset(name).with_f64_data(&samples);
-        made.set_attr("unit", hdf5_pure::AttrValue::String((*unit).to_owned()));
+    for (group, series) in groups {
+        let mut group = file.create_group(group);
+        group.create_dataset("time").with_f64_data(&times);
+        for (name, unit) in *series {
+            let samples: Vec<f64> = times.iter().map(|t| t.sin()).collect();
+            let made = group.create_dataset(name).with_f64_data(&samples);
+            made.set_attr("unit", hdf5_pure::AttrValue::String((*unit).to_owned()));
+        }
+        file.add_group(group.finish());
     }
-    file.add_group(group.finish());
     let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("left panel").join(test);
     std::fs::create_dir_all(&folder).unwrap();
     let path = folder.join(name);
@@ -51,23 +60,53 @@ const MONDAY: [(&str, &str); 4] = [("speed", "km/h"), ("torque", "Nm"), ("force"
 const TUESDAY: [(&str, &str); 3] = [("speed", "km/h"), ("Force", "N"), ("a", "bar")];
 
 impl Rig {
-    /// Two files, in a panel that is so wide.
-    fn new(test: &str, wide: f32) -> Rig {
+    /// Without any files.
+    fn empty() -> Rig {
         let mut rig = Rig {
             ctx: egui::Context::default(),
             app: App::new(),
             files: Vec::new(),
             time: 0.0,
             size: SIZE,
+            shapes: Vec::new(),
         };
+        rig.ctx.options_mut(|options| options.warn_on_id_clash = true);
         rig.frame(vec![]);
+        rig
+    }
+
+    /// With two files, in a panel that is so wide.
+    fn new(test: &str, wide: f32) -> Rig {
+        let mut rig = Rig::empty();
         for (name, series) in [("tuesday.h5", &TUESDAY[..]), ("monday.h5", &MONDAY)] {
-            let id = rig.app.open(file(test, name, series));
-            rig.files.push(id);
-            rig.settle();
+            rig.open(file(test, name, series));
         }
         rig.widen(wide);
         rig
+    }
+
+    fn open(&mut self, path: PathBuf) -> FileId {
+        let id = self.app.open(path);
+        self.files.push(id);
+        self.settle();
+        id
+    }
+
+    /// What the row of each series in sight says.
+    fn said(&self) -> Vec<String> {
+        self.app.tree.drawn.series.iter().map(|(.., text)| text.clone()).collect()
+    }
+
+    /// Turn the wheel over what is under the pointer.
+    fn wheel(&mut self, by: f32) {
+        self.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, by),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::default(),
+        }]);
+        self.settle();
     }
 
     fn frame(&mut self, events: Vec<Event>) {
@@ -85,8 +124,11 @@ impl Rig {
             events: modified.into_iter().chain(events).collect(),
             ..RawInput::default()
         };
-        let out = self.ctx.run_ui(input, |ui| self.app.draw(ui));
+        let mut out = self.ctx.run_ui(input, |ui| self.app.draw(ui));
+        self.shapes = std::mem::take(&mut out.shapes);
         out.drop_without_applying_deltas();
+        let twice = multi_viewer::self_test::ids_used_twice(&self.shapes);
+        assert!(twice.is_empty(), "{twice:?} by {:?}", self.app.tree.view.by);
     }
 
     fn settle(&mut self) {
@@ -198,11 +240,15 @@ impl Rig {
             Row::File { file: id, .. } => line(0, file(*id)),
             Row::Group { depth, .. } => line(*depth, "run".into()),
             Row::Dim { name, depth, .. } => line(*depth, name.clone()),
-            Row::Series { key, depth, as_file: true, .. } => line(*depth, file(key.file)),
-            Row::Series { key, depth, by_file: true, .. } => {
-                line(*depth, format!("{} · {}", name(key), file(key.file)))
+            Row::Series { key, depth, label } => {
+                // Their units aside: what is said of those and of groups has tests of its own.
+                let says = label.said(|part| matches!(part, Channel | File));
+                let says = says.into_iter().map(|part| match part {
+                    File => file(key.file),
+                    _ => name(key),
+                });
+                line(*depth, says.collect::<Vec<_>>().join(" · "))
             }
-            Row::Series { key, depth, .. } => line(*depth, name(key)),
             Row::Empty { .. } => "nothing".into(),
         };
         app.tree.rows.iter().map(row).collect()
@@ -313,9 +359,11 @@ fn nothing_in_the_panel_changes_its_width() {
         let options = rig.app.tree.drawn.options.unwrap();
         rig.click(options);
         stays(&rig, "the options");
-        let block = rig.block(Which::Color, Unit);
-        rig.click(block);
-        stays(&rig, "a color");
+        for which in [Which::Color, Which::Label] {
+            let block = rig.block(which, Unit);
+            rig.click(block);
+            stays(&rig, "a color or a label");
+        }
         let options = rig.app.tree.drawn.options.unwrap();
         rig.click(options);
         for i in 0..6 {
@@ -588,6 +636,199 @@ fn the_open_files_are_over_the_search_unless_they_are_switched_off() {
     assert!(rig.app.tree.drawn.head.unwrap().top() < files.bottom());
 }
 
+/// However the channels are put into groups, each thing in the panel is one of its own to egui: a file is
+/// in as many groups as it has units, and each of its rows has an ×. [`Rig::frame`] looks at every frame.
+#[test]
+fn no_two_things_in_the_panel_have_one_id() {
+    let mut rig = Rig::empty();
+    rig.size = Vec2::new(1500.0, 2400.0);
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/generated");
+    for path in ["rpc3/many_channels.rsp", "hdf5/runs.h5", "mdf/v410_numeric.mf4"] {
+        rig.open(data.join(path));
+    }
+    rig.open(file("ids", "monday.h5", &MONDAY));
+    // Every choice of them, in every order.
+    let mut ways: Vec<Vec<Dimension>> = vec![Vec::new()];
+    let mut from = 0;
+    while from < ways.len() {
+        for dimension in Dimension::ALL {
+            if !ways[from].contains(&dimension) {
+                let more = ways[from].iter().copied().chain([dimension]).collect();
+                ways.push(more);
+            }
+        }
+        from += 1;
+    }
+    assert_eq!(ways.len(), 1 + 4 + 12 + 24 + 24);
+    let mut several = 0;
+    for way in ways {
+        rig.app.tree.view.group_by(&way);
+        (0..2).for_each(|_| rig.frame(vec![]));
+        let (fold, open) = rig.app.tree.drawn.fold_all.unwrap();
+        if open == Some(true) {
+            rig.click(fold);
+        }
+        if open.is_some() {
+            let (fold, _) = rig.app.tree.drawn.fold_all.unwrap();
+            rig.click(fold);
+        }
+        let closes = &rig.app.tree.drawn.closes;
+        several += usize::from(rig.files.iter().any(|id| {
+            let rows = closes.iter().filter(|(of, _)| of == id).count();
+            rows > 2
+        }));
+    }
+    assert!(several > 10, "files were in several groups at once in {several} of them");
+}
+
+/// Two series of one name in two groups of a file are told apart, by what their groups do not have in
+/// common, as long as the tree does not say that above them.
+#[test]
+fn a_row_says_what_the_tree_does_not() {
+    let mut rig = Rig::empty();
+    let all: [(&str, &str); 2] = [("oil", "K"), ("fan", "rpm")];
+    rig.open(file_with("labels", "a.h5", &[("run 1", &all), ("run 2", &all)]));
+    rig.widen(600.0);
+    let hides = |rig: &mut Rig| {
+        rig.app.tree.filters.hide_unplottable = true;
+        rig.app.tree.search = "oil".into();
+        rig.settle();
+    };
+    hides(&mut rig);
+    assert_eq!(rig.said(), ["oil · run 1K", "oil · run 2K"], "the unit is set apart by a gap");
+    rig.view(By::One(Unit));
+    assert_eq!(rig.said(), ["oil · run 1", "oil · run 2"]);
+    rig.view(By::One(Group));
+    assert_eq!(rig.said(), ["oilK", "oilK"]);
+    rig.view(By::One(File));
+    assert_eq!(rig.said(), ["oilK", "oilK"], "its groups are in the tree with a file");
+    rig.view(By::One(Channel));
+    assert_eq!(rig.said(), ["run 1K", "run 2K"]);
+
+    // Of several files that is said too.
+    rig.open(file_with("labels", "b.h5", &[("run 1", &all)]));
+    rig.view(By::Nothing);
+    let three = ["oil · a.h5 · run 1K", "oil · a.h5 · run 2K", "oil · b.h5 · run 1K"];
+    assert_eq!(rig.said(), three);
+    rig.view(By::One(Unit));
+    assert_eq!(rig.said(), three.map(|said| &said[..said.len() - 1]));
+
+    // What is said, and in what order, is set among the options.
+    rig.view(By::Nothing);
+    let options = rig.app.tree.drawn.options.unwrap();
+    rig.click(options);
+    let block = rig.block(Which::Label, File);
+    rig.click(block);
+    assert_eq!(rig.said()[..2], ["oil · run 1K", "oil · run 2K"]);
+    let (group, channel) = (rig.block(Which::Label, Group), rig.block(Which::Label, Channel));
+    rig.drag(group.center(), channel.left_center());
+    assert_eq!(rig.said()[..2], ["run 1 · oilK", "run 2 · oilK"]);
+    // With nothing of it on they have their names.
+    for dimension in [Channel, Group, Unit] {
+        let block = rig.block(Which::Label, dimension);
+        rig.click(block);
+    }
+    assert_eq!(rig.said()[..2], ["oil", "oil"]);
+}
+
+/// Where there is no room for all of it, each part is cut, and what tells two apart is still there.
+#[test]
+fn in_a_narrow_panel_a_row_still_says_the_groups() {
+    let mut rig = Rig::empty();
+    let all = [("temperature of the oil in the gearbox", "degC")];
+    let groups = [("run 1", &all[..]), ("run 2", &all)];
+    rig.open(file_with("narrow labels", "a file with a long name.h5", &groups));
+    rig.open(file_with("narrow labels", "another one of the same.h5", &groups));
+    rig.app.tree.search = "oil".into();
+    rig.widen(420.0);
+    let said = rig.said();
+    assert_eq!(said.len(), 4, "{said:?}");
+    for (i, one) in said.iter().enumerate() {
+        assert!(one.contains(["run 1", "run 2"][i % 2]), "{said:?}");
+        assert!(one.contains('…') && one.ends_with("degC"), "{said:?}");
+        assert!(!said[..i].contains(one), "{said:?}");
+    }
+    rig.widen(200.0);
+    assert!(rig.said().iter().all(|one| one.starts_with("t") && !one.starts_with("…")));
+}
+
+/// What opens the options has a ground under the pointer: it is as far from what is over it, whatever
+/// that is, and touches nothing.
+#[test]
+fn what_opens_the_options_touches_nothing() {
+    let mut rig = Rig::new("options", 320.0);
+    let gap = |rig: &Rig| {
+        let drawn = &rig.app.tree.drawn;
+        let fields = [drawn.arrange.sort, drawn.arrange.tabs].into_iter().flatten();
+        let blocks = drawn.arrange.blocks.iter().filter(|(of, ..)| *of == Which::Sort);
+        let above = fields.chain(blocks.map(|(.., rect)| *rect));
+        let above = above.chain(drawn.values.iter().map(|(_, rect)| *rect));
+        let bottom = above.map(|rect| rect.bottom()).fold(0.0, f32::max);
+        drawn.options.unwrap().top() - bottom
+    };
+    let at_first = gap(&rig);
+    assert!(at_first >= 8.0, "{at_first}");
+    rig.pick(true, "Custom");
+    assert!((gap(&rig) - at_first).abs() < 0.5, "{} under the blocks", gap(&rig));
+    rig.pick(false, "Units");
+    assert!((gap(&rig) - at_first).abs() < 0.5, "{} under the tabs", gap(&rig));
+}
+
+/// Every chevron is there, and those are faint that are no step in the order of what is on.
+#[test]
+fn chevrons_lead_from_one_block_that_is_on_to_the_next() {
+    let mut rig = Rig::new("chevrons", 320.0);
+    rig.view(By::Custom);
+    let steps = |rig: &Rig| {
+        let steps = &rig.app.tree.drawn.arrange.steps;
+        steps.iter().filter(|(of, ..)| *of == Which::View).map(|(_, on, _)| *on).collect::<Vec<_>>()
+    };
+    rig.app.tree.view.by.view_custom =
+        Levels([(File, false), (Group, true), (Unit, false), (Channel, true)]);
+    rig.settle();
+    assert_eq!(steps(&rig), [false, true, true]);
+    let block = rig.block(Which::View, Channel);
+    rig.click(block);
+    assert_eq!(steps(&rig), [false; 3]);
+    let block = rig.block(Which::View, File);
+    rig.click(block);
+    assert_eq!(steps(&rig), [true, false, false]);
+}
+
+/// What is said of a series under the pointer is on the ground that all such hints have, which is the
+/// inverse of the window's, in both themes.
+#[test]
+fn the_card_of_a_series_is_on_the_ground_of_all_hints() {
+    for theme in [Theme::Light, Theme::Dark] {
+        let mut rig = Rig::new("card", 320.0);
+        rig.app.set_settings(Settings { theme, ..rig.app.settings.clone() });
+        rig.settle();
+        let ground = carbon::tokens(theme == Theme::Dark).background_inverse;
+        let card = |rig: &Rig| {
+            let of = |shape: &egui::Shape| match shape {
+                egui::Shape::Rect(r) if r.fill == ground => Some(r.rect),
+                _ => None,
+            };
+            rig.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(of),
+                shape => of(shape),
+            })
+        };
+        let speed = rig.series(rig.files[0], "speed");
+        let hover = |rig: &mut Rig, at: Pos2| {
+            rig.frame(vec![Event::PointerMoved(at)]);
+            (0..60).for_each(|_| rig.frame(vec![]));
+        };
+        hover(&mut rig, Pos2::new(900.0, 890.0));
+        assert_eq!(card(&rig), None, "{theme:?}");
+        let row = rig.at(speed).center() + Vec2::new(40.0, 0.0);
+        hover(&mut rig, row);
+        let card = card(&rig).expect("the card");
+        // As wide as all hints are at the most, whatever there is to say of its time.
+        assert!(card.width() > 100.0 && card.width() <= 290.0, "{theme:?}: {card:?}");
+    }
+}
+
 #[test]
 fn what_the_dialog_sets_is_there_at_once_and_at_the_next_start() {
     let mut rig = Rig::new("dialog", 320.0);
@@ -597,6 +838,13 @@ fn what_the_dialog_sets_is_there_at_once_and_at_the_next_start() {
     rig.click(item);
     let geom = |rig: &Rig| rig.app.chrome.left_panel_settings.clone().expect("the dialog");
 
+    // It is where it stays, and does not grow into it.
+    let opened = geom(&rig).rect;
+    rig.settle();
+    let now = geom(&rig).rect;
+    assert!((now.height() - opened.height()).abs() < 1.0, "{opened:?}, and then {now:?}");
+    // A channel is shown as it would be listed. In a list it says all there is to say of it.
+    assert_eq!(geom(&rig).example, ["speed · test_drive.h5 · run_1 · km/h"]);
     // The same controls as in the panel, which stays as it is meanwhile.
     let at = geom(&rig).arrange.view(By::Custom).unwrap();
     rig.click(at);
@@ -610,8 +858,20 @@ fn what_the_dialog_sets_is_there_at_once_and_at_the_next_start() {
     let block = |rig: &Rig, of| geom(rig).arrange.block(Which::Sort, of).unwrap();
     let (from, to) = (block(&rig, from), block(&rig, to));
     rig.drag(from.center(), to.left_center());
-    let at = geom(&rig).arrange.block(Which::Color, Unit).unwrap();
-    rig.click(at);
+    // What the folders say is not in the row, and the folders are there to be seen.
+    assert_eq!(geom(&rig).example, ["test_drive.h5", "km/h", "speed · run_1"]);
+    // In a window as low as this the last of it is scrolled to.
+    let middle = geom(&rig).rect.center();
+    rig.frame(vec![Event::PointerMoved(middle)]);
+    rig.wheel(-2000.0);
+    for which in [Which::Color, Which::Label] {
+        let at = geom(&rig).arrange.block(which, Unit).unwrap();
+        assert!(at.bottom() < geom(&rig).apply.top(), "{which:?} at {at:?}");
+        rig.click(at);
+    }
+    assert_eq!(geom(&rig).example, ["test_drive.h5", "km/h", "speed · run_1"]);
+    rig.frame(vec![Event::PointerMoved(middle)]);
+    rig.wheel(2000.0);
     let at = geom(&rig).open_files;
     rig.click(at);
     assert_eq!(rig.app.tree.view.by, Arranged::default());
@@ -625,6 +885,7 @@ fn what_the_dialog_sets_is_there_at_once_and_at_the_next_start() {
             sort: By::Custom,
             sort_custom: Levels::of(&[Channel, File, Group, Unit]),
             color: Levels([(File, false), (Group, false), (Unit, true), (Channel, false)]),
+            label: Levels([(Channel, true), (File, true), (Group, true), (Unit, false)]),
             ..Arranged::default()
         },
     };

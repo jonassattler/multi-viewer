@@ -126,16 +126,24 @@ says, and its × undoes.
 
 **The tabs** above the channels say how these are listed: as a *List*, or as a tree by *Files*, *Groups*,
 *Units* or *Channels*. In *Custom* you put the tree together from blocks: a click switches one on or off,
-and they are dragged into the order in which one is in the other, or moved there with the arrow keys.
+and they are dragged into the order in which one is in the other, or moved there with the arrow keys. The
+arrows between the blocks lead from one that is on to the next, and are faint where they lead nowhere.
+
+**The row of a channel** says its name, its file, its group and its unit, in this order, as far as the tree
+does not say it already: under a unit there is no unit, and with one file open no file. Of its group only
+as much is there as tells it from others of its name: of `run_1 › engine` and `run_2 › engine` that is
+`run_1 › …` and `run_2 › …`. *Label*, in the *Additional Options*, has other parts there, or in another
+order.
 
 | Above the tabs | |
 |---|---|
 | *Sort* | What the channels are sorted by, and which way round; *Custom* is by several, in an order of your own. With *None* they are in the order of the files |
 | *Tabs* | Has all files, groups, units or channels as tags below it, and lists those that are picked; Ctrl picks several |
 | The button beside them | Collapses all of a tree, and expands it again |
-| *Additional Options* | What else is listed or left out: one quantity, only what is plotted, only what has an unclear time, nothing that is empty. *Color* has the channels in a colour for each file, group, unit or name |
+| *Additional Options* | What else is listed or left out: one quantity, only what is plotted, only what has an unclear time, nothing that is empty. *Color* has the channels in a colour for each file, group, unit or name, and *Label* says what is in their rows |
 
-How the panel is at every start is set under *Options ▸ Left Panel Settings*.
+How the panel is at every start is set under *Options ▸ Channel Browser*, which says what each of these
+does and has an example of how a channel is listed.
 
 **Selecting and plotting.** A click on a channel selects it, Ctrl and Shift select several. A double
 click or Enter plots what is selected, or takes it out if all of it is plotted; while the search is used

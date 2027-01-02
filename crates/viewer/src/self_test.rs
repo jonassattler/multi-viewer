@@ -2633,7 +2633,7 @@ fn plot_settings(walk: &mut Walk, does: impl FnOnce(&mut Walk)) {
     walk.check(walk.app.plot_settings_draft.is_none(), "…and Apply closes it");
 }
 
-/// Options ▸ Left Panel Settings: what is set there is how the panel is as soon as it is applied, and
+/// Options ▸ Channel Browser: what is set there is how the panel is as soon as it is applied, and
 /// not before; and in the smallest window its buttons are there.
 fn left_panel_menu(walk: &mut Walk) {
     let left = PointerButton::Primary;
@@ -2648,7 +2648,7 @@ fn left_panel_menu(walk: &mut Walk) {
     let geom = |walk: &Walk| walk.app.chrome.left_panel_settings.clone().unwrap_or_default();
     let (was, view) = (walk.app.settings.clone(), walk.app.tree.view.clone());
     let opened = open(walk);
-    walk.check(opened, "Options › Left Panel Settings opens its dialog and closes the menu");
+    walk.check(opened, "Options › Channel Browser opens its dialog and closes the menu");
     let by = By::One(Dimension::Unit);
     let tab = geom(walk).arrange.view(by).unwrap_or(Rect::ZERO);
     walk.click(tab.center(), left);

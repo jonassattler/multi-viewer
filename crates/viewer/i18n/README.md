@@ -63,8 +63,10 @@ marks are straight, as in English.
 | tab | Registerkarte |
 | Tabs, those that split the list of channels | Reiter |
 | left panel | Seitenleiste |
+| Channel Browser | Kanal Browser |
 | Open Files | Geöffnete Dateien |
 | Files, Groups, Units, Channels | Dateien, Gruppen, Einheiten, Kanäle |
+| Label, in the row of a channel | Beschriftung |
 | Fit | Einpassen |
 | Discard, Apply, Cancel, Close | Verwerfen, Übernehmen, Abbrechen, Schließen |
 | undo, redo | rückgängig machen, wiederherstellen |

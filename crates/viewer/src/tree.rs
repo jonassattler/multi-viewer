@@ -15,13 +15,14 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use egui::text::TextFormat;
+use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
 use tsmodel::{Dataset, GroupId, GroupKind, SeriesInfo, Unit};
 
 use crate::app::{Action, App, Selection, SeriesData};
 use crate::carbon::{self, Button, Hint, Icon, Size};
-use crate::channels::list::{self, Branch, Group, GroupKey, Leaf};
+use crate::channels::label::{Label, Shortened};
+use crate::channels::list::{self, Branch, Group, GroupKey};
 use crate::channels::{self, ChannelRecord, Dimension, GroupPath, ViewSpec, COLOR_PALETTE};
 use crate::chrome;
 use crate::colourmap::Swatch;
@@ -126,10 +127,8 @@ pub enum Row {
     Series {
         key: SeriesKey,
         depth: usize,
-        /// Whether its file's name is in its row, which nothing above it says.
-        by_file: bool,
-        /// Under Channel/File: the leaf is the file of this series.
-        as_file: bool,
+        /// What its row says of it, which nothing above it does.
+        label: Label,
     },
 
     /// A group of the channel browser: a file, a group of files, a name or a unit.
@@ -265,6 +264,8 @@ pub struct TreeState {
     units_for: Option<u64>,
     /// The groups of each file that has some, and what they were written down for.
     paths: HashMap<FileId, Vec<GroupPath>>,
+    /// How those are said in the rows.
+    shortened: Shortened,
     paths_for: Option<u64>,
     /// Where the rows in sight were drawn last frame, for the tests.
     pub drawn: Drawn,
@@ -468,6 +469,14 @@ impl TreeState {
             let of = |file: &OpenFile| Some((file.id, GroupPath::all_of(file.dataset.as_ref()?)));
             self.paths = app_files.iter().filter_map(of).collect();
             self.paths.retain(|_, paths| !paths.is_empty());
+            let paths = &self.paths;
+            self.shortened = match paths.is_empty() {
+                true => Shortened::default(),
+                false => Shortened::of(app_files.iter().filter_map(|file| {
+                    let series = file.dataset.as_ref()?.series.as_slice();
+                    Some((series, paths.get(&file.id).map(Vec::as_slice)))
+                })),
+            };
         }
         self.build(app_files, results, plotted, assigned, (aliases, by_alias));
         // Some may have been opened by themselves meanwhile, and are open in the rows already.
@@ -607,7 +616,7 @@ impl TreeState {
         };
         let called = listed.iter().zip(&names).map(|(file, name)| (file.id, name.as_str()));
         let called: Vec<(FileId, &str)> = called.filter(|(_, name)| shows(name)).collect();
-        let (branch, leaf) = list::arranged(&records, &by, &called);
+        let branch = list::arranged(&records, &by, &called);
 
         // What is found, each with the results under it. Of KPIs there is nothing to plot.
         let kpis: HashSet<FileId> =
@@ -650,7 +659,8 @@ impl TreeState {
             list::of_own_groups(&groups) || groups == [Dimension::File] && !self.filters.flat;
         let by_name = by.sorts().contains(&Dimension::Group).then_some(by.descending);
         let (searching, rows, made) = (self.searching(), Vec::new(), &made);
-        let mut rows = Rows { state: self, files, made, leaf, nested, by_name, searching, rows };
+        let label = list::label(&by, called.len(), nested);
+        let mut rows = Rows { state: self, files, made, label, nested, by_name, searching, rows };
         rows.all();
         let rows = rows.rows;
         let keys = rows.iter().filter_map(|row| match row {
@@ -728,6 +738,12 @@ impl TreeState {
         list.truncate(suggest::MOST - units.len().min(suggest::MOST));
         list.extend(units);
         list
+    }
+
+    /// The groups of a series for its row, no longer than they have to be to tell it from others.
+    fn groups_of(&self, key: SeriesKey, s: &SeriesInfo) -> Option<String> {
+        let way = self.paths.get(&key.file)?.get(s.group?.0 as usize)?;
+        self.shortened.said(way, &s.name)
     }
 
     /// What the search found of a name, where that is of a channel or of a file: `aliases`, whether
@@ -855,7 +871,7 @@ struct Rows<'a> {
     state: &'a TreeState,
     files: &'a [OpenFile],
     made: &'a Made,
-    leaf: Leaf,
+    label: Label,
     /// Whether the groups that a file has itself are under it, and where they are sorted by their
     /// names whether the other way round.
     nested: bool,
@@ -910,7 +926,8 @@ impl<'a> Rows<'a> {
             let mut roots: Vec<_> = self.made.keys().filter_map(of_a_file).collect();
             roots.sort_by_key(|(file, group, _)| (*file, *group));
             for key in roots.into_iter().flat_map(|(.., of)| &self.made[&of]) {
-                self.rows.push(Row::Series { key: *key, depth: 0, by_file: true, as_file: false });
+                let label = Label::of(&[Dimension::Channel, Dimension::File, Dimension::Unit]);
+                self.rows.push(Row::Series { key: *key, depth: 0, label });
                 self.results((*key).into(), 1);
             }
         }
@@ -1018,15 +1035,15 @@ impl<'a> Rows<'a> {
 
     /// A series, with what was made from it below it.
     fn series(&mut self, key: SeriesKey, depth: usize) {
-        let (by_file, as_file) = (self.leaf == Leaf::WithFile, self.leaf == Leaf::File);
-        self.rows.push(Row::Series { key, depth, by_file, as_file });
+        self.rows.push(Row::Series { key, depth, label: self.label });
         self.results(key.into(), depth + 1);
     }
 
     /// The rows of what was made from something, each with what was made from that below it.
     fn results(&mut self, of: MadeOf, depth: usize) {
         for key in self.made.get(&of).into_iter().flatten() {
-            self.rows.push(Row::Series { key: *key, depth, by_file: false, as_file: false });
+            let label = Label::of(&[Dimension::Channel, Dimension::Unit]);
+            self.rows.push(Row::Series { key: *key, depth, label });
             self.results((*key).into(), depth + 1);
         }
     }
@@ -1777,12 +1794,17 @@ fn options(ui: &mut Ui, app: &mut App) {
     ui.label(carbon::key(ui, tr!("tree-color"))).hint(tr!("tree-color.hint"));
     let (view, drawn) = (&mut app.tree.view, &mut app.tree.drawn.arrange);
     arrange::levels(ui, arrange::Which::Color, &mut view.by.color, view.has_groups, drawn);
+    ui.add_space(8.0);
+    ui.label(carbon::key(ui, tr!("tree-label"))).hint(tr!("tree-label.hint"));
+    arrange::levels(ui, arrange::Which::Label, &mut view.by.label, view.has_groups, drawn);
     ui.add_space(4.0);
     let reset = Button::ghost(tr!("tree-reset")).size(Size::Xs);
-    let color = app.settings.left_panel.by.color;
-    let changed = *f != Filters::default() || !*aliases || view.by.color != color;
+    let (color, label) = (app.settings.left_panel.by.color, app.settings.left_panel.by.label);
+    let changed =
+        *f != Filters::default() || !*aliases || (view.by.color, view.by.label) != (color, label);
     if ui.add_enabled(changed, reset).clicked() {
-        (*f, *aliases, view.by.color) = (Filters::default(), true, color);
+        (*f, *aliases) = (Filters::default(), true);
+        (view.by.color, view.by.label) = (color, label);
     }
 }
 
@@ -2110,8 +2132,8 @@ fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, rect: Rect, twice: bool) {
         Row::Group { file, group, depth, shown, open } => {
             group_row(ui, app, rect, (&response, twice), *file, *group, *depth, *shown, *open)
         }
-        Row::Series { key, depth, by_file, as_file } => {
-            series_row(ui, app, rect, (&response, twice), *key, *depth, *by_file, *as_file)
+        Row::Series { key, depth, label } => {
+            series_row(ui, app, rect, (&response, twice), *key, *depth, *label)
         }
         Row::Dim { dimension, name, path, own, depth, shown, open, file, id } => {
             let (of, called) = ((*dimension, *file, *id), (name.as_str(), path.as_deref(), *own));
@@ -2442,6 +2464,114 @@ fn series_dot(ui: &Ui, at: egui::Pos2, swatch: Option<Swatch>, drawn: bool) {
     }
 }
 
+/// The row of a series in the `folders` it would be in, to show how the list is arranged: nothing of it
+/// can be clicked.
+pub(crate) fn sample(ui: &mut Ui, folders: &[(Dimension, &str)], series: LayoutJob) {
+    let t = carbon::of(ui);
+    let rows = folders.len() + 1;
+    let size = Vec2::new(ui.available_width(), rows as f32 * ROW_H + 2.0 * MARGIN);
+    let (ground, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter().with_clip_rect(ground.intersect(ui.clip_rect()));
+    p.rect_filled(ground, 0.0, t.background);
+    let row = |i: usize| {
+        let top = ground.top() + MARGIN + i as f32 * ROW_H;
+        Rect::from_min_size(egui::pos2(ground.left(), top), Vec2::new(size.x, ROW_H))
+    };
+    for (i, (dimension, name)) in folders.iter().enumerate() {
+        let icon = icon_rect(row(i), i);
+        let caret = Rect::from_center_size(arrow_rect(icon, row(i)).center(), Vec2::splat(16.0));
+        carbon::paint_icon(&p, caret, Icon::CaretDown, t.icon_secondary);
+        carbon::paint_icon(&p, icon, arrange::icon(*dimension), arrange::tag(*dimension, t).icon);
+        let name =
+            p.layout_no_wrap((*name).to_owned(), carbon::semibold(carbon::BODY), t.text_primary);
+        let y = row(i).center().y - name.size().y / 2.0;
+        p.galley(egui::pos2(after(icon), y), name, t.text_primary);
+    }
+    let (at, galley) = (icon_rect(row(rows - 1), rows - 1), p.layout_job(series));
+    series_dot(ui, at.center(), None, false);
+    let y = at.center().y - galley.size().y / 2.0;
+    p.galley(egui::pos2(after(at), y), galley, t.text_primary);
+}
+
+/// How wide each of some parts of a row may be that need as much as in `wide`, for all to be in `room`:
+/// what needs less than its share has all it needs. The one at `first` has half of the room before the
+/// others share the rest.
+fn shares(wide: &[f32], room: f32, first: Option<usize>) -> Vec<f32> {
+    let share = |of: &[usize], room: f32, out: &mut Vec<f32>| {
+        let mut of = of.to_vec();
+        of.sort_by(|a, b| wide[*a].total_cmp(&wide[*b]));
+        let (mut left, mut others) = (room.max(0.0), of.len());
+        for i in of {
+            out[i] = wide[i].min(left / others as f32);
+            (left, others) = (left - out[i], others - 1);
+        }
+    };
+    let mut out = vec![0.0; wide.len()];
+    let all: Vec<usize> = (0..wide.len()).collect();
+    share(&all, room, &mut out);
+    if let Some(first) = first.filter(|i| out[*i] < wide[*i].min(room / 2.0)) {
+        out[first] = wide[first].min(room / 2.0);
+        let (others, left) = (all.into_iter().filter(|i| *i != first), room - out[first]);
+        share(&others.collect::<Vec<_>>(), left, &mut out);
+    }
+    out
+}
+
+/// One of the parts of what a row says of a series.
+struct Said {
+    what: Dimension,
+    name: Name,
+    /// Where the search found something in it.
+    hits: Vec<Range<usize>>,
+    font: egui::FontId,
+}
+
+impl Said {
+    /// What is between this and the one after it: a dot, but for a unit, which is smaller.
+    fn apart(&self, next: &Said) -> Option<&'static str> {
+        let unit = [self, next].iter().any(|said| said.what == Dimension::Unit);
+        (!unit).then_some(" · ")
+    }
+}
+
+/// Cut them to what of `room` each can have. Where that is next to nothing for one, the last of those is
+/// left out: what there is under the pointer says all.
+fn cut_to_fit(ui: &Ui, parts: &mut Vec<Said>, room: f32) {
+    const LEAST: f32 = 32.0;
+    let wide = |said: &Said| said.name.width(ui.ctx(), &said.font).ceil();
+    loop {
+        let between: f32 = parts
+            .windows(2)
+            .map(|two| match two[0].apart(&two[1]) {
+                Some(dot) => Name::plain(dot).width(ui.ctx(), &carbon::sans(carbon::BODY)).ceil(),
+                None => UNIT_GAP,
+            })
+            .sum();
+        let all: Vec<f32> = parts.iter().map(wide).collect();
+        let first = parts.iter().position(|said| said.what == Dimension::Channel);
+        let shares = shares(&all, room - between, first);
+        let too_little = |i: &usize| Some(*i) != first && shares[*i] < all[*i].min(LEAST);
+        if let Some(out) = (0..parts.len()).rev().find(too_little).filter(|_| parts.len() > 1) {
+            parts.remove(out);
+            continue;
+        }
+        for (said, share) in parts.iter_mut().zip(shares) {
+            let fitted = said.name.fitted_marked(ui.ctx(), &said.hits, &said.font, share.max(10.0));
+            (said.name, said.hits) = fitted;
+        }
+        return;
+    }
+}
+
+/// Put `more` after what is in `job`, `gap` from it.
+fn and_then(job: &mut LayoutJob, more: &LayoutJob, gap: f32) {
+    for (i, section) in more.sections.iter().enumerate() {
+        let gap = if i == 0 { gap } else { section.leading_space };
+        let of_it = section.byte_range.start.0..section.byte_range.end.0;
+        job.append(&more.text[of_it], gap, section.format.clone());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn series_row(
     ui: &mut Ui,
@@ -2450,13 +2580,8 @@ fn series_row(
     (response, twice): (&egui::Response, bool),
     key: SeriesKey,
     depth: usize,
-    by_file: bool,
-    as_file: bool,
+    label: Label,
 ) {
-    // Under a channel by its file alone, but for one with an alias: that is not what the channel is
-    // called there.
-    let alias = as_file && app.aliases.of(Named::Series(key)).is_some();
-    let (by_file, as_file) = (by_file || alias, as_file && !alias);
     let Some(ds) = app.dataset(key.file).cloned() else { return };
     let Some(s) = ds.series(key.series) else { return };
     let t = carbon::of(ui);
@@ -2591,32 +2716,59 @@ fn series_row(
         x = at.right() + 6.0;
     }
 
-    // The name with what the search matched highlighted, then the unit. What a script made is
-    // called after the script here, its source being the row above, unless it was put elsewhere.
-    let file_name = overview_file_name(app, app.root(key.file));
+    // The unit shown is the one in force: the file's, or the one assigned to it here. Highlights have
+    // none, and neither have KPIs: how many there are stands there.
+    let result = app.result(key.file).filter(|d| d.handle.is_some());
+    let unit = match result {
+        Some(d) if marks => d.highlights().len().to_string(),
+        Some(d) if kind == ScriptKind::Kpi => d.kpis().map_or(0, |all| all.len()).to_string(),
+        _ => app.unit_of(key).label().to_owned(),
+    };
+    let groups = app.tree.groups_of(key, s);
+    let mut parts = label.said(|part| match part {
+        Dimension::Channel | Dimension::File => true,
+        Dimension::Group => groups.is_some(),
+        Dimension::Unit => !unit.is_empty(),
+    });
+    // In a group of its name its alias is not said yet.
+    let alias = app.aliases.of(Named::Series(key)).filter(|_| !parts.contains(&Dimension::Channel));
+    let alias = alias.map(Name::alias);
+    if alias.is_some() {
+        parts.insert(0, Dimension::Channel);
+    }
+    // What a script made is called after the script here, its source being the row above, unless it was
+    // put elsewhere. There it is called after that as well, and what made it is in its colour.
+    let elsewhere =
+        made.is_some() && !label.has(Dimension::File) && app.tree.elsewhere.contains(&key.file);
     let (name, ink) = match &made {
         Some((label, ..)) => (label.as_str(), kind.colour(t)),
-        None if as_file => (file_name.text(), t.text_primary),
         None => (s.name.as_str(), t.text_primary),
     };
     let (font, ink) = name_look(t, has_kpis, ink);
-    // There it is called after that as well, and what made it is in its colour.
-    let elsewhere =
-        made.is_some() && !by_file && !as_file && app.tree.elsewhere.contains(&key.file);
-    let mut name = match elsewhere {
-        true => app.series_name(key).without_ai(),
-        false if as_file => file_name.clone(),
-        false => Name::after(app.aliases.of(Named::Series(key)), name),
+    let name = match (elsewhere, alias) {
+        (true, _) => app.series_name(key).without_ai(),
+        (_, Some(alias)) => alias,
+        _ => Name::after(app.aliases.of(Named::Series(key)), name),
     };
-    // What the search found of it, which is not in the name of its file unless that is what it is
-    // called by.
-    let of = if as_file { Dimension::File } else { Dimension::Channel };
-    let hits = app.tree.marks(of, &name, app.settings.search_aliases);
-    if !hits.is_empty() {
+    let called = |what: Dimension| {
+        let (name, font) = match what {
+            Dimension::Channel => (name.clone(), font.clone()),
+            Dimension::File => {
+                (overview_file_name(app, app.root(key.file)), carbon::sans(carbon::BODY))
+            }
+            Dimension::Group => {
+                (Name::plain(groups.clone().unwrap_or_default()), carbon::sans(carbon::BODY))
+            }
+            Dimension::Unit => (Name::plain(unit.as_str()), carbon::sans(carbon::LABEL)),
+        };
+        // What the search found of it is marked.
+        let hits = app.tree.marks(what, &name, app.settings.search_aliases);
+        Said { what, name, hits, font }
+    };
+    let mut parts: Vec<Said> = parts.into_iter().map(called).collect();
+    let found = parts.iter().any(|said| said.what != Dimension::Unit && !said.hits.is_empty());
+    if found {
         app.tree.drawn.marked.push(key);
-    }
-    if by_file && !as_file {
-        name = name.with(" · ").and(&file_name);
     }
     let text_colour = match colour {
         Some(rgb) => rgb_colour(channels::ink_on(rgb)),
@@ -2624,42 +2776,31 @@ fn series_row(
         None => t.text_disabled,
     };
     app.post.last.names.push((key, egui::pos2(x, rect.center().y), text_colour));
-    // The unit shown is the one in force: the file's, or the one assigned to it here. It stays
-    // whole, and the name is cut to what it leaves, unless it is so long that it would take
-    // more than half of the row.
-    let room = (right - x).max(10.0);
-    // Highlights have none, and neither have KPIs: how many there are stands there.
-    let result = app.result(key.file).filter(|d| d.handle.is_some());
-    let unit = match result {
-        Some(d) if marks => d.highlights().len().to_string(),
-        Some(d) if kind == ScriptKind::Kpi => d.kpis().map_or(0, |all| all.len()).to_string(),
-        _ => app.unit_of(key).label().to_owned(),
-    };
-    let (unit, unit_w) = match unit.as_str() {
-        "" => (unit, 0.0),
-        _ => {
-            let font = carbon::sans(carbon::LABEL);
-            let unit = fitted(ui, &unit, &font, (room - UNIT_GAP) / 2.0);
-            let unit_ink =
-                colour.map(|rgb| rgb_colour(channels::ink_on(rgb))).unwrap_or(t.text_secondary);
-            let galley = ui.painter().layout_no_wrap(unit.clone(), font, unit_ink);
-            (unit, UNIT_GAP + galley.size().x.ceil())
-        }
-    };
-    let (name, hits) = name.fitted_marked(ui.ctx(), &hits, &font, (room - unit_w).max(10.0));
+    cut_to_fit(ui, &mut parts, (right - x).max(10.0));
     let mark = |found: &mut TextFormat| (found.color, found.background) = (ink, t.highlight);
-    let mut job = match elsewhere && !has_kpis {
-        true => {
-            let format = TextFormat::simple(font, t.text_primary);
-            name.marked_on(&hits, format, t.background, mark)
-        }
-        false => name.marked(&hits, TextFormat::simple(font, text_colour), mark),
-    };
-    if !unit.is_empty() {
-        let unit_ink =
-            colour.map(|rgb| rgb_colour(channels::ink_on(rgb))).unwrap_or(t.text_secondary);
-        let format = TextFormat::simple(carbon::sans(carbon::LABEL), unit_ink);
-        job.append(&unit, UNIT_GAP, format);
+    let mut job = LayoutJob::default();
+    for (i, said) in parts.iter().enumerate() {
+        // What it is called first stands out from what else there is to say.
+        let ink = match colour {
+            None if i > 0 && numbers => t.text_secondary,
+            _ => text_colour,
+        };
+        let format = |ink| TextFormat::simple(said.font.clone(), ink);
+        let of_script = said.what == Dimension::Channel && elsewhere && !has_kpis;
+        let part = match of_script {
+            true => said.name.marked_on(&said.hits, format(t.text_primary), t.background, mark),
+            false => said.name.marked(&said.hits, format(ink), mark),
+        };
+        let gap = match i.checked_sub(1).map(|before| parts[before].apart(said)) {
+            Some(Some(dot)) => {
+                let format = TextFormat { font_id: carbon::sans(carbon::BODY), ..format(ink) };
+                job.append(dot, 0.0, format);
+                0.0
+            }
+            Some(None) => UNIT_GAP,
+            None => 0.0,
+        };
+        and_then(&mut job, &part, gap);
     }
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     app.tree.drawn.series.push((key, box_rect, galley.text().to_owned()));
@@ -2701,7 +2842,7 @@ fn series_row(
             app.start_drag(what, label, colour);
         }
     }
-    row_menu(app, response, key.into(), by_file, false);
+    row_menu(app, response, key.into(), label.has(Dimension::File), false);
     if !response.dragged() {
         let unit = units::shown(app.unit_of(key).label());
         let failure = made.and_then(|(_, _, _, failure)| failure);

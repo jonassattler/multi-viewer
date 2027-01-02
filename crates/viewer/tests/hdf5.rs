@@ -157,8 +157,7 @@ impl Run {
             format!("{}{name}{}", ".".repeat(depth), if open { "" } else { " +" })
         };
         let row = |row: &Row| match row {
-            Row::Series { key, depth, by_file: true, .. }
-            | Row::Series { key, depth, as_file: true, .. } => {
+            Row::Series { key, depth, label } if label.has(Dimension::File) => {
                 line(*depth, app.file_name(key.file).to_string(), true)
             }
             Row::Series { key, depth, .. } => line(*depth, app.series_name(*key).to_string(), true),
