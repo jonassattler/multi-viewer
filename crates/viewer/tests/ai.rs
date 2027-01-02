@@ -11,6 +11,7 @@ use multi_viewer::ai::chat::{Entry, Stage};
 use multi_viewer::ai::settings::{Key, Server};
 use multi_viewer::ai::{store, Act, AiSettings, Link};
 use multi_viewer::app::{Action, App, SeriesData};
+use multi_viewer::channels::{By, Dimension};
 use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::geo::{guess::guess, Kind};
 use multi_viewer::i18n::{Decimal, Lang, Pick};
@@ -60,6 +61,7 @@ impl Rig {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let mut app = App::new();
+        app.tree.view.open(By::One(Dimension::File));
         let python = std::env::var("MULTI_VIEWER_PYTHON").unwrap_or_default();
         let post = PostSettings {
             python,

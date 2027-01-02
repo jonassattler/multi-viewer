@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, Vec2};
 use multi_viewer::ai::AiSettings;
 use multi_viewer::app::{Action, App, Selection, SeriesData};
+use multi_viewer::channels::{By, Dimension};
 use multi_viewer::controls::Snap;
 use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::geo::guess::guess;
@@ -408,6 +409,8 @@ fn main() {
 
         // Opening the file in the list, and a group of it.
         let group = b.app.dataset(id).unwrap().groups.first().map(|g| g.id);
+        b.app.tree.view.open(By::One(Dimension::File));
+        b.frame(vec![]);
         let open = b.app.tree.rows.iter().any(|r| matches!(r, Row::File { open: true, .. }));
         if !open {
             b.app.tree.toggle(Node::File(id), false);

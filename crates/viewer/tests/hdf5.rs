@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Pos2, RawInput, Rect, Vec2};
 use multi_viewer::app::{Action, App, Selection, SeriesData};
-use multi_viewer::channels::{Dimension, Layout};
+use multi_viewer::channels::{By, Dimension};
 use multi_viewer::files::{FileId, FileKind, SeriesKey, Status};
 use multi_viewer::layout::{Dragged, GroupMode, Target};
 use multi_viewer::names::{FilePart, Legend, Named, SeriesPart};
@@ -24,6 +24,8 @@ struct Run {
 impl Run {
     fn new() -> Run {
         let mut run = Run { ctx: egui::Context::default(), app: App::new() };
+        // Files and their groups are what most of these are about.
+        run.app.tree.view.open(By::One(Dimension::File));
         run.frame();
         run
     }
@@ -116,7 +118,7 @@ impl Run {
 
     /// Plot from the Plot submenu of the menu that a right click there opens.
     fn plot_from_menu(&mut self, pos: Pos2) {
-        self.plot_from_menu_as(pos, "each on its own");
+        self.plot_from_menu_as(pos, "Each on Its Own");
     }
 
     fn plot_from_menu_as(&mut self, pos: Pos2, how: &str) {
@@ -444,8 +446,7 @@ fn twins(run: &mut Run, name: &str) -> [FileId; 2] {
 fn grouped_by_channel_lists_the_same_names_together() {
     let mut run = Run::new();
     let [mon, _] = twins(&mut run, "by channel");
-    run.app.tree.view.layout = Layout::Tree;
-    run.app.tree.view.group_by = vec![Dimension::Channel];
+    run.app.tree.view.open(By::One(Dimension::Channel));
     run.app.tree.open_groups.clear();
     run.settle();
     let tops: Vec<_> = run
@@ -485,7 +486,6 @@ fn grouped_by_channel_lists_the_same_names_together() {
     assert_eq!(run.app.tree.matches, 0);
 
     run.app.tree.search.clear();
-    run.app.tree.view = Default::default();
     run.app.tree.filters = Default::default();
     run.act(Action::Select(Selection::None));
 }
@@ -531,21 +531,6 @@ fn select_all_of_a_row_takes_what_is_below_it() {
     let of_group = ["run_2/speed", "run_2/Engine/speed", "run_2/Engine/torque"];
     assert_eq!(sorted(names(&run)), sorted(of(mon, &of_group)));
     run.act(Action::RemoveAll);
-
-    run.app.tree.view.group_by = vec![Dimension::Channel];
-    run.app.tree.open_groups.clear();
-    run.settle();
-    let at = run
-        .app
-        .tree
-        .drawn
-        .rows
-        .iter()
-        .find_map(|(of, rect)| matches!(of, MadeOf::Series(_)).then_some(rect.center()))
-        .unwrap();
-    let _ = at;
-    run.app.tree.view = Default::default();
-    run.settle();
 
     let wide = run.open(made("wide to select.h5", &[("many", 101)]));
     run.act(Action::CloseFile(mon));
@@ -629,12 +614,12 @@ fn files_of_one_name_are_each_listed_with_what_is_in_them() {
 fn a_group_closed_in_a_search_stays_closed() {
     let mut run = Run::new();
     run.open(placed("closed", "a.h5", &[], &["speed", "load"]));
-    run.app.tree.view.group_by = vec![Dimension::Unit];
+    run.app.tree.view.open(By::One(Dimension::Unit));
     run.app.tree.search = "spe".into();
     run.settle();
     let group = |run: &Run| {
         let dim = |row: &Row| match row {
-            Row::Dim { id, open, .. } => Some((id.clone(), *open)),
+            Row::Dim { id, open, .. } => Some((*id, *open)),
             _ => None,
         };
         run.app.tree.rows.iter().find_map(dim).expect("a group")
@@ -643,7 +628,7 @@ fn a_group_closed_in_a_search_stays_closed() {
     assert!(open, "a search opens what it finds");
     run.app.tree.open_groups.remove(&id);
     run.settle();
-    assert_eq!(group(&run), (id.clone(), false));
+    assert_eq!(group(&run), (id, false));
     run.open(placed("closed", "b.h5", &[], &["speed"]));
     assert_eq!(group(&run), (id, false), "nor does another file open it");
 }
@@ -686,7 +671,7 @@ fn enter_in_a_dialog_plots_nothing() {
 
 #[test]
 fn many_are_not_plotted_on_one_axis_before_that_is_asked() {
-    for how in ["all on one axis", "each unit on one axis"] {
+    for how in ["All on One Axis", "Each Unit on One Axis"] {
         let mut run = Run::new();
         let file = run.open(made("wide to group.h5", &[("many", 101)]));
         let rows = &run.app.tree.drawn.rows;
@@ -745,10 +730,10 @@ fn a_long_series_joins_a_plot_without_holding_up_the_window() {
     assert_eq!(scene.y_axes.len(), 3, "each has the axis it is to have");
 }
 
-/// A list has everything open: what opens and closes a node is shown and does nothing there,
-/// and what the tree has closed is closed again once it is the tree that is shown.
+/// A list has no groups: its button to close them is off, and what the tree has closed is closed again
+/// once it is that which is shown.
 #[test]
-fn a_list_has_nothing_closed() {
+fn a_list_has_nothing_to_close() {
     let mut run = Run::new();
     let [mon, tue] = twins(&mut run, "a list is open");
     let at = |run: &Run, of: MadeOf| {
@@ -765,35 +750,31 @@ fn a_list_has_nothing_closed() {
     let tree = run.outline();
     assert_eq!(closed(&run), 2, "{tree:?}");
 
-    run.app.tree.view.layout = Layout::List;
-    run.app.tree.view.group_by = vec![Dimension::File];
+    let button = |run: &Run| run.app.tree.drawn.fold_all.expect("the button");
+    assert_eq!(button(&run).1, Some(true));
+    run.app.tree.view.open(By::Nothing);
     run.settle();
-    assert_eq!(closed(&run), 0, "{:?}", run.outline());
-    let series = |row: &&Row| matches!(row, Row::Series { .. });
-    assert_eq!(run.app.tree.rows.iter().filter(series).count(), all(&run));
+    let series = |row: &Row| matches!(row, Row::Series { .. });
+    assert!(run.app.tree.rows.iter().all(series), "{:?}", run.outline());
+    assert_eq!(run.app.tree.rows.len(), all(&run));
     let list = run.outline();
-    for of in [MadeOf::File(tue), run_1] {
-        for item in ["Collapse", "Expand", "Expand all"] {
-            run.from_menu(at(&run, of), item);
-            run.key(egui::Key::Escape);
-            assert_eq!(run.outline(), list, "{item}");
-        }
-        run.double_click(at(&run, of));
-        assert_eq!(run.outline(), list, "a double click");
-    }
-    let button = run.app.tree.drawn.collapse_all.expect("the button");
-    run.click(button.center(), egui::PointerButton::Primary);
-    assert_eq!(run.outline(), list, "the button");
+    let (at_button, open) = button(&run);
+    assert_eq!(open, None);
+    run.click(at_button.center(), egui::PointerButton::Primary);
+    assert_eq!(run.outline(), list, "there is nothing to close");
 
-    run.app.tree.view = Default::default();
+    run.app.tree.view.open(By::One(Dimension::File));
     run.settle();
     assert_eq!(run.outline(), tree, "the tree is as it was left");
     // And there they do what they say.
     run.from_menu(at(&run, MadeOf::File(mon)), "Expand");
     assert_eq!(closed(&run), 1, "{:?}", run.outline());
-    let button = run.app.tree.drawn.collapse_all.expect("the button");
-    run.click(button.center(), egui::PointerButton::Primary);
+    // The button closes all there is, and then opens it.
+    run.click(button(&run).0.center(), egui::PointerButton::Primary);
     assert!(run.outline().iter().all(|line| line.ends_with(" +")), "{:?}", run.outline());
+    assert_eq!(button(&run).1, Some(false));
+    run.click(button(&run).0.center(), egui::PointerButton::Primary);
+    assert_eq!((closed(&run), button(&run).1), (0, Some(true)), "{:?}", run.outline());
 }
 
 /// With none of channel, unit and file chosen beside the search, the text is sought in all three:
@@ -812,7 +793,7 @@ fn a_search_with_nothing_chosen_looks_everywhere() {
     };
     // As it starts, only the names of channels are searched.
     assert_eq!(found(&mut run, "tue").0, 0);
-    run.app.tree.view.clear_search_dimension();
+    run.app.tree.view.search = None;
     let (matches, kinds) = found(&mut run, "tue");
     assert_eq!(matches, count(&run, tue), "the channels of the file that is called so");
     assert!(kinds.contains(&Kind::File), "{kinds:?}");
@@ -821,10 +802,17 @@ fn a_search_with_nothing_chosen_looks_everywhere() {
     assert!(kinds.contains(&Kind::Series), "{kinds:?}");
     // A unit, set by hand as these files have none.
     let torque = run.series(mon, "Engine", "torque");
-    run.act(Action::SetUnit(torque, Some(tsmodel::Unit::from_raw("Nm"))));
-    let (matches, kinds) = found(&mut run, "Nm");
+    run.act(Action::SetUnit(torque, Some(tsmodel::Unit::from_raw("kPa"))));
+    let (matches, kinds) = found(&mut run, "kp");
     assert_eq!(matches, 1, "by its unit");
-    assert!(kinds.contains(&Kind::Unit), "{kinds:?}");
+    // The channel is not called so, and is no suggestion for it.
+    assert_eq!(kinds, [Kind::Unit]);
     let series = |row: &&Row| matches!(row, Row::Series { .. });
     assert_eq!(run.app.tree.rows.iter().filter(series).count(), 1);
+    // What is typed in full already is not suggested.
+    assert_eq!(found(&mut run, "kPa"), (1, vec![]));
+    // All that is in a group, and in those in it.
+    let (matches, kinds) = found(&mut run, "run_2");
+    assert_eq!(matches, 3);
+    assert_eq!(kinds, [Kind::Group]);
 }

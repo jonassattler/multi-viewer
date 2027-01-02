@@ -14,6 +14,7 @@ use multi_viewer::analysis::layout::{PageId, Place, Side};
 use multi_viewer::analysis::pane::rows_of;
 use multi_viewer::analysis::Act;
 use multi_viewer::app::{Action, App, Selection, SeriesData};
+use multi_viewer::channels::{By, Dimension};
 use multi_viewer::export::Board;
 use multi_viewer::figure::RowId;
 use multi_viewer::files::{FileId, SeriesKey, Status};
@@ -78,6 +79,7 @@ impl Rig {
             std::fs::write(folder.join(name), text).unwrap();
         }
         let mut app = App::new();
+        app.tree.view.open(By::One(Dimension::File));
         let post =
             PostSettings { python, folder: folder.display().to_string(), ..Default::default() };
         // Nor is anything read that the AI wrote for the person at this computer.
@@ -1295,7 +1297,12 @@ fn plots_over_different_things_can_be_in_one_window() {
     }
     assert!(same(before, rig.view(alone)));
     rig.double_click(rig.pane(a).center());
-    for (now, was) in lines(&rig).iter().zip(&whole) {
+    // The line that was clicked is the last that is drawn now, over the others.
+    let sorted = |mut lines: Vec<(bool, [f64; 2])>| {
+        lines.sort_by(|(_, a), (_, b)| a[1].total_cmp(&b[1]));
+        lines
+    };
+    for (now, was) in sorted(lines(&rig)).iter().zip(&sorted(whole.clone())) {
         assert!((now.1[0] - was.1[0]).abs() < 1e-6 && (now.1[1] - was.1[1]).abs() < 1e-6);
     }
     // Each says what it is at where the pointer is, and the nearest where that is on its axis.
@@ -1306,10 +1313,8 @@ fn plots_over_different_things_can_be_in_one_window() {
     let here = said.iter().find(|s| s.row == row).expect("a cursor");
     let says: usize = here.boxes.iter().map(|b| b.lines.len()).sum();
     assert_eq!(says, 3, "{here:?}");
-    let (at, [low, high]) = (
-        here.at.x,
-        lines(&rig)[[a, count, spectrum].iter().position(|k| *k == here.key).unwrap()].1,
-    );
+    let (at, [low, high]) =
+        (here.at.x, whole[[a, count, spectrum].iter().position(|k| *k == here.key).unwrap()].1);
     let x = low + f64::from((at - pane.left()) / pane.width()) * (high - low);
     assert!((x - here.x).abs() < 0.01 * (high - low), "{} is at {x}", here.x);
     rig.page(Act::Arrange(id, Arrangement::StackedOwnX));

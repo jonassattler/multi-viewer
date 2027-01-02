@@ -36,6 +36,7 @@ use crate::geo::{map::MapState, maps::Maps, Channels, Geo, PathKey};
 use crate::i18n;
 use crate::kpi::{self, KpiState};
 use crate::layout::{Dragged, GroupMode, ItemId, Target};
+use crate::left_panel_settings;
 use crate::locale_settings;
 use crate::names::{Aliases, Named};
 use crate::pane::PaneState;
@@ -349,6 +350,7 @@ pub struct App {
     pub controls_showing: controls::Showing,
     /// And of Options ▸ Plot Settings.
     pub plot_settings_draft: Option<plot_settings::Draft>,
+    pub left_panel_draft: Option<crate::settings::LeftPanel>,
     /// And of Options ▸ Table Settings: whether relative values are percentages.
     pub table_settings_draft: Option<bool>,
     pub locale_draft: Option<crate::locale_settings::Draft>,
@@ -449,6 +451,7 @@ impl App {
             controls_draft: None,
             controls_showing: controls::Showing::default(),
             plot_settings_draft: None,
+            left_panel_draft: None,
             table_settings_draft: None,
             locale_draft: None,
             pointer_taken: false,
@@ -503,6 +506,11 @@ impl App {
         settings.export = settings.export.checked();
         settings.lines = settings.lines.checked();
         settings.few_values = settings.few_values.min(files::DISTINCT_MOST);
+        settings.left_panel.by = settings.left_panel.by.checked();
+        // As the last run left them, or the dialog just now.
+        if settings.left_panel.by != self.settings.left_panel.by {
+            self.tree.view.arrange(settings.left_panel.by);
+        }
         if settings.palette != self.settings.palette {
             self.palettes = [palette(&settings.palette, false), palette(&settings.palette, true)];
         }
@@ -570,6 +578,11 @@ impl App {
 
     pub fn file_mut(&mut self, id: FileId) -> Option<&mut OpenFile> {
         self.files.iter_mut().find(|f| f.id == id)
+    }
+
+    /// Whether a file that is open has its series in groups.
+    pub fn has_groups(&self) -> bool {
+        self.files.iter().any(|f| f.dataset.as_ref().is_some_and(|ds| ds.is_hierarchical()))
     }
 
     /// The dataset of a file, or of what a script made.
@@ -931,9 +944,7 @@ impl App {
         if self.assign.as_ref().is_some_and(|(k, _)| !stays(k)) {
             self.assign = None;
         }
-        // The groups of a file that is read anew may be others.
-        let gone = |(file, _): &(FileId, _)| ids.contains(file);
-        self.tree.filters.group = self.tree.filters.group.filter(|group| !gone(group));
+        self.tree.forget(ids);
         if match self.selection {
             Selection::Group(f, _) => ids.contains(&f),
             Selection::Series(k) => !stays(&k),
@@ -1439,15 +1450,7 @@ impl App {
                 open_job(&self.jobs, file, path, options, progress);
             }
             Action::Drop(dragged, target) => {
-                let keys = match dragged {
-                    Dragged::Series(key)
-                        if self.tree.drag_keys.len() > 1 && self.tree.drag_keys.contains(&key) =>
-                    {
-                        self.tree.drag_keys.clone()
-                    }
-                    Dragged::Series(key) => vec![key],
-                    _ => Vec::new(),
-                };
+                let keys = self.tree.dropped(dragged);
                 if !keys.is_empty() {
                     let mut at = match target {
                         Target::Insert(at) => Some(at),
@@ -1484,7 +1487,6 @@ impl App {
                         }
                     }
                     self.pane.reveal = revealed;
-                    self.tree.drag_keys.clear();
                     return;
                 }
                 if self.pane.model.drop(dragged, target, self.settings.grouped.over_time) {
@@ -1808,7 +1810,14 @@ impl App {
         };
         let files = panel(egui::Panel::left(FILES.id), &FILES, sides.files_most())
             .frame(frame(crate::tree::MARGIN, 8.0))
-            .show(ui, |ui| crate::tree::show(ui, self));
+            .show(ui, |ui| {
+                // It is as wide as the user has it, whatever is in it.
+                let room = ui.available_rect_before_wrap();
+                let within = egui::UiBuilder::new().max_rect(room);
+                crate::tree::show(&mut ui.new_child(within), self);
+                ui.allocate_rect(room, egui::Sense::hover());
+            });
+        self.tree.drawn.panel = Some(files.response.rect);
         let files = files.response.rect.width();
         self.inspector = crate::inspector::Drawn::default();
         self.ai.last = crate::ai::pane::Drawn::default();
@@ -1887,6 +1896,21 @@ impl App {
                 Some(true) => self.set_settings(draft.over(&self.settings)),
             }
             self.chrome.plot_settings = Some(geom);
+        }
+        // Options ▸ Left Panel Settings: what is in it, and how it is at the start.
+        self.chrome.left_panel_settings = None;
+        if let Some(mut draft) = self.left_panel_draft.take() {
+            let (mut geom, groups) = (left_panel_settings::Geom::default(), self.has_groups());
+            match left_panel_settings::window(ui.ctx(), &mut draft, groups, &mut geom) {
+                None => self.left_panel_draft = Some(draft),
+                Some(false) => {}
+                Some(true) => {
+                    self.set_settings(Settings { left_panel: draft, ..self.settings.clone() });
+                    // Also where the user had it another way since.
+                    self.tree.view.arrange(draft.by);
+                }
+            }
+            self.chrome.left_panel_settings = Some(geom);
         }
         // Options ▸ Table Settings: what KPIs are shown as.
         self.chrome.table_settings = None;

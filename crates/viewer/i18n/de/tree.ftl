@@ -19,45 +19,69 @@ tree-search = Suche: eng*temp, speed …
     .hint =
         Platzhalter: * beliebiger Text, ? ein beliebiges Zeichen.
         Mehrere Wörter: Eine Zeitreihe muss alle enthalten.
-tree-search-channel = Kanalnamen suchen
-tree-search-file = Dateinamen suchen
-tree-search-unit = Einheiten suchen
-tree-layout-list = Liste
-tree-layout-tree = Baum
+tree-search-channels = In Kanälen suchen
+    .hint = Die Eingabe wird in den Namen und Kommentaren der Kanäle gesucht. Ein weiterer Klick sucht überall.
+tree-search-files = In Dateien suchen
+    .hint = Die Eingabe wird in den Namen der Dateien gesucht: Alle Kanäle einer gefundenen Datei werden aufgelistet. Ein weiterer Klick sucht überall.
+tree-search-groups = In Gruppen suchen
+    .hint = Die Eingabe wird in den Gruppen der Dateien und in den ihnen übergeordneten gesucht: Alle Kanäle einer gefundenen Gruppe werden aufgeführt. Ein weiterer Klick sucht überall.
+tree-search-units = In Einheiten suchen
+    .hint = Die Eingabe wird in den Einheiten der Kanäle gesucht. Ein weiterer Klick sucht überall.
+
+tree-open = Geöffnete Dateien
+tree-files = Dateien
+tree-groups = Gruppen
+tree-units = Einheiten
+tree-channels = Kanäle
+tree-none = Keine
+tree-list = Liste
+tree-custom = Eigene
+tree-levels-hint = Klicken zum Ein- und Ausschalten, ziehen zum Umordnen
+tree-sort = Sort.
+    .hint = Wonach die Kanäle und ihre Gruppen sortiert sind
+tree-ascending = Aufsteigend
+tree-descending = Absteigend
 tree-tabs = Reiter
-tree-tabs-none = keine
+    .hint = Ein Reiter für jede Datei, jede Gruppe, jede Einheit oder jeden Kanalnamen: Aufgelistet wird nur, was zum geöffneten Reiter gehört
 tree-tabs-all = Alle
-tree-group = Gruppe
-tree-colour = Farbe
-tree-sort-by = Sortierung
-tree-sort-asc = aufsteigend
-tree-sort-desc = absteigend
+tree-tabs-several = Strg+Klick öffnet mehrere
+tree-tabs-more = {$n} weitere: Mit der Suche finden Sie sie
+tree-color = Farbe
+    .hint = Was in allem Eingeschalteten übereinstimmt, hat in der Liste dieselbe Farbe
 tree-dim-file = Datei
+tree-dim-group = Gruppe
 tree-dim-channel = Kanal
 tree-dim-unit = Einheit
-tree-filter-exclusive = {$count} Kanäle exklusiv
-tree-filter-hidden = {$count} Kanäle ausgeblendet
+tree-filter-only = Nur { $count ->
+            [one] 1 Kanal
+           *[other] {$count} Kanäle
+        }
+tree-filter-hidden = { $count ->
+            [one] 1 Kanal
+           *[other] {$count} Kanäle
+        } ausgeblendet
 tree-filter-reset = Filter zurücksetzen
-tree-filter-clear-all = Alle Filter aufheben
 tree-filter-menu = Filter
 tree-plot-menu = Darstellen
 tree-expand = Aufklappen
 tree-collapse = Einklappen
 tree-expand-all = Alle aufklappen
 tree-collapse-all = Alle einklappen
+    .disabled = In der Liste sind keine Gruppen
 tree-select-visible = Alle auswählen
-    .hint = Jeden Kanal wählen, der jetzt gelistet ist
+    .hint = Jeden Kanal auswählen, der jetzt aufgelistet ist
 tree-hide-selected = Ausblenden
-tree-exclusive = Exklusiv
-tree-plot-own = alles in eigene Achsen
-tree-plot-unit = jede Einheit in eine Achse
-tree-plot-name = jeder Kanalname in eine Achse
-tree-plot-one = alles in eine Achse
-tree-same-name = Gleicher Rohname in allen Dateien
+tree-exclusive = Nur diese anzeigen
+tree-plot-own = Jeden für sich
+tree-plot-unit = Jede Einheit auf einer Achse
+tree-plot-name = Jeden Namen auf einer Achse
+tree-plot-one = Alle auf einer Achse
+tree-same-name = Gleicher Name in allen Dateien
+tree-failed = fehlgeschlagen
 tree-no-unit = (keine Einheit)
+tree-no-group = (keine Gruppe)
 tree-quantity = Größe
 tree-any-quantity = Alle Größen
-tree-all-files = Alle Dateien
 tree-match-case = Groß-/Kleinschreibung beachten
 tree-search-aliases = Auch Aliasse durchsuchen
     .hint = Dateien und Zeitreihen werden über ihren Alias und ihren Namen gefunden, sonst nur über ihren Namen. Gilt auch für die Listen zur Auswahl von Kanälen

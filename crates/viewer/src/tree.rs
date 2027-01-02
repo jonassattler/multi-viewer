@@ -17,13 +17,12 @@ use std::ops::Range;
 
 use egui::text::TextFormat;
 use egui::{Align2, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
-use tsmodel::{Dataset, GroupId, GroupKind, SeriesId, SeriesInfo, Unit};
+use tsmodel::{Dataset, GroupId, GroupKind, SeriesInfo, Unit};
 
 use crate::app::{Action, App, Selection, SeriesData};
 use crate::carbon::{self, Button, Hint, Icon, Size};
-use crate::channels::{
-    self, ChannelRecord, Dimension, Layout, SearchScope, ValueFilter, ViewSpec, COLOR_PALETTE,
-};
+use crate::channels::list::{self, Branch, Group, GroupKey, Leaf};
+use crate::channels::{self, ChannelRecord, Dimension, GroupPath, ViewSpec, COLOR_PALETTE};
 use crate::chrome;
 use crate::colourmap::Swatch;
 use crate::files::{FileId, OpenFile, SeriesKey, Status};
@@ -39,25 +38,15 @@ use crate::text;
 use crate::tr;
 use crate::units::{self, QuantityFilter};
 
+pub mod arrange;
 pub mod browser;
 pub mod suggest;
 
-/// What of a result's name to highlight; None for one that did not match and is listed for what
-/// was made from it, which did.
-type Marks = Option<Vec<Range<usize>>>;
-
-/// A series to list.
-#[derive(Clone, Copy)]
-struct Hit {
-    series: SeriesId,
-    /// Not so where it is listed for what was made from it.
-    matched: bool,
-}
-
-type Hits = Vec<Hit>;
-
 /// The results to list under each series, a file's or another result, and under groups and files.
-type Made = HashMap<MadeOf, Vec<(SeriesKey, Marks)>>;
+type Made = HashMap<MadeOf, Vec<SeriesKey>>;
+
+/// How many series a thread looks through at once.
+const AT_ONCE: usize = 8192;
 
 /// Up to this many matches, a search opens every file to show them.
 pub const AUTO_OPEN_BELOW: usize = 100;
@@ -137,26 +126,28 @@ pub enum Row {
     Series {
         key: SeriesKey,
         depth: usize,
-        hits: Vec<Range<usize>>,
-        /// Whether its file's name is in its row: a result listed where its source is not.
+        /// Whether its file's name is in its row, which nothing above it says.
         by_file: bool,
         /// Under Channel/File: the leaf is the file of this series.
         as_file: bool,
     },
 
-    /// A group of the channel browser: a file, a name or a unit.
+    /// A group of the channel browser: a file, a group of files, a name or a unit.
     Dim {
         dimension: Dimension,
         name: String,
+        /// What [`list::Group`] says of a group of files.
+        path: Option<String>,
+        own: Option<(FileId, GroupId)>,
         depth: usize,
+        /// How many series are in it.
         shown: usize,
         open: bool,
         file: Option<FileId>,
-        id: String,
+        id: GroupKey,
     },
-    /// Under an open file that shows no series: why not.
+    /// Where no series is listed: why not.
     Empty {
-        file: FileId,
         searching: bool,
     },
 }
@@ -184,7 +175,7 @@ impl Row {
 
     /// How far in the checkbox is of what was made from it.
     pub fn left_of_results(&self) -> f32 {
-        indent(self.depth_of_results() - 1)
+        indent(self.depth_of_results())
     }
 }
 
@@ -206,6 +197,8 @@ pub struct TreeState {
     pub filters: Filters,
     /// How the channel browser looks at the files.
     pub view: ViewSpec,
+    /// Whether the open files over the search are folded away.
+    pub files_folded: bool,
     /// Channels chosen together; the focus is [`App::selection`].
     pub chosen: HashSet<SeriesKey>,
     /// The series a drag from the list is carrying, in list order.
@@ -214,25 +207,28 @@ pub struct TreeState {
     pub anchor: Option<SeriesKey>,
     /// Tab values of the current dimension.
     pub tabs: Vec<String>,
-    /// Groups the user opened or closed, by [`channels::list::group_id`].
-    pub open_groups: HashSet<String>,
-    /// The group node that is marked, by [`channels::list::group_id`].
-    pub marked_group: Option<String>,
-    /// The last channel tree, so a node can open every group under it.
-    browser_nodes: Vec<channels::list::ChannelNode>,
+    /// The groups that are open, those aside that a file has itself.
+    pub open_groups: HashSet<GroupKey>,
+    /// The group that is marked.
+    pub marked_group: Option<GroupKey>,
+    /// What is listed, whether its group is open or not.
+    branch: Branch,
     /// The groups that were opened by themselves or left closed already: from then on that is up
     /// to the user.
-    seen_groups: HashSet<String>,
+    seen_groups: HashSet<GroupKey>,
     /// Ask the next frame to focus the search.
     pub find_search: bool,
-    /// What the user opened or closed by hand; forgotten when the search changes, so the
-    /// automatic rule applies again.
-    expanded: HashMap<Node, bool>,
+    /// What the user opened or closed by hand of the groups that a file has itself; forgotten when
+    /// the search changes, so the automatic rule applies again.
+    expanded: HashMap<(FileId, GroupId), bool>,
     expanded_version: u64,
-    built_for: Option<u64>,
-    last_grouping: Option<(Layout, Vec<Dimension>)>,
+    /// What the rows were built for, and which groups were open then.
+    built_for: Option<(u64, u64)>,
     last_query: Option<(String, Filters)>,
-    last_narrowing: Option<(SearchScope, ValueFilter, Vec<String>)>,
+    /// What else narrowed the list, as a number.
+    last_narrowing: Option<u64>,
+    /// What is searched for, to mark that in the names.
+    pattern: Pattern,
     pub rows: Vec<Row>,
     /// Series matching the search and filters.
     pub matches: usize,
@@ -253,15 +249,23 @@ pub struct TreeState {
     /// How far the list is to be scrolled in the next frame, how wide its rows are, and how far it
     /// was scrolled.
     scroll_to: Option<f32>,
+    /// How tall all is that is between the options and the list, and what is below that.
+    above_list: f32,
+    below_list: f32,
     /// What was clicked twice, where the first click has moved it: see [`Adds::twice`].
     twice: Option<MadeOf>,
     drawn_wide: Option<f32>,
+    /// What egui knows the field of the search by, once it was drawn.
+    drawn_search: Option<egui::Id>,
     seen: Seen,
     /// What the pointer is on, or on what can be added to it.
     lit: Option<MadeOf>,
     pub units: Vec<(String, usize)>,
     /// What `units` were counted for: the files' state and the units set by hand.
     units_for: Option<u64>,
+    /// The groups of each file that has some, and what they were written down for.
+    paths: HashMap<FileId, Vec<GroupPath>>,
+    paths_for: Option<u64>,
     /// Where the rows in sight were drawn last frame, for the tests.
     pub drawn: Drawn,
 }
@@ -280,9 +284,14 @@ pub struct Drawn {
     /// The row that opens what else it goes by, and in that whether aliases are searched.
     pub options: Option<Rect>,
     pub by_alias: Option<Rect>,
+    /// What is between the search and the list, as much of it as is in sight, and the list.
+    pub controls: Option<Rect>,
+    pub list: Option<Rect>,
     pub files: Vec<(FileId, Rect)>,
     pub groups: Vec<(FileId, GroupId, Rect)>,
     pub series: Vec<(SeriesKey, Rect, String)>,
+    /// Those of them in whose name something is marked as found.
+    pub marked: Vec<SeriesKey>,
     /// The AI labels before the names of what an AI had a part in.
     pub ai: Vec<(SeriesKey, Rect)>,
     /// All of the row of each file, group and series.
@@ -290,9 +299,24 @@ pub struct Drawn {
     /// In the KPIs tab the × that removes the KPIs of a series or a group.
     pub kpis: Vec<(MadeOf, Rect)>,
     /// Dimension nodes in sight: the group id and the whole row.
-    pub dims: Vec<(String, Rect)>,
-    /// The button that closes every group.
-    pub collapse_all: Option<Rect>,
+    pub dims: Vec<(GroupKey, Rect)>,
+    /// The panel itself, as the window has it.
+    pub panel: Option<Rect>,
+    /// The open files over the search.
+    pub open_files: Option<Rect>,
+    /// What they are called, where a click folds them away, and the × of each in sight.
+    pub open_files_head: Option<Rect>,
+    pub closes: Vec<(FileId, Rect)>,
+    /// What the search looks at, and what is over the list to arrange it.
+    pub scopes: Vec<(Dimension, Rect)>,
+    pub arrange: arrange::Drawn,
+    /// The button that closes or opens all groups, and whether any is open, if there are any.
+    pub fold_all: Option<(Rect, Option<bool>)>,
+    /// The values there are to choose from, none being all of them, and what they are scrolled in.
+    pub values: Vec<(Option<String>, Rect)>,
+    pub values_in: Option<Rect>,
+    /// The filters that are on, and the × that takes each off.
+    pub chips: Vec<(channels::FilterChipKind, Rect)>,
     /// What is in the menu a right click opened.
     pub menu: Vec<(String, Rect)>,
     /// The dialog that asks for an alias: its field, and what leaves it and what sets it.
@@ -310,8 +334,26 @@ fn unit_text(unit: &Unit) -> &str {
 
 impl TreeState {
     pub fn toggle(&mut self, node: Node, open: bool) {
-        self.expanded.insert(node, !open);
-        self.expanded_version += 1;
+        self.set_open(node, !open);
+    }
+
+    fn set_open(&mut self, node: Node, open: bool) {
+        match node {
+            Node::File(file) => self.open_group(list::file_root(file), open),
+            Node::Group(file, group) => {
+                self.expanded.insert((file, group), open);
+                self.expanded_version += 1;
+            }
+        }
+    }
+
+    fn open_group(&mut self, id: GroupKey, open: bool) {
+        // It is the user's from now on.
+        self.seen_groups.insert(id);
+        match open {
+            true => self.open_groups.insert(id),
+            false => self.open_groups.remove(&id),
+        };
     }
 
     /// Whether the user's search or filters narrow the list.
@@ -319,7 +361,44 @@ impl TreeState {
         !Pattern::new(&self.search, false).is_empty()
             || self.filters.narrows()
             || !self.view.filter.is_empty()
-            || !self.view.tab_selection.is_empty()
+            || self.view.open_tabs().is_some()
+    }
+
+    /// What a group of a file is called with those it is in, where groups matter in that.
+    fn path_of(&self, file: FileId, group: GroupId) -> Option<&GroupPath> {
+        self.paths.get(&file)?.get(group.0 as usize)
+    }
+
+    /// Whether any group in sight is open; none if there is no group at all.
+    pub fn any_open(&self) -> Option<bool> {
+        let open = |row: &Row| match row {
+            Row::File { open, .. } | Row::Group { open, .. } | Row::Dim { open, .. } => Some(*open),
+            Row::Series { .. } | Row::Empty { .. } => None,
+        };
+        let any = self.rows.iter().filter_map(open).reduce(|any, open| any || open);
+        any.filter(|_| self.view.is_tree())
+    }
+
+    /// The series that what is dropped brings: a row that is dragged all that are chosen with it.
+    pub fn dropped(&mut self, dragged: Dragged) -> Vec<SeriesKey> {
+        let with = std::mem::take(&mut self.drag_keys);
+        match dragged {
+            Dragged::Series(key) if with.contains(&key) => with,
+            Dragged::Series(key) => vec![key],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The series of these files, or these results, are gone.
+    pub fn forget(&mut self, ids: &HashSet<FileId>) {
+        let stays = |key: &SeriesKey| !ids.contains(&key.file);
+        self.chosen.retain(stays);
+        self.drag_keys.retain(stays);
+        self.anchor = self.anchor.filter(stays);
+        self.view.filter.forget(ids);
+        self.expanded.retain(|(file, _), _| !ids.contains(file));
+        // The groups of a file that is read anew may be others.
+        self.filters.group = self.filters.group.filter(|(file, _)| !ids.contains(file));
     }
 
     /// Rebuild the rows if anything they depend on changed. `assigned` holds the units
@@ -334,27 +413,22 @@ impl TreeState {
         assigned: &HashMap<SeriesKey, Unit>,
         (aliases, by_alias): (&Aliases, bool),
     ) {
-        let query = (self.search.clone(), self.filters.clone());
-        if self.last_query.as_ref() != Some(&query) {
+        let same = |(search, filters): &(String, Filters)| {
+            (search, filters) == (&self.search, &self.filters)
+        };
+        if !self.last_query.as_ref().is_some_and(same) {
             self.expanded.clear();
             self.open_groups.clear();
             self.marked_group = None;
             self.seen_groups.clear();
-            self.last_query = Some(query);
+            self.last_query = Some((self.search.clone(), self.filters.clone()));
         }
         // What is found may be few now, and is opened then; what is open stays so.
         let view = &self.view;
-        let narrowing = (view.search, view.filter.clone(), view.tab_selection.clone());
-        if self.last_narrowing.as_ref() != Some(&narrowing) {
+        let narrowing = list::hashed((view.scope(), &view.filter, view.open_tabs()));
+        if self.last_narrowing != Some(narrowing) {
             self.seen_groups.clear();
             self.last_narrowing = Some(narrowing);
-        }
-        let grouping = (self.view.layout, self.view.tree_group_by());
-        if self.last_grouping.as_ref() != Some(&grouping) {
-            self.open_groups.clear();
-            self.marked_group = None;
-            self.seen_groups.clear();
-            self.last_grouping = Some(grouping);
         }
         // Assigned units can change what is counted of the units, and what the two filters of
         // units pick out; sorted, so that only the contents of the map decide.
@@ -367,10 +441,7 @@ impl TreeState {
         let units_for = Some(h.finish());
         self.search.hash(&mut h);
         self.filters.hash(&mut h);
-        self.view.hash(&mut h);
-        let mut opened: Vec<_> = self.open_groups.iter().cloned().collect();
-        opened.sort();
-        opened.hash(&mut h);
+        (self.view.arranged(), narrowing).hash(&mut h);
         self.expanded_version.hash(&mut h);
         aliases.changes().hash(&mut h);
         by_alias.hash(&mut h);
@@ -382,547 +453,341 @@ impl TreeState {
             plotted.hash(&mut h);
         }
         let key = h.finish();
-        if self.built_for == Some(key) {
+        // In whatever order they are: they are as good as random already.
+        let open =
+            |open: &HashSet<GroupKey>| open.iter().fold(0u64, |sum, id| sum.wrapping_add(*id));
+        if self.built_for == Some((key, open(&self.open_groups))) {
             return;
         }
-        self.built_for = Some(key);
         if self.units_for != units_for {
             self.units_for = units_for;
             self.units = count_units(app_files, results, assigned);
         }
-        self.build_browser(app_files, results, plotted, assigned, aliases, by_alias);
+        if self.paths_for != Some(generation) {
+            self.paths_for = Some(generation);
+            let of = |file: &OpenFile| Some((file.id, GroupPath::all_of(file.dataset.as_ref()?)));
+            self.paths = app_files.iter().filter_map(of).collect();
+            self.paths.retain(|_, paths| !paths.is_empty());
+        }
+        self.build(app_files, results, plotted, assigned, (aliases, by_alias));
+        // Some may have been opened by themselves meanwhile, and are open in the rows already.
+        self.built_for = Some((key, open(&self.open_groups)));
     }
 
-    fn build_browser(
+    fn build(
         &mut self,
         files: &[OpenFile],
         results: &[Derived],
         plotted: &[SeriesKey],
         assigned: &HashMap<SeriesKey, Unit>,
-        aliases: &Aliases,
-        by_alias: bool,
+        (aliases, by_alias): (&Aliases, bool),
     ) {
-        let pattern = Pattern::new(&self.search, self.filters.case_sensitive);
-        let empty_unit = tr!("tree-no-unit");
-        let f = &self.filters;
+        self.pattern = Pattern::new(&self.search, self.filters.case_sensitive);
+        let (f, view, pattern) = (&self.filters, &self.view, &self.pattern);
+        let (by, scope) = (view.arranged(), view.scope());
+        let (no_unit, no_group) = (tr!("tree-no-unit"), GroupPath::none(tr!("tree-no-group")));
+        let (paths, in_none) = (&self.paths, &no_group);
+        let group_of = |file: FileId, group: Option<GroupId>| {
+            let paths = paths.get(&file).zip(group);
+            paths.and_then(|(paths, group)| paths.get(group.0 as usize)).unwrap_or(in_none)
+        };
         let within = Within::of(f, files);
-        let mut records = Vec::new();
-        for (file_order, file) in files.iter().enumerate() {
-            if f.file.is_some_and(|id| id != file.id) {
-                continue;
-            }
-            let Some(ds) = &file.dataset else { continue };
-            for (channel_order, s) in ds.series.iter().enumerate() {
-                let key = SeriesKey { file: file.id, series: s.id };
-                if within.as_ref().is_some_and(|w| file.id != w.file || !w.holds(s)) {
-                    continue;
-                }
-                let unit = assigned.get(&key).unwrap_or(&s.unit);
-                if !passes(f, ds, s, key, unit, plotted, true) {
-                    continue;
-                }
-                let unit_text = unit_text(unit);
-                records.push(ChannelRecord {
-                    key,
-                    file_order,
-                    channel_order,
-                    file_name: file.name(),
-                    file_alias: aliases.of(Named::File(file.id)).map(str::to_owned),
-                    raw_name: s.name.clone(),
-                    alias: aliases.of(Named::Series(key)).map(str::to_owned),
-                    comment: s.comment.clone(),
-                    unit: ChannelRecord::unit_label(unit_text, empty_unit),
-                    unit_ucum: unit.ucum.clone(),
-                });
-            }
-        }
-        let mut before_tab =
-            channels::list::collect_records(records, &self.view, &pattern, by_alias, false);
-        // A result that matches keeps the series it was made from, matching or not.
-        if !pattern.is_empty() {
-            for d in results {
-                let s = &d.dataset.series[0];
-                let alias = aliases.of(Named::Series(d.key()));
-                let found = pattern.matches(&s.name)
-                    || alias.filter(|_| by_alias).is_some_and(|a| pattern.matches(a))
-                    || pattern.matches(&listed_as(d, &HashSet::new()));
-                if !found {
-                    continue;
-                }
-                if let Some(source) = d.source.series() {
-                    if before_tab.iter().any(|r| r.key == source) {
-                        continue;
-                    }
-                    if let Some(file) = files.iter().find(|f| f.id == source.file) {
-                        if let Some(s) =
-                            file.dataset.as_ref().and_then(|ds| ds.series(source.series))
-                        {
-                            let unit = assigned.get(&source).unwrap_or(&s.unit);
-                            before_tab.push(ChannelRecord {
-                                key: source,
-                                file_order: files.iter().position(|f| f.id == file.id).unwrap_or(0),
-                                channel_order: 0,
-                                file_name: file.name(),
-                                file_alias: aliases.of(Named::File(file.id)).map(str::to_owned),
-                                raw_name: s.name.clone(),
-                                alias: aliases.of(Named::Series(source)).map(str::to_owned),
-                                comment: s.comment.clone(),
-                                unit: ChannelRecord::unit_label(unit_text(unit), empty_unit),
-                                unit_ucum: unit.ucum.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        self.tabs = channels::list::visible_tabs(&before_tab, &self.view);
-        self.view.prune_tab_selection(&self.tabs);
-        let records: Vec<_> = before_tab.into_iter().filter(|r| self.view.accepts_tab(r)).collect();
-        self.matches = records.len();
-        self.selectable = records
-            .iter()
-            .filter(|r| {
-                files
-                    .iter()
-                    .find(|f| f.id == r.key.file)
-                    .and_then(|f| f.dataset.as_ref())
-                    .and_then(|d| d.series(r.key.series))
-                    .is_some_and(|s| s.dtype.is_plottable() && !s.is_master)
-            })
-            .map(|r| r.key)
-            .collect();
-        let visible: HashSet<SeriesKey> = records.iter().map(|r| r.key).collect();
-        let made_here: HashSet<FileId> = results.iter().map(|d| d.id).collect();
-        self.chosen.retain(|key| visible.contains(key) || made_here.contains(&key.file));
-        self.matched = records.iter().map(|r| r.key).collect();
-        self.listed.clear();
+        let limit = f.file.or(within.as_ref().map(|within| within.file));
+        let listed: Vec<&OpenFile> =
+            files.iter().filter(|file| limit.is_none_or(|id| id == file.id)).collect();
+        let names: Vec<String> = listed.iter().map(|file| file.name()).collect();
 
-        let mut tree = channels::list::visible_tree_in(&records, &self.view, files.len());
-        if self.view.tree_group_by().first() == Some(&Dimension::File) {
-            for file in files {
-                if tree.iter().any(|n| n.row.file == Some(file.id)) {
-                    continue;
-                }
-
-                tree.push(channels::list::ChannelNode {
-                    row: channels::list::ChannelRow {
-                        is_group: true,
-                        key: None,
-                        file: Some(file.id),
-                        raw_name: file.name(),
-                        unit: String::new(),
-                        file_short_name: file.name(),
-                        show_file: false,
-                        depth: 0,
-                        color: None,
-                        file_value: file.name(),
-                        channel_value: String::new(),
-                        unit_value: String::new(),
-                        dimension: Some(Dimension::File),
-                        group_key: channels::list::file_root_id(file.id),
-                    },
-                    children: Vec::new(),
-                });
-            }
-        }
-        if self.view.layout == Layout::Tree {
-            let (searching, matches) = (self.searching(), self.matches);
-            let (open, seen) = (&mut self.open_groups, &mut self.seen_groups);
-            AutoOpen { files, searching, matches, open, seen }.groups(&tree, true);
-        }
-        let mut open = self.open_groups.clone();
-        if self.view.layout == Layout::Tree {
-            for file in files {
-                let id = channels::list::file_root_id(file.id);
-                match self.expanded.get(&Node::File(file.id)) {
-                    Some(true) => {
-                        open.insert(id);
-                    }
-                    Some(false) => {
-                        open.remove(&id);
-                    }
-                    None => {}
-                }
-            }
-        }
-        let flat = channels::list::flatten_nodes(&tree, self.view.layout, &open);
-        self.browser_nodes = tree;
-        self.fill_suggestions(files, &records, aliases, by_alias, &pattern);
-
+        // What was made by scripts is found as a series is, and keeps what it is under in the list
+        // then, whether that is found or not.
         let places = Places::of(files, results);
-        let mut made = Made::new();
-        let of_files: HashSet<MadeOf> = results.iter().filter_map(|d| places.under(d.id)).collect();
-        let mut marks: HashMap<FileId, Marks> = HashMap::new();
-        for d in results {
-            marks.insert(d.id, Some(Vec::new()));
-        }
-        for of in of_files.into_iter().filter(|of| places.under(of.file()).is_none()) {
-            keep(&mut made, results, &places, &mut marks, of);
-        }
         self.elsewhere =
             results.iter().filter(|d| places.under(d.id) != Some(d.source)).map(|d| d.id).collect();
-
-        let group_by = self.view.tree_group_by();
-        let grouped_by_file = group_by.first() == Some(&Dimension::File);
-        // What was made of a file or a group is under that, where the list has it.
-        let places = &places;
-        let of_a_file = |file: Option<FileId>| {
-            results.iter().filter(move |d| {
-                let under = places.under(d.id).filter(|of| of.series().is_none());
-                under.is_some_and(|of| file.is_none_or(|id| id == of.file()))
-            })
-        };
-        let mut rows = Vec::new();
-        if !grouped_by_file {
-            let limit = self.filters.file.or(self.filters.group.map(|(file, _)| file));
-            for d in of_a_file(limit) {
-                let name = &d.dataset.series[0].name;
-                if pattern.is_empty() || pattern.matches(name) || pattern.matches(&d.label()) {
-                    let hits = pattern.find(name).filter(|_| !pattern.is_empty());
-                    let (key, hits) = (d.key(), hits.unwrap_or_default());
-                    rows.push(Row::Series { key, depth: 0, hits, by_file: true, as_file: false });
-                    push_made(&mut rows, &made, key, 1);
-                }
-            }
-        }
-        for row in flat {
-            if row.is_group {
-                let id = channels::list::group_id(&row);
-                let open = self.view.layout == Layout::List || self.open_groups.contains(&id);
-                if row.dimension == Some(Dimension::File) && row.depth == 0 {
-                    if let Some(file) = row.file {
-                        let total = files
-                            .iter()
-                            .find(|f| f.id == file)
-                            .and_then(|f| f.dataset.as_ref())
-                            .map_or(0, |d| d.series.len());
-                        let shown = records.iter().filter(|r| r.key.file == file).count();
-                        // A list has nothing closed: what the tree has closed waits there.
-                        let closed = self.expanded.get(&Node::File(file)).copied();
-                        let open = match self.view.layout {
-                            Layout::List => true,
-                            Layout::Tree => closed.unwrap_or(open),
-                        };
-                        rows.push(Row::File { file, shown, total, open });
-                        if open && (self.filters.flat || group_by.len() > 1) {
-                            for key in of_a_file(Some(file)).map(Derived::key) {
-                                let (hits, by_file, as_file) = (Vec::new(), false, false);
-                                rows.push(Row::Series { key, depth: 1, hits, by_file, as_file });
-                                push_made(&mut rows, &made, key, 2);
-                            }
-                        }
-                        continue;
-                    }
-                }
-                rows.push(Row::Dim {
-                    dimension: row.dimension.unwrap_or(Dimension::Channel),
-                    name: row.raw_name,
-                    depth: row.depth,
-                    shown: 0,
-                    open,
-                    file: row.file,
-                    id,
-                });
-                continue;
-            }
-            let Some(key) = row.key else { continue };
-            let hits = if pattern.is_empty() {
-                Vec::new()
-            } else {
-                pattern.find(&row.raw_name).unwrap_or_default()
+        let (filter, elsewhere) = (&view.filter, &self.elsewhere);
+        let found_result = |d: &&Derived| {
+            let (s, key) = (&d.dataset.series[0], d.key());
+            let unit = assigned.get(&key).unwrap_or(&s.unit);
+            // Itself, and all it is under; the last of those is of a file.
+            let up = |of: &MadeOf| places.under(of.file());
+            let ways = std::iter::successors(Some(key.into()), up).take(results.len() + 1);
+            let ways: Vec<MadeOf> = ways.collect();
+            let root = ways.last().copied().unwrap_or(key.into());
+            let Some(at) = listed.iter().position(|file| file.id == root.file()) else {
+                return false;
             };
-            rows.push(Row::Series {
-                key,
-                depth: row.depth,
-                hits,
-                by_file: row.show_file,
-                as_file: row.dimension == Some(Dimension::File),
-            });
-            push_made(&mut rows, &made, key, row.depth + 1);
+            let record = ChannelRecord {
+                file_name: &names[at],
+                file_alias: aliases.of(Named::File(root.file())),
+                alias: aliases.of(Named::Series(key)),
+                ..record_of(
+                    key,
+                    s,
+                    unit,
+                    no_unit,
+                    group_of(root.file(), group_of_source(files, root)),
+                )
+            };
+            let called = ChannelRecord { name: &listed_as(d, elsewhere), ..record };
+            let mut above = ways.iter().filter_map(|of| of.series());
+            let hidden = above.clone().any(|key| filter.hides(key));
+            !hidden
+                && above.any(|key| filter.accepts_channel(key))
+                // One of a series goes where that goes; of a file it is for itself.
+                && (root.series().is_some()
+                    || record.matches_values(filter) && view.accepts_tab(&record))
+                && within.as_ref().is_none_or(|within| within.has(files, root))
+                && passes(f, &d.dataset, s, key, unit, plotted, d.handle.is_some())
+                && [record, called].iter().any(|r| r.matches_query(pattern, scope, by_alias))
+        };
+        let found: HashSet<FileId> = results.iter().filter(found_result).map(|d| d.id).collect();
+        let mut made = Made::new();
+        let roots: HashSet<MadeOf> = results.iter().filter_map(|d| places.under(d.id)).collect();
+        for of in roots.into_iter().filter(|of| places.under(of.file()).is_none()) {
+            keep(&mut made, results, &places, &found, of);
         }
-        if rows.is_empty() && !files.is_empty() {
-            rows.push(Row::Empty { file: files[0].id, searching: self.searching() });
+
+        // In parallel where there are many: a file may hold hundreds of thousands, and they are gone
+        // through with every key typed.
+        let mut parts: Vec<Part<'_>> = Vec::new();
+        for (file, name) in listed.iter().zip(&names) {
+            let Some(ds) = &file.dataset else { continue };
+            let of = |series| Part { file: file.id, name, ds, series };
+            parts.extend(ds.series.chunks(AT_ONCE).map(of));
         }
-        if grouped_by_file && !self.filters.flat {
-            rows = self.nest_file_groups(rows, files, results, aliases, by_alias, &pattern);
+        type Known<'a> = (&'a HashMap<SeriesKey, Unit>, &'a Aliases, &'a str);
+        fn of_part<'a>(
+            part: &Part<'a>,
+            (assigned, aliases, no_unit): Known<'a>,
+            group_of: impl Fn(FileId, Option<GroupId>) -> &'a GroupPath,
+            keep: impl Fn(&Part<'a>, &SeriesInfo, &Unit, &mut ChannelRecord<'a>) -> bool,
+        ) -> Vec<ChannelRecord<'a>> {
+            let of_series = |s: &'a SeriesInfo| {
+                let key = SeriesKey { file: part.file, series: s.id };
+                let unit = assigned.get(&key).unwrap_or(&s.unit);
+                let mut record = ChannelRecord {
+                    file_name: part.name,
+                    file_alias: aliases.of(Named::File(part.file)),
+                    alias: aliases.of(Named::Series(key)),
+                    ..record_of(key, s, unit, no_unit, group_of(part.file, s.group))
+                };
+                keep(part, s, unit, &mut record).then_some(record)
+            };
+            part.series.iter().filter_map(of_series).collect()
         }
-        self.listed = rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Series { key, .. } => Some(*key),
-                _ => None,
-            })
-            .collect();
+        let keep =
+            |part: &Part<'_>, s: &SeriesInfo, unit: &Unit, record: &mut ChannelRecord<'_>| {
+                if within.as_ref().is_some_and(|within| !within.holds(s)) {
+                    return false;
+                }
+                record.matched = filter.accepts_channel(record.key)
+                    && passes(f, part.ds, s, record.key, unit, plotted, true)
+                    && record.matches_query(pattern, scope, by_alias);
+                let there = record.matched || made.contains_key(&record.key.into());
+                there && record.matches_values(filter)
+            };
+        let of = (assigned, aliases, no_unit);
+        let mut records =
+            tsmodel::parallel_map(&parts, |part| of_part(part, of, group_of, keep)).concat();
+
+        // The values to choose from are those that the search leaves, and what is chosen already: that
+        // is to be seen, or nobody could say why nothing else is listed.
+        self.tabs = Vec::new();
+        if let Some(dimension) = by.tabs {
+            self.tabs = channels::tab_values(&records, dimension);
+            let chosen = view.tab_selection.iter().filter(|value| !self.tabs.contains(value));
+            let chosen: Vec<String> = chosen.cloned().collect();
+            self.tabs.splice(0..0, chosen);
+            records.retain(|record| view.accepts_tab(record));
+        }
+        list::sort(&mut records, &by);
+        // A file is listed whether anything is found in it or not, unless it is files that are chosen.
+        let shows = |name: &str| {
+            let open = view.open_tabs().filter(|(of, _)| *of == Dimension::File);
+            filter.accepts(Dimension::File, name)
+                && open.is_none_or(|(_, open)| open.iter().any(|is| is == name))
+        };
+        let called = listed.iter().zip(&names).map(|(file, name)| (file.id, name.as_str()));
+        let called: Vec<(FileId, &str)> = called.filter(|(_, name)| shows(name)).collect();
+        let (branch, leaf) = list::arranged(&records, &by, &called);
+
+        // What is found, each with the results under it. Of KPIs there is nothing to plot.
+        let kpis: HashSet<FileId> =
+            results.iter().filter(|d| d.kind == ScriptKind::Kpi).map(|d| d.id).collect();
+        let of_it = |of: MadeOf| {
+            let mut all = Vec::new();
+            with_made(&made, of, &mut all);
+            all.retain(|key| found.contains(&key.file));
+            all
+        };
+        let of_files = made.keys().filter(|of| of.series().is_none());
+        let mut matches: usize = of_files.map(|of| of_it(*of).len()).sum();
+        let (mut selectable, mut matched) = (Vec::new(), Vec::with_capacity(records.len()));
+        for record in &records {
+            matched.push(record.key);
+            matches += usize::from(record.matched);
+            if record.matched && record.is_channel {
+                selectable.push(record.key);
+            }
+            if !made.is_empty() {
+                let of_it = of_it(record.key.into());
+                matches += of_it.len();
+                selectable.extend(of_it.into_iter().filter(|key| !kpis.contains(&key.file)));
+            }
+        }
+        let results = results.iter().filter(|d| found.contains(&d.id));
+        let suggested = self.suggestions(&listed, &records, results, by_alias.then_some(aliases));
+        (self.matches, self.selectable, self.matched) = (matches, selectable, matched);
+        self.suggest.list = suggested;
+        self.branch = branch;
+        if self.view.is_tree() {
+            let (searching, matches) = (self.searching(), self.matches);
+            let (open, seen) = (&mut self.open_groups, &mut self.seen_groups);
+            AutoOpen { files, searching, matches, open, seen }.groups(&self.branch, true);
+        }
+
+        // Of files alone their groups are an option, and with groups chosen under them they are there.
+        let groups = by.groups();
+        let nested =
+            list::of_own_groups(&groups) || groups == [Dimension::File] && !self.filters.flat;
+        let by_name = by.sorts().contains(&Dimension::Group).then_some(by.descending);
+        let (searching, rows, made) = (self.searching(), Vec::new(), &made);
+        let mut rows = Rows { state: self, files, made, leaf, nested, by_name, searching, rows };
+        rows.all();
+        let rows = rows.rows;
+        let keys = rows.iter().filter_map(|row| match row {
+            Row::Series { key, .. } => Some(*key),
+            _ => None,
+        });
+        self.listed = keys.collect();
         self.rows = rows;
     }
 
-    fn fill_suggestions(
-        &mut self,
-        files: &[OpenFile],
-        records: &[ChannelRecord],
-        aliases: &Aliases,
-        by_alias: bool,
-        pattern: &Pattern,
-    ) {
-        if pattern.is_empty() {
-            self.suggest.list.clear();
-            return;
-        }
+    /// What the search could be for, of the `files` that are listed and the `records` and results
+    /// it found.
+    fn suggestions<'a>(
+        &self,
+        files: &[&OpenFile],
+        records: &[ChannelRecord<'_>],
+        results: impl Iterator<Item = &'a Derived>,
+        aliases: Option<&Aliases>,
+    ) -> Vec<suggest::Suggestion> {
         use crate::typeahead::Kind;
-        let scope = self.view.search;
-        // With none of the three chosen the text is sought in all of them, and so is what
-        // it could be.
-        let everywhere = !(scope.channel || scope.file || scope.unit);
-        let units = |records: &[ChannelRecord]| -> Vec<suggest::Suggestion> {
-            let mut found = suggest::Found::<()>::default();
-            for record in records {
-                found.offer(pattern, &record.unit, || (), |_| {});
+        let (pattern, scope) = (&self.pattern, self.view.scope());
+        if pattern.is_empty() {
+            return Vec::new();
+        }
+        // With none of the three chosen the text is sought in all of them, and so is what it could
+        // be.
+        let seeks = |dimension| scope.is_none_or(|scope| scope == dimension);
+        let of_part = |part: &&[ChannelRecord<'_>]| {
+            let (mut channels, mut units) =
+                (suggest::Matches::default(), suggest::Found::default());
+            for record in part.iter().filter(|record| record.matched) {
+                let alias = record.alias.filter(|_| aliases.is_some());
+                // Where all is searched it can be its file or its unit that was found.
+                let named = match scope {
+                    None => Name::found(pattern, alias, record.name, true),
+                    Some(scope) => scope == Dimension::Channel,
+                };
+                if named {
+                    channels.offer(pattern, alias, record.name);
+                }
+                if seeks(Dimension::Unit) && pattern.matches(record.unit) {
+                    units.offer(pattern, record.unit, || (), |()| {});
+                }
             }
-            let named = |(_, name, ()): (_, String, ())| {
-                let marks = pattern.find(&name)?;
-                let (kind, does) = (Kind::Unit, suggest::Does::Search(name.clone()));
-                Some(suggest::Suggestion {
-                    kind,
-                    name: crate::names::Name::plain(&name),
-                    marks,
-                    does,
-                })
-            };
-            found.kept.into_iter().filter_map(named).collect()
+            (channels, units)
         };
-        if scope.unit {
-            self.suggest.list = units(records);
-            return;
+        let parts: Vec<&[ChannelRecord<'_>]> = records.chunks(AT_ONCE).collect();
+        let (mut channels, mut units) = (suggest::Matches::default(), suggest::Found::default());
+        for (of_channels, of_units) in tsmodel::parallel_map(&parts, of_part) {
+            channels.and(of_channels);
+            units.and(of_units, |(), ()| {});
         }
-        let mut matching = suggest::Matches::default();
-        if scope.channel || everywhere {
-            for record in records {
-                let alias = record.alias.as_deref().filter(|_| by_alias);
-                matching.offer(pattern, alias, &record.raw_name);
-            }
-        }
-        let listed: Vec<&OpenFile> = files.iter().collect();
-        let aliases = by_alias.then_some(aliases);
-        let mut list = matching.best(pattern, &self.search, &listed, None, aliases);
-        list.retain(|s| match s.kind {
-            Kind::File => scope.file || everywhere,
-            Kind::Series | Kind::Alias => scope.channel || everywhere,
-            _ => false,
-        });
-        if everywhere {
-            // Some of the units too, in the room the others leave or give up.
-            let mut units = units(records);
-            units.truncate(UNITS_AMONG_ALL.max(suggest::MOST.saturating_sub(list.len())));
-            list.truncate(suggest::MOST - units.len().min(suggest::MOST));
-            list.extend(units);
-        }
-        self.suggest.list = list;
-    }
-    fn nest_file_groups(
-        &self,
-        rows: Vec<Row>,
-        files: &[OpenFile],
-        results: &[Derived],
-        aliases: &Aliases,
-        by_alias: bool,
-        pattern: &Pattern,
-    ) -> Vec<Row> {
-        let places = Places::of(files, results);
-        let mut made = Made::new();
-        let of_files: HashSet<MadeOf> = results.iter().filter_map(|d| places.under(d.id)).collect();
-        let mut marks: HashMap<FileId, Marks> = HashMap::new();
-        for d in results {
-            marks.insert(d.id, Some(Vec::new()));
-        }
-        for of in of_files.into_iter().filter(|of| places.under(of.file()).is_none()) {
-            keep(&mut made, results, &places, &mut marks, of);
-        }
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < rows.len() {
-            let Row::File { file, open, .. } = rows[i] else {
-                out.push(rows[i].clone());
-                i += 1;
-                continue;
-            };
-            out.push(rows[i].clone());
-            i += 1;
-            if !open {
-                while i < rows.len()
-                    && !matches!(rows[i], Row::File { .. } | Row::Dim { depth: 0, .. })
-                {
-                    i += 1;
-                }
-                continue;
-            }
-            let keep_browser = self.view.tree_group_by().len() > 1;
-            let mut hits = Vec::new();
-            let mut under = Vec::new();
-            while i < rows.len() && !matches!(rows[i], Row::File { .. }) {
-                if keep_browser {
-                    under.push(rows[i].clone());
-                    i += 1;
-                    continue;
-                }
-                match &rows[i] {
-                    Row::Series { key, hits: marks, .. } if key.file == file => {
-                        if results.iter().any(|d| d.id == key.file) {
-                            under.push(rows[i].clone());
-                        } else {
-                            let matched = !marks.is_empty() || pattern.is_empty();
-                            hits.push(Hit { series: key.series, matched });
-                        }
-                    }
-                    other => under.push(other.clone()),
-                }
-                i += 1;
-            }
-            let Some(ds) = files.iter().find(|f| f.id == file).and_then(|f| f.dataset.as_ref())
-            else {
-                out.extend(under);
-                continue;
-            };
-            // File then unit, or file then channel: keep the nested groups and their channels.
-            if keep_browser {
-                out.extend(under);
-                continue;
-            }
-            if ds.groups.is_empty() {
-                let list = Listing { ds, file, made: &made, pattern, aliases, by_alias };
-                list.results(&mut out, 1, MadeOf::File(file));
-                list.series(&mut out, 1, hits);
-                continue;
-            }
-            let list = Listing { ds, file, made: &made, pattern, aliases, by_alias };
-            list.results(&mut out, 1, MadeOf::File(file));
-            let mut kept: HashSet<GroupId> = HashSet::new();
-            for of in made.keys() {
-                if let MadeOf::Group(id, group) = of {
-                    let above = |g: &GroupId| ds.group(*g).and_then(|g| g.parent);
-                    let ways = std::iter::successors(Some(*group).filter(|_| *id == file), above);
-                    kept.extend(ways.take(ds.groups.len()));
-                }
-            }
-            let searching = self.searching();
-            let auto_open = self.matches < AUTO_OPEN_BELOW;
-            self.group_rows(&mut out, &list, hits, &kept, [searching, auto_open]);
-        }
-        out
-    }
-
-    fn group_rows(
-        &self,
-        rows: &mut Vec<Row>,
-        list: &Listing<'_>,
-        hits: Hits,
-        kept: &HashSet<GroupId>,
-        [searching, auto_open]: [bool; 2],
-    ) {
-        let ds = list.ds;
-        let mut by_group: HashMap<Option<GroupId>, Hits> = HashMap::new();
-        for hit in hits {
-            let g = ds.series(hit.series).and_then(|s| s.group);
-            by_group.entry(g).or_default().push(hit);
-        }
-        let mut children: HashMap<Option<GroupId>, Vec<GroupId>> = HashMap::new();
-        for g in &ds.groups {
-            children.entry(g.parent).or_default().push(g.id);
-        }
-        // Matching series under each group, its subgroups included.
-        fn count(
-            g: GroupId,
-            children: &HashMap<Option<GroupId>, Vec<GroupId>>,
-            by_group: &HashMap<Option<GroupId>, Hits>,
-            memo: &mut HashMap<GroupId, usize>,
-        ) -> usize {
-            if let Some(&n) = memo.get(&g) {
-                return n;
-            }
-            let own = by_group.get(&Some(g)).map_or(0, Vec::len);
-            let sub: usize = children
-                .get(&Some(g))
-                .map_or(0, |c| c.iter().map(|&k| count(k, children, by_group, memo)).sum());
-            memo.insert(g, own + sub);
-            own + sub
-        }
-        let mut memo = HashMap::new();
-
-        #[allow(clippy::too_many_arguments)]
-        fn emit(
-            state: &TreeState,
-            rows: &mut Vec<Row>,
-            list: &Listing<'_>,
-            g: GroupId,
-            depth: usize,
-            children: &HashMap<Option<GroupId>, Vec<GroupId>>,
-            by_group: &mut HashMap<Option<GroupId>, Hits>,
-            kept: &HashSet<GroupId>,
-            memo: &mut HashMap<GroupId, usize>,
-            beside: usize,
-            open_default: &dyn Fn(usize, usize) -> bool,
-        ) {
-            let shown = count(g, children, by_group, memo);
-            if shown == 0 && !kept.contains(&g) {
-                return;
-            }
-            let within = children.get(&Some(g)).map(Vec::as_slice).unwrap_or_default();
-            let there =
-                |&&c: &&GroupId| count(c, children, by_group, memo) > 0 || kept.contains(&c);
-            let groups = within.iter().filter(there).count();
-            let file = list.file;
-            let open = state.view.layout == Layout::List
-                || state
-                    .expanded
-                    .get(&Node::Group(file, g))
-                    .copied()
-                    .unwrap_or_else(|| open_default(shown, groups.max(beside)));
-            rows.push(Row::Group { file, group: g, depth, shown, open });
-            if !open {
-                return;
-            }
-            list.results(rows, depth + 1, MadeOf::Group(file, g));
-            if let Some(series) = by_group.remove(&Some(g)) {
-                list.series(rows, depth + 1, series);
-            }
-            for &c in within {
-                let (depth, groups) = (depth + 1, groups);
-                emit(
-                    state,
-                    rows,
-                    list,
-                    c,
-                    depth,
-                    children,
-                    by_group,
-                    kept,
-                    memo,
-                    groups,
-                    open_default,
-                );
+        for d in results.filter(|_| seeks(Dimension::Channel)) {
+            let alias = aliases.and_then(|aliases| aliases.of(Named::Series(d.key())));
+            let name = &d.dataset.series[0].name;
+            if Name::found(pattern, alias, name, true) {
+                channels.offer(pattern, alias, name);
             }
         }
-
-        // `groups`: in the group, or beside it, whichever is more.
-        let open_default = |shown: usize, groups: usize| {
-            if searching {
-                auto_open
-            } else {
-                shown <= AUTO_OPEN_BELOW && groups <= AUTO_OPEN_GROUPS
-            }
+        let suggested = |(_, name, ()): (_, String, ())| {
+            let marks = pattern.find(&name)?;
+            let does = suggest::Does::Search(crate::search::quoted(&name));
+            let typed = suggest::Does::Search(self.search.trim().to_owned());
+            let (kind, name) = (Kind::Unit, Name::plain(name));
+            (does != typed).then_some(suggest::Suggestion { kind, name, marks, does })
         };
-        // Series outside any group first, then the groups at the top.
-        if let Some(series) = by_group.remove(&None) {
-            list.series(rows, 1, series);
+        let mut units: Vec<_> = units.kept.into_iter().filter_map(suggested).collect();
+        if scope == Some(Dimension::Unit) {
+            return units;
         }
-        let top = children.get(&None).map(Vec::as_slice).unwrap_or_default();
-        let mut there =
-            |&&g: &&GroupId| count(g, &children, &by_group, &mut memo) > 0 || kept.contains(&g);
-        let beside = top.iter().filter(|g| there(g)).count();
-        for &g in top {
-            let (groups, memo) = (&mut by_group, &mut memo);
-            emit(self, rows, list, g, 1, &children, groups, kept, memo, beside, &open_default);
+        let of = [seeks(Dimension::Group) && self.view.has_groups, seeks(Dimension::File)];
+        let mut list = channels.best(pattern, &self.search, (files, of), None, aliases);
+        // Some of the units too, in the room the others leave or give up.
+        units.truncate(UNITS_AMONG_ALL.max(suggest::MOST.saturating_sub(list.len())));
+        list.truncate(suggest::MOST - units.len().min(suggest::MOST));
+        list.extend(units);
+        list
+    }
+
+    /// What the search found of a name, where that is of a channel or of a file: `aliases`, whether
+    /// it looks at those.
+    fn marks(&self, dimension: Dimension, name: &Name, aliases: bool) -> Vec<Range<usize>> {
+        if self.pattern.is_empty() || self.view.scope().is_some_and(|scope| scope != dimension) {
+            return Vec::new();
+        }
+        let from = if aliases { 0 } else { name.after_the_alias() };
+        let marks = self.pattern.find(&name.text()[from..]).unwrap_or_default();
+        marks.into_iter().map(|r| r.start + from..r.end + from).collect()
+    }
+}
+
+/// Some of the series of a file, and what that is called.
+struct Part<'a> {
+    file: FileId,
+    name: &'a str,
+    ds: &'a Dataset,
+    series: &'a [SeriesInfo],
+}
+
+/// What is known of a series by itself.
+fn record_of<'a>(
+    key: SeriesKey,
+    s: &'a SeriesInfo,
+    unit: &'a Unit,
+    no_unit: &'a str,
+    group: &'a GroupPath,
+) -> ChannelRecord<'a> {
+    ChannelRecord {
+        key,
+        file_name: "",
+        file_alias: None,
+        name: &s.name,
+        alias: None,
+        comment: s.comment.as_deref(),
+        group,
+        unit: unit_or(unit, no_unit),
+        unit_ucum: unit.ucum.as_deref(),
+        is_channel: s.dtype.is_plottable() && !s.is_master,
+        matched: true,
+    }
+}
+
+/// The group that a script's source is in, or is.
+fn group_of_source(files: &[OpenFile], source: MadeOf) -> Option<GroupId> {
+    match source {
+        MadeOf::File(_) => None,
+        MadeOf::Group(_, group) => Some(group),
+        MadeOf::Series(key) => {
+            let file = files.iter().find(|file| file.id == key.file)?;
+            file.dataset.as_ref()?.series(key.series)?.group
         }
     }
+}
+
+/// What a unit is listed as: one that is none has a name there too.
+fn unit_or<'a>(unit: &'a Unit, no_unit: &'a str) -> &'a str {
+    Some(unit_text(unit)).filter(|unit| !unit.trim().is_empty()).unwrap_or(no_unit)
 }
 
 /// How many series there are of each unit, over every file, for the filter's list; units set by
@@ -960,77 +825,210 @@ fn listed_as(d: &Derived, elsewhere: &HashSet<FileId>) -> String {
 /// How many units are suggested at the least where a search looks everywhere, if that many match.
 const UNITS_AMONG_ALL: usize = 3;
 
-/// Take in the results under something that matched, or have something under them that did.
+/// Take in the results under something that were found, or have something under them that was.
 fn keep(
     made: &mut Made,
     results: &[Derived],
     places: &Places,
-    marks: &mut HashMap<FileId, Marks>,
+    found: &HashSet<FileId>,
     of: MadeOf,
 ) {
     for d in places.listed(results, of) {
         let own = d.key().into();
-        keep(made, results, places, marks, own);
-        let marks = marks.remove(&d.id).flatten();
-        if marks.is_some() || made.contains_key(&own) {
-            made.entry(of).or_default().push((d.key(), marks));
+        keep(made, results, places, found, own);
+        if found.contains(&d.id) || made.contains_key(&own) {
+            made.entry(of).or_default().push(d.key());
         }
     }
 }
 
-/// What the rows of a file are made of.
-struct Listing<'a> {
-    ds: &'a Dataset,
-    file: FileId,
+/// All that was made from something, and from that, as it is listed.
+fn with_made(made: &Made, of: MadeOf, into: &mut Vec<SeriesKey>) {
+    for key in made.get(&of).into_iter().flatten() {
+        into.push(*key);
+        with_made(made, (*key).into(), into);
+    }
+}
+
+/// Puts what is listed into rows, from the top down.
+struct Rows<'a> {
+    state: &'a TreeState,
+    files: &'a [OpenFile],
     made: &'a Made,
-    pattern: &'a Pattern,
-    aliases: &'a Aliases,
-    by_alias: bool,
+    leaf: Leaf,
+    /// Whether the groups that a file has itself are under it, and where they are sorted by their
+    /// names whether the other way round.
+    nested: bool,
+    by_name: Option<bool>,
+    searching: bool,
+    rows: Vec<Row>,
 }
 
-impl Listing<'_> {
-    /// The alias and the name of a series.
-    fn called(&self, series: SeriesId) -> (Option<&str>, &str) {
-        let alias = self.aliases.of(Named::Series(SeriesKey { file: self.file, series }));
-        (alias, self.ds.series(series).map_or("", |s| s.name.as_str()))
+/// The groups that a file has itself, with what is listed in them.
+struct Own<'a> {
+    file: FileId,
+    series: HashMap<Option<GroupId>, Vec<SeriesKey>>,
+    groups: HashMap<Option<GroupId>, Vec<GroupId>>,
+    /// How many series are in each, and in those in it. Without an entry there is nothing.
+    count: HashMap<GroupId, usize>,
+    made: &'a Made,
+}
+
+impl Own<'_> {
+    /// Those in a group, or at the top, that are listed.
+    fn within(&self, group: Option<GroupId>) -> Vec<GroupId> {
+        let groups = self.groups.get(&group).into_iter().flatten().copied();
+        groups.filter(|group| self.count.contains_key(group)).collect()
     }
 
-    /// What of its name in the row the search found.
-    fn hits(&self, series: SeriesId) -> Vec<Range<usize>> {
-        let (alias, name) = self.called(series);
-        Name::find(self.pattern, alias, name, self.by_alias).unwrap_or_default()
-    }
-
-    /// The rows of some series of the file, each with what was made from it below it.
-    fn series(&self, rows: &mut Vec<Row>, depth: usize, hits: Hits) {
-        for Hit { series, matched, .. } in hits {
-            // What of its name matched is made out only now, for those that are listed.
-            let hits = match matched && !self.pattern.is_empty() {
-                true => self.hits(series),
-                false => Vec::new(),
-            };
-            let key = SeriesKey { file: self.file, series };
-            rows.push(Row::Series { key, depth, hits, by_file: false, as_file: false });
-            self.results(rows, depth + 1, key.into());
+    /// Count what is in a group. One that only has results is listed too.
+    fn count(&mut self, group: GroupId) -> Option<usize> {
+        let within = self.groups.get(&Some(group)).cloned().unwrap_or_default();
+        let below: Vec<usize> = within.into_iter().filter_map(|group| self.count(group)).collect();
+        let own = self.series.get(&Some(group)).map_or(0, Vec::len);
+        let there = own > 0
+            || !below.is_empty()
+            || self.made.contains_key(&MadeOf::Group(self.file, group));
+        let count = own + below.into_iter().sum::<usize>();
+        if there {
+            self.count.insert(group, count);
         }
+        there.then_some(count)
+    }
+}
+
+impl<'a> Rows<'a> {
+    /// All there is. What was made of files and their groups comes first where those have no row.
+    fn all(&mut self) {
+        let branch = &self.state.branch;
+        if !branch.groups().iter().any(|group| group.file.is_some()) {
+            let of_a_file = |of: &MadeOf| match *of {
+                MadeOf::File(file) => Some((file, None, *of)),
+                MadeOf::Group(file, group) => Some((file, Some(group.0), *of)),
+                MadeOf::Series(_) => None,
+            };
+            let mut roots: Vec<_> = self.made.keys().filter_map(of_a_file).collect();
+            roots.sort_by_key(|(file, group, _)| (*file, *group));
+            for key in roots.into_iter().flat_map(|(.., of)| &self.made[&of]) {
+                self.rows.push(Row::Series { key: *key, depth: 0, by_file: true, as_file: false });
+                self.results((*key).into(), 1);
+            }
+        }
+        self.branch(branch, 0);
+        // Until they are read nobody knows what is in them.
+        let known = |file: &OpenFile| !matches!(file.status, Status::Opening);
+        if self.rows.is_empty() && self.files.iter().any(known) {
+            self.rows.push(Row::Empty { searching: self.searching });
+        }
+    }
+
+    fn branch(&mut self, branch: &'a Branch, depth: usize) {
+        branch.series().iter().for_each(|key| self.series(*key, depth));
+        for group in branch.groups() {
+            match group.file.filter(|_| depth == 0) {
+                Some(file) => self.file(group, file),
+                None => self.group(group, depth),
+            }
+        }
+    }
+
+    fn group(&mut self, group: &'a Group, depth: usize) {
+        let &Group { id, dimension, file, own, count: shown, .. } = group;
+        let open = self.state.open_groups.contains(&id);
+        let (name, path) = (group.name.clone(), group.path.clone());
+        self.rows.push(Row::Dim { dimension, name, path, own, depth, shown, open, file, id });
+        if open {
+            self.branch(&group.below, depth + 1);
+        }
+    }
+
+    fn file(&mut self, group: &'a Group, file: FileId) {
+        let Some(of) = self.files.iter().find(|f| f.id == file) else { return };
+        let total = of.dataset.as_ref().map_or(0, |ds| ds.series.len());
+        let open = of.dataset.is_some() && self.state.open_groups.contains(&group.id);
+        self.rows.push(Row::File { file, shown: group.count, total, open });
+        let Some(ds) = of.dataset.as_ref().filter(|_| open) else { return };
+        let before = self.rows.len();
+        self.results(MadeOf::File(file), 1);
+        if self.nested && !ds.groups.is_empty() {
+            self.own_groups(ds, file, &group.below.keys());
+        } else {
+            for g in &ds.groups {
+                self.results(MadeOf::Group(file, g.id), 1);
+            }
+            self.branch(&group.below, 1);
+        }
+        if self.rows.len() == before {
+            self.rows.push(Row::Empty { searching: total > 0 });
+        }
+    }
+
+    /// The groups of a file with these series in them, and before those the series in none.
+    fn own_groups(&mut self, ds: &Dataset, file: FileId, keys: &[SeriesKey]) {
+        let (series, groups, count) = Default::default();
+        let mut own = Own { file, series, groups, count, made: self.made };
+        for key in keys {
+            let group = ds.series(key.series).and_then(|s| s.group);
+            own.series.entry(group).or_default().push(*key);
+        }
+        for g in &ds.groups {
+            own.groups.entry(g.parent).or_default().push(g.id);
+        }
+        if let Some(turned) = self.by_name {
+            for groups in own.groups.values_mut() {
+                groups.sort_by_cached_key(|id| ds.group(*id).map(|g| g.name.to_lowercase()));
+                if turned {
+                    groups.reverse();
+                }
+            }
+        }
+        for group in own.groups.get(&None).cloned().unwrap_or_default() {
+            own.count(group);
+        }
+        for key in own.series.remove(&None).unwrap_or_default() {
+            self.series(key, 1);
+        }
+        let top = own.within(None);
+        for &group in &top {
+            self.own_group(&own, group, 1, top.len());
+        }
+    }
+
+    /// One of them, `beside` so many.
+    fn own_group(&mut self, own: &Own<'_>, group: GroupId, depth: usize, beside: usize) {
+        let (file, shown) = (own.file, own.count[&group]);
+        let within = own.within(Some(group));
+        let few = match self.searching {
+            true => self.state.matches < AUTO_OPEN_BELOW,
+            false => shown <= AUTO_OPEN_BELOW && within.len().max(beside) <= AUTO_OPEN_GROUPS,
+        };
+        let open = self.state.expanded.get(&(file, group)).copied().unwrap_or(few);
+        self.rows.push(Row::Group { file, group, depth, shown, open });
+        if !open {
+            return;
+        }
+        self.results(MadeOf::Group(file, group), depth + 1);
+        for key in own.series.get(&Some(group)).into_iter().flatten() {
+            self.series(*key, depth + 1);
+        }
+        for &inner in &within {
+            self.own_group(own, inner, depth + 1, within.len());
+        }
+    }
+
+    /// A series, with what was made from it below it.
+    fn series(&mut self, key: SeriesKey, depth: usize) {
+        let (by_file, as_file) = (self.leaf == Leaf::WithFile, self.leaf == Leaf::File);
+        self.rows.push(Row::Series { key, depth, by_file, as_file });
+        self.results(key.into(), depth + 1);
     }
 
     /// The rows of what was made from something, each with what was made from that below it.
-    fn results(&self, rows: &mut Vec<Row>, depth: usize, of: MadeOf) {
-        for (key, marks) in self.made.get(&of).map(Vec::as_slice).unwrap_or_default() {
-            let hits = marks.clone().unwrap_or_default();
-            rows.push(Row::Series { key: *key, depth, hits, by_file: false, as_file: false });
-            self.results(rows, depth + 1, (*key).into());
+    fn results(&mut self, of: MadeOf, depth: usize) {
+        for key in self.made.get(&of).into_iter().flatten() {
+            self.rows.push(Row::Series { key: *key, depth, by_file: false, as_file: false });
+            self.results((*key).into(), depth + 1);
         }
-    }
-}
-
-/// The rows of what was made from `key`, each with what was made from that below it.
-fn push_made(rows: &mut Vec<Row>, made: &Made, key: SeriesKey, depth: usize) {
-    for (key, marks) in made.get(&key.into()).map(Vec::as_slice).unwrap_or_default() {
-        let (key, hits) = (*key, marks.clone().unwrap_or_default());
-        rows.push(Row::Series { key, depth, hits, by_file: false, as_file: false });
-        push_made(rows, made, key, depth + 1);
     }
 }
 
@@ -1057,6 +1055,20 @@ impl Within {
             }
         }
         Some(Within { file, groups })
+    }
+
+    /// Whether what something was made of is in it.
+    fn has(&self, files: &[OpenFile], of: MadeOf) -> bool {
+        of.file() == self.file
+            && match of {
+                MadeOf::File(_) => false,
+                MadeOf::Group(_, group) => self.groups.contains(&group),
+                MadeOf::Series(key) => {
+                    let file = files.iter().find(|file| file.id == key.file);
+                    let ds = file.and_then(|file| file.dataset.as_ref());
+                    ds.and_then(|ds| ds.series(key.series)).is_some_and(|s| self.holds(s))
+                }
+            }
     }
 
     /// Whether a series of its file is in it.
@@ -1115,8 +1127,13 @@ const PAD: f32 = 8.0;
 pub(crate) const MARK_W: f32 = 4.0;
 /// The panel's margins at the left and the right, which the search reaches over.
 pub const MARGIN: f32 = 8.0;
-/// What the options leave of the panel's height: for a few rows, and the buttons below them.
-const LEFT_FOR_LIST: f32 = 240.0;
+/// What the options leave of the panel's height for the list, which is a few rows, and what they have
+/// at the least. All that is over the list leaves it fewer.
+const LEFT_FOR_LIST: f32 = 5.0 * ROW_H;
+const LEFT_FOR_OPTIONS: f32 = 3.0 * ROW_H;
+const LEAST_FOR_LIST: f32 = 3.0 * ROW_H;
+/// Between what is scrolled and the list, which is scrolled too.
+const BETWEEN_BARS: f32 = 8.0;
 /// A caret, and what is between it and the icon.
 const CARET: f32 = 16.0 + 4.0;
 
@@ -1137,47 +1154,74 @@ fn after(icon: Rect) -> f32 {
     icon.right() + 8.0
 }
 
-/// Side of a channel / file / unit switch: 80 % of the search field.
-pub(super) const SEARCH_ICON: f32 = carbon::HEAD_H * 0.8;
-/// Width of the channel / file / unit switches at the right of the search.
-const SEARCH_TOOLS: f32 = SEARCH_ICON * 3.0 + 2.0 * 2.0 + 22.0;
+/// Keep how tall something was drawn, for what has to leave the room for it. It does so the next time.
+fn measured(ui: &Ui, kept: &mut f32, tall: f32) {
+    if (*kept - tall).abs() > 0.5 {
+        *kept = tall;
+        ui.ctx().request_repaint();
+    }
+}
+
+/// What is between the search and the list. In a low window the options are scrolled, and in one as
+/// low as it can be all of it, for some of the list and what is below it to be there.
+fn controls(ui: &mut Ui, app: &mut App) {
+    let bottom = ui.max_rect().bottom() - app.tree.below_list;
+    let most = (bottom - ui.cursor().top() - LEAST_FOR_LIST - BETWEEN_BARS).max(ROW_H);
+    let area = egui::ScrollArea::vertical().max_height(most).min_scrolled_height(0.0);
+    let area = area.auto_shrink([false, true]).id_salt("tree controls");
+    let shown = area.show_viewport(ui, |ui, sight| {
+        browser::arranges(ui, app);
+        // From where it is when nothing is scrolled.
+        let head = ui.cursor().top() + sight.top() + carbon::ACCORDION_ROW;
+        let most = (bottom - head - app.tree.above_list - LEFT_FOR_LIST).max(LEFT_FOR_OPTIONS);
+        let more = carbon::accordion(tr!("tree-options")).id_salt("tree options").no_line();
+        let options = |ui: &mut Ui| {
+            let area = egui::ScrollArea::vertical().max_height(most);
+            area.id_salt("tree options scrolled").show(ui, |ui| options(ui, app));
+        };
+        let head = more.show(ui, options).0.rect;
+        app.tree.drawn.options = Some(head);
+        let top = ui.cursor().top();
+        browser::views(ui, app);
+        browser::chips(ui, app);
+        measured(ui, &mut app.tree.above_list, ui.cursor().top() - top);
+    });
+    let (sight, tall) = (shown.inner_rect, shown.content_size.y);
+    let sight = sight.with_max_y(sight.bottom().min(sight.top() + tall));
+    app.tree.drawn.controls = Some(sight);
+    if tall > sight.height() + 0.5 {
+        // Its scroll bar and that of the list would be taken for one.
+        ui.add_space(BETWEEN_BARS);
+    }
+}
 
 pub fn show(ui: &mut Ui, app: &mut App) {
-    ui.set_max_width(ui.available_width());
-    ui.set_min_width(0.0);
     app.tree.drawn = Drawn::default();
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
         app.tree.find_search = true;
     }
-    browser::file_bar(ui, app);
+    if ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
+        // A drag that was called off, or ended where nothing takes it.
+        app.tree.drag_keys.clear();
+    }
+    app.tree.view.has_groups = app.has_groups();
+    browser::open_files(ui, app);
     let (head, keys) = search_field(ui, app);
-    browser::search_tools(ui, app, head);
     suggest::limits(ui, app);
-    browser::layout_row(ui, app);
-    browser::dim_picks(ui, app);
-    let more = carbon::accordion(tr!("tree-options")).id_salt("tree options").no_line();
-    // In a low window they are scrolled, for some of the list and what is below it to be there.
-    let most = (ui.available_height() - LEFT_FOR_LIST).max(LEFT_FOR_LIST / 2.0);
-    let options = |ui: &mut Ui| {
-        let area = egui::ScrollArea::vertical().max_height(most).id_salt("tree options scrolled");
-        area.show(ui, |ui| options(ui, app));
-    };
-    let head_of_options = more.show(ui, options).0.rect;
-    app.tree.drawn.options = Some(head_of_options);
-    ui.add_space(4.0);
+    ui.add_space(8.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    controls(ui, app);
 
     let plotted = app.plotted_here();
     let results = &app.post.results;
     let (units, aliases) = (&app.unit_overrides, &app.aliases);
     let by_alias = app.settings.search_aliases;
     app.tree.refresh(&app.files, results, &plotted, app.generation, units, (aliases, by_alias));
-    browser::tabs(ui, app);
-    browser::chips(ui, app);
     suggest::menu(ui, app, head, keys);
     enter_plots(ui, app);
 
     let t = carbon::of(ui);
-    egui::Panel::bottom("tree bottom")
+    let bottom = egui::Panel::bottom("tree bottom")
         .frame(
             egui::Frame::new()
                 .fill(t.background)
@@ -1216,6 +1260,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 app.act(Action::RemoveAll);
             }
         });
+    // How much there is of it is known once it is drawn, and the next time it is seen.
+    measured(ui, &mut app.tree.below_list, bottom.response.rect.height());
     confirm_many(ui, app);
 
     if app.files.is_empty() {
@@ -1240,6 +1286,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     // and laid out closer than that the last rows of a long list were out of its reach.
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut area = egui::ScrollArea::vertical().auto_shrink(false).id_salt("tree rows");
+    // Never over the buttons below it, be the window as low as it can be.
+    area = area.min_scrolled_height(0.0);
     if let Some(offset) = app.tree.scroll_to.take() {
         area = area.vertical_scroll_offset(offset);
     }
@@ -1270,6 +1318,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     });
     let inner = shown.inner_rect;
     app.tree.drawn_wide = Some(inner.width());
+    app.tree.drawn.list = Some(inner);
     app.tree.drawn.rows =
         seen.iter().filter_map(|(row, rect)| Some((rows[*row].of()?, *rect))).collect();
 
@@ -1388,16 +1437,6 @@ pub fn select_all(app: &App) -> Vec<SeriesKey> {
     app.tree.selectable.iter().copied().filter(|k| !plotted.contains(k)).collect()
 }
 
-fn toggle_file_group(app: &mut App, id: FileId, open: bool) {
-    app.tree.toggle(Node::File(id), open);
-    let key = channels::list::file_root_id(id);
-    if open {
-        app.tree.open_groups.remove(&key);
-    } else {
-        app.tree.open_groups.insert(key);
-    }
-}
-
 /// Visible series in the order of the list.
 fn visible_series(app: &App) -> Vec<SeriesKey> {
     app.tree.listed.clone()
@@ -1412,8 +1451,7 @@ fn choose_series(app: &mut App, key: SeriesKey, modifiers: egui::Modifiers) {
             Selection::Series(k) => Some(k),
             _ => None,
         });
-        if let (Some(from), Some(a), Some(b)) = (
-            anchor,
+        if let (Some(a), Some(b)) = (
             visible.iter().position(|k| Some(*k) == anchor),
             visible.iter().position(|k| *k == key),
         ) {
@@ -1422,7 +1460,6 @@ fn choose_series(app: &mut App, key: SeriesKey, modifiers: egui::Modifiers) {
                 app.tree.chosen.clear();
             }
             app.tree.chosen.extend(visible[lo..=hi].iter().copied());
-            let _ = from;
         } else {
             app.tree.chosen.clear();
             app.tree.chosen.insert(key);
@@ -1494,10 +1531,6 @@ fn toggle_chosen(app: &mut App) {
     }
 }
 
-fn plot_chosen(app: &mut App, mode: Option<crate::layout::GroupMode>) {
-    plot_these(app, chosen_or_focus(app), mode);
-}
-
 /// Plot `keys`. From a node that is every channel under it, not the selection as it was.
 fn plot_these(app: &mut App, keys: Vec<SeriesKey>, mode: Option<crate::layout::GroupMode>) {
     let keys: Vec<_> = keys.into_iter().filter(|k| app.fits_tab(*k)).collect();
@@ -1520,10 +1553,7 @@ fn plot_groups(app: &mut App, groups: Vec<Vec<SeriesKey>>, mode: crate::layout::
     }
 }
 
-pub(crate) fn plot_chosen_by(app: &mut App, dimension: Dimension) {
-    plot_these_by(app, chosen_or_focus(app), dimension);
-}
-
+/// The same, with what has one value of `dimension` in one plot.
 fn plot_these_by(app: &mut App, mut keys: Vec<SeriesKey>, dimension: Dimension) {
     keys.retain(|k| app.fits_tab(*k));
     if keys.is_empty() {
@@ -1534,12 +1564,7 @@ fn plot_these_by(app: &mut App, mut keys: Vec<SeriesKey>, dimension: Dimension) 
     let mut groups: HashMap<String, Vec<SeriesKey>> = HashMap::new();
     let mut order = Vec::new();
     for key in keys {
-        let Some(info) = app.info(key) else { continue };
-        let value = match dimension {
-            Dimension::Unit => app.unit_of(key).label().to_owned(),
-            Dimension::Channel => info.name.clone(),
-            Dimension::File => app.file(key.file).map(OpenFile::name).unwrap_or_default(),
-        };
+        let Some(value) = value_of(app, key, dimension) else { continue };
         if !groups.contains_key(&value) {
             order.push(value.clone());
         }
@@ -1561,33 +1586,32 @@ pub(super) fn overview_file_name(app: &App, id: FileId) -> Name {
     }
 }
 
+/// The color of a series, where they are colored by something.
 fn browser_rgb(app: &App, key: SeriesKey) -> Option<u32> {
-    if app.tree.view.color_by.is_empty() {
-        return None;
-    }
-    let info = app.info(key)?;
-    let file_name = app.file(key.file).map(OpenFile::name).unwrap_or_default();
-    let unit = ChannelRecord::unit_label(unit_text(&app.unit_of(key)), tr!("tree-no-unit"));
-    let record = ChannelRecord {
-        key,
-        file_order: 0,
-        channel_order: 0,
-        file_name,
-        file_alias: app.aliases.of(Named::File(key.file)).map(str::to_owned),
-        raw_name: info.name.clone(),
-        alias: None,
-        comment: None,
-        unit,
-        unit_ucum: app.unit_of(key).ucum.clone(),
-    };
-    Some(
-        COLOR_PALETTE
-            [channels::color_index(&channels::color_key(&record, &app.tree.view.color_by))],
-    )
+    let by = app.tree.view.arranged().color.on();
+    app.info(key).filter(|_| !by.is_empty())?;
+    let value = |dimension| value_of(app, key, dimension).unwrap_or_default();
+    Some(COLOR_PALETTE[channels::color_index(&channels::color_key(&by, value))])
 }
 
+/// What a series is by a dimension, as the list has it.
+fn value_of(app: &App, key: SeriesKey, dimension: Dimension) -> Option<String> {
+    let info = app.info(key)?;
+    Some(match dimension {
+        Dimension::File => app.file(key.file).map(OpenFile::name).unwrap_or_default(),
+        Dimension::Group => {
+            let path = info.group.and_then(|group| app.tree.path_of(key.file, group));
+            path.map_or(tr!("tree-no-group"), |path| &path.text).to_owned()
+        }
+        Dimension::Channel => info.name.clone(),
+        Dimension::Unit => unit_or(&app.unit_of(key), tr!("tree-no-unit")).to_owned(),
+    })
+}
+
+/// The color of a group, where it is that which they are colored by.
 fn group_rgb(app: &App, dimension: Dimension, name: &str) -> Option<u32> {
-    app.tree.view.color_by.contains(&dimension).then(|| COLOR_PALETTE[channels::color_index(name)])
+    let by = app.tree.view.arranged().color.on();
+    by.contains(&dimension).then(|| COLOR_PALETTE[channels::color_index(name)])
 }
 
 /// Colour behind the label, a little wider than the glyphs, so the row's selection stays visible.
@@ -1601,10 +1625,7 @@ fn paint_label_fill(ui: &Ui, x: f32, rect: Rect, galley: &egui::Galley, rgb: u32
     ui.painter().rect_filled(fill, 2.0, rgb_colour(rgb));
 }
 
-fn plot_same_name(app: &mut App) {
-    plot_same_name_of(app, chosen_or_focus(app));
-}
-
+/// Plot all series there are in the open files that are called as one of these is.
 fn plot_same_name_of(app: &mut App, of: Vec<SeriesKey>) {
     if of.is_empty() {
         return;
@@ -1691,15 +1712,18 @@ fn confirm_many(ui: &mut Ui, app: &mut App) {
 
 /// The search, the panel's first line: Carbon's search field from edge to edge of the panel, and no
 /// wider -- asked for more than the panel has, it widened that a little with every key typed, until
-/// the plots had no room left. Where it is, and the keys for what it suggests.
+/// the plots had no room left. At its right what it looks at. Where it is, and the keys for what it
+/// suggests.
 fn search_field(ui: &mut Ui, app: &mut App) -> (Rect, suggest::Keys) {
     let row = ui.available_rect_before_wrap();
     let head = Rect::from_min_size(row.min, Vec2::new(row.width(), carbon::HEAD_H));
     app.tree.drawn.head = Some(head);
     let wide = head.expand2(Vec2::new(MARGIN, 0.0));
-    let field = wide.with_max_x(wide.right() - SEARCH_TOOLS);
+    let (field, scopes) =
+        wide.split_left_right_at_x(wide.right() - browser::scopes_width(app, wide.width()));
     let mut ui_head = ui.new_child(UiBuilder::new().max_rect(field));
     let keys = suggest::field(&mut ui_head, app, carbon::HEAD_H);
+    browser::scopes(ui, app, scopes);
     if std::mem::take(&mut app.tree.find_search) {
         if let Some(id) = app.tree.drawn.search {
             ui.memory_mut(|m| m.request_focus(id));
@@ -1749,14 +1773,16 @@ fn options(ui: &mut Ui, app: &mut App) {
     let mut groups = !f.flat;
     carbon::checkbox(ui, &mut groups, tr!("tree-show-groups"));
     f.flat = !groups;
+    ui.add_space(8.0);
+    ui.label(carbon::key(ui, tr!("tree-color"))).hint(tr!("tree-color.hint"));
+    let (view, drawn) = (&mut app.tree.view, &mut app.tree.drawn.arrange);
+    arrange::levels(ui, arrange::Which::Color, &mut view.by.color, view.has_groups, drawn);
     ui.add_space(4.0);
     let reset = Button::ghost(tr!("tree-reset")).size(Size::Xs);
-    let changed = *f != Filters::default() || !*aliases;
+    let color = app.settings.left_panel.by.color;
+    let changed = *f != Filters::default() || !*aliases || view.by.color != color;
     if ui.add_enabled(changed, reset).clicked() {
-        *f = Filters::default();
-        *aliases = true;
-        app.tree.view.filter.clear();
-        app.tree.view.tab_selection.clear();
+        (*f, *aliases, view.by.color) = (Filters::default(), true, color);
     }
 }
 
@@ -1820,95 +1846,74 @@ pub fn row_id(of: MadeOf) -> egui::Id {
     egui::Id::unique(("tree row", of))
 }
 
-fn collect_group_ids(nodes: &[channels::list::ChannelNode], open: &mut HashSet<String>) {
-    for node in nodes {
-        if node.row.is_group {
-            open.insert(channels::list::group_id(&node.row));
-            collect_group_ids(&node.children, open);
-        }
-    }
-}
-
-fn count_leaves(node: &channels::list::ChannelNode) -> usize {
-    if !node.row.is_group {
-        return 1;
-    }
-    node.children.iter().map(count_leaves).sum()
-}
-
 /// Opens the groups that are new in the tree and show little enough, each once: what the user
 /// closes stays closed.
 struct AutoOpen<'a> {
     files: &'a [OpenFile],
     searching: bool,
     matches: usize,
-    open: &'a mut HashSet<String>,
-    seen: &'a mut HashSet<String>,
+    open: &'a mut HashSet<GroupKey>,
+    seen: &'a mut HashSet<GroupKey>,
 }
 
 impl AutoOpen<'_> {
-    fn groups(&mut self, nodes: &[channels::list::ChannelNode], above: bool) {
-        for node in nodes.iter().filter(|node| node.row.is_group) {
-            let file = node.row.file.and_then(|id| self.files.iter().find(|f| f.id == id));
+    fn groups(&mut self, branch: &Branch, above: bool) {
+        for group in branch.groups() {
+            let file = group.file.and_then(|id| self.files.iter().find(|f| f.id == id));
             if file.is_some_and(|f| f.dataset.is_none()) {
                 // Nobody knows yet how much there is in it.
                 continue;
             }
-            let id = channels::list::group_id(&node.row);
-            if !self.seen.contains(&id) {
-                let n = count_leaves(node);
+            if !self.seen.contains(&group.id) {
+                let n = group.count;
                 let total = file.and_then(|f| f.dataset.as_ref()).map_or(0, |d| d.series.len());
                 let few = match self.searching {
                     true => self.matches > 0 && self.matches < AUTO_OPEN_BELOW,
                     false => total <= AUTO_OPEN_BELOW && n <= AUTO_OPEN_BELOW,
                 };
                 if above && few {
-                    self.open.insert(id.clone());
+                    self.open.insert(group.id);
                 }
                 if n > 0 {
-                    self.seen.insert(id.clone());
+                    self.seen.insert(group.id);
                 }
             }
-            let open = self.open.contains(&id);
-            self.groups(&node.children, open);
+            let open = self.open.contains(&group.id);
+            self.groups(&group.below, open);
         }
     }
 }
 
-/// A group of the channel browser that is no file.
+/// A group of the channel browser that is no file at the top.
+#[allow(clippy::too_many_arguments)]
 fn dim_row(
     ui: &mut Ui,
     app: &mut App,
     rect: Rect,
     (response, twice): (&egui::Response, bool),
-    dimension: Dimension,
-    name: &str,
-    depth: usize,
-    _shown: usize,
-    open: bool,
-    file: Option<FileId>,
-    id: &str,
+    (dimension, file, id): (Dimension, Option<FileId>, GroupKey),
+    (name, path, own): (&str, Option<&str>, Option<(FileId, GroupId)>),
+    (depth, shown, open): (usize, usize, bool),
 ) {
     let t = carbon::of(ui);
-    app.tree.drawn.dims.push((id.to_owned(), rect));
-    let selected = app.tree.marked_group.as_deref() == Some(id);
+    app.tree.drawn.dims.push((id, rect));
+    let selected = app.tree.marked_group == Some(id);
     row_background(ui, rect, selected, response.hovered());
     let badge = icon_rect(rect, depth);
     let arrow_rect = arrow_rect(badge, rect);
-    if app.tree.view.layout == Layout::Tree
-        && arrow(ui, arrow_rect, open, ui.scope_id().with(("dim arrow", id)))
-    {
-        toggle_dim_group(app, id, open);
+    if arrow(ui, arrow_rect, open, ui.scope_id().with(("dim arrow", id))) {
+        app.tree.open_group(id, !open);
         return;
     }
-    let mut right = rect.right();
+    // What it is of, which its name alone does not always say.
+    let icon = arrange::icon(dimension);
+    carbon::paint_icon(ui.painter(), badge, icon, arrange::tag(dimension, t).icon);
+    let right = count_of(ui, rect, shown);
     if dimension == Dimension::File {
         if let Some(file_id) = file {
             let h = rect.height();
-            let close_rect = Rect::from_min_max(
-                egui::pos2(right - h, rect.top()),
-                egui::pos2(right, rect.bottom()),
-            );
+            let close_rect = rect.with_min_x(rect.right() - h);
+            app.tree.drawn.closes.push((file_id, close_rect));
             if rect.width() > h * 3.0 {
                 let close = chrome::close_button(
                     ui,
@@ -1920,14 +1925,13 @@ fn dim_row(
                     app.act(Action::CloseFile(file_id));
                     return;
                 }
-                right -= h + 4.0;
             }
         }
     }
     let x = after(badge);
     let font = carbon::semibold(carbon::BODY);
     let room = (right - x - 8.0).max(10.0);
-    let colour = group_rgb(app, dimension, name);
+    let colour = group_rgb(app, dimension, path.unwrap_or(name));
     let ink = colour.map(|rgb| rgb_colour(channels::ink_on(rgb))).unwrap_or(t.text_primary);
     let galley = if dimension == Dimension::File {
         if let Some(file) = file {
@@ -1945,51 +1949,30 @@ fn dim_row(
         paint_label_fill(ui, x, rect, &galley, rgb);
     }
     ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, ink);
-    if twice && app.tree.view.layout == Layout::Tree {
-        toggle_dim_group(app, id, open);
+    if twice {
+        app.tree.open_group(id, !open);
     } else if response.clicked() {
-        app.tree.marked_group = Some(id.to_owned());
-        if let Some(file) = file {
-            app.act(Action::Select(Selection::File(file)));
+        app.tree.marked_group = Some(id);
+        // What there is to know of it is beside the plots, where it is of one file.
+        let selected = file.map(Selection::File);
+        let own = own.map(|(file, group)| Selection::Group(file, group));
+        if let Some(selected) = selected.or(own) {
+            app.act(Action::Select(selected));
         }
     }
-    dim_menu(ui, app, response, id, file);
+    dim_menu(app, response, id, file);
 }
 
-fn toggle_dim_group(app: &mut App, id: &str, open: bool) {
-    if open {
-        app.tree.open_groups.remove(id);
-    } else {
-        app.tree.open_groups.insert(id.to_owned());
-    }
-}
-
-fn dim_menu(
-    _ui: &mut Ui,
-    app: &mut App,
-    response: &egui::Response,
-    id: &str,
-    file: Option<FileId>,
-) {
+fn dim_menu(app: &mut App, response: &egui::Response, id: GroupKey, file: Option<FileId>) {
     let menu = carbon::context_menu(response);
-    menu.id(egui::Id::unique(("dim menu", id))).show(|ui| {
-        expand_items(
-            ui,
-            app,
-            |app| open_this_group(app, id),
-            |app| close_this_group(app, id),
-            |app| {
-                expand_browser_node(app, id, file);
-            },
-        );
-        if !app.tree.view.filter.is_empty() {
-            let item = carbon::menu_item(ui, tr!("tree-filter-clear-all"));
-            app.tree.drawn.menu.push((tr!("tree-filter-clear-all").to_owned(), item.rect));
-            if item.clicked() {
-                app.tree.view.filter.clear();
-                ui.close();
-            }
+    menu.id(response.id.with("menu")).show(|ui| {
+        match expand_items(ui, app) {
+            Some(Fold::Open) => app.tree.open_group(id, true),
+            Some(Fold::Close) => app.tree.open_group(id, false),
+            Some(Fold::OpenAll) => open_all_in(app, id),
+            None => {}
         }
+        clear_filters_item(ui, app);
         let item = carbon::menu_item(ui, tr!("tree-select-visible"));
         app.tree.drawn.menu.push((tr!("tree-select-visible").to_owned(), item.rect));
         if item.hint(tr!("tree-select-visible.hint")).clicked() {
@@ -1997,122 +1980,92 @@ fn dim_menu(
             take_chosen(app, keys, ui.input(|i| i.modifiers.ctrl || i.modifiers.command));
             ui.close();
         }
-        plot_items(ui, app, Some(channels_under(app, id)));
+        plot_items(ui, app, |app| channels_under(app, id));
         if let Some(file) = file {
             alias_items(ui, app, Named::File(file));
         }
     });
 }
 
-fn expand_browser_node(app: &mut App, id: &str, file: Option<FileId>) {
-    open_under(&app.tree.browser_nodes, id, &mut app.tree.open_groups);
-    if let Some(file) = file {
-        app.tree.expanded.insert(Node::File(file), true);
-        expand_mdf_file(app, file);
+/// What takes all filters off, where there are any.
+fn clear_filters_item(ui: &mut Ui, app: &mut App) {
+    if app.tree.view.filter.is_empty() {
+        return;
     }
-    app.tree.expanded_version += 1;
+    let item = carbon::menu_item(ui, tr!("tree-filter-reset"));
+    app.tree.drawn.menu.push((tr!("tree-filter-reset").to_owned(), item.rect));
+    if item.clicked() {
+        app.tree.view.filter.clear();
+        ui.close();
+    }
 }
 
-fn expand_items(
-    ui: &mut Ui,
-    app: &mut App,
-    expand: impl FnOnce(&mut App),
-    collapse: impl FnOnce(&mut App),
-    expand_all: impl FnOnce(&mut App),
-) {
-    // A list has everything open: there they are shown, and do nothing.
-    let folds = app.tree.view.layout == Layout::Tree;
-    let item = |ui: &mut Ui, app: &mut App, text: &str| {
-        let item = ui.add_enabled_ui(folds, |ui| carbon::menu_item(ui, text)).inner;
+/// What is done to a group in its menu.
+enum Fold {
+    Open,
+    Close,
+    /// With all groups in it.
+    OpenAll,
+}
+
+fn expand_items(ui: &mut Ui, app: &mut App) -> Option<Fold> {
+    let mut picked = None;
+    for (text, fold) in [
+        (tr!("tree-expand"), Fold::Open),
+        (tr!("tree-collapse"), Fold::Close),
+        (tr!("tree-expand-all"), Fold::OpenAll),
+    ] {
+        let item = carbon::menu_item(ui, text);
         app.tree.drawn.menu.push((text.to_owned(), item.rect));
-        let clicked = folds && item.clicked();
-        if clicked {
+        if item.clicked() {
+            picked = Some(fold);
             ui.close();
         }
-        clicked
-    };
-    if item(ui, app, tr!("tree-expand")) {
-        expand(app);
     }
-    if item(ui, app, tr!("tree-collapse")) {
-        collapse(app);
+    picked
+}
+
+/// Open a group and all in it, those too that a file has itself.
+fn open_all_in(app: &mut App, id: GroupKey) {
+    let Some(group) = app.tree.branch.find(id) else { return };
+    let (mut ids, file) = (HashSet::from([id]), group.file);
+    group.below.ids(&mut ids);
+    for id in ids {
+        app.tree.open_group(id, true);
     }
-    if item(ui, app, tr!("tree-expand-all")) {
-        expand_all(app);
+    for group in file.map(|file| own_groups_of(app, file)).unwrap_or_default() {
+        app.tree.set_open(group, true);
     }
 }
 
-fn open_this_group(app: &mut App, id: &str) {
-    app.tree.open_groups.insert(id.to_owned());
+/// The groups that a file has itself.
+fn own_groups_of(app: &App, file: FileId) -> Vec<Node> {
+    let groups = app.dataset(file).map(|ds| ds.groups.iter().map(|g| Node::Group(file, g.id)));
+    groups.into_iter().flatten().collect()
 }
 
-fn close_this_group(app: &mut App, id: &str) {
-    app.tree.open_groups.remove(id);
-}
-
-fn open_file_root(app: &mut App, file: FileId) {
-    app.tree.open_groups.insert(channels::list::file_root_id(file));
-    app.tree.expanded.insert(Node::File(file), true);
-    app.tree.expanded_version += 1;
-}
-
-fn close_file_root(app: &mut App, file: FileId) {
-    app.tree.open_groups.remove(&channels::list::file_root_id(file));
-    app.tree.expanded.insert(Node::File(file), false);
-    app.tree.expanded_version += 1;
-}
-
-fn open_mdf_group(app: &mut App, file: FileId, group: GroupId) {
-    app.tree.expanded.insert(Node::Group(file, group), true);
-    app.tree.expanded_version += 1;
-}
-
-fn close_mdf_group(app: &mut App, file: FileId, group: GroupId) {
-    app.tree.expanded.insert(Node::Group(file, group), false);
-    app.tree.expanded_version += 1;
+/// Open or close every group there is.
+fn fold_every(app: &mut App, open: bool) {
+    let mut ids = HashSet::new();
+    app.tree.branch.ids(&mut ids);
+    for id in ids {
+        app.tree.open_group(id, open);
+    }
+    let files: Vec<FileId> = app.files.iter().map(|file| file.id).collect();
+    for file in files {
+        for group in own_groups_of(app, file) {
+            app.tree.set_open(group, open);
+        }
+    }
 }
 
 /// Close every group, so that only the first level of the tree remains.
 pub(super) fn collapse_all(app: &mut App) {
-    app.tree.open_groups.clear();
-    let files: Vec<(FileId, Vec<GroupId>)> = app
-        .files
-        .iter()
-        .map(|file| {
-            let groups = file
-                .dataset
-                .as_ref()
-                .map(|ds| ds.groups.iter().map(|g| g.id).collect())
-                .unwrap_or_default();
-            (file.id, groups)
-        })
-        .collect();
-    for (file, groups) in files {
-        app.tree.expanded.insert(Node::File(file), false);
-        for group in groups {
-            app.tree.expanded.insert(Node::Group(file, group), false);
-        }
-    }
-    app.tree.expanded_version += 1;
+    fold_every(app, false);
 }
 
-/// The group known by `id`, if the tree has it.
-fn node_under<'a>(
-    nodes: &'a [channels::list::ChannelNode],
-    id: &str,
-) -> Option<&'a channels::list::ChannelNode> {
-    for node in nodes {
-        if !node.row.is_group {
-            continue;
-        }
-        if channels::list::group_id(&node.row) == id {
-            return Some(node);
-        }
-        if let Some(found) = node_under(&node.children, id) {
-            return Some(found);
-        }
-    }
-    None
+pub(super) fn expand_all(app: &mut App) {
+    fold_every(app, true);
 }
 
 /// Whether a series is one to look at: it can be plotted, and is not the time of others.
@@ -2120,74 +2073,29 @@ fn is_channel(app: &App, key: SeriesKey) -> bool {
     app.info(key).is_some_and(|s| s.dtype.is_plottable() && !s.is_master)
 }
 
-/// What Select All and Plot take of the group `id`.
-fn channels_under(app: &App, id: &str) -> Vec<SeriesKey> {
-    let keys = keys_under(&app.tree.browser_nodes, id);
+/// What Select All and Plot take of the group `id`: the channels in it, in the order of the tree.
+fn channels_under(app: &App, id: GroupKey) -> Vec<SeriesKey> {
+    let keys = app.tree.branch.find(id).map(|group| group.below.keys()).unwrap_or_default();
     keys.into_iter().filter(|key| is_channel(app, *key)).collect()
 }
 
-/// The leaves under the group `id`, in the order of the tree.
-fn keys_under(nodes: &[channels::list::ChannelNode], id: &str) -> Vec<SeriesKey> {
-    node_under(nodes, id)
-        .map(|node| channels::list::visible_keys(std::slice::from_ref(node)))
-        .unwrap_or_default()
-}
-
-/// The leaves under the file root of `file`, if that file is a root of the tree.
-fn keys_of_file_root(
-    nodes: &[channels::list::ChannelNode],
-    file: FileId,
-) -> Option<Vec<SeriesKey>> {
-    nodes
-        .iter()
-        .find(|node| node.row.is_group && node.row.file == Some(file))
-        .map(|node| channels::list::visible_keys(std::slice::from_ref(node)))
-}
-
-fn open_under(nodes: &[channels::list::ChannelNode], id: &str, open: &mut HashSet<String>) -> bool {
-    for node in nodes {
-        if !node.row.is_group {
-            continue;
-        }
-        if channels::list::group_id(&node.row) == id {
-            collect_group_ids(std::slice::from_ref(node), open);
-            return true;
-        }
-        if open_under(&node.children, id, open) {
-            return true;
-        }
-    }
-    false
-}
-
-fn expand_mdf_file(app: &mut App, file: FileId) {
-    let Some(ds) = app.dataset(file).cloned() else { return };
-    for group in &ds.groups {
-        app.tree.expanded.insert(Node::Group(file, group.id), true);
-    }
-}
-
+/// Open a group that a file has itself, and all in it.
 fn expand_mdf_group(app: &mut App, file: FileId, group: GroupId) {
-    app.tree.expanded.insert(Node::Group(file, group), true);
     let Some(ds) = app.dataset(file).cloned() else { return };
-    for child in &ds.groups {
-        let mut walk = child.parent;
-        while let Some(parent) = walk {
-            if parent == group {
-                app.tree.expanded.insert(Node::Group(file, child.id), true);
-                break;
-            }
-            walk = ds.group(parent).and_then(|g| g.parent);
-        }
+    let up = |of: &GroupId| ds.group(*of).and_then(|g| g.parent);
+    let within = |of: GroupId| {
+        std::iter::successors(Some(of), up).take(ds.groups.len()).any(|above| above == group)
+    };
+    for inner in ds.groups.iter().filter(|g| within(g.id)) {
+        app.tree.set_open(Node::Group(file, inner.id), true);
     }
-    app.tree.expanded_version += 1;
 }
 
 /// Draw one of the rows. It may have been clicked `twice` though it was not under the pointer any
 /// more: see [`Adds::twice`].
 fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, rect: Rect, twice: bool) {
     let id = match row {
-        Row::Dim { id, .. } => egui::Id::unique(("tree dim", id.as_str())),
+        Row::Dim { id, .. } => egui::Id::unique(("tree dim", id)),
         _ => match row.of() {
             Some(of) => row_id(of),
             None => ui.next_auto_id(),
@@ -2202,32 +2110,21 @@ fn draw_row(ui: &mut Ui, app: &mut App, row: &Row, rect: Rect, twice: bool) {
         Row::Group { file, group, depth, shown, open } => {
             group_row(ui, app, rect, (&response, twice), *file, *group, *depth, *shown, *open)
         }
-        Row::Series { key, depth, hits, by_file, as_file } => {
-            series_row(ui, app, rect, (&response, twice), *key, *depth, hits, *by_file, *as_file)
+        Row::Series { key, depth, by_file, as_file } => {
+            series_row(ui, app, rect, (&response, twice), *key, *depth, *by_file, *as_file)
         }
-
-        Row::Dim { dimension, name, depth, shown, open, file, id } => dim_row(
-            ui,
-            app,
-            rect,
-            (&response, twice),
-            *dimension,
-            name,
-            *depth,
-            *shown,
-            *open,
-            *file,
-            id,
-        ),
-        Row::Empty { searching, .. } => {
+        Row::Dim { dimension, name, path, own, depth, shown, open, file, id } => {
+            let (of, called) = ((*dimension, *file, *id), (name.as_str(), path.as_deref(), *own));
+            dim_row(ui, app, rect, (&response, twice), of, called, (*depth, *shown, *open))
+        }
+        Row::Empty { searching } => {
             let text = if *searching { tr!("tree-nothing-found") } else { tr!("tree-file-empty") };
-            ui.painter().text(
-                egui::pos2(after(icon_rect(rect, 0)), rect.center().y),
-                Align2::LEFT_CENTER,
-                text,
-                carbon::sans(carbon::LABEL),
-                carbon::of(ui).text_helper,
-            );
+            // In a narrow panel on more than one line: nothing is listed under it then.
+            let (x, ink) = (after(icon_rect(rect, 0)), carbon::of(ui).text_helper);
+            let font = carbon::sans(carbon::LABEL);
+            let galley = ui.painter().layout(text.to_owned(), font, ink, rect.right() - x);
+            let line = galley.rows.first().map_or(galley.size().y, |row| row.rect().height());
+            ui.painter().galley(egui::pos2(x, rect.center().y - line / 2.0), galley, ink);
         }
     }
 }
@@ -2258,8 +2155,14 @@ pub(crate) fn file_row_as(
     open: bool,
     compact: bool,
 ) {
-    let badge_rect = icon_rect(rect, 0);
+    let badge_rect = match compact {
+        // Nothing opens there: no caret is before it.
+        true => icon_rect(rect.translate(Vec2::new(MARGIN - indent(0), 0.0)), 0),
+        false => icon_rect(rect, 0),
+    };
+    let close_rect = rect.with_min_x(rect.right() - rect.height());
     app.tree.drawn.files.push((id, badge_rect));
+    app.tree.drawn.closes.push((id, close_rect));
     let Some(file) = app.file(id) else { return };
     let t = carbon::of(ui);
     let selected = app.selection == Selection::File(id);
@@ -2271,8 +2174,6 @@ pub(crate) fn file_row_as(
 
     // Right side, from the right edge in.
     let mut right = rect.right();
-    let close_rect =
-        Rect::from_min_max(egui::pos2(right - h, rect.top()), egui::pos2(right, rect.bottom()));
     right -= h + 4.0;
     let (tail, tail_colour) = match &file.status {
         Status::Opening => {
@@ -2283,8 +2184,10 @@ pub(crate) fn file_row_as(
             (tail, t.text_secondary)
         }
         Status::Loading => (tr!("tree-reading").to_owned(), t.text_secondary),
-        Status::Failed(_) => ("failed".to_owned(), t.text_error),
-        Status::Ready if app.tree.searching() => (format!("{shown}/{total}"), t.text_secondary),
+        Status::Failed(_) => (tr!("tree-failed").to_owned(), t.text_error),
+        Status::Ready if app.tree.searching() && !compact => {
+            (format!("{shown}/{total}"), t.text_secondary)
+        }
         Status::Ready => (total.to_string(), t.text_secondary),
     };
     let job = carbon::numbers_in(&tail, carbon::LABEL, tail_colour);
@@ -2374,19 +2277,18 @@ pub(crate) fn file_row_as(
             return;
         }
     }
-    // Only a tree opens and closes: in a list everything is open, and there is no caret.
-    let folds = !compact && has_children && app.tree.view.layout == Layout::Tree;
+    let folds = !compact && has_children;
     if folds && arrow(ui, arrow_rect, open, ui.scope_id().with(("file arrow", id))) {
-        toggle_file_group(app, id, open);
+        app.tree.toggle(Node::File(id), open);
         return;
     }
     if folds && twice {
-        toggle_file_group(app, id, open);
+        app.tree.toggle(Node::File(id), open);
     } else if response.clicked() {
         app.tree.marked_group = None;
         app.act(Action::Select(Selection::File(id)));
     }
-    row_menu(app, response, MadeOf::File(id), false);
+    row_menu(app, response, MadeOf::File(id), false, folds);
     response.clone().hint(tooltip);
 }
 
@@ -2445,50 +2347,53 @@ fn group_row(
     let selected = app.selection == Selection::Group(file, group);
     let lit = response.hovered() || app.tree.lit == Some(MadeOf::Group(file, group));
     row_background(ui, rect, selected, lit);
-    // Without an icon, its name begins where that would be.
     let icon_rect = icon_rect(rect, depth);
     let arrow_rect = arrow_rect(icon_rect, rect);
-    let mut x = icon_rect.left();
-    if let Some(icon) = group_icon(g.kind) {
-        carbon::paint_icon(ui.painter(), icon_rect, icon, t.icon_secondary);
-        app.tree.drawn.groups.push((file, group, icon_rect));
-        x = after(icon_rect);
-    }
+    let hue = arrange::tag(Dimension::Group, t).icon;
+    carbon::paint_icon(ui.painter(), icon_rect, group_icon(g.kind), hue);
+    app.tree.drawn.groups.push((file, group, icon_rect));
+    let x = after(icon_rect);
     let right = count_of(ui, rect, shown);
     let room = (right - x - 8.0).max(10.0);
     // One with KPIs in the tables stands out where those are.
     let of = MadeOf::Group(file, group);
     let has_kpis = app.on_kpis() && app.has_kpis(of);
-    let (font, ink) = name_look(t, has_kpis, t.text_primary);
+    let colour = app.tree.path_of(file, group).map(|path| path.text.as_str());
+    let colour = colour.and_then(|path| group_rgb(app, Dimension::Group, path));
+    let ink = colour.map_or(t.text_primary, |rgb| rgb_colour(channels::ink_on(rgb)));
+    let (font, ink) = name_look(t, has_kpis, ink);
     let name = fitted(ui, &g.name, &font, room);
-    let at = egui::pos2(x, rect.center().y);
-    ui.painter().text(at, Align2::LEFT_CENTER, name, font, ink);
+    let galley = ui.painter().layout_no_wrap(name, font, ink);
+    if let Some(rgb) = colour {
+        paint_label_fill(ui, x, rect, &galley, rgb);
+    }
+    let at = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, ink);
     if has_kpis {
         let h = rect.height();
         remove_kpis_button(ui, app, rect.with_min_x(rect.right() - h), of);
     }
-    let folds = app.tree.view.layout == Layout::Tree;
-    if folds && arrow(ui, arrow_rect, open, ui.scope_id().with(("group arrow", file, group.0))) {
+    if arrow(ui, arrow_rect, open, ui.scope_id().with(("group arrow", file, group.0))) {
         app.tree.toggle(Node::Group(file, group), open);
         return;
     }
-    if folds && twice {
+    if twice {
         app.tree.toggle(Node::Group(file, group), open);
     } else if response.clicked() {
         app.tree.marked_group = None;
         app.act(Action::Select(Selection::Group(file, group)));
     }
-    row_menu(app, response, of, false);
+    row_menu(app, response, of, false, true);
     if let Some(c) = &g.comment {
         response.clone().hint(c);
     }
 }
 
-fn group_icon(kind: GroupKind) -> Option<Icon> {
+fn group_icon(kind: GroupKind) -> Icon {
     match kind {
-        GroupKind::Bus => Some(Icon::ArrowsHorizontal),
-        GroupKind::Message => Some(Icon::Email),
-        GroupKind::Channels | GroupKind::Folder => None,
+        GroupKind::Bus => Icon::ArrowsHorizontal,
+        GroupKind::Message => Icon::Email,
+        GroupKind::Channels | GroupKind::Folder => arrange::icon(Dimension::Group),
     }
 }
 
@@ -2524,6 +2429,28 @@ fn remove_kpis_button(ui: &mut Ui, app: &mut App, rect: Rect, of: MadeOf) {
     }
 }
 
+/// The dot of a series at `at`: in its colour while it is `drawn`, with a thin edge where that is
+/// hardly to be told from the ground, and faint while it is not.
+fn series_dot(ui: &Ui, at: egui::Pos2, swatch: Option<Swatch>, drawn: bool) {
+    const R: f32 = 4.5;
+    /// What Carbon asks for of a mark beside its ground.
+    const LEAST: f32 = 3.0;
+    let (t, p) = (carbon::of(ui), ui.painter());
+    match swatch {
+        Some(swatch) => {
+            swatch.dot(p, at, R);
+            let plain = matches!(swatch, Swatch::One(colour)
+                if carbon::contrast(colour, t.background) >= LEAST);
+            if !plain {
+                p.circle_stroke(at, R, Stroke::new(1.0, t.border_strong_01));
+            }
+        }
+        // It has no colour of its own.
+        None if drawn => _ = p.circle_filled(at, R, t.icon_secondary),
+        None => _ = p.circle_filled(at, R, t.border_subtle_01),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn series_row(
     ui: &mut Ui,
@@ -2532,10 +2459,13 @@ fn series_row(
     (response, twice): (&egui::Response, bool),
     key: SeriesKey,
     depth: usize,
-    hits: &[Range<usize>],
     by_file: bool,
     as_file: bool,
 ) {
+    // Under a channel by its file alone, but for one with an alias: that is not what the channel is
+    // called there.
+    let alias = as_file && app.aliases.of(Named::Series(key)).is_some();
+    let (by_file, as_file) = (by_file || alias, as_file && !alias);
     let Some(ds) = app.dataset(key.file).cloned() else { return };
     let Some(s) = ds.series(key.series) else { return };
     let t = carbon::of(ui);
@@ -2558,12 +2488,17 @@ fn series_row(
         false => Action::Toggle(key),
     };
 
-    // A mark where the series is plotted; there is no checkbox.
+    // One dot before its name: in the colour it is drawn in while it is, in its plot or on the map
+    // alone, and faint while it is not.
     let box_rect = icon_rect(rect, depth);
-    if !kpis && plotted {
-        ui.painter().circle_filled(box_rect.center(), 3.5, t.interactive);
-    } else if !kpis {
-        ui.painter().circle_stroke(box_rect.center(), 3.5, Stroke::new(1.0, t.border_subtle_01));
+    let on_map = !plotted && !app.on_a_page() && app.geo.on_map().contains(&key);
+    let swatch = match (plotted, on_map) {
+        (_, true) => app.map_swatch(key),
+        (true, false) => app.swatch(key),
+        (false, false) => None,
+    };
+    if !kpis {
+        series_dot(ui, box_rect.center(), swatch, plotted || on_map);
     }
     if !kpis {
         let mark = ui.interact(
@@ -2590,18 +2525,11 @@ fn series_row(
     let colour = browser_rgb(app, key);
     let mut x = if kpis { box_rect.left() } else { after(box_rect) };
 
-    // The colour it is drawn in, while it is: in its plot, or on the map alone.
-    let on_map = !plotted && !app.on_a_page() && app.geo.on_map().contains(&key);
     let row = app.result(key.file).filter(|_| kpis && kind == ScriptKind::Kpi);
     if let Some(colours) = row.map(|d| app.row_colours(d)) {
         // That of its row.
         let at = egui::pos2(x + 4.0, rect.center().y);
         ui.painter().circle_filled(at, 4.0, colours[usize::from(app.dark)]);
-        x += 8.0 + 8.0;
-    } else if !kpis && (plotted || on_map) {
-        if let Some(swatch) = if on_map { app.map_swatch(key) } else { app.swatch(key) } {
-            swatch.dot(ui.painter(), egui::pos2(x + 4.0, rect.center().y), 4.0);
-        }
         x += 8.0 + 8.0;
     }
 
@@ -2689,6 +2617,13 @@ fn series_row(
         false if as_file => file_name.clone(),
         false => Name::after(app.aliases.of(Named::Series(key)), name),
     };
+    // What the search found of it, which is not in the name of its file unless that is what it is
+    // called by.
+    let of = if as_file { Dimension::File } else { Dimension::Channel };
+    let hits = app.tree.marks(of, &name, app.settings.search_aliases);
+    if !hits.is_empty() {
+        app.tree.drawn.marked.push(key);
+    }
     if by_file && !as_file {
         name = name.with(" · ").and(&file_name);
     }
@@ -2720,7 +2655,7 @@ fn series_row(
             (unit, UNIT_GAP + galley.size().x.ceil())
         }
     };
-    let (name, hits) = name.fitted_marked(ui.ctx(), hits, &font, (room - unit_w).max(10.0));
+    let (name, hits) = name.fitted_marked(ui.ctx(), &hits, &font, (room - unit_w).max(10.0));
     let mark = |found: &mut TextFormat| (found.color, found.background) = (ink, t.highlight);
     let mut job = match elsewhere && !has_kpis {
         true => {
@@ -2775,7 +2710,7 @@ fn series_row(
             app.start_drag(what, label, colour);
         }
     }
-    row_menu(app, response, key.into(), by_file);
+    row_menu(app, response, key.into(), by_file, false);
     if !response.dragged() {
         let unit = units::shown(app.unit_of(key).label());
         let failure = made.and_then(|(_, _, _, failure)| failure);
@@ -2788,9 +2723,9 @@ fn series_row(
 
 /// The menu a right click on a row opens: the alias of a file or a series, what scripts can make of
 /// it, and what puts a series on the map, or takes it off that, where there is one to see. Of a file or
-/// a group first what ticks all that is in it; and of a series that is called `by_file` what leads to
-/// that, which has no row of its own then.
-fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf, by_file: bool) {
+/// a group that `folds` first what opens and closes it; and of a series that is called `by_file` what
+/// leads to that, which has no row of its own then.
+fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf, by_file: bool, folds: bool) {
     let named = match source {
         MadeOf::Series(key) => Some(Named::Series(key)),
         MadeOf::File(file) => Some(Named::File(file)),
@@ -2798,31 +2733,20 @@ fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf, by_file: b
     };
     let (derives, has_kpis) = (app.can_process(source), app.has_kpis(source));
     let menu = carbon::context_menu(response);
-    menu.id(egui::Id::unique(("alias menu", source))).show(|ui| {
-        if matches!(source, MadeOf::File(_) | MadeOf::Group(..)) {
-            expand_items(
-                ui,
-                app,
-                |app| match source {
-                    MadeOf::File(file) => open_file_root(app, file),
-                    MadeOf::Group(file, group) => open_mdf_group(app, file, group),
-                    MadeOf::Series(_) => {}
-                },
-                |app| match source {
-                    MadeOf::File(file) => close_file_root(app, file),
-                    MadeOf::Group(file, group) => close_mdf_group(app, file, group),
-                    MadeOf::Series(_) => {}
-                },
-                |app| match source {
-                    MadeOf::File(file) => {
-                        expand_browser_node(app, &channels::list::file_root_id(file), Some(file));
-                    }
-                    MadeOf::Group(file, group) => expand_mdf_group(app, file, group),
-                    MadeOf::Series(_) => {}
-                },
-            );
+    // Of this row: a file has one over the search, and another in the tree.
+    menu.id(response.id.with("menu")).show(|ui| {
+        match (folds.then(|| expand_items(ui, app)).flatten(), source) {
+            (None, _) | (_, MadeOf::Series(_)) => {}
+            (Some(Fold::OpenAll), MadeOf::File(file)) => open_all_in(app, list::file_root(file)),
+            (Some(Fold::OpenAll), MadeOf::Group(file, group)) => expand_mdf_group(app, file, group),
+            (Some(fold), MadeOf::File(file)) => {
+                app.tree.set_open(Node::File(file), matches!(fold, Fold::Open));
+            }
+            (Some(fold), MadeOf::Group(file, group)) => {
+                app.tree.set_open(Node::Group(file, group), matches!(fold, Fold::Open));
+            }
         }
-        browser_items(ui, app, source, true);
+        browser_items(ui, app, source);
         if let Some(of) = named {
             alias_items(ui, app, of);
         }
@@ -2873,22 +2797,15 @@ fn row_menu(app: &mut App, response: &egui::Response, source: MadeOf, by_file: b
 }
 
 /// Filter, select and plot, as the channel browser has it.
-fn browser_items(ui: &mut Ui, app: &mut App, source: MadeOf, select: bool) {
+fn browser_items(ui: &mut Ui, app: &mut App, source: MadeOf) {
     if let MadeOf::Series(key) = source {
         if !app.tree.chosen.contains(&key) {
             app.tree.chosen.clear();
             app.tree.chosen.insert(key);
         }
-        let info = app.info(key);
-        let file_name = app.file(key.file).map(OpenFile::name).unwrap_or_default();
-        let unit = info
-            .map(|_| ChannelRecord::unit_label(unit_text(&app.unit_of(key)), tr!("tree-no-unit")));
-        let name = info.map(|s| s.name.clone()).unwrap_or_default();
-        let filters = [
-            (Dimension::File, file_name),
-            (Dimension::Channel, name),
-            (Dimension::Unit, unit.unwrap_or_default()),
-        ];
+        let value = |dimension| (dimension, value_of(app, key, dimension).unwrap_or_default());
+        let has_groups = app.tree.view.has_groups;
+        let filters: Vec<_> = Dimension::there(has_groups).into_iter().map(value).collect();
         if filters.iter().any(|(_, value)| !value.is_empty()) {
             let title = tr!("tree-filter-menu");
             let item = carbon::submenu(ui, title, None, |ui| {
@@ -2916,27 +2833,18 @@ fn browser_items(ui: &mut Ui, app: &mut App, source: MadeOf, select: bool) {
         }
         carbon::menu_divider(ui);
     }
-    if !app.tree.view.filter.is_empty() {
-        let item = carbon::menu_item(ui, tr!("tree-filter-clear-all"));
-        app.tree.drawn.menu.push((tr!("tree-filter-clear-all").to_owned(), item.rect));
-        if item.clicked() {
-            app.tree.view.filter.clear();
-            ui.close();
-        }
-    }
-    if select {
-        let item = carbon::menu_item(ui, tr!("tree-select-visible"));
-        app.tree.drawn.menu.push((tr!("tree-select-visible").to_owned(), item.rect));
-        if item.hint(tr!("tree-select-visible.hint")).clicked() {
-            let keys: Vec<SeriesKey> = match source {
-                MadeOf::File(_) | MadeOf::Group(..) => keys_of_made(app, source),
-                MadeOf::Series(_) => {
-                    visible_series(app).into_iter().filter(|key| is_channel(app, *key)).collect()
-                }
-            };
-            take_chosen(app, keys, ui.input(|i| i.modifiers.ctrl || i.modifiers.command));
-            ui.close();
-        }
+    clear_filters_item(ui, app);
+    let item = carbon::menu_item(ui, tr!("tree-select-visible"));
+    app.tree.drawn.menu.push((tr!("tree-select-visible").to_owned(), item.rect));
+    if item.hint(tr!("tree-select-visible.hint")).clicked() {
+        let keys: Vec<SeriesKey> = match source {
+            MadeOf::File(_) | MadeOf::Group(..) => keys_of_made(app, source),
+            MadeOf::Series(_) => {
+                visible_series(app).into_iter().filter(|key| is_channel(app, *key)).collect()
+            }
+        };
+        take_chosen(app, keys, ui.input(|i| i.modifiers.ctrl || i.modifiers.command));
+        ui.close();
     }
     if matches!(source, MadeOf::Series(_)) {
         let hide = carbon::menu_item(ui, tr!("tree-hide-selected"));
@@ -2944,6 +2852,7 @@ fn browser_items(ui: &mut Ui, app: &mut App, source: MadeOf, select: bool) {
         if hide.clicked() {
             let ids: Vec<_> = chosen_or_focus(app);
             app.tree.view.filter.hide_channels(&ids);
+            app.tree.chosen.retain(|key| !ids.contains(key));
             ui.close();
         }
         let exclusive = carbon::menu_item(ui, tr!("tree-exclusive"));
@@ -2954,81 +2863,54 @@ fn browser_items(ui: &mut Ui, app: &mut App, source: MadeOf, select: bool) {
             ui.close();
         }
     }
-    let under = match source {
-        MadeOf::Series(_) => None,
-        MadeOf::File(_) | MadeOf::Group(..) => Some(keys_of_made(app, source)),
-    };
-    plot_items(ui, app, under);
+    plot_items(ui, app, |app| match source {
+        MadeOf::Series(_) => chosen_or_focus(app),
+        MadeOf::File(_) | MadeOf::Group(..) => keys_of_made(app, source),
+    });
 }
 
-/// The plot submenu. `under` is the channels of a node; none plots the selection.
-fn plot_items(ui: &mut Ui, app: &mut App, under: Option<Vec<SeriesKey>>) {
+/// The plot submenu, for the channels that `of` finds.
+fn plot_items(ui: &mut Ui, app: &mut App, of: impl Fn(&App) -> Vec<SeriesKey>) {
+    use crate::layout::GroupMode::Same;
     if app.on_kpis() {
         return;
     }
     carbon::menu_divider(ui);
+    type Plot = fn(&mut App, Vec<SeriesKey>);
+    let all: [(&str, Plot); 5] = [
+        (tr!("tree-plot-own"), |app, keys| plot_these(app, keys, None)),
+        (tr!("tree-plot-one"), |app, keys| plot_these(app, keys, Some(Same))),
+        (tr!("tree-plot-unit"), |app, keys| plot_these_by(app, keys, Dimension::Unit)),
+        (tr!("tree-plot-name"), |app, keys| plot_these_by(app, keys, Dimension::Channel)),
+        (tr!("tree-same-name"), plot_same_name_of),
+    ];
     let title = tr!("tree-plot-menu");
     let item = carbon::submenu(ui, title, None, |ui| {
-        for (label, mode) in [
-            (tr!("tree-plot-own"), None),
-            (tr!("tree-plot-one"), Some(crate::layout::GroupMode::Same)),
-        ] {
+        for (label, plot) in all {
             let entry = carbon::menu_item(ui, label);
             app.tree.drawn.menu.push((label.to_owned(), entry.rect));
             if entry.clicked() {
-                match &under {
-                    Some(keys) => plot_these(app, keys.clone(), mode),
-                    None => plot_chosen(app, mode),
-                }
+                let keys = of(app);
+                plot(app, keys);
                 ui.close();
             }
-        }
-        let entry = carbon::menu_item(ui, tr!("tree-plot-unit"));
-        app.tree.drawn.menu.push((tr!("tree-plot-unit").to_owned(), entry.rect));
-        if entry.clicked() {
-            match &under {
-                Some(keys) => plot_these_by(app, keys.clone(), Dimension::Unit),
-                None => plot_chosen_by(app, Dimension::Unit),
-            }
-            ui.close();
-        }
-        let entry = carbon::menu_item(ui, tr!("tree-plot-name"));
-        app.tree.drawn.menu.push((tr!("tree-plot-name").to_owned(), entry.rect));
-        if entry.clicked() {
-            match &under {
-                Some(keys) => plot_these_by(app, keys.clone(), Dimension::Channel),
-                None => plot_chosen_by(app, Dimension::Channel),
-            }
-            ui.close();
-        }
-        let entry = carbon::menu_item(ui, tr!("tree-same-name"));
-        app.tree.drawn.menu.push((tr!("tree-same-name").to_owned(), entry.rect));
-        if entry.clicked() {
-            match &under {
-                Some(keys) => plot_same_name_of(app, keys.clone()),
-                None => plot_same_name(app),
-            }
-            ui.close();
         }
     });
     app.tree.drawn.menu.push((title.to_owned(), item.rect));
     carbon::menu_divider(ui);
 }
 
-/// The channels a file root or an MDF group holds, as Select All takes them.
+/// The channels a file or a group of it holds, as Select All takes them.
 fn keys_of_made(app: &App, source: MadeOf) -> Vec<SeriesKey> {
+    let selectable = app.tree.selectable.iter().copied();
     match source {
-        MadeOf::File(file) => match keys_of_file_root(&app.tree.browser_nodes, file) {
-            Some(keys) => keys.into_iter().filter(|key| is_channel(app, *key)).collect(),
-            None => app.tree.selectable.iter().copied().filter(|k| k.file == file).collect(),
-        },
-        MadeOf::Group(file, group) => app
-            .tree
-            .selectable
-            .iter()
-            .copied()
-            .filter(|k| k.file == file && app.is_from(*k, MadeOf::Group(file, group)))
-            .collect(),
+        MadeOf::File(file) if app.tree.branch.find(list::file_root(file)).is_some() => {
+            channels_under(app, list::file_root(file))
+        }
+        MadeOf::File(file) => selectable.filter(|key| key.file == file).collect(),
+        MadeOf::Group(file, _) => {
+            selectable.filter(|key| key.file == file && app.is_from(*key, source)).collect()
+        }
         MadeOf::Series(key) => vec![key],
     }
 }
@@ -3230,6 +3112,7 @@ fn series_tooltip(
 mod tests {
     use super::*;
     use crate::app::App;
+    use crate::channels::By;
     use crate::figure::Dress;
     use crate::files::Status;
     use crate::layout::GroupMode;
@@ -3327,22 +3210,14 @@ mod tests {
             .drawn
             .menu
             .iter()
-            .find(|(name, _)| name == "each on its own")
+            .find(|(name, _)| name == "Each on Its Own")
             .map(|(_, rect)| rect.center())
-            .unwrap_or_else(|| panic!("each on its own: {:?}", app.tree.drawn.menu));
+            .unwrap_or_else(|| panic!("Each on Its Own: {:?}", app.tree.drawn.menu));
         click_at(ctx, app, inner);
-    }
-
-    fn open_every_group(app: &mut App) {
-        collect_group_ids(&app.tree.browser_nodes, &mut app.tree.open_groups);
-        for file in &app.files {
-            app.tree.expanded.insert(Node::File(file.id), true);
-        }
     }
 
     fn opened() -> (App, egui::Context) {
         let mut app = App::new();
-        app.tree.view.layout = Layout::List;
         let ctx = egui::Context::default();
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../testdata/generated/rpc3/many_channels.rsp");
@@ -3379,8 +3254,7 @@ mod tests {
     fn each_unit_is_one_plot_with_a_shared_axis() {
         let (mut app, ctx) = opened();
         let keys: Vec<_> = app.tree.listed.iter().copied().take(8).collect();
-        take_chosen(&mut app, keys, false);
-        plot_chosen_by(&mut app, Dimension::Unit);
+        plot_these_by(&mut app, keys, Dimension::Unit);
         frame(&ctx, &mut app);
         let groups: Vec<_> = app.pane.model.items.iter().filter(|i| i.is_group()).collect();
         assert!(!groups.is_empty());
@@ -3435,8 +3309,8 @@ mod tests {
         assert_eq!(app.tree.chosen.len(), 1);
         assert!(app.tree.chosen.contains(&b));
         assert_eq!(app.selection, Selection::Series(b));
-        assert_eq!(Dress::of(&app, b).lit, true);
-        assert_eq!(Dress::of(&app, a).lit, false);
+        assert!(Dress::of(&app, b).lit);
+        assert!(!Dress::of(&app, a).lit);
     }
 
     #[test]
@@ -3515,7 +3389,7 @@ mod tests {
 
     fn opened_files(paths: &[&str]) -> (App, egui::Context) {
         let mut app = App::new();
-        app.tree.view.layout = Layout::Tree;
+        app.tree.view.open(By::One(Dimension::File));
         let ctx = egui::Context::default();
         for path in paths {
             let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3529,7 +3403,7 @@ mod tests {
             frame(&ctx, &mut app);
             let ready =
                 app.files.iter().all(|f| matches!(f.status, Status::Ready | Status::Failed(_)));
-            if ready && !app.tree.browser_nodes.is_empty() {
+            if ready && !app.tree.branch.groups().is_empty() {
                 return (app, ctx);
             }
             assert!(start.elapsed() < Duration::from_secs(15), "the channel tree did not appear");
@@ -3540,11 +3414,10 @@ mod tests {
     #[test]
     fn select_all_on_a_file_root_takes_only_that_file() {
         let (mut app, _) = opened_files(&["hdf5/runs.h5", "hdf5/runs_latest.h5"]);
-        let roots: Vec<_> =
-            app.tree.browser_nodes.iter().filter_map(|node| node.row.file).collect();
+        let roots: Vec<_> = app.tree.branch.groups().iter().filter_map(|g| g.file).collect();
         assert!(roots.len() >= 2, "two file roots: {roots:?}");
         let first = roots[0];
-        let keys = keys_of_file_root(&app.tree.browser_nodes, first).expect("file root");
+        let keys = channels_under(&app, list::file_root(first));
         assert!(!keys.is_empty());
         assert!(keys.iter().all(|key| key.file == first));
         take_chosen(&mut app, keys.clone(), false);
@@ -3559,42 +3432,23 @@ mod tests {
     #[test]
     fn select_all_on_a_nested_file_stays_in_that_branch() {
         let (mut app, ctx) = opened_files(&["hdf5/runs.h5", "hdf5/runs_latest.h5"]);
-        app.tree.view.group_by = vec![Dimension::Unit, Dimension::File];
+        app.tree.view.group_by(&[Dimension::Unit, Dimension::File]);
         frame(&ctx, &mut app);
-        let mut nested = None;
-        for unit in &app.tree.browser_nodes {
-            for file in &unit.children {
-                if file.row.dimension == Some(Dimension::File) {
-                    nested = Some((unit, file));
-                    break;
-                }
-            }
-            if nested.is_some() {
-                break;
-            }
-        }
-        let (unit, file) = nested.expect("a file under a unit");
-        let id = channels::list::group_id(&file.row);
-        let keys = keys_under(&app.tree.browser_nodes, &id);
+        let units = app.tree.branch.groups();
+        let (unit, file) = units
+            .iter()
+            .find_map(|unit| Some((unit, unit.below.groups().first()?)))
+            .expect("a file under a unit");
+        let keys = channels_under(&app, file.id);
         assert!(!keys.is_empty());
-        let under_unit = channels::list::visible_keys(std::slice::from_ref(unit));
-        assert!(keys.iter().all(|key| under_unit.contains(key)));
-        if let Some(file_id) = file.row.file {
-            let elsewhere: Vec<_> = app
-                .tree
-                .browser_nodes
-                .iter()
-                .filter(|node| {
-                    channels::list::group_id(&node.row) != channels::list::group_id(&unit.row)
-                })
-                .flat_map(|node| channels::list::visible_keys(std::slice::from_ref(node)))
-                .filter(|key| key.file == file_id)
-                .collect();
-            assert!(
-                elsewhere.iter().all(|key| !keys.contains(key)),
-                "the nested file took leaves from another unit: {elsewhere:?}"
-            );
-        }
+        let under_unit = unit.below.keys();
+        assert!(keys.iter().all(|key| under_unit.contains(key) && Some(key.file) == file.file));
+        let others = units.iter().filter(|other| other.id != unit.id);
+        let elsewhere: Vec<_> = others.flat_map(|other| other.below.keys()).collect();
+        assert!(
+            elsewhere.iter().all(|key| !keys.contains(key)),
+            "the nested file took leaves from another unit: {elsewhere:?}"
+        );
         take_chosen(&mut app, keys.clone(), false);
         assert_eq!(app.tree.chosen.len(), keys.len());
     }
@@ -3602,19 +3456,14 @@ mod tests {
     #[test]
     fn a_click_on_a_nested_file_marks_only_that_node() {
         let (mut app, ctx) = opened_files(&["hdf5/runs.h5", "hdf5/runs_latest.h5"]);
-        app.tree.view.group_by = vec![Dimension::Unit, Dimension::File];
+        app.tree.view.group_by(&[Dimension::Unit, Dimension::File]);
         frame(&ctx, &mut app);
-        open_every_group(&mut app);
+        expand_all(&mut app);
         frame(&ctx, &mut app);
         frame(&ctx, &mut app);
-        let mut same_file = Vec::new();
-        for unit in &app.tree.browser_nodes {
-            for file in &unit.children {
-                if file.row.dimension == Some(Dimension::File) {
-                    same_file.push((channels::list::group_id(&file.row), file.row.file));
-                }
-            }
-        }
+        let units = app.tree.branch.groups().iter();
+        let same_file: Vec<_> =
+            units.flat_map(|unit| unit.below.groups()).map(|file| (file.id, file.file)).collect();
         let (first_id, file_id) = same_file
             .iter()
             .find(|(id, file)| {
@@ -3626,7 +3475,7 @@ mod tests {
         let other_id = same_file
             .iter()
             .find(|(id, file)| *file == file_id && id != &first_id)
-            .map(|(id, _)| id.clone())
+            .map(|(id, _)| *id)
             .expect("the other nested file");
         let rect = app
             .tree
@@ -3637,8 +3486,8 @@ mod tests {
             .map(|(_, rect)| *rect)
             .unwrap_or_else(|| panic!("nested file {first_id}: {:?}", app.tree.drawn.dims));
         click_at(&ctx, &mut app, rect.center());
-        assert_eq!(app.tree.marked_group.as_deref(), Some(first_id.as_str()));
-        assert_ne!(app.tree.marked_group.as_deref(), Some(other_id.as_str()));
+        assert_eq!(app.tree.marked_group, Some(first_id));
+        assert_ne!(app.tree.marked_group, Some(other_id));
         if let Some(file) = file_id {
             assert_eq!(app.selection, Selection::File(file));
         }
@@ -3647,19 +3496,16 @@ mod tests {
     #[test]
     fn a_click_on_a_unit_marks_only_that_node() {
         let (mut app, ctx) = opened_files(&["hdf5/runs.h5", "hdf5/runs_latest.h5"]);
-        app.tree.view.group_by = vec![Dimension::File, Dimension::Unit];
+        app.tree.view.group_by(&[Dimension::File, Dimension::Unit]);
         frame(&ctx, &mut app);
-        open_every_group(&mut app);
+        expand_all(&mut app);
         frame(&ctx, &mut app);
         frame(&ctx, &mut app);
-        let mut units = Vec::new();
-        for file in &app.tree.browser_nodes {
-            for unit in &file.children {
-                if unit.row.dimension == Some(Dimension::Unit) {
-                    units.push((channels::list::group_id(&unit.row), unit.row.raw_name.clone()));
-                }
-            }
-        }
+        let files = app.tree.branch.groups().iter();
+        let units: Vec<_> = files
+            .flat_map(|file| file.below.groups())
+            .map(|unit| (unit.id, unit.name.clone()))
+            .collect();
         let (first_id, name) = units
             .iter()
             .find(|(id, name)| {
@@ -3670,7 +3516,7 @@ mod tests {
         let other_id = units
             .iter()
             .find(|(id, other_name)| other_name == &name && id != &first_id)
-            .map(|(id, _)| id.clone())
+            .map(|(id, _)| *id)
             .expect("the other unit");
         let rect = app
             .tree
@@ -3681,8 +3527,8 @@ mod tests {
             .map(|(_, rect)| *rect)
             .unwrap_or_else(|| panic!("unit {first_id}: {:?}", app.tree.drawn.dims));
         click_at(&ctx, &mut app, rect.center());
-        assert_eq!(app.tree.marked_group.as_deref(), Some(first_id.as_str()));
-        assert_ne!(app.tree.marked_group.as_deref(), Some(other_id.as_str()));
+        assert_eq!(app.tree.marked_group, Some(first_id));
+        assert_ne!(app.tree.marked_group, Some(other_id));
     }
 
     #[test]
@@ -3690,7 +3536,7 @@ mod tests {
         let (mut app, ctx) = opened_files(&["hdf5/runs.h5"]);
         frame(&ctx, &mut app);
         let file = app.files[0].id;
-        let keys = keys_of_file_root(&app.tree.browser_nodes, file).expect("file root");
+        let keys = app.tree.branch.find(list::file_root(file)).expect("file root").below.keys();
         assert!(!keys.is_empty());
         assert!(app.tree.chosen.is_empty());
         let rect = app
@@ -3713,19 +3559,13 @@ mod tests {
     #[test]
     fn plot_from_a_unit_node_draws_its_channels_without_select_all() {
         let (mut app, ctx) = opened_files(&["hdf5/runs.h5"]);
-        app.tree.view.group_by = vec![Dimension::Unit];
+        app.tree.view.open(By::One(Dimension::Unit));
         frame(&ctx, &mut app);
-        open_every_group(&mut app);
+        expand_all(&mut app);
         frame(&ctx, &mut app);
         frame(&ctx, &mut app);
-        let unit = app
-            .tree
-            .browser_nodes
-            .iter()
-            .find(|node| node.row.dimension == Some(Dimension::Unit))
-            .expect("a unit");
-        let id = channels::list::group_id(&unit.row);
-        let keys = keys_under(&app.tree.browser_nodes, &id);
+        let unit = app.tree.branch.groups().first().expect("a unit");
+        let (id, keys) = (unit.id, unit.below.keys());
         assert!(!keys.is_empty());
         assert!(app.tree.chosen.is_empty());
         let rect = app

@@ -191,15 +191,7 @@ impl App {
             Act::Move(id, to) => pages.move_page(id, to),
             Act::Link(id, yes) => self.analysis.link(id, yes),
             Act::Put(what, page, place) => {
-                let keys = match what {
-                    Dragged::Series(key)
-                        if self.tree.drag_keys.len() > 1 && self.tree.drag_keys.contains(&key) =>
-                    {
-                        self.tree.drag_keys.clone()
-                    }
-                    Dragged::Series(key) => vec![key],
-                    _ => Vec::new(),
-                };
+                let keys = self.tree.dropped(what);
                 if !keys.is_empty() {
                     let mut axis_place = place;
                     for key in keys {
@@ -234,13 +226,7 @@ impl App {
                             Err(why) => self.notify(why.says(Holds::Plots), false),
                         }
                     }
-                    self.tree.drag_keys.clear();
                     return;
-                }
-                if let Dragged::Series(key) = what {
-                    if !self.drawable(key) {
-                        return;
-                    }
                 }
                 let made = match place {
                     Place::Join(onto)

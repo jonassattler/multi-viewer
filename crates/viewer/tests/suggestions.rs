@@ -115,7 +115,8 @@ impl Rig {
     }
 
     fn field(&mut self) {
-        let at = self.app.tree.drawn.head.unwrap().center();
+        // Before the text, and not on what clears it or what it is sought in.
+        let at = self.app.tree.drawn.head.unwrap().left_center() + Vec2::new(60.0, 0.0);
         self.click(at);
     }
 
@@ -237,7 +238,7 @@ fn a_group_or_a_file_is_what_the_list_is_limited_to_until_its_tag_is_taken_off()
     assert_eq!(rig.listed().len(), 4);
 
     rig.app.tree.search.clear();
-    rig.app.tree.view.set_search_dimension(multi_viewer::channels::Dimension::File);
+    rig.app.tree.view.search = Some(multi_viewer::channels::Dimension::File);
     rig.settle();
     rig.field();
     rig.write("b.h");

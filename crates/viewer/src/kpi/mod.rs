@@ -169,34 +169,16 @@ impl App {
             Act::Rename(id, name) => self.kpi.pages.rename(id, &name),
             Act::Move(id, to) => self.kpi.pages.move_page(id, to),
             Act::Put(what, page, place) => {
-                let keys = match what {
-                    Dragged::Series(key)
-                        if self.tree.drag_keys.len() > 1 && self.tree.drag_keys.contains(&key) =>
-                    {
-                        self.tree.drag_keys.clone()
+                let keys = self.tree.dropped(what);
+                let one = if keys.is_empty() { Some(what) } else { None };
+                for what in keys.into_iter().map(Dragged::Series).chain(one) {
+                    let done = match self.refuses(what, place) {
+                        Some(why) => Err(why),
+                        None => self.kpi.put(what, page, place, room),
+                    };
+                    if let Err(why) = done {
+                        self.notify(why.says(Holds::Tables), false);
                     }
-                    _ => Vec::new(),
-                };
-                if !keys.is_empty() {
-                    for key in keys {
-                        let one = Dragged::Series(key);
-                        let done = match self.refuses(one, place) {
-                            Some(why) => Err(why),
-                            None => self.kpi.put(one, page, place, room),
-                        };
-                        if let Err(why) = done {
-                            self.notify(why.says(Holds::Tables), false);
-                        }
-                    }
-                    self.tree.drag_keys.clear();
-                    return;
-                }
-                let done = match self.refuses(what, place) {
-                    Some(why) => Err(why),
-                    None => self.kpi.put(what, page, place, room),
-                };
-                if let Err(why) = done {
-                    self.notify(why.says(Holds::Tables), false);
                 }
             }
             Act::Order(id, to) => self.kpi.pages.reorder(id, to),

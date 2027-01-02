@@ -61,6 +61,10 @@ marks are straight, as in English.
 | tool, knowledge base (AI) | Werkzeug, Wissensbasis |
 | Options, Controls, Theme | Optionen, Steuerung, Design |
 | tab | Registerkarte |
+| Tabs, those that split the list of channels | Reiter |
+| left panel | Seitenleiste |
+| Open Files | Geöffnete Dateien |
+| Files, Groups, Units, Channels | Dateien, Gruppen, Einheiten, Kanäle |
 | Fit | Einpassen |
 | Discard, Apply, Cancel, Close | Verwerfen, Übernehmen, Abbrechen, Schließen |
 | undo, redo | rückgängig machen, wiederherstellen |

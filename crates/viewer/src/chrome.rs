@@ -336,6 +336,9 @@ impl Default for RecentGeom {
     }
 }
 
+/// What a menu keeps to the edge of the window, its own padding with it.
+const MENU_EDGE: f32 = 8.0;
+
 fn options_menu(ui: &mut Ui, app: &mut App) {
     let mut s = app.settings.clone();
     let starts = app
@@ -353,13 +356,16 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     let mut open_advanced = false;
     let mut open_about = false;
     let mut open_plots = false;
+    let mut open_left_panel = false;
     let mut open_tables = false;
     let mut open_locale = false;
     let align = &mut app.pane.align_starts;
     let response = carbon::header_item(ui, tr!("chrome-options"), true);
     // Where this menu's own widgets were drawn: the self-test clicks by these.
     let mut last = Last { options: Some(response.rect), ..Default::default() };
-    carbon::menu(&response).show(|ui| {
+    // In a low window it is scrolled.
+    let most = ui.ctx().content_rect().bottom() - response.rect.bottom() - 2.0 * MENU_EDGE;
+    let menu = |ui: &mut Ui| {
         ui.set_min_width(260.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         carbon::menu_heading(ui, tr!("chrome-theme"));
@@ -387,6 +393,13 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         last.locale_item = Some(locale_item.rect);
         open_locale = locale_item.clicked();
         if open_locale {
+            ui.close();
+        }
+        let left_item =
+            carbon::menu_item(ui, tr!("chrome-left-panel")).hint(tr!("chrome-left-panel.hint"));
+        last.left_panel_item = Some(left_item.rect);
+        open_left_panel = left_item.clicked();
+        if open_left_panel {
             ui.close();
         }
         let plots_item = carbon::menu_item(ui, tr!("chrome-plot-settings"))
@@ -468,6 +481,11 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
         if open_about {
             ui.close();
         }
+    };
+    carbon::menu(&response).show(|ui| {
+        // egui has a menu no taller than 400 by itself.
+        ui.set_max_height(most);
+        egui::ScrollArea::vertical().show(ui, menu);
     });
     if s != app.settings {
         app.set_settings(s);
@@ -485,6 +503,9 @@ fn options_menu(ui: &mut Ui, app: &mut App) {
     }
     if open_tables {
         app.table_settings_draft = Some(app.settings.relative_percent);
+    }
+    if open_left_panel {
+        app.left_panel_draft = Some(app.settings.left_panel);
     }
     if open_plots {
         app.plot_settings_draft = Some(plot_settings::Draft::new(&app.settings));
@@ -529,6 +550,8 @@ pub struct Last {
     /// The "Language & Formatting" item, and the dialog it opens.
     pub locale_item: Option<egui::Rect>,
     pub locale: Option<crate::locale_settings::Geom>,
+    pub left_panel_item: Option<egui::Rect>,
+    pub left_panel_settings: Option<crate::left_panel_settings::Geom>,
     /// The "Plot Settings" item, and the dialog it opens.
     pub plot_settings_item: Option<egui::Rect>,
     pub plot_settings: Option<plot_settings::Geom>,
@@ -573,6 +596,8 @@ impl Default for Last {
             drop: None,
             locale_item: None,
             locale: None,
+            left_panel_item: None,
+            left_panel_settings: None,
             plot_settings_item: None,
             plot_settings: None,
             table_settings_item: None,

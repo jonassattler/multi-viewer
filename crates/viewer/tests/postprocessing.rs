@@ -12,6 +12,7 @@ use egui::{Pos2, RawInput, Rect, Vec2};
 use multi_viewer::ai::{label, AiSettings};
 use multi_viewer::app::{Action, App, LineColour, Selection, SeriesData, Transform};
 use multi_viewer::carbon;
+use multi_viewer::channels::{By, Dimension};
 use multi_viewer::export::{Board, Look, Studio};
 use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::geo::{guess::guess, Kind};
@@ -72,6 +73,7 @@ impl Rig {
             std::fs::write(folder.join(placed(name)), text).unwrap();
         }
         let mut app = App::new();
+        app.tree.view.open(By::One(Dimension::File));
         let post =
             PostSettings { python, folder: folder.display().to_string(), ..Default::default() };
         // Nor is anything read that the AI wrote for the person at this computer.
@@ -2842,7 +2844,7 @@ fn grouped_by_channel_scripts_stay_under_the_focused_series() {
     let [one_a, two_a, one_b] =
         [(one, "a"), (two, "a"), (one, "b")].map(|(file, name)| group(&rig, file, name));
     let _ = (one_a, two_a, one_b, one, two);
-    rig.app.tree.view.group_by = vec![multi_viewer::channels::Dimension::Channel];
+    rig.app.tree.view.open(By::One(Dimension::Channel));
     rig.app.tree.open_groups.clear();
     rig.app.tree.search = "speed".into();
     rig.settle();

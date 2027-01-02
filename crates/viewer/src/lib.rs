@@ -48,6 +48,7 @@ pub mod i18n;
 pub mod inspector;
 pub mod kpi;
 pub mod layout;
+pub mod left_panel_settings;
 pub mod lettering;
 pub mod locale_settings;
 pub mod names;

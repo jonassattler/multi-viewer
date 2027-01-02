@@ -1,496 +1,375 @@
-//! The chrome of the channel browser: file bar, search tools, list or tree, tabs, dimensions
-//! and filter chips.
+//! What is over the list of channels: the files that are open, what the search looks at, and below it
+//! what the channels are arranged by ([`arrange`]) and which of them are left out.
 
-use egui::{Color32, Rect, Sense, Ui, Vec2};
+use egui::{pos2, vec2, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::app::App;
-use crate::carbon::{self, Hint, Icon, Size};
-use crate::channels::{Dimension, FilterChipKind, Layout};
+use crate::carbon::{self, Hint, Icon};
+use crate::channels::{By, Dimension, FilterChipKind};
 use crate::files::FileId;
 use crate::names::Name;
 use crate::tr;
 
+use super::arrange::{self, Which, FIELD_H, PILL_H};
 use super::{MARGIN, ROW_H};
 
-/// Height of the controls under the search: none of them is taller than that field.
-const CTRL_H: f32 = 24.0;
+/// How many of the open files are in sight at once, and how many rows of tags.
+const FILES_IN_SIGHT: f32 = 4.0;
+const TAGS_IN_SIGHT: f32 = 5.0;
+/// More values than these nobody looks through: the search finds the others.
+const MOST_TAGS: usize = 500;
+/// Between what is arranged below one another, and between two tags.
+const GAP: f32 = 8.0;
 
-/// Compact rows of the open files, above the search.
-pub fn file_bar(ui: &mut Ui, app: &mut App) {
-    if app.files.is_empty() {
+/// The files that are open, over the search: on a ground of their own, which is as wide as the panel,
+/// with what they are over them, which folds them away, and a line under them.
+pub fn open_files(ui: &mut Ui, app: &mut App) {
+    if app.files.is_empty() || !app.settings.left_panel.open_files {
         return;
     }
+    let t = carbon::of(ui);
     let files: Vec<(FileId, usize)> = app
         .files
         .iter()
-        .map(|file| {
-            let total = file.dataset.as_ref().map_or(0, |d| d.series.len());
-            (file.id, total)
-        })
+        .map(|file| (file.id, file.dataset.as_ref().map_or(0, |ds| ds.series.len())))
         .collect();
-    let most = (files.len() as f32 * ROW_H).min(ROW_H * 4.0);
-    egui::ScrollArea::vertical().max_height(most).id_salt("file bar").show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for (id, total) in files {
-            let size = Vec2::new(ui.available_width(), ROW_H);
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            let response = ui.interact(rect, ui.scope_id().with(("file bar", id)), Sense::click());
-            super::file_row_as(ui, app, rect, (&response, false), id, total, total, true, true);
-        }
+    let folded = app.tree.files_folded;
+    let most = if folded { 0.0 } else { (files.len() as f32).min(FILES_IN_SIGHT) * ROW_H };
+    let top = ui.cursor().top();
+    let below = if folded { 0.0 } else { most + GAP };
+    let size = vec2(ui.available_width(), FIELD_H + below);
+    let all = Rect::from_min_size(pos2(ui.max_rect().left(), top), size);
+    let ground = all.expand2(vec2(MARGIN, 0.0));
+    ui.painter().rect_filled(ground, 0.0, t.layer_01);
+    let head = ui.interact(
+        ground.with_max_y(top + FIELD_H),
+        ui.scope_id().with("open files head"),
+        Sense::click(),
+    );
+    if head.clicked() {
+        app.tree.files_folded = !folded;
+        ui.ctx().request_repaint();
+    }
+    head.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, true, !folded, tr!("tree-open"))
     });
-    ui.add_space(4.0);
-}
-
-/// The exclusive channel / file / unit switches, at the right of the search field.
-pub fn search_tools(ui: &mut Ui, app: &mut App, head: Rect) {
-    let t = carbon::of(ui);
-    let side = super::SEARCH_ICON;
-    let gap = 2.0;
-    let y = head.center().y - side / 2.0;
-    let right = head.right() - MARGIN;
-    let at = |i: f32| {
-        Rect::from_min_size(egui::pos2(right - side - i * (side + gap), y), Vec2::splat(side))
-    };
-    let spots = [at(0.0), at(1.0), at(2.0)];
-    let group = Rect::from_min_max(
-        egui::pos2(spots[2].left() - 2.0, y - 2.0),
-        egui::pos2(spots[0].right() + 2.0, y + side + 2.0),
-    );
-    ui.painter().rect_filled(group, 2.0, t.layer_01);
-    let draw = |ui: &mut Ui, rect: Rect, id: &str, icon: Icon, on: bool, hint: &str| {
-        let id = ui.scope_id().with(("search tool", id));
-        let response = ui.interact(rect, id, Sense::click()).hint(hint);
-        let fill = if on {
-            t.layer_selected_inverse
-        } else if response.hovered() {
-            t.background_hover
-        } else {
-            t.field_02
-        };
-        let ink = if on { t.text_inverse } else { t.text_primary };
-        ui.painter().rect_filled(rect, 0.0, fill);
-        carbon::paint_icon(ui.painter(), rect.shrink(2.0), icon, ink);
-        response
-    };
-    let unit = app.tree.view.search.unit;
-    let file = app.tree.view.search.file;
-    let channel = app.tree.view.search.channel;
-    if draw(ui, spots[0], "D", Icon::SearchFolder, file, tr!("tree-search-file")).clicked() {
-        if file {
-            app.tree.view.clear_search_dimension();
-        } else {
-            app.tree.view.set_search_dimension(Dimension::File);
-        }
+    if head.hovered() {
+        ui.painter().rect_filled(head.rect, 0.0, t.layer_hover_01);
     }
-    if draw(ui, spots[1], "U", Icon::SearchUnit, unit, tr!("tree-search-unit")).clicked() {
-        if unit {
-            app.tree.view.clear_search_dimension();
-        } else {
-            app.tree.view.set_search_dimension(Dimension::Unit);
-        }
+    let line = Stroke::new(1.0, t.border_subtle_01);
+    ui.painter().hline(ground.x_range(), ground.bottom() - 0.5, line);
+    app.tree.drawn.open_files = Some(ground);
+    app.tree.drawn.open_files_head = Some(head.rect);
+    if head.has_focus() {
+        carbon::focus_ring(ui.painter(), t, head.rect, false);
     }
-    if draw(ui, spots[2], "K", Icon::SearchChannel, channel, tr!("tree-search-channel")).clicked() {
-        if channel {
-            app.tree.view.clear_search_dimension();
-        } else {
-            app.tree.view.set_search_dimension(Dimension::Channel);
-        }
-    }
-}
 
-/// List or tree, and which dimension the tabs are of.
-pub fn layout_row(ui: &mut Ui, app: &mut App) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        layout_button(ui, app, Layout::List, tr!("tree-layout-list"));
-        layout_button(ui, app, Layout::Tree, tr!("tree-layout-tree"));
-        ui.add_space(4.0);
-        // A list has nothing to close.
-        let folds = app.tree.view.layout == Layout::Tree;
-        let collapse = ui
-            .add_enabled_ui(folds, |ui| carbon::icon_button(ui, Icon::CollapseAll, CTRL_H))
-            .inner
-            .hint(tr!("tree-collapse-all"));
-        app.tree.drawn.collapse_all = Some(collapse.rect);
-        if folds && collapse.clicked() {
-            super::collapse_all(app);
-        }
-        ui.add_space(4.0);
-        let value = match app.tree.view.tab_dimension {
-            None => tr!("tree-tabs-none"),
-            Some(d) => dim_label(d),
-        };
-        let wide = ui.available_width().max(0.0);
-        carbon::Dropdown::new("tab dimension", titled(tr!("tree-tabs"), &value))
-            .width(wide)
-            .height(CTRL_H)
-            .show(ui, |ui| {
-                if carbon::option(ui, &mut app.tree.view.tab_dimension, None, tr!("tree-tabs-none"))
-                    .clicked()
-                {
-                    app.tree.view.tab_selection.clear();
-                }
-                for d in Dimension::ALL {
-                    if carbon::option(ui, &mut app.tree.view.tab_dimension, Some(d), dim_label(d))
-                        .clicked()
-                    {
-                        app.tree.view.tab_selection.clear();
-                    }
-                }
-            });
-    });
-}
-
-fn layout_button(ui: &mut Ui, app: &mut App, layout: Layout, text: &str) {
-    let on = app.tree.view.layout == layout;
-    let button = if on { carbon::Button::secondary(text) } else { carbon::Button::ghost(text) };
-    if ui.add(button.size(Size::Xs)).clicked() && !on {
-        app.tree.view.layout = layout;
-    }
-}
-
-/// Group, colour and sort, each a cascade of dimensions.
-pub fn dim_picks(ui: &mut Ui, app: &mut App) {
-    two_cols(
-        ui,
-        |ui| {
-            pick(ui, "group dimension", tr!("tree-group"), &mut app.tree.view.group_by);
-        },
-        |ui| {
-            pick(ui, "colour dimension", tr!("tree-colour"), &mut app.tree.view.color_by);
-        },
-    );
-    two_cols(
-        ui,
-        |ui| {
-            pick_sort(ui, &mut app.tree.view.sort_by, &mut app.tree.view.sort_desc);
-        },
-        |ui| {
-            let old_file = app.tree.filters.file.is_some() || app.tree.filters.group.is_some();
-            if old_file {
-                if ui
-                    .add(
-                        carbon::Button::ghost(tr!("tree-all-files"))
-                            .size(Size::Xs)
-                            .width(ui.available_width()),
-                    )
-                    .clicked()
-                {
-                    app.tree.filters.file = None;
-                    app.tree.filters.group = None;
-                }
-            }
-        },
-    );
-    if !app.tree.view.filter.is_empty()
-        && ui
-            .add(
-                carbon::Button::ghost(tr!("tree-filter-reset"))
-                    .size(Size::Xs)
-                    .width(ui.available_width()),
-            )
-            .clicked()
-    {
-        app.tree.view.filter.clear();
-    }
-}
-
-fn two_cols(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
-    let gap = 4.0;
-    let wide = ((ui.available_width() - gap) / 2.0).max(0.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui_with_layout(
-            Vec2::new(wide, CTRL_H),
-            egui::Layout::left_to_right(egui::Align::Center),
-            left,
-        );
-        ui.add_space(gap);
-        ui.allocate_ui_with_layout(
-            Vec2::new(wide, CTRL_H),
-            egui::Layout::left_to_right(egui::Align::Center),
-            right,
-        );
-    });
-}
-
-fn titled(title: &str, value: &str) -> egui::WidgetText {
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        title,
-        0.0,
-        egui::TextFormat {
-            font_id: carbon::semibold(carbon::BODY),
-            color: Color32::PLACEHOLDER,
-            ..Default::default()
-        },
-    );
-    job.append(
-        &format!(": {value}"),
-        0.0,
-        egui::TextFormat {
-            font_id: carbon::sans(carbon::BODY),
-            color: Color32::PLACEHOLDER,
-            ..Default::default()
-        },
-    );
-    job.into()
-}
-
-fn pick(ui: &mut Ui, id: &str, label: &str, path: &mut Vec<Dimension>) {
-    let value = if path.is_empty() {
-        tr!("tree-tabs-none").to_owned()
+    let (head, rows) = all.split_top_bottom_at_y(all.top() + FIELD_H);
+    let font = carbon::semibold(carbon::BODY);
+    let title = ui.painter().layout_no_wrap(tr!("tree-open").to_owned(), font, t.text_primary);
+    carbon::paint_centred(ui.painter(), head.left(), head.center().y, title, 0.0, t.text_primary);
+    let chevron = pos2(head.right() - 8.0, head.center().y);
+    let turned = if folded { 0.0 } else { std::f32::consts::PI };
+    carbon::paint_chevron(ui.painter(), chevron, turned, t.icon_primary);
+    if folded {
+        // How many there are, for none to be forgotten.
+        let font = carbon::mono(carbon::LABEL);
+        let count = ui.painter().layout_no_wrap(files.len().to_string(), font, t.text_secondary);
+        let left = chevron.x - 16.0 - count.size().x;
+        carbon::paint_centred(ui.painter(), left, head.center().y, count, 0.0, t.text_secondary);
     } else {
-        path.iter().map(|d| dim_label(*d)).collect::<Vec<_>>().join(" / ")
-    };
-    let wide = ui.available_width().max(0.0);
-    let open_id = ui.scope_id().with((id, "cascade"));
-    let mut drew = false;
-    carbon::Dropdown::new(id, titled(label, &value))
-        .width(wide)
-        .height(CTRL_H)
-        .several()
-        .list(Vec2::new(wide.max(176.0), 280.0))
-        .show(ui, |ui| {
-            drew = true;
-            let mut open_path: Vec<Dimension> =
-                ui.data(|d| d.get_temp(open_id)).unwrap_or_default();
-            if cascade_row(ui, tr!("tree-tabs-none"), 0, path.is_empty(), false, false).0 {
-                path.clear();
-                open_path.clear();
-                ui.close();
+        let rows = rows.with_max_y(rows.bottom() - GAP);
+        let ui_of_rows =
+            &mut ui.new_child(egui::UiBuilder::new().max_rect(rows).id_salt("open files"));
+        carbon::on_layer(ui_of_rows);
+        let area = egui::ScrollArea::vertical().max_height(most).auto_shrink(false);
+        ui_of_rows.spacing_mut().item_spacing.y = 0.0;
+        area.show_rows(ui_of_rows, ROW_H, files.len(), |ui, sight| {
+            for &(id, total) in &files[sight] {
+                let size = Vec2::new(ui.available_width(), ROW_H);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let id_of_row = ui.scope_id().with(("open file", id));
+                let response = ui.interact(rect, id_of_row, Sense::click());
+                super::file_row_as(ui, app, rect, (&response, false), id, total, total, true, true);
             }
-            cascade_level(ui, path, &mut open_path, &[], 0);
-            ui.data_mut(|d| d.insert_temp(open_id, open_path));
         });
-    if !drew {
-        ui.data_mut(|d| d.remove_temp::<Vec<Dimension>>(open_id));
     }
+    let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
+    ui.advance_cursor_after_rect(all);
+    ui.add_space(GAP);
+    ui.spacing_mut().item_spacing.y = gap;
 }
 
-/// Sort by the same cascade, then ascending or descending under a line.
-fn pick_sort(ui: &mut Ui, path: &mut Vec<Dimension>, descending: &mut bool) {
-    let value = if path.is_empty() {
-        tr!("tree-tabs-none").to_owned()
-    } else {
-        path.iter().map(|d| dim_label(*d)).collect::<Vec<_>>().join(" / ")
-    };
-    let wide = ui.available_width().max(0.0);
-    let open_id = ui.scope_id().with(("sort dimension", "cascade"));
-    let mut drew = false;
-    carbon::Dropdown::new("sort dimension", titled(tr!("tree-sort-by"), &value))
-        .width(wide)
-        .height(CTRL_H)
-        .several()
-        .list(Vec2::new(wide.max(176.0), 320.0))
-        .show(ui, |ui| {
-            drew = true;
-            let mut open_path: Vec<Dimension> =
-                ui.data(|d| d.get_temp(open_id)).unwrap_or_default();
-            if cascade_row(ui, tr!("tree-tabs-none"), 0, path.is_empty(), false, false).0 {
-                path.clear();
-                open_path.clear();
-                ui.close();
-            }
-            cascade_level(ui, path, &mut open_path, &[], 0);
-            sort_divider(ui);
-            if cascade_row(ui, tr!("tree-sort-asc"), 0, !*descending, false, false).0 {
-                *descending = false;
-            }
-            if cascade_row(ui, tr!("tree-sort-desc"), 0, *descending, false, false).0 {
-                *descending = true;
-            }
-            ui.data_mut(|d| d.insert_temp(open_id, open_path));
-        });
-    if !drew {
-        ui.data_mut(|d| d.remove_temp::<Vec<Dimension>>(open_id));
-    }
+/// How much of the search's row, which is so wide, the buttons in it take. In a narrow panel they are
+/// no wider than the text needs them to be.
+pub fn scopes_width(app: &App, room: f32) -> f32 {
+    const FOR_TEXT: f32 = 104.0;
+    let n = Dimension::there(app.tree.view.has_groups).len() as f32;
+    (room - FOR_TEXT).clamp(n * 24.0, n * carbon::HEAD_H).floor()
 }
 
-fn sort_divider(ui: &mut Ui) {
-    let height = 9.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-    let stroke = egui::Stroke::new(1.0, carbon::of(ui).border_subtle_01);
-    ui.painter().hline(rect.x_range(), rect.center().y, stroke);
-}
-
-fn cascade_level(
-    ui: &mut Ui,
-    path: &mut Vec<Dimension>,
-    open_path: &mut Vec<Dimension>,
-    prefix: &[Dimension],
-    depth: usize,
-) {
-    for dimension in crate::channels::ViewSpec::remaining(prefix) {
-        let mut next = prefix.to_vec();
-        next.push(dimension);
-        let can_more = !crate::channels::ViewSpec::remaining(&next).is_empty();
-        let expanded = open_path.starts_with(&next);
-        let selected = path.as_slice() == next.as_slice();
-        let (picked, more) =
-            cascade_row(ui, dim_label(dimension), depth, selected, can_more, expanded);
-        if picked {
-            *path = next;
-            open_path.clear();
-            ui.close();
-            return;
-        }
-        if more {
-            *open_path = next.clone();
-        }
-        if (expanded || more) && can_more {
-            cascade_level(ui, path, open_path, &next, depth + 1);
-        }
-    }
-}
-
-/// One entry of a cascade: the name applies that path, the arrow opens what is still unused.
-fn cascade_row(
-    ui: &mut Ui,
-    text: &str,
-    depth: usize,
-    selected: bool,
-    can_more: bool,
-    expanded: bool,
-) -> (bool, bool) {
+/// What the search looks at, in the last part of its row: one of them, or with none on all of them.
+pub fn scopes(ui: &mut Ui, app: &mut App, all: Rect) {
     let t = carbon::of(ui);
-    let height = ui.spacing().interact_size.y;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-    let more = Rect::from_min_max(egui::pos2(rect.right() - 24.0, rect.top()), rect.right_bottom());
-    let name = if can_more {
-        Rect::from_min_max(rect.min, egui::pos2(more.left(), rect.bottom()))
-    } else {
-        rect
-    };
-    let id = ui.scope_id().with(("cascade", depth, text, can_more));
-    let name_response = ui.interact(name, id.with("name"), Sense::click());
-    let more_response = can_more.then(|| ui.interact(more, id.with("more"), Sense::click()));
-    if ui.is_rect_visible(rect) {
-        let hot = name_response.hovered() || more_response.as_ref().is_some_and(|r| r.hovered());
-        let fill = match (selected, hot) {
-            (true, true) => t.layer_selected_hover_01,
-            (true, false) => t.layer_selected_01,
-            (false, true) => t.layer_hover_01,
-            (false, false) => egui::Color32::TRANSPARENT,
+    let (there, scope) = (Dimension::there(app.tree.view.has_groups), app.tree.view.scope());
+    let size = vec2(all.width() / there.len() as f32, all.height());
+    for (i, dimension) in there.into_iter().enumerate() {
+        let min = pos2(all.left() + i as f32 * size.x, all.top());
+        let rect = Rect::from_min_size(min, size);
+        let on = scope == Some(dimension);
+        let (name, hint) = match dimension {
+            Dimension::File => (tr!("tree-search-files"), tr!("tree-search-files.hint")),
+            Dimension::Group => (tr!("tree-search-groups"), tr!("tree-search-groups.hint")),
+            Dimension::Unit => (tr!("tree-search-units"), tr!("tree-search-units.hint")),
+            Dimension::Channel => (tr!("tree-search-channels"), tr!("tree-search-channels.hint")),
         };
-        ui.painter().rect_filled(rect, 0.0, fill);
-        let ink = if selected || hot { t.text_primary } else { t.text_secondary };
-        ui.painter().text(
-            egui::pos2(rect.left() + 8.0 + depth as f32 * 12.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            text,
-            carbon::sans(carbon::LABEL),
-            ink,
-        );
-        if can_more {
-            let turn = if expanded { 0.0 } else { -std::f32::consts::FRAC_PI_2 };
-            carbon::paint_caret(ui.painter(), more.center(), turn, t.icon_primary);
+        let look = (arrange::icon(dimension), arrange::tag(dimension, t));
+        let id = ui.scope_id().with(("search in", dimension));
+        let button = carbon::hued_button_at(ui, rect, id, look, on, name);
+        app.tree.drawn.scopes.push((dimension, rect));
+        if button.clicked() {
+            app.tree.view.search = Some(dimension).filter(|_| !on);
+            ui.ctx().request_repaint();
         }
+        button.hint(format!("{name}\n{hint}"));
     }
-    (name_response.clicked(), more_response.is_some_and(|r| r.clicked()))
+    // The line of the field goes on under them.
+    carbon::underline(ui, all);
 }
 
-/// Tabs of the chosen dimension, wrapping, at most five rows.
-pub fn tabs(ui: &mut Ui, app: &mut App) {
-    if app.tree.view.tab_dimension.is_none() || app.tree.tabs.is_empty() {
+/// The row under the search: what the channels are sorted by, of what there are tabs, and the button
+/// that closes all groups, or opens them. Below it what these two need besides.
+pub fn arranges(ui: &mut Ui, app: &mut App) {
+    const APART: f32 = 4.0;
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    let (was, groups) = (app.tree.view.by, app.tree.view.has_groups);
+    let (by, drawn) = (&mut app.tree.view.by, &mut app.tree.drawn.arrange);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::hover());
+    let fold = row.with_min_x(row.right() - FIELD_H);
+    let [sort, tabs] = arrange::fields(ui, fold.left() - row.left() - 2.0 * APART, groups);
+    let of_row = egui::UiBuilder::new().max_rect(row).id_salt("arranges");
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    let ui_of_row = &mut ui.new_child(of_row.layout(layout));
+    arrange::sort(ui_of_row, by, groups, sort, drawn);
+    ui_of_row.add_space(APART);
+    arrange::tabs(ui_of_row, by, groups, tabs, drawn);
+    fold_all(ui_of_row, app, fold);
+
+    if app.tree.view.by.sort == By::Custom {
+        ui.add_space(GAP);
+        let (by, drawn) = (&mut app.tree.view.by, &mut app.tree.drawn.arrange);
+        arrange::levels(ui, Which::Sort, &mut by.sort_custom, groups, drawn);
+        ui.add_space(GAP);
+    }
+    if app.tree.view.by.tabs != was.tabs {
+        // Those are values of something else.
+        app.tree.view.tab_selection.clear();
+        app.tree.tabs.clear();
+        ui.ctx().request_repaint();
+    }
+    values(ui, app);
+}
+
+/// The button that closes all groups, and once all are closed opens them.
+fn fold_all(ui: &mut Ui, app: &mut App, rect: Rect) {
+    let open = app.tree.any_open();
+    let (icon, name) = match open {
+        Some(false) => (Icon::ExpandAll, tr!("tree-expand-all")),
+        Some(true) | None => (Icon::CollapseAll, tr!("tree-collapse-all")),
+    };
+    let id = ui.scope_id().with("fold all");
+    let button =
+        ui.add_enabled_ui(open.is_some(), |ui| carbon::icon_button_at(ui, rect, id, icon)).inner;
+    app.tree.drawn.fold_all = Some((rect, open));
+    if button.clicked() {
+        match open {
+            Some(true) => super::collapse_all(app),
+            Some(false) => super::expand_all(app),
+            None => {}
+        }
+        ui.ctx().request_repaint();
+    }
+    button.hint(name).hint_disabled(tr!("tree-collapse-all.disabled"));
+}
+
+/// The values of what there are tabs of, as tags: one of them is listed alone, and with Ctrl several.
+/// They are as wide as the panel, whatever they are, and scrolled where they are many.
+fn values(ui: &mut Ui, app: &mut App) {
+    let tabs = app.tree.view.arranged().tabs;
+    let Some(dimension) = tabs.filter(|_| !app.tree.tabs.is_empty()) else {
         return;
-    }
-    let tabs = app.tree.tabs.clone();
-    let selected = app.tree.view.tab_selection.clone();
-    let most = 5.0 * CTRL_H;
-    egui::ScrollArea::vertical().max_height(most).id_salt("channel tabs").show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if tag(ui, tr!("tree-tabs-all"), selected.is_empty()) {
-                app.tree.view.click_tab("", false);
+    };
+    let t = carbon::of(ui);
+    let (tag, font) = (arrange::tag(dimension, t), carbon::sans(carbon::LABEL));
+    const PAD: f32 = 8.0;
+    ui.add_space(GAP);
+    // Where each is, before any is drawn: there can be hundreds, and few of them are in sight.
+    let bar = ui.spacing().scroll.allocated_width();
+    let room = (ui.available_width() - bar).max(3.0 * PILL_H);
+    let every = tr!("tree-tabs-all");
+    let values = &app.tree.tabs[..app.tree.tabs.len().min(MOST_TAGS)];
+    let left_out = app.tree.tabs.len() - values.len();
+    let mut at = Vec2::ZERO;
+    let mut place = |text: &str| {
+        let wide = |f: &mut egui::epaint::FontsView<'_>| -> f32 {
+            text.chars().map(|c| f.glyph_width(&font, c)).sum()
+        };
+        let wide = (ui.fonts_mut(wide).ceil() + 2.0 * PAD + 2.0).min(room);
+        if at.x > 0.0 && at.x + wide > room {
+            at = vec2(0.0, at.y + PILL_H + GAP / 2.0);
+        }
+        let place = Rect::from_min_size(at.to_pos2(), vec2(wide, PILL_H));
+        at.x += wide + GAP / 2.0;
+        place
+    };
+    let mut places = vec![(None, place(every))];
+    places.extend(values.iter().map(|value| (Some(value.as_str()), place(value))));
+    let tall = at.y + PILL_H;
+    let most = TAGS_IN_SIGHT * (PILL_H + GAP / 2.0);
+    let area = egui::ScrollArea::vertical().max_height(most).auto_shrink([false, true]);
+    let mut clicked = None;
+    let selected = &app.tree.view.tab_selection;
+    let drawn = &mut app.tree.drawn.values;
+    let shown = area.id_salt(("tree values", dimension)).show_viewport(ui, |ui, sight| {
+        let note = if left_out > 0 { PILL_H } else { 0.0 };
+        let (all, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), tall + note), Sense::hover());
+        let in_sight = |place: &Rect| place.max.y >= sight.min.y && place.min.y <= sight.max.y;
+        for (value, place) in places.into_iter().filter(|(_, place)| in_sight(place)) {
+            let rect = place.translate(all.min.to_vec2());
+            let on = match value {
+                None => selected.is_empty(),
+                Some(value) => selected.iter().any(|is| is == value),
+            };
+            let id = ui.scope_id().with(("value", value));
+            let response = ui.interact(rect, id, Sense::click());
+            let (fill, ink) = match (on, response.hovered()) {
+                (true, false) => (tag.background, tag.text),
+                (true, true) => (tag.hover, tag.text),
+                (false, false) => (egui::Color32::TRANSPARENT, t.text_primary),
+                (false, true) => (t.background_hover, t.text_primary),
+            };
+            let text = value.unwrap_or(every);
+            let p = ui.painter();
+            carbon::paint_tag(p, rect, fill);
+            let round = CornerRadius::same((PILL_H / 2.0) as u8);
+            if response.has_focus() {
+                p.rect_stroke(rect, round, Stroke::new(2.0, t.focus), StrokeKind::Inside);
+            } else if !on {
+                let edge = Stroke::new(1.0, t.border_strong_01);
+                p.rect_stroke(rect, round, edge, StrokeKind::Inside);
             }
-            for value in tabs {
-                let on = selected.iter().any(|v| v == &value);
-                if tag(ui, &value, on) {
-                    let toggle = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                    app.tree.view.click_tab(&value, toggle);
-                }
+            let fits = super::fitted(ui, text, &font, rect.width() - 2.0 * PAD);
+            let cut = fits != text;
+            let galley = p.layout_no_wrap(fits, font.clone(), ink);
+            let left = rect.center().x - galley.size().x / 2.0;
+            carbon::paint_centred(p, left, rect.center().y, galley, 0.0, ink);
+            drawn.push((value.map(str::to_owned), rect));
+            if response.clicked() {
+                clicked = Some(value.map(str::to_owned));
             }
-        });
+            response
+                .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, text));
+            if cut {
+                response.hint(text);
+            } else if value.is_some() {
+                response.hint(tr!("tree-tabs-several"));
+            }
+        }
+        if left_out > 0 {
+            let at = pos2(all.left(), all.bottom() - PILL_H / 2.0);
+            let more = tr!("tree-tabs-more", n = left_out);
+            let more = ui.painter().layout_no_wrap(more, font.clone(), t.text_helper);
+            carbon::paint_centred(ui.painter(), at.x, at.y, more, 0.0, t.text_helper);
+        }
     });
+    app.tree.drawn.values_in = Some(shown.inner_rect);
+    if let Some(value) = clicked {
+        let several = ui.input(|i| i.modifiers.command);
+        match value {
+            None => app.tree.view.tab_selection.clear(),
+            Some(value) => app.tree.view.click_tab(&value, several),
+        }
+        ui.ctx().request_repaint();
+    }
+    ui.add_space(GAP);
 }
 
-/// Filter chips; a click takes that filter off.
+/// The tabs the channels are listed by, and under the last of them what the user puts together there.
+pub fn views(ui: &mut Ui, app: &mut App) {
+    let (was, groups) = (app.tree.view.by, app.tree.view.has_groups);
+    let (by, drawn) = (&mut app.tree.view.by, &mut app.tree.drawn.arrange);
+    arrange::views(ui, by, groups, drawn);
+    if by.view == By::Custom {
+        ui.add_space(GAP);
+        arrange::levels(ui, Which::View, &mut by.view_custom, groups, drawn);
+    }
+    if app.tree.view.by != was {
+        ui.ctx().request_repaint();
+    }
+    ui.add_space(GAP);
+}
+
+/// What is left out of the list or shown alone: a tag for each, whose × takes it off, and what takes
+/// all of them off.
 pub fn chips(ui: &mut Ui, app: &mut App) {
     let chips = app.tree.view.filter.chips();
     if chips.is_empty() {
         return;
     }
-    ui.horizontal_wrapped(|ui| {
-        for chip in chips {
-            let text = chip_text(&chip.kind);
-            if tag(ui, &text, true) {
-                app.tree.view.filter.remove_chip_kind(&chip.kind);
-            }
-        }
-    });
-}
-
-/// A compact tag: a click is the whole of it, with no × of its own.
-fn tag(ui: &mut Ui, text: &str, on: bool) -> bool {
     let t = carbon::of(ui);
-    let look = if on { t.tag_blue } else { t.tag_gray };
-    let font = carbon::sans(carbon::LABEL);
-    let name = Name::plain(text);
-    let room = ui.available_width().max(24.0);
-    let fitted = name.fitted(ui.ctx(), &font, (room - 16.0).max(8.0));
-    let galley = ui.fonts_mut(|f| f.layout_job(fitted.job(&font, look.text)));
-    let wide = (galley.size().x + 16.0).min(room).ceil();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(wide, CTRL_H), Sense::click());
-    let fill = if response.hovered() { look.hover } else { look.background };
-    carbon::paint_tag(ui.painter(), rect, fill);
-    ui.painter().galley(
-        egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        look.text,
-    );
-    response.clicked()
+    let most = TAGS_IN_SIGHT * (PILL_H + GAP / 2.0);
+    let area = egui::ScrollArea::vertical().max_height(most).auto_shrink([false, true]);
+    area.id_salt("tree chips").show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(GAP / 2.0);
+            let room = ui.max_rect().width();
+            for chip in chips {
+                let dimension = match chip {
+                    FilterChipKind::Dimension { dimension, .. } => dimension,
+                    FilterChipKind::Channels { .. } => Dimension::Channel,
+                };
+                let (look, says) = (arrange::tag(dimension, t), Name::plain(chip_text(&chip)));
+                let id = ui.scope_id().with(("chip", &chip));
+                let hints = [says.text().to_owned(), tr!("tree-only-take-off").to_owned()];
+                let hints = [hints[0].as_str(), hints[1].as_str()];
+                let (close, off) = carbon::dismissible_tag(ui, id, look, &says, room, hints);
+                if off {
+                    app.tree.view.filter.remove_chip(&chip);
+                    ui.ctx().request_repaint();
+                }
+                app.tree.drawn.chips.push((chip, close));
+            }
+            let reset = carbon::Button::ghost(tr!("tree-filter-reset")).size(carbon::Size::Xs);
+            if ui.add(reset).clicked() {
+                app.tree.view.filter.clear();
+                ui.ctx().request_repaint();
+            }
+        });
+    });
+    ui.add_space(GAP);
 }
 
 pub(crate) fn chip_text(kind: &FilterChipKind) -> String {
     match kind {
-        FilterChipKind::Dimension { dimension, value, hide: true } => {
-            format!("{} ≠ {value}", dim_label(*dimension))
-        }
-        FilterChipKind::Dimension { dimension, value, hide: false } => {
-            format!("{} = {value}", dim_label(*dimension))
+        FilterChipKind::Dimension { dimension, value, hide } => {
+            format!("{} {} {value}", dim_label(*dimension), if *hide { "≠" } else { "=" })
         }
         FilterChipKind::Channels { exclusive: true, count } => {
-            tr!("tree-filter-exclusive", count = *count).to_owned()
+            tr!("tree-filter-only", count = *count)
         }
         FilterChipKind::Channels { exclusive: false, count } => {
-            tr!("tree-filter-hidden", count = *count).to_owned()
+            tr!("tree-filter-hidden", count = *count)
         }
     }
 }
 
+/// What one of a dimension is called.
 pub fn dim_label(dimension: Dimension) -> &'static str {
     match dimension {
         Dimension::File => tr!("tree-dim-file"),
+        Dimension::Group => tr!("tree-dim-group"),
         Dimension::Channel => tr!("tree-dim-channel"),
         Dimension::Unit => tr!("tree-dim-unit"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::channels::Dimension;
-
-    #[test]
-    fn chip_text_has_no_dismiss_mark() {
-        let text = chip_text(&FilterChipKind::Dimension {
-            dimension: Dimension::Unit,
-            value: "N".to_owned(),
-            hide: false,
-        });
-        assert!(text.contains('N'));
-        assert!(!text.contains('×'));
-        let hidden = chip_text(&FilterChipKind::Channels { exclusive: false, count: 2 });
-        assert!(!hidden.contains('×'));
     }
 }

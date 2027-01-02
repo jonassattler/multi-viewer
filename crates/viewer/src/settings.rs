@@ -155,6 +155,21 @@ pub struct Recent {
 /// So many files are in the Recent menu.
 pub const RECENT_MOST: usize = 10;
 
+/// What is in the left panel, and how the channels in it are arranged at the start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LeftPanel {
+    /// The files that are open have a list of their own, over the search.
+    pub open_files: bool,
+    pub by: crate::channels::Arranged,
+}
+
+impl Default for LeftPanel {
+    fn default() -> LeftPanel {
+        LeftPanel { open_files: true, by: crate::channels::Arranged::default() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -223,6 +238,8 @@ pub struct Settings {
     pub ai: crate::ai::AiSettings,
     /// Options > Advanced: what a time and a position are called in the user's files.
     pub terms: crate::advanced::SearchTerms,
+    /// Options > Left Panel Settings: what is in that, and how it is at the start.
+    pub left_panel: LeftPanel,
     /// Additional Options, over the list of files: whether a search finds a series by its alias
     /// too, not only by its name.
     pub search_aliases: bool,
@@ -264,6 +281,7 @@ impl Default for Settings {
             post: crate::post::PostSettings::default(),
             ai: crate::ai::AiSettings::default(),
             terms: crate::advanced::SearchTerms::default(),
+            left_panel: LeftPanel::default(),
             search_aliases: true,
             export: crate::export::Choices::default(),
         }

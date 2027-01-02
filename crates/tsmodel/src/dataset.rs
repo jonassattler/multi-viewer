@@ -321,6 +321,13 @@ impl Dataset {
         self.groups.get(id.0 as usize).filter(|g| g.id == id)
     }
 
+    /// Whether its groups say something of its series: an HDF5 file's do, and the channel groups of an
+    /// MDF file, the partitions of an RPC III file and the messages a DBC decodes. The one group that
+    /// all series of a table are in does not.
+    pub fn is_hierarchical(&self) -> bool {
+        self.groups.len() > 1 || self.groups.iter().any(|g| g.kind == GroupKind::Folder)
+    }
+
     pub fn add_group(&mut self, name: &str, kind: GroupKind, parent: Option<GroupId>) -> GroupId {
         let id = GroupId(self.groups.len() as u32);
         let mut g = Group::new(id, name, kind);

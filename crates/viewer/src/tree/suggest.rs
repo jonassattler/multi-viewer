@@ -88,6 +88,16 @@ impl<T> Found<T> {
         }
     }
 
+    /// Those of another part of the names, that came after these.
+    pub fn and(&mut self, other: Found<T>, again: impl Fn(&mut T, T)) {
+        for (rank, name, of) in other.kept {
+            match self.kept.iter_mut().find(|(_, is, _)| *is == name) {
+                Some((.., same)) => again(same, of),
+                None => self.put(rank, name, of),
+            }
+        }
+    }
+
     fn put(&mut self, rank: Rank, name: String, of: T) {
         let at = self.kept.partition_point(|(r, n, _)| (r, n) < (&rank, &name));
         self.kept.insert(at, (rank, name, of));
@@ -121,14 +131,21 @@ impl Matches {
         }
     }
 
+    pub fn and(&mut self, other: Matches) {
+        self.series.and(other.series, |_, _| {});
+        self.aliases
+            .and(other.aliases, |of, too| *of = of.take().filter(|of| Some(of) == too.as_ref()));
+    }
+
     /// The best of these and of the `files` and their groups. Each kind that there is any of has a
-    /// place among them, and the others go by how good they are. `within` are the groups the list
-    /// is limited to, and nothing is suggested that `typed` says already.
+    /// place among them, and the others go by how good they are. Of the files it is said whether their
+    /// groups can be suggested, and whether they can. `within` are the groups the list is limited to,
+    /// and nothing is suggested that `typed` says already.
     pub fn best(
         self,
         pattern: &Pattern,
         typed: &str,
-        files: &[&OpenFile],
+        (files, [by_group, by_file]): (&[&OpenFile], [bool; 2]),
         within: Option<&std::collections::HashSet<GroupId>>,
         aliases: Option<&Aliases>,
     ) -> Vec<Suggestion> {
@@ -166,8 +183,10 @@ impl Matches {
 
         // A group is said with those it is in, and with its file where there are several.
         let mut groups: Found<Vec<(FileId, GroupId)>> = Found::default();
-        for file in files {
-            let Some(ds) = &file.dataset else { continue };
+        for file in files.iter().filter(|_| by_group) {
+            let Some(ds) = file.dataset.as_ref().filter(|ds| ds.is_hierarchical()) else {
+                continue;
+            };
             let there = |id: &GroupId| within.is_none_or(|within| within.contains(id));
             for g in ds.groups.iter().filter(|g| there(&g.id) && pattern.matches(&g.name)) {
                 let one = (file.id, g.id);
@@ -200,7 +219,7 @@ impl Matches {
         // Of one file there is nothing to choose.
         let mut of_files: Vec<_> = files
             .iter()
-            .filter(|_| files.len() > 1)
+            .filter(|_| by_file && files.len() > 1)
             .filter_map(|file| {
                 let alias = aliases.and_then(|aliases| aliases.of(Named::File(file.id)));
                 let shown = Name::after(alias, &file.name());
@@ -268,13 +287,25 @@ pub(super) fn field(ui: &mut Ui, app: &mut App, height: f32) -> Keys {
         tree.suggest.open = false;
         ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     }
+    // Enter is for the search while that has the keys: of what it found nothing is plotted by it, or
+    // taken out. It only closes what is suggested.
+    let mut entered = false;
+    if tree.drawn_search.is_some_and(|field| ui.memory(|m| m.has_focus(field))) {
+        ui.input_mut(|input| {
+            let pressed = |event: &egui::Event| {
+                matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. })
+            };
+            entered = input.events.iter().any(pressed);
+            input.events.retain(|event| !pressed(event));
+        });
+    }
     let field = keys.search(ui, &mut tree.search, "tree search", tr!("tree-search"), height);
     if escaped {
         field.request_focus();
     }
     let any = !tree.search.trim().is_empty();
-    tree.suggest.open = any && (tree.suggest.open || field.changed() || keys.down());
-    tree.drawn.search = Some(field.id);
+    tree.suggest.open = any && (tree.suggest.open && !entered || field.changed() || keys.down());
+    (tree.drawn.search, tree.drawn_search) = (Some(field.id), Some(field.id));
     // It would be over what it suggests.
     if !tree.suggest.open {
         field.hint(tr!("tree-search.hint"));
@@ -421,7 +452,7 @@ mod tests {
             all.offer(&pattern, None, &format!("s{i}"));
         }
         all.offer(&pattern, Some("a very long alias of something"), "Torque");
-        let best = all.best(&pattern, "s", &[], None, None);
+        let best = all.best(&pattern, "s", (&[], [true; 2]), None, None);
         assert_eq!(best.len(), MOST);
         let of_alias: Vec<&Suggestion> = best.iter().filter(|s| s.kind == Kind::Alias).collect();
         let [one] = of_alias[..] else { panic!("{best:?}") };
@@ -434,7 +465,7 @@ mod tests {
         let pattern = Pattern::new("speed", false);
         let mut all = Matches::default();
         all.offer(&pattern, None, "speed");
-        assert!(all.best(&pattern, " speed ", &[], None, None).is_empty());
+        assert!(all.best(&pattern, " speed ", (&[], [true; 2]), None, None).is_empty());
     }
 
     #[test]
@@ -445,7 +476,7 @@ mod tests {
         all.offer(&pattern, Some("v"), "Torque");
         all.offer(&pattern, Some("v0"), "Force");
         all.offer(&pattern, Some("v0"), "Force");
-        let best = all.best(&pattern, "", &[], None, None);
+        let best = all.best(&pattern, "", (&[], [true; 2]), None, None);
         let names: Vec<&str> = best.iter().map(|s| s.name.text()).collect();
         assert_eq!(names, ["v", "v0 • Force"]);
     }

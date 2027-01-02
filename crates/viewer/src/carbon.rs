@@ -38,6 +38,9 @@ pub struct Tag {
     pub background: Color32,
     pub text: Color32,
     pub hover: Color32,
+    /// For an icon or a line of that colour on the ground of the app: its shade 60 on a light one,
+    /// and 40 on a dark one.
+    pub icon: Color32,
 }
 
 /// What Python is written in ([`crate::code`]). The roles are those of Carbon's `syntax-*` tokens, and
@@ -201,8 +204,8 @@ const fn alpha(rgb: u32, alpha: u8) -> Color32 {
     )
 }
 
-const fn tag(background: u32, text: u32, hover: u32) -> Tag {
-    Tag { background: hex(background), text: hex(text), hover: hex(hover) }
+const fn tag(background: u32, text: u32, hover: u32, icon: u32) -> Tag {
+    Tag { background: hex(background), text: hex(text), hover: hex(hover), icon: hex(icon) }
 }
 
 /// Carbon's White theme: the light one, on a white ground.
@@ -272,13 +275,13 @@ pub const WHITE: Tokens = Tokens {
     notification_warning: hex(0xfcf4d6),
     notification_info: hex(0xedf5ff),
     notification_success: hex(0xdefbe6),
-    tag_gray: tag(0xe0e0e0, 0x161616, 0xd1d1d1),
-    tag_green: tag(0xa7f0ba, 0x0e6027, 0x74e792),
-    tag_blue: tag(0xd0e2ff, 0x0043ce, 0xb8d3ff),
-    tag_cyan: tag(0xbae6ff, 0x00539a, 0x99daff),
-    tag_purple: tag(0xe8daff, 0x6929c4, 0xdcc7ff),
-    tag_teal: tag(0x9ef0f0, 0x005d5d, 0x57e5e5),
-    tag_magenta: tag(0xffd6e8, 0x9f1853, 0xffbdda),
+    tag_gray: tag(0xe0e0e0, 0x161616, 0xd1d1d1, 0x6f6f6f),
+    tag_green: tag(0xa7f0ba, 0x0e6027, 0x74e792, 0x198038),
+    tag_blue: tag(0xd0e2ff, 0x0043ce, 0xb8d3ff, 0x0f62fe),
+    tag_cyan: tag(0xbae6ff, 0x00539a, 0x99daff, 0x0072c3),
+    tag_purple: tag(0xe8daff, 0x6929c4, 0xdcc7ff, 0x8a3ffc),
+    tag_teal: tag(0x9ef0f0, 0x005d5d, 0x57e5e5, 0x007d79),
+    tag_magenta: tag(0xffd6e8, 0x9f1853, 0xffbdda, 0xd02670),
     shadow: alpha(0x000000, 77),
     overlay: alpha(0x000000, 153),
     toggle_off: hex(0x8d8d8d),
@@ -386,13 +389,13 @@ pub const G100: Tokens = Tokens {
     notification_warning: hex(0x262626),
     notification_info: hex(0x262626),
     notification_success: hex(0x262626),
-    tag_gray: tag(0x525252, 0xf4f4f4, 0x636363),
-    tag_green: tag(0x0e6027, 0xa7f0ba, 0x11742f),
-    tag_blue: tag(0x0043ce, 0xd0e2ff, 0x0053ff),
-    tag_cyan: tag(0x00539a, 0xbae6ff, 0x0066bd),
-    tag_purple: tag(0x6929c4, 0xe8daff, 0x7c3dd6),
-    tag_teal: tag(0x005d5d, 0x9ef0f0, 0x007070),
-    tag_magenta: tag(0x9f1853, 0xffd6e8, 0xbf1d63),
+    tag_gray: tag(0x525252, 0xf4f4f4, 0x636363, 0xa8a8a8),
+    tag_green: tag(0x0e6027, 0xa7f0ba, 0x11742f, 0x42be65),
+    tag_blue: tag(0x0043ce, 0xd0e2ff, 0x0053ff, 0x78a9ff),
+    tag_cyan: tag(0x00539a, 0xbae6ff, 0x0066bd, 0x33b1ff),
+    tag_purple: tag(0x6929c4, 0xe8daff, 0x7c3dd6, 0xbe95ff),
+    tag_teal: tag(0x005d5d, 0x9ef0f0, 0x007070, 0x08bdba),
+    tag_magenta: tag(0x9f1853, 0xffd6e8, 0xbf1d63, 0xff7eb6),
     shadow: alpha(0x000000, 204),
     overlay: alpha(0x000000, 153),
     toggle_off: hex(0x6f6f6f),
@@ -655,6 +658,16 @@ pub fn highlight_name(name: &str) -> &str {
         "Dark Yellow" => tr!("options-ink-dark-yellow"),
         other => other,
     }
+}
+
+/// How much lighter one colour is than the other, as WCAG has it.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let light = |c: Color32| {
+        let [r, g, b, _] = egui::Rgba::from(c).to_array();
+        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
 }
 
 /// How far apart two colours are for the eye, from 0 to 100: their distance in Oklab.
@@ -950,6 +963,8 @@ pub fn install(ctx: &Context) {
 /// The Carbon icons the app shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
+    /// A line that goes up and down: channels.
+    Activity,
     Add,
     /// "AI" in a box with a spark at its corner: the chat with it.
     AiGenerate,
@@ -972,16 +987,20 @@ pub enum Icon {
     ChevronDown,
     ChevronRight,
     Close,
-    /// Nested frames drawn smaller: every group closed.
+    /// Every group closed.
     CollapseAll,
     /// Angle brackets: a program.
     Code,
     Copy,
+    /// A sheet of paper: files.
+    Document,
     Draggable,
     /// A pencil over a line: what gives something another name.
     Edit,
     Email,
     ErrorFilled,
+    /// Every group open.
+    ExpandAll,
     /// An arrow up out of a tray.
     Export,
     FitToScreen,
@@ -1000,6 +1019,7 @@ pub enum Icon {
     Launch,
     /// Two links of a chain: what moves together.
     Link,
+    List,
     /// A pin over a map.
     Map,
     /// A line, upright, level, up and down to the right: which way lines run.
@@ -1021,19 +1041,15 @@ pub enum Icon {
     Reset,
     RightPanelClose,
     RightPanelOpen,
+    /// What something is measured with: units.
+    Ruler,
     Save,
     Search,
-    /// A polyline: search channel names.
-    SearchChannel,
-    /// A disk, kept for later: the file search uses the folder.
-    SearchFile,
-    /// A folder: search file names.
-    SearchFolder,
-    /// A ruler: search units.
-    SearchUnit,
     Send,
     SendFilled,
     Settings,
+    /// Sliders: what the user puts together.
+    SettingsAdjust,
     /// Carbon's empty checkbox: a window's outline, for maximising it.
     Square,
     Stop,
@@ -1054,6 +1070,7 @@ macro_rules! icon {
 impl Icon {
     fn svg(self) -> &'static [u8] {
         match self {
+            Icon::Activity => icon!("activity"),
             Icon::Add => icon!("add"),
             Icon::AiGenerate => icon!("ai-generate"),
             Icon::AiLaunch => icon!("ai-launch"),
@@ -1067,6 +1084,7 @@ impl Icon {
             Icon::Image => icon!("image"),
             Icon::Information => icon!("information"),
             Icon::Recent => icon!("recently-viewed"),
+            Icon::Ruler => icon!("ruler"),
             Icon::Save => icon!("save"),
             Icon::Send => icon!("send"),
             Icon::SendFilled => icon!("send--filled"),
@@ -1088,10 +1106,12 @@ impl Icon {
             Icon::ChevronDown => icon!("chevron--down"),
             Icon::Close => icon!("close"),
             Icon::CollapseAll => icon!("collapse-all"),
+            Icon::Document => icon!("document"),
             Icon::Draggable => icon!("draggable"),
             Icon::Edit => icon!("edit"),
             Icon::Email => icon!("email"),
             Icon::ErrorFilled => icon!("error--filled"),
+            Icon::ExpandAll => icon!("expand-all"),
             Icon::Export => icon!("export"),
             Icon::FitToScreen => icon!("fit-to-screen"),
             Icon::FolderOpen => icon!("folder--open"),
@@ -1099,6 +1119,7 @@ impl Icon {
             Icon::HorizontalView => icon!("horizontal-view"),
             Icon::InformationFilled => icon!("information--filled"),
             Icon::Launch => icon!("launch"),
+            Icon::List => icon!("list"),
             Icon::LineVertical => icon!("line--vertical"),
             Icon::LineHorizontal => icon!("line--horizontal"),
             Icon::LineRising => icon!("line--thin"),
@@ -1111,11 +1132,8 @@ impl Icon {
             Icon::RightPanelClose => icon!("right-panel--close"),
             Icon::RightPanelOpen => icon!("right-panel--open"),
             Icon::Search => icon!("search"),
-            Icon::SearchChannel => icon!("search--channel"),
-            Icon::SearchFile => icon!("search--file"),
-            Icon::SearchFolder => icon!("search--folder"),
-            Icon::SearchUnit => icon!("search--unit"),
             Icon::Settings => icon!("settings"),
+            Icon::SettingsAdjust => icon!("settings--adjust"),
             Icon::Square => icon!("checkbox"),
             Icon::Subtract => icon!("subtract"),
             Icon::WarningAltFilled => icon!("warning--alt--filled"),
@@ -1916,6 +1934,38 @@ pub fn grip_at(ui: &mut Ui, rect: Rect, id: Id) -> Response {
     response.on_hover_cursor(egui::CursorIcon::Grab)
 }
 
+/// An icon-only button at `rect` that is on or off, for what is known by a colour: on it is filled
+/// as its `tag` is, and off it is a ghost button with its icon in that colour.
+pub fn hued_button_at(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    (icon, tag): (Icon, Tag),
+    on: bool,
+    name: &str,
+) -> Response {
+    let response = ui.interact(rect, id, Sense::click());
+    let enabled = ui.is_enabled();
+    if ui.is_rect_visible(rect) {
+        let t = of(ui);
+        let (fill, ink) = match (enabled, on, response.hovered()) {
+            (false, ..) => (Color32::TRANSPARENT, t.icon_disabled),
+            (_, true, false) => (tag.background, tag.text),
+            (_, true, true) => (tag.hover, tag.text),
+            (_, false, true) => (t.background_hover, tag.icon),
+            (_, false, false) => (Color32::TRANSPARENT, tag.icon),
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::ZERO, fill);
+        paint_icon(p, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, ink);
+        if response.has_focus() {
+            focus_ring(p, t, rect, false);
+        }
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, on, name));
+    response
+}
+
 /// The inset of a tool's icon and its name, and what is between them.
 const TOOL_PAD: f32 = 12.0;
 const TOOL_GAP: f32 = 8.0;
@@ -2385,6 +2435,82 @@ pub fn tabs<V: PartialEq + Copy>(ui: &mut Ui, current: &mut V, choices: &[(V, &s
         rect
     };
     choices.iter().map(tab).collect()
+}
+
+/// One of [`small_tabs`]: what it opens, its icon and its name. While it is open its line and its icon
+/// have the colour `hue`.
+pub struct SmallTab<'a, V> {
+    pub value: V,
+    pub icon: Icon,
+    pub name: &'a str,
+    pub hue: Color32,
+}
+
+/// Carbon's line tabs, of the small size that is for panels, for `current`: each its name and after
+/// that its icon. Where there is not the room for all of the names each is its icon alone, all of one
+/// width, and its name is said under the pointer. They never take more than the room there is. Where
+/// each is.
+pub fn small_tabs<V: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: &mut V,
+    tabs: &[SmallTab<'_, V>],
+) -> Vec<(V, Rect)> {
+    const HEIGHT: f32 = 32.0;
+    const PAD: f32 = 12.0;
+    const GAP: f32 = 8.0;
+    let t = of(ui);
+    let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+    let id = ui.scope_id().with("small tabs");
+    let p = painter(ui);
+    p.hline(all.x_range(), all.bottom() - 1.0, Stroke::new(2.0, t.border_subtle_01));
+    // As wide as it is when it is open, so that none moves when another is opened.
+    let wide = |tab: &SmallTab<'_, V>| {
+        let name = p.layout_no_wrap(tab.name.to_owned(), semibold(BODY), t.text_primary);
+        (2.0 * PAD + name.size().x + GAP + 16.0).ceil()
+    };
+    let named: Vec<f32> = tabs.iter().map(wide).collect();
+    let names = named.iter().sum::<f32>() <= all.width();
+    let mut left = all.left();
+    let each = all.width() / tabs.len().max(1) as f32;
+    let tab = |(tab, wide): (&SmallTab<'_, V>, f32)| {
+        let size = vec2(if names { wide } else { each }, HEIGHT);
+        let rect = Rect::from_min_size(Pos2::new(left, all.top()), size);
+        left = rect.right();
+        let response = ui.interact(rect, id.with(tab.name), Sense::click());
+        if response.clicked() {
+            *current = tab.value;
+        }
+        let (open, hot) = (*current == tab.value, response.hovered());
+        let (font, ink) = match (open, hot) {
+            (true, _) => (semibold(BODY), t.text_primary),
+            (false, true) => (sans(BODY), t.text_primary),
+            (false, false) => (sans(BODY), t.text_secondary),
+        };
+        if hot && !open {
+            p.rect_filled(rect, CornerRadius::ZERO, t.background_hover);
+        }
+        let mut at = rect.center();
+        if names {
+            let left = Pos2::new(rect.left() + PAD, at.y);
+            p.text(left, egui::Align2::LEFT_CENTER, tab.name, font, ink);
+            at.x = rect.right() - PAD - 8.0;
+        }
+        let ink = if open { tab.hue } else { ink };
+        paint_icon(&p, Rect::from_center_size(at, Vec2::splat(16.0)), tab.icon, ink);
+        if open || hot {
+            let line = Stroke::new(2.0, if open { tab.hue } else { t.border_strong_01 });
+            p.hline(rect.x_range(), rect.bottom() - 1.0, line);
+        }
+        if response.has_focus() {
+            focus_ring(&p, t, rect, false);
+        }
+        response.widget_info(|| WidgetInfo::selected(Role::Tab, true, open, tab.name));
+        if !names {
+            response.hint(tab.name);
+        }
+        (tab.value, rect)
+    };
+    tabs.iter().zip(named).map(tab).collect()
 }
 
 /// The most of the window's width a dropdown's list takes for a long entry.
@@ -3079,28 +3205,6 @@ pub fn menu_divider(ui: &mut Ui) {
 /// what it is in once there is nothing to clear. The text edit is given `id_salt`, so that what is
 /// around it cannot change its id and take its focus.
 pub fn search(ui: &mut Ui, text: &mut String, id_salt: &str, hint: &str, height: f32) -> Response {
-    search_field(ui, text, id_salt, hint, height, true)
-}
-
-/// The same field, without Carbon's close: the caller draws its own `×`.
-pub fn search_plain(
-    ui: &mut Ui,
-    text: &mut String,
-    id_salt: &str,
-    hint: &str,
-    height: f32,
-) -> Response {
-    search_field(ui, text, id_salt, hint, height, false)
-}
-
-fn search_field(
-    ui: &mut Ui,
-    text: &mut String,
-    id_salt: &str,
-    hint: &str,
-    height: f32,
-    clearable: bool,
-) -> Response {
     let t = of(ui);
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -3115,10 +3219,9 @@ fn search_field(
     let icon =
         Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(16.0));
     paint_icon(ui.painter(), icon, Icon::Search, t.icon_secondary);
-    let clear = if clearable { height } else { 0.0 };
     let mut text_rect = rect;
     text_rect.min.x += 32.0;
-    text_rect.max.x -= clear;
+    text_rect.max.x -= height;
     let edit = egui::TextEdit::singleline(text)
         .id_salt(id_salt)
         .frame(egui::Frame::NONE)
@@ -3135,8 +3238,8 @@ fn search_field(
         response.mark_changed();
         response.request_focus();
     }
-    if clearable && !text.is_empty() {
-        let r = Rect::from_min_max(Pos2::new(rect.right() - clear, rect.top()), rect.max);
+    if !text.is_empty() {
+        let r = Rect::from_min_max(Pos2::new(rect.right() - height, rect.top()), rect.max);
         let id = ui.scope_id().with((id_salt, "clear"));
         if icon_button_at(ui, r, id, Icon::Close).hint(tr!("common-clear-search.hint")).clicked() {
             text.clear();
@@ -3432,7 +3535,7 @@ pub struct Accordion {
 /// How far an accordion's row reaches beyond the text around it, under the pointer.
 const ACCORDION_REACH: f32 = 8.0;
 /// Its height: Carbon's small.
-const ACCORDION_ROW: f32 = 32.0;
+pub const ACCORDION_ROW: f32 = 32.0;
 
 pub fn accordion(title: impl Into<String>) -> Accordion {
     let title = title.into();
@@ -4116,10 +4219,12 @@ mod tests {
             Icon::RightPanelOpen,
             Icon::RotateFit,
             Icon::Search,
-            Icon::SearchChannel,
-            Icon::SearchFile,
-            Icon::SearchFolder,
-            Icon::SearchUnit,
+            Icon::Activity,
+            Icon::Document,
+            Icon::ExpandAll,
+            Icon::List,
+            Icon::Ruler,
+            Icon::SettingsAdjust,
             Icon::Settings,
             Icon::Square,
             Icon::Subtract,
@@ -4237,16 +4342,6 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         assert!(frame(vec![key]).0);
-    }
-
-    /// How much lighter one colour is than the other, as WCAG has it.
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let light = |c: Color32| {
-            let [r, g, b, _] = egui::Rgba::from(c).to_array();
-            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
-        };
-        let (a, b) = (light(a), light(b));
-        a.max(b) / a.min(b)
     }
 
     #[test]

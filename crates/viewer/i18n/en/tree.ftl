@@ -19,45 +19,69 @@ tree-search = Search: eng*temp, speed …
     .hint =
         Wildcards: * any text, ? any one character.
         Several words: a series must match all of them.
-tree-search-channel = Search channel names
-tree-search-file = Search file names
-tree-search-unit = Search units
-tree-layout-list = List
-tree-layout-tree = Tree
+tree-search-channels = Search in Channels
+    .hint = What is typed is looked for in the names of the channels and in their comments. Click again to look everywhere.
+tree-search-files = Search in Files
+    .hint = What is typed is looked for in the names of the files: all channels of a file that is found are listed. Click again to look everywhere.
+tree-search-groups = Search in Groups
+    .hint = What is typed is looked for in the groups of the files and in those they are in: all channels in one that is found are listed. Click again to look everywhere.
+tree-search-units = Search in Units
+    .hint = What is typed is looked for in the units of the channels. Click again to look everywhere.
+
+tree-open = Open Files
+tree-files = Files
+tree-groups = Groups
+tree-units = Units
+tree-channels = Channels
+tree-none = None
+tree-list = List
+tree-custom = Custom
+tree-levels-hint = Click to switch it on or off, drag it to another place
+tree-sort = Sort
+    .hint = What the channels are sorted by, and the groups they are in
+tree-ascending = Ascending
+tree-descending = Descending
 tree-tabs = Tabs
-tree-tabs-none = none
+    .hint = A tab for each file, group, unit or channel name: only what is in the one you open is listed
 tree-tabs-all = All
-tree-group = Group
-tree-colour = Colour
-tree-sort-by = Sort
-tree-sort-asc = ascending
-tree-sort-desc = descending
+tree-tabs-several = Ctrl+click to open several
+tree-tabs-more = {$n} more: search to find them
+tree-color = Color
+    .hint = What is the same by all that is on has the same color in the list
 tree-dim-file = File
+tree-dim-group = Group
 tree-dim-channel = Channel
 tree-dim-unit = Unit
-tree-filter-exclusive = {$count} channels exclusive
-tree-filter-hidden = {$count} channels hidden
-tree-filter-reset = Reset filters
-tree-filter-clear-all = Clear all filters
+tree-filter-only = Only { $count ->
+            [one] 1 channel
+           *[other] {$count} channels
+        }
+tree-filter-hidden = { $count ->
+            [one] 1 channel
+           *[other] {$count} channels
+        } hidden
+tree-filter-reset = Reset Filters
 tree-filter-menu = Filter
 tree-plot-menu = Plot
 tree-expand = Expand
 tree-collapse = Collapse
-tree-expand-all = Expand all
-tree-collapse-all = Collapse all
+tree-expand-all = Expand All
+tree-collapse-all = Collapse All
+    .disabled = There are no groups in the list
 tree-select-visible = Select All
     .hint = Select every channel that is listed now
 tree-hide-selected = Hide
-tree-exclusive = Exclusive
-tree-plot-own = each on its own
-tree-plot-unit = each unit on one axis
-tree-plot-name = each name on one axis
-tree-plot-one = all on one axis
-tree-same-name = Same name in every file
+tree-exclusive = Show Only These
+tree-plot-own = Each on Its Own
+tree-plot-unit = Each Unit on One Axis
+tree-plot-name = Each Name on One Axis
+tree-plot-one = All on One Axis
+tree-same-name = Same Name in Every File
+tree-failed = failed
 tree-no-unit = (no unit)
+tree-no-group = (no group)
 tree-quantity = Quantity
 tree-any-quantity = All quantities
-tree-all-files = All files
 tree-match-case = Match Case
 tree-search-aliases = Search Aliases Too
     .hint = A file or a series is found by the alias it was given and by its name; off, by its name alone. In the lists channels are picked from, too

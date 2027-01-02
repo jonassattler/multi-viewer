@@ -36,6 +36,7 @@ use tsmodel::{TimeKind, TimeOverride};
 
 use crate::app::{Action, App, Selection, SeriesData, Transform};
 use crate::carbon;
+use crate::channels::{By, Dimension};
 use crate::colourmap::{ColourMap, Scheme, Swatch};
 use crate::controls::{Axes, Controls, Key, Role, Snap};
 use crate::export::{Board, Choices, Format};
@@ -526,6 +527,10 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
         return walk.failed;
     }
     let [rpc, mdf, wide, types, can, many, hdf5] = ids[..] else { unreachable!() };
+    let list = walk.app.tree.rows.iter().all(|r| matches!(r, Row::Series { .. }));
+    walk.check(list, "the channels are a list at first");
+    walk.app.tree.view.open(By::One(Dimension::File));
+    walk.settle();
     let file_rows = walk.app.tree.rows.iter().filter(|r| matches!(r, Row::File { .. })).count();
     walk.check(file_rows == names.len(), "the tree lists every file");
 
@@ -559,10 +564,7 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
     walk.app.tree.search =
         format!("{}*{}", &middle[..middle.len().min(2)], name.chars().last().unwrap());
     walk.settle();
-    let hit =
-        walk.app.tree.rows.iter().any(
-            |r| matches!(r, Row::Series { key, hits, .. } if *key == some && !hits.is_empty()),
-        );
+    let hit = walk.app.tree.drawn.marked.contains(&some);
     walk.check(
         hit,
         &format!("a wildcard search ({}) finds and marks {name}", walk.app.tree.search),
@@ -1225,6 +1227,7 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
     // --- what the mouse does, as the Controls dialog has it ----------------------------------
     controls_menu(&mut walk);
     advanced_menu(&mut walk);
+    left_panel_menu(&mut walk);
     about_menu(&mut walk);
     if let (Some(a), Some(b), Some(c)) =
         (walk.series(rpc, 0), walk.series(rpc, 1), walk.series(mdf, 0))
@@ -2606,6 +2609,54 @@ fn plot_settings(walk: &mut Walk, does: impl FnOnce(&mut Walk)) {
     walk.check(walk.app.plot_settings_draft.is_none(), "…and Apply closes it");
 }
 
+/// Options ▸ Left Panel Settings: what is set there is how the panel is as soon as it is applied, and
+/// not before; and in the smallest window its buttons are there.
+fn left_panel_menu(walk: &mut Walk) {
+    let left = PointerButton::Primary;
+    let open = |walk: &mut Walk| {
+        let Some(options) = walk.app.chrome.options else { return false };
+        walk.click(options.center(), left);
+        let Some(item) = walk.app.chrome.left_panel_item else { return false };
+        walk.click(item.center(), left);
+        walk.settle();
+        walk.app.left_panel_draft.is_some() && !egui::Popup::is_any_open(&walk.ctx)
+    };
+    let geom = |walk: &Walk| walk.app.chrome.left_panel_settings.clone().unwrap_or_default();
+    let (was, view) = (walk.app.settings.clone(), walk.app.tree.view.clone());
+    let opened = open(walk);
+    walk.check(opened, "Options › Left Panel Settings opens its dialog and closes the menu");
+    let by = By::One(Dimension::Unit);
+    let tab = geom(walk).arrange.view(by).unwrap_or(Rect::ZERO);
+    walk.click(tab.center(), left);
+    walk.click(geom(walk).open_files.left_center() + Vec2::new(8.0, 0.0), left);
+    let before =
+        walk.app.tree.view.by.view == view.by.view && walk.app.tree.drawn.open_files.is_some();
+    walk.click(geom(walk).apply.center(), left);
+    walk.settle();
+    let kept = walk.app.settings.left_panel;
+    walk.check(
+        before && walk.app.left_panel_draft.is_none() && kept.by.view == by && !kept.open_files,
+        &format!("…and Apply keeps what was set in it: {kept:?}"),
+    );
+    walk.check(
+        walk.app.tree.view.by.view == by && walk.app.tree.drawn.open_files.is_none(),
+        "…which the panel is like at once",
+    );
+    let size = std::mem::replace(&mut walk.size, Vec2::new(800.0, 500.0));
+    let opened = open(walk);
+    let (g, window) = (geom(walk), Rect::from_min_size(Pos2::ZERO, walk.size));
+    walk.check(
+        opened && window.contains_rect(g.rect) && g.rect.contains_rect(g.apply),
+        &format!("the dialog fits a window of 800 by 500: {:?}", g.rect),
+    );
+    walk.frame(vec![key(egui::Key::Escape)]);
+    walk.size = size;
+    walk.app.set_settings(was);
+    walk.app.tree.view = view;
+    walk.settle();
+    walk.check(walk.app.left_panel_draft.is_none(), "…and Escape closes it");
+}
+
 /// Options ▸ Advanced: the search terms are written, one that is none cannot be applied, and they
 /// are there again when it is opened the next time.
 fn advanced_menu(walk: &mut Walk) {
@@ -2684,7 +2735,12 @@ fn about_menu(walk: &mut Walk) {
     let open = |walk: &mut Walk| {
         let options = walk.app.chrome.options?;
         walk.click(options.center(), PointerButton::Primary);
-        let item = walk.app.chrome.about_item?;
+        let mut item = walk.app.chrome.about_item?;
+        if item.bottom() > walk.size.y {
+            // The menu is scrolled to its end.
+            walk.wheel(Pos2::new(item.center().x, 200.0), -20.0);
+            item = walk.app.chrome.about_item?;
+        }
         walk.click(item.center(), PointerButton::Primary);
         walk.settle();
         walk.app.chrome.about
@@ -3214,7 +3270,8 @@ fn analyses(walk: &mut Walk, source: SeriesKey, other: SeriesKey) {
         walk.app.analysis.last.items.iter().find(|it| it.id == item).map(|it| it.rect)
     };
     if let (Some(at), Some(to)) = (row(walk, other), rect(walk, spectrum)) {
-        walk.drag(at, to.left_center() + vec2(30.0, 0.0));
+        // Beside its y axis: on that it would be put on that one.
+        walk.drag(at, to.left_center() + vec2(to.width() * 0.2, 0.0));
     }
     let beside = rect(walk, other)
         .zip(rect(walk, spectrum))
@@ -3269,6 +3326,8 @@ fn expressions(walk: &mut Walk) {
         walk.app.files.iter().map(|f| f.id).filter(|id| *id != file).collect();
     others.iter().for_each(|id| walk.app.tree.toggle(Node::File(*id), true));
     walk.act(Action::Select(Selection::Group(file, group)));
+    walk.app.tree.filters.file = Some(file);
+    walk.settle();
     let adds: Vec<_> = walk.app.post.last.adds.clone();
     if let Some((_, rect)) = adds.first() {
         walk.click(rect.center(), left);
@@ -4487,7 +4546,7 @@ fn grouped_by_channel(walk: &mut Walk, hdf5: FileId) {
     let selection = walk.app.selection;
     walk.act(Action::RemoveAll);
     walk.app.tree.filters.file = Some(hdf5);
-    walk.app.tree.view.group_by = vec![crate::channels::Dimension::Channel];
+    walk.app.tree.view.open(By::One(Dimension::Channel));
     walk.app.tree.open_groups.clear();
     walk.settle();
     let names: Vec<String> = walk
@@ -4504,7 +4563,7 @@ fn grouped_by_channel(walk: &mut Walk, hdf5: FileId) {
         names.iter().any(|n| n == "speed_1"),
         &format!("grouped by channel, the tree begins with the names: {names:?}"),
     );
-    walk.app.tree.view = Default::default();
+    walk.app.tree.view.open(By::One(Dimension::File));
     walk.app.tree.filters.file = None;
     walk.app.tree.open_groups.clear();
     walk.settle();

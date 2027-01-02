@@ -58,7 +58,7 @@ impl Window {
         self.app.set_settings(settings);
         self.frame();
         let plots = self.frame();
-        for n in 0..7 {
+        for n in 0..8 {
             let app = &mut self.app;
             let now = &app.settings;
             match n {
@@ -68,6 +68,7 @@ impl Window {
                 3 => app.locale_draft = Some(multi_viewer::locale_settings::Draft::new(now)),
                 4 => app.watermark_draft = Some(now.watermark.clone()),
                 5 => app.act(Action::PostDialog),
+                6 => app.left_panel_draft = Some(now.left_panel),
                 _ => app.act(Action::ExportAll),
             }
             // One that is asked for is there a frame later.
@@ -77,7 +78,7 @@ impl Window {
             drawn += usize::from(with_dialog > plots + 10);
             let app = &mut self.app;
             (app.units_draft, app.controls_draft, app.plot_settings_draft) = (None, None, None);
-            (app.locale_draft, app.watermark_draft) = (None, None);
+            (app.locale_draft, app.watermark_draft, app.left_panel_draft) = (None, None, None);
             (app.post.draft, app.export.window) = (None, None);
         }
         drawn
@@ -156,7 +157,7 @@ fn whatever_number_is_in_the_settings_the_viewer_is_drawn() {
             let (tried, failed) = (&tried, &failed);
             s.spawn(move || {
                 let mut window = window(settings);
-                assert_eq!(window.draw(settings.clone()), 7, "there are dialogs that do not open");
+                assert_eq!(window.draw(settings.clone()), 8, "there are dialogs that do not open");
                 for (place, number) in some {
                     let Some(settings) = with(place, number) else { continue };
                     tried.fetch_add(1, Ordering::Relaxed);

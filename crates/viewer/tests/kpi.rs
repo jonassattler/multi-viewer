@@ -13,6 +13,7 @@ use multi_viewer::ai::AiSettings;
 use multi_viewer::analysis::layout::Refused;
 use multi_viewer::analysis::Act;
 use multi_viewer::app::{Action, App, Selection};
+use multi_viewer::channels::{self, Dimension};
 use multi_viewer::export::Board;
 use multi_viewer::files::{FileId, SeriesKey, Status};
 use multi_viewer::kpi::pane::TableRects;
@@ -114,6 +115,7 @@ impl Rig {
             std::fs::write(folder.join(name), text).unwrap();
         }
         let mut app = App::new();
+        app.tree.view.open(channels::By::One(Dimension::File));
         let post =
             PostSettings { python, folder: folder.display().to_string(), ..Default::default() };
         // Nor is anything read that the AI wrote for the person at this computer.

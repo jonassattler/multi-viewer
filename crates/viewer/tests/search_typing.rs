@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 use multi_viewer::app::{Action, App, SeriesData};
+use multi_viewer::channels::{By, Dimension};
 use multi_viewer::files::{SeriesKey, Status};
 
 fn frame(ctx: &egui::Context, app: &mut App, size: Vec2, events: Vec<Event>) {
@@ -60,6 +61,7 @@ fn typing_a_search_for_nothing() {
     for size in [Vec2::new(1500.0, 900.0), Vec2::new(800.0, 500.0)] {
         let ctx = egui::Context::default();
         let mut app = App::new();
+        app.tree.view.open(By::One(Dimension::File));
         frame(&ctx, &mut app, size, vec![]);
         for p in &paths {
             app.open(p.clone());

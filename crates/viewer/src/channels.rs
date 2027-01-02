@@ -1,173 +1,290 @@
-//! The channel browser's view: dimensions, search, filters, tabs, grouping, colour and sort.
+//! The channel browser's view: dimensions, search, filters, tabs, groups, colors and sort.
 //!
-//! What is shown of a series is a [`ChannelRecord`]. [`ViewSpec`] says how those are found
-//! and arranged; [`list`] turns them into the rows of a list or a tree.
+//! What is listed of a series is a [`ChannelRecord`]. [`ViewSpec`] says which of them are found and
+//! how they are arranged; [`list`] sorts them and puts them into groups.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use crate::files::SeriesKey;
+use serde::{Deserialize, Serialize};
+use tsmodel::{Dataset, GroupId};
+
+use crate::files::{FileId, SeriesKey};
+use crate::names::{Name, WITHIN};
 use crate::search::Pattern;
 
 pub mod list;
 
-/// A dimension the browser groups, sorts, colours and searches by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// What the browser groups, sorts, colors and searches by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Dimension {
     File,
-    Channel,
+    /// What a file has its series in: the folders of an HDF5 file, the channel groups of an MDF file.
+    Group,
     Unit,
+    Channel,
 }
 
 impl Dimension {
-    pub const ALL: [Dimension; 3] = [Dimension::File, Dimension::Channel, Dimension::Unit];
+    /// In the order they are offered in everywhere.
+    pub const ALL: [Dimension; 4] =
+        [Dimension::File, Dimension::Group, Dimension::Unit, Dimension::Channel];
 
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "file" | "datei" | "d" => Some(Self::File),
-            "channel" | "kanal" | "k" => Some(Self::Channel),
-            "unit" | "einheit" | "u" => Some(Self::Unit),
-            _ => None,
+    /// Those there are to choose from: groups only where a file that is open has some.
+    pub fn there(groups: bool) -> Vec<Dimension> {
+        Dimension::ALL.into_iter().filter(|d| groups || *d != Dimension::Group).collect()
+    }
+}
+
+/// The dimensions in the order the user has them in, and which of them are on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Levels(pub [(Dimension, bool); Dimension::ALL.len()]);
+
+impl Levels {
+    pub const NONE: Levels = Levels::each(false);
+    pub const ALL: Levels = Levels::each(true);
+
+    const fn each(on: bool) -> Levels {
+        let [file, group, unit, channel] = Dimension::ALL;
+        Levels([(file, on), (group, on), (unit, on), (channel, on)])
+    }
+
+    /// These are on, in this order, and the others come after them.
+    pub fn of(on: &[Dimension]) -> Levels {
+        let mut all = Levels::ALL.0.map(|(dimension, _)| (dimension, on.contains(&dimension)));
+        all.sort_by_key(|(d, _)| on.iter().position(|is| is == d).unwrap_or(on.len()));
+        Levels(all)
+    }
+
+    /// Those that are on, the first one first.
+    pub fn on(&self) -> Vec<Dimension> {
+        self.0.iter().filter(|(_, on)| *on).map(|(dimension, _)| *dimension).collect()
+    }
+
+    /// Switch one on or off. It stays where it is.
+    pub fn toggle(&mut self, dimension: Dimension) {
+        for (is, on) in &mut self.0 {
+            *on ^= *is == dimension;
         }
     }
 
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Channel => "channel",
-            Self::Unit => "unit",
+    /// Put the one at `from` to where the one at `to` is, and those between them one further.
+    pub fn put(&mut self, from: usize, to: usize) {
+        if from >= self.0.len() || to >= self.0.len() {
+            return;
+        }
+        match from < to {
+            true => self.0[from..=to].rotate_left(1),
+            false => self.0[to..=from].rotate_right(1),
+        }
+    }
+
+    /// As they may be, whatever was read: each dimension once.
+    fn checked(self, default: Levels) -> Levels {
+        let has = |dimension| self.0.iter().any(|(is, _)| *is == dimension);
+        if Dimension::ALL.into_iter().all(has) {
+            self
+        } else {
+            default
         }
     }
 }
 
-/// List or tree: both show the same channels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Layout {
+/// By what something is done: by nothing, by one dimension, or by what the user puts together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum By {
     #[default]
-    List,
-    Tree,
+    Nothing,
+    One(Dimension),
+    Custom,
 }
 
-/// Which field the search looks at. One of these is on, or none: then the text is sought in all three.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SearchScope {
-    pub channel: bool,
-    pub file: bool,
-    pub unit: bool,
-}
+impl By {
+    /// Those there are to choose from, of which groups are one only where there are some.
+    pub fn there(groups: bool) -> Vec<By> {
+        let of = Dimension::there(groups).into_iter().map(By::One);
+        std::iter::once(By::Nothing).chain(of).chain([By::Custom]).collect()
+    }
 
-impl Default for SearchScope {
-    fn default() -> Self {
-        Self { channel: true, file: false, unit: false }
+    /// The dimensions that is, where `custom` is what the user put together.
+    fn dimensions(self, custom: &Levels) -> Vec<Dimension> {
+        match self {
+            By::Nothing => Vec::new(),
+            By::One(dimension) => vec![dimension],
+            By::Custom => custom.on(),
+        }
     }
 }
 
-impl SearchScope {
-    pub fn only(dimension: Dimension) -> Self {
-        Self {
-            channel: dimension == Dimension::Channel,
-            file: dimension == Dimension::File,
-            unit: dimension == Dimension::Unit,
+/// How the channels are arranged: what the controls over the list set, and Options > Left Panel
+/// Settings what they are set to at first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Arranged {
+    /// The tab that is open: a list, or a tree by these.
+    pub view: By,
+    pub view_custom: Levels,
+    pub sort: By,
+    pub sort_custom: Levels,
+    /// The chosen sort the other way round. Without one the channels stay as they are in the file.
+    pub descending: bool,
+    /// The dimension whose values are there to choose from.
+    pub tabs: Option<Dimension>,
+    pub color: Levels,
+}
+
+impl Default for Arranged {
+    fn default() -> Arranged {
+        Arranged {
+            view: By::Nothing,
+            view_custom: Levels([
+                (Dimension::File, false),
+                (Dimension::Group, false),
+                (Dimension::Unit, true),
+                (Dimension::Channel, true),
+            ]),
+            sort: By::Nothing,
+            sort_custom: Levels::ALL,
+            descending: false,
+            tabs: None,
+            color: Levels::NONE,
+        }
+    }
+}
+
+impl Arranged {
+    /// What the tree is grouped by, from the top down. Nothing: it is a list.
+    pub fn groups(&self) -> Vec<Dimension> {
+        self.view.dimensions(&self.view_custom)
+    }
+
+    pub fn sorts(&self) -> Vec<Dimension> {
+        self.sort.dimensions(&self.sort_custom)
+    }
+
+    /// What there is of it: without any `groups` nothing is arranged by them, whatever is set for when
+    /// there are some.
+    pub fn there(self, groups: bool) -> Arranged {
+        if groups {
+            return self;
+        }
+        let by = |by| if by == By::One(Dimension::Group) { By::Nothing } else { by };
+        let levels = |levels: Levels| {
+            Levels(levels.0.map(|(dimension, on)| (dimension, on && dimension != Dimension::Group)))
+        };
+        Arranged {
+            view: by(self.view),
+            view_custom: levels(self.view_custom),
+            sort: by(self.sort),
+            sort_custom: levels(self.sort_custom),
+            descending: self.descending,
+            tabs: self.tabs.filter(|tabs| *tabs != Dimension::Group),
+            color: levels(self.color),
         }
     }
 
-    pub fn dimension(self) -> Dimension {
-        if self.file {
-            Dimension::File
-        } else if self.unit {
-            Dimension::Unit
-        } else {
-            Dimension::Channel
+    /// As it may be, whatever was read.
+    pub fn checked(self) -> Arranged {
+        let default = Arranged::default();
+        Arranged {
+            view_custom: self.view_custom.checked(default.view_custom),
+            sort_custom: self.sort_custom.checked(default.sort_custom),
+            color: self.color.checked(default.color),
+            ..self
         }
-    }
-
-    pub fn set_only(&mut self, dimension: Dimension) {
-        *self = Self::only(dimension);
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self { channel: false, file: false, unit: false };
-    }
-
-    fn any(self) -> bool {
-        self.channel || self.file || self.unit
     }
 }
 
-/// What a series is in the browser: its identity, and the values of the three dimensions.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChannelRecord {
+/// The groups that a series is in in its file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupPath {
+    /// All of them as one text, the outermost first. Of a series in none that, in words.
+    pub text: String,
+    /// Each with what it is called; nothing of a series in none.
+    pub groups: Vec<(GroupId, String)>,
+}
+
+impl GroupPath {
+    /// That of a series in no group, which is called `text`.
+    pub fn none(text: &str) -> GroupPath {
+        GroupPath { text: text.to_owned(), groups: Vec::new() }
+    }
+
+    /// Those of all groups of a file, each where its id says; nothing if it has none that matter.
+    pub fn all_of(ds: &Dataset) -> Vec<GroupPath> {
+        if !ds.is_hierarchical() {
+            return Vec::new();
+        }
+        let path = |group: &tsmodel::Group| {
+            let above = |id: &GroupId| ds.group(*id).and_then(|group| group.parent);
+            let ways = std::iter::successors(Some(group.id), above).take(ds.groups.len());
+            let mut groups: Vec<(GroupId, String)> =
+                ways.filter_map(|id| Some((id, ds.group(id)?.name.clone()))).collect();
+            groups.reverse();
+            let names: Vec<&str> = groups.iter().map(|(_, name)| name.as_str()).collect();
+            GroupPath { text: names.join(WITHIN), groups }
+        };
+        ds.groups.iter().map(path).collect()
+    }
+}
+
+/// What a series is in the browser: its identity, and the values of the dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelRecord<'a> {
     pub key: SeriesKey,
-    pub file_order: usize,
-    pub channel_order: usize,
-    pub file_name: String,
+    pub file_name: &'a str,
     /// The alias of the file, if it has one. Search by file looks at it when aliases are on.
-    pub file_alias: Option<String>,
-    pub raw_name: String,
-    pub alias: Option<String>,
-    pub comment: Option<String>,
-    pub unit: String,
-    pub unit_ucum: Option<String>,
+    pub file_alias: Option<&'a str>,
+    pub name: &'a str,
+    pub alias: Option<&'a str>,
+    pub comment: Option<&'a str>,
+    pub group: &'a GroupPath,
+    /// What its unit is called in the list, where one without a unit has a name too.
+    pub unit: &'a str,
+    pub unit_ucum: Option<&'a str>,
+    /// Whether it can be plotted, and is not the time of others.
+    pub is_channel: bool,
+    /// Not so where it is listed for what was made from it, which is what a search found.
+    pub matched: bool,
 }
 
-impl ChannelRecord {
-    pub fn unit_label(unit: &str, empty: &str) -> String {
-        if unit.trim().is_empty() {
-            empty.to_owned()
-        } else {
-            unit.to_owned()
-        }
-    }
-
-    pub fn value(&self, dimension: Dimension) -> &str {
+impl<'a> ChannelRecord<'a> {
+    pub fn value(&self, dimension: Dimension) -> &'a str {
         match dimension {
-            Dimension::File => &self.file_name,
-            Dimension::Channel => &self.raw_name,
-            Dimension::Unit => &self.unit,
+            Dimension::File => self.file_name,
+            Dimension::Group => &self.group.text,
+            Dimension::Channel => self.name,
+            Dimension::Unit => self.unit,
         }
     }
 
-    /// Whether the search finds this record in the fields `scope` names. None of them: all three.
-    pub fn matches_query(&self, pattern: &Pattern, scope: SearchScope, by_alias: bool) -> bool {
-        if pattern.is_empty() {
-            return true;
-        }
-        let scope =
-            if scope.any() { scope } else { SearchScope { channel: true, file: true, unit: true } };
-        if scope.channel {
-            let named = match self.alias.as_deref().filter(|_| by_alias) {
-                Some(alias) => pattern.matches(alias) || pattern.matches(&self.raw_name),
-                None => pattern.matches(&self.raw_name),
-            };
-            if named || self.comment.as_deref().is_some_and(|c| pattern.matches(c)) {
-                return true;
-            }
-        }
-        if scope.file
-            && (pattern.matches(&self.file_name)
-                || self
-                    .file_alias
-                    .as_deref()
-                    .filter(|_| by_alias)
-                    .is_some_and(|alias| pattern.matches(alias)))
-        {
-            return true;
-        }
-        scope.unit
-            && (pattern.matches(&self.unit)
-                || self.unit_ucum.as_deref().is_some_and(|u| pattern.matches(u)))
+    /// Whether the search finds this record by the dimension `scope`, or with none by any of them.
+    pub fn matches_query(
+        &self,
+        pattern: &Pattern,
+        scope: Option<Dimension>,
+        by_alias: bool,
+    ) -> bool {
+        let named = |alias, name| Name::found(pattern, alias, name, by_alias);
+        let says = |text: Option<&str>| text.is_some_and(|text| pattern.matches(text));
+        let by = |dimension| scope.is_none_or(|scope| scope == dimension);
+        pattern.is_empty()
+            || by(Dimension::Channel) && (named(self.alias, self.name) || says(self.comment))
+            || by(Dimension::File) && named(self.file_alias, self.file_name)
+            || by(Dimension::Group)
+                && !self.group.groups.is_empty()
+                && pattern.matches(&self.group.text)
+            || by(Dimension::Unit) && (says(Some(self.unit)) || says(self.unit_ucum))
     }
 
-    pub fn matches_filter(&self, filter: &ValueFilter) -> bool {
-        filter.accepts(Dimension::File, &self.file_name)
-            && filter.accepts(Dimension::Channel, &self.raw_name)
-            && filter.accepts(Dimension::Unit, &self.unit)
-            && filter.accepts_channel(self.key)
+    /// Whether what it is of each of them may be there.
+    pub fn matches_values(&self, filter: &ValueFilter) -> bool {
+        Dimension::ALL.into_iter().all(|d| filter.accepts(d, self.value(d)))
     }
 }
 
 /// Allow and hide values of a dimension, and hide or keep channel identities.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ValueFilter {
     allow: HashMap<Dimension, HashSet<String>>,
     deny: HashMap<Dimension, HashSet<String>>,
@@ -175,46 +292,18 @@ pub struct ValueFilter {
     deny_ids: HashSet<SeriesKey>,
 }
 
-impl PartialEq for ValueFilter {
-    fn eq(&self, other: &Self) -> bool {
-        self.allow == other.allow
-            && self.deny == other.deny
-            && self.allow_ids == other.allow_ids
-            && self.deny_ids == other.deny_ids
-    }
-}
-
-impl Eq for ValueFilter {}
-
+/// It is hashed in every frame, and there can be many channels in it: whatever order they come in,
+/// what is made of each is added up.
 impl Hash for ValueFilter {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_map(&self.allow, state);
-        hash_map(&self.deny, state);
-        match &self.allow_ids {
-            Some(ids) => {
-                true.hash(state);
-                hash_set(ids, state);
-            }
-            None => false.hash(state),
+        fn all<T: Hash>(set: &HashSet<T>) -> (usize, u64) {
+            (set.len(), set.iter().fold(0, |sum, one| sum.wrapping_add(list::hashed(one))))
         }
-        hash_set(&self.deny_ids, state);
+        for dimension in Dimension::ALL {
+            [&self.allow, &self.deny].map(|of| of.get(&dimension).map(all)).hash(state);
+        }
+        (self.allow_ids.as_ref().map(all), all(&self.deny_ids)).hash(state);
     }
-}
-
-fn hash_map<H: Hasher>(map: &HashMap<Dimension, HashSet<String>>, state: &mut H) {
-    let mut keys: Vec<_> = map.keys().copied().collect();
-    keys.sort_by_key(|d| d.key());
-    keys.len().hash(state);
-    for key in keys {
-        key.hash(state);
-        hash_set(&map[&key], state);
-    }
-}
-
-fn hash_set<T: Hash + Ord, H: Hasher>(set: &HashSet<T>, state: &mut H) {
-    let mut items: Vec<_> = set.iter().collect();
-    items.sort();
-    items.hash(state);
 }
 
 impl ValueFilter {
@@ -228,40 +317,19 @@ impl ValueFilter {
         self.allow.insert(dimension, HashSet::from([value]));
     }
 
+    /// What is allowed besides stays as it is: with the last of that hidden nothing is left, and not
+    /// everything there again.
     pub fn hide(&mut self, dimension: Dimension, value: String) {
-        if let Some(allow) = self.allow.get_mut(&dimension) {
-            allow.remove(&value);
-            if allow.is_empty() {
-                self.allow.remove(&dimension);
-            }
-        }
         self.deny.entry(dimension).or_default().insert(value);
     }
 
-    pub fn clear_dimension(&mut self, dimension: Dimension) {
-        self.allow.remove(&dimension);
-        self.deny.remove(&dimension);
-    }
-
     pub fn clear(&mut self) {
-        self.allow.clear();
-        self.deny.clear();
-        self.allow_ids = None;
-        self.deny_ids.clear();
+        *self = ValueFilter::default();
     }
 
+    /// The same of channels as [`ValueFilter::hide`] of values.
     pub fn hide_channels(&mut self, ids: &[SeriesKey]) {
-        if let Some(allow) = self.allow_ids.as_mut() {
-            for id in ids {
-                allow.remove(id);
-            }
-            if allow.is_empty() {
-                self.allow_ids = None;
-            }
-        }
-        for id in ids {
-            self.deny_ids.insert(*id);
-        }
+        self.deny_ids.extend(ids);
     }
 
     pub fn allow_only_channels(&mut self, ids: &[SeriesKey]) {
@@ -271,208 +339,187 @@ impl ValueFilter {
         self.allow_ids = Some(ids.iter().copied().collect());
     }
 
-    pub fn accepts_channel(&self, key: SeriesKey) -> bool {
-        if let Some(allow) = &self.allow_ids {
-            if !allow.contains(&key) {
-                return false;
-            }
+    /// Whether it is one of those that are hidden.
+    pub fn hides(&self, key: SeriesKey) -> bool {
+        self.deny_ids.contains(&key)
+    }
+
+    /// The channels of these files are gone. Where none of the allowed ones is left, all others are
+    /// there again.
+    pub fn forget(&mut self, files: &HashSet<FileId>) {
+        self.deny_ids.retain(|key| !files.contains(&key.file));
+        if let Some(allow) = &mut self.allow_ids {
+            allow.retain(|key| !files.contains(&key.file));
         }
-        !self.deny_ids.contains(&key)
+        self.allow_ids = self.allow_ids.take().filter(|allow| !allow.is_empty());
+    }
+
+    pub fn accepts_channel(&self, key: SeriesKey) -> bool {
+        self.allow_ids.as_ref().is_none_or(|allow| allow.contains(&key)) && !self.hides(key)
     }
 
     pub fn accepts(&self, dimension: Dimension, value: &str) -> bool {
-        if let Some(allow) = self.allow.get(&dimension) {
-            if !allow.contains(value) {
-                return false;
-            }
-        }
-        if let Some(deny) = self.deny.get(&dimension) {
-            if deny.contains(value) {
-                return false;
-            }
-        }
-        true
+        self.allow.get(&dimension).is_none_or(|allow| allow.contains(value))
+            && !self.deny.get(&dimension).is_some_and(|deny| deny.contains(value))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.allow.values().all(HashSet::is_empty)
-            && self.deny.values().all(HashSet::is_empty)
+        self.allow.is_empty()
+            && self.deny.is_empty()
             && self.allow_ids.is_none()
             && self.deny_ids.is_empty()
     }
 
-    pub fn chips(&self) -> Vec<FilterChip> {
+    pub fn chips(&self) -> Vec<FilterChipKind> {
         let mut chips = Vec::new();
         for dimension in Dimension::ALL {
-            if let Some(allow) = self.allow.get(&dimension) {
-                let mut values: Vec<_> = allow.iter().cloned().collect();
-                values.sort_by_key(|value| value.to_lowercase());
-                for value in values {
-                    chips.push(FilterChip {
-                        kind: FilterChipKind::Dimension { dimension, value, hide: false },
-                    });
-                }
-            }
-            if let Some(deny) = self.deny.get(&dimension) {
-                let mut values: Vec<_> = deny.iter().cloned().collect();
-                values.sort_by_key(|value| value.to_lowercase());
-                for value in values {
-                    chips.push(FilterChip {
-                        kind: FilterChipKind::Dimension { dimension, value, hide: true },
-                    });
-                }
+            for (of, hide) in [(&self.allow, false), (&self.deny, true)] {
+                let mut values: Vec<_> = of.get(&dimension).into_iter().flatten().collect();
+                values.sort_by_cached_key(|value| value.to_lowercase());
+                let chip = |value: &String| FilterChipKind::Dimension {
+                    dimension,
+                    value: value.clone(),
+                    hide,
+                };
+                chips.extend(values.into_iter().map(chip));
             }
         }
         if let Some(allow) = &self.allow_ids {
-            chips.push(FilterChip {
-                kind: FilterChipKind::Channels { exclusive: true, count: allow.len() },
-            });
+            chips.push(FilterChipKind::Channels { exclusive: true, count: allow.len() });
         }
         if !self.deny_ids.is_empty() {
-            chips.push(FilterChip {
-                kind: FilterChipKind::Channels { exclusive: false, count: self.deny_ids.len() },
-            });
+            chips.push(FilterChipKind::Channels { exclusive: false, count: self.deny_ids.len() });
         }
         chips
     }
 
-    pub fn remove_chip_kind(&mut self, kind: &FilterChipKind) {
+    pub fn remove_chip(&mut self, kind: &FilterChipKind) {
         match kind {
             FilterChipKind::Dimension { dimension, value, hide } => {
-                if *hide {
-                    if let Some(deny) = self.deny.get_mut(dimension) {
-                        deny.remove(value);
-                        if deny.is_empty() {
-                            self.deny.remove(dimension);
-                        }
-                    }
-                } else if let Some(allow) = self.allow.get_mut(dimension) {
-                    allow.remove(value);
-                    if allow.is_empty() {
-                        self.allow.remove(dimension);
+                let of = if *hide { &mut self.deny } else { &mut self.allow };
+                if let Some(values) = of.get_mut(dimension) {
+                    values.remove(value);
+                    if values.is_empty() {
+                        of.remove(dimension);
                     }
                 }
             }
-            FilterChipKind::Channels { exclusive: true, .. } => {
-                self.allow_ids = None;
-            }
-            FilterChipKind::Channels { exclusive: false, .. } => {
-                self.deny_ids.clear();
-            }
+            FilterChipKind::Channels { exclusive: true, .. } => self.allow_ids = None,
+            FilterChipKind::Channels { exclusive: false, .. } => self.deny_ids.clear(),
         }
     }
 }
 
+/// One of the filters that are on, as it is shown over the list.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FilterChipKind {
     Dimension { dimension: Dimension, value: String, hide: bool },
     Channels { exclusive: bool, count: usize },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FilterChip {
-    pub kind: FilterChipKind,
-}
-
 /// How the browser looks at the open files.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ViewSpec {
-    pub layout: Layout,
-    pub tab_dimension: Option<Dimension>,
+    pub by: Arranged,
+    /// Of the values of [`Arranged::tabs`] those that are open; none of them, all.
     pub tab_selection: Vec<String>,
-    pub group_by: Vec<Dimension>,
-    pub color_by: Vec<Dimension>,
-    pub sort_by: Vec<Dimension>,
-    /// Reverse the chosen sort. Without a sort dimension the file order stays.
-    pub sort_desc: bool,
-    pub search: SearchScope,
+    /// What the search looks at; none, all of them.
+    pub search: Option<Dimension>,
     pub filter: ValueFilter,
+    /// Whether a file that is open has groups. Without them nothing is arranged by any.
+    pub has_groups: bool,
 }
 
 impl Default for ViewSpec {
     fn default() -> Self {
         Self {
-            layout: Layout::Tree,
-            tab_dimension: None,
+            by: Arranged::default(),
             tab_selection: Vec::new(),
-            group_by: Vec::new(),
-            color_by: Vec::new(),
-            sort_by: Vec::new(),
-            sort_desc: false,
-            search: SearchScope::default(),
+            search: Some(Dimension::Channel),
             filter: ValueFilter::default(),
+            has_groups: false,
         }
     }
 }
 
 impl ViewSpec {
-    pub fn set_search_dimension(&mut self, dimension: Dimension) {
-        self.search.set_only(dimension);
+    /// How it is arranged, of what there is.
+    pub fn arranged(&self) -> Arranged {
+        self.by.there(self.has_groups)
     }
 
-    /// The chosen field again: no switch is on, and the text is sought in all three.
-    pub fn clear_search_dimension(&mut self) {
-        self.search.clear();
-    }
-
-    /// Tree without a group is grouped by file, as SignalScope has it.
-    pub fn tree_group_by(&self) -> Vec<Dimension> {
-        if self.layout == Layout::Tree && self.group_by.is_empty() {
-            vec![Dimension::File]
-        } else {
-            self.group_by.clone()
+    /// What the search looks at, of what there is.
+    pub fn scope(&self) -> Option<Dimension> {
+        match self.search {
+            Some(Dimension::Group) if !self.has_groups => Some(Dimension::Channel),
+            scope => scope,
         }
+    }
+
+    /// The values that are open, of what there are tabs of.
+    pub fn open_tabs(&self) -> Option<(Dimension, &[String])> {
+        let tabs = self.arranged().tabs?;
+        Some((tabs, &*self.tab_selection)).filter(|(_, open)| !open.is_empty())
+    }
+
+    /// What is listed under the tab `view`.
+    pub fn open(&mut self, view: By) {
+        self.by.view = view;
+    }
+
+    /// Have all of it arranged like this.
+    pub fn arrange(&mut self, by: Arranged) {
+        if by.tabs != self.by.tabs {
+            // Those are values of something else.
+            self.tab_selection.clear();
+        }
+        self.by = by;
+    }
+
+    /// What is listed is put into groups of these, from the top down.
+    pub fn group_by(&mut self, dimensions: &[Dimension]) {
+        self.by.view = match *dimensions {
+            [] => By::Nothing,
+            [one] => By::One(one),
+            _ => By::Custom,
+        };
+        if self.by.view == By::Custom {
+            self.by.view_custom = Levels::of(dimensions);
+        }
+    }
+
+    /// Whether there are groups, which open and close.
+    pub fn is_tree(&self) -> bool {
+        !self.arranged().groups().is_empty()
     }
 
     pub fn click_tab(&mut self, value: &str, toggle: bool) {
-        if value.is_empty() {
-            self.tab_selection.clear();
-            return;
-        }
         if toggle {
-            if let Some(index) = self.tab_selection.iter().position(|item| item == value) {
-                self.tab_selection.remove(index);
-            } else {
-                self.tab_selection.push(value.to_owned());
+            match self.tab_selection.iter().position(|item| item == value) {
+                Some(index) => _ = self.tab_selection.remove(index),
+                None => self.tab_selection.push(value.to_owned()),
             }
-            return;
-        }
-        if self.tab_selection.len() == 1 && self.tab_selection[0] == value {
+        } else if self.tab_selection == [value] {
             self.tab_selection.clear();
-            return;
+        } else {
+            self.tab_selection = vec![value.to_owned()];
         }
-        self.tab_selection = vec![value.to_owned()];
     }
 
-    pub fn tab_is_selected(&self, value: &str) -> bool {
-        self.tab_selection.iter().any(|item| item == value)
-    }
-
-    pub fn prune_tab_selection(&mut self, available: &[String]) {
-        self.tab_selection.retain(|value| available.iter().any(|tab| tab == value));
-    }
-
-    pub fn accepts_tab(&self, record: &ChannelRecord) -> bool {
-        let Some(dimension) = self.tab_dimension else {
-            return true;
-        };
-        if self.tab_selection.is_empty() {
-            return true;
-        }
-        self.tab_is_selected(record.value(dimension))
-    }
-
-    /// Dimensions not yet in `used`, in the order Datei, Kanal, Einheit.
-    pub fn remaining(used: &[Dimension]) -> Vec<Dimension> {
-        Dimension::ALL.into_iter().filter(|dimension| !used.contains(dimension)).collect()
+    pub fn accepts_tab(&self, record: &ChannelRecord<'_>) -> bool {
+        self.open_tabs().is_none_or(|(dimension, open)| {
+            let value = record.value(dimension);
+            open.iter().any(|item| item == value)
+        })
     }
 }
 
-pub fn color_key(record: &ChannelRecord, dims: &[Dimension]) -> String {
-    dims.iter().map(|dimension| record.value(*dimension).to_owned()).collect::<Vec<_>>().join(" / ")
+/// What the color of a channel is of: its values of these dimensions.
+pub fn color_key(dimensions: &[Dimension], value: impl Fn(Dimension) -> String) -> String {
+    dimensions.iter().map(|d| value(*d)).collect::<Vec<_>>().join(" / ")
 }
 
-/// Twenty colours, of Carbon's categorical palette and its neighbours, for labels.
+/// Twenty colors, of Carbon's categorical palette and its neighbours, for labels.
 pub const COLOR_PALETTE: [u32; 20] = [
     0x6929c4, 0x1192e8, 0x005d5d, 0x9f1853, 0xfa4d56, 0x198038, 0x002d9c, 0xee5396, 0xb28600,
     0x009d9a, 0x8a3800, 0xa56eff, 0x00539a, 0xee538b, 0x08bdba, 0x8a3ffc, 0x33b1ff, 0x007d79,
@@ -521,138 +568,85 @@ pub fn color_index(value: &str) -> usize {
     (hash as usize) % COLOR_PALETTE.len()
 }
 
-pub fn tab_values(records: &[ChannelRecord], dimension: Dimension) -> Vec<String> {
-    let mut values = BTreeSet::new();
-    for record in records {
-        values.insert(record.value(dimension).to_owned());
-    }
-    let mut list: Vec<_> = values.into_iter().collect();
-    list.sort_by(|left, right| {
-        left.to_lowercase().cmp(&right.to_lowercase()).then(left.cmp(right))
-    });
-    list
-}
-
-pub fn sort_records(records: &mut [ChannelRecord], sort_by: &[Dimension], descending: bool) {
-    records.sort_by(|left, right| {
-        let order = if sort_by.is_empty() {
-            left.file_order
-                .cmp(&right.file_order)
-                .then(left.channel_order.cmp(&right.channel_order))
-        } else {
-            let mut order = std::cmp::Ordering::Equal;
-            for dimension in sort_by {
-                order = left
-                    .value(*dimension)
-                    .to_lowercase()
-                    .cmp(&right.value(*dimension).to_lowercase())
-                    .then(left.value(*dimension).cmp(right.value(*dimension)));
-                if order != std::cmp::Ordering::Equal {
-                    break;
-                }
-            }
-            if order == std::cmp::Ordering::Equal {
-                left.file_order
-                    .cmp(&right.file_order)
-                    .then(left.channel_order.cmp(&right.channel_order))
-            } else {
-                order
-            }
-        };
-        if descending && !sort_by.is_empty() {
-            order.reverse()
-        } else {
-            order
-        }
-    });
+/// The values there are of a dimension, as a person looks for them: whatever their case.
+pub fn tab_values(records: &[ChannelRecord<'_>], dimension: Dimension) -> Vec<String> {
+    let values: BTreeSet<&str> = records.iter().map(|record| record.value(dimension)).collect();
+    let mut values: Vec<&str> = values.into_iter().collect();
+    values.sort_by_cached_key(|value| value.to_lowercase());
+    values.into_iter().map(str::to_owned).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::files::FileId;
     use tsmodel::SeriesId;
+
+    static IN_NONE: GroupPath = GroupPath { text: String::new(), groups: Vec::new() };
 
     fn key(file: FileId, series: u32) -> SeriesKey {
         SeriesKey { file, series: SeriesId(series) }
     }
 
-    fn record(file: &str, name: &str, unit: &str) -> ChannelRecord {
+    fn record(
+        file: &'static str,
+        name: &'static str,
+        unit: &'static str,
+    ) -> ChannelRecord<'static> {
         ChannelRecord {
             key: key(1, 0),
-            file_order: 0,
-            channel_order: 0,
-            file_name: file.to_owned(),
+            file_name: file,
             file_alias: None,
-            raw_name: name.to_owned(),
+            name,
             alias: None,
             comment: None,
-            unit: ChannelRecord::unit_label(unit, "(no unit)"),
+            group: &IN_NONE,
+            unit,
             unit_ucum: None,
+            is_channel: true,
+            matched: true,
         }
-    }
-
-    #[test]
-    fn search_scope_is_exclusive() {
-        let mut scope = SearchScope::default();
-        assert!(scope.channel);
-        scope.set_only(Dimension::File);
-        assert!(scope.file && !scope.channel && !scope.unit);
-        scope.set_only(Dimension::Unit);
-        assert!(scope.unit && !scope.file);
-        scope.clear();
-        assert!(!scope.channel && !scope.file && !scope.unit);
-    }
-
-    #[test]
-    fn empty_unit_gets_the_empty_label() {
-        assert_eq!(ChannelRecord::unit_label("", "(no unit)"), "(no unit)");
-        assert_eq!(ChannelRecord::unit_label("N", "(no unit)"), "N");
     }
 
     #[test]
     fn wildcards_respect_scope() {
         let item = record("lauf_a.rsp", "VehicleSpeed", "km/h");
-        let speed = Pattern::new("speed", false);
-        let lauf = Pattern::new("lauf", false);
-        let unit = Pattern::new("km*", false);
-        assert!(item.matches_query(&speed, SearchScope::only(Dimension::Channel), false));
-        assert!(!item.matches_query(&lauf, SearchScope::only(Dimension::Channel), false));
-        assert!(item.matches_query(&lauf, SearchScope::only(Dimension::File), false));
-        assert!(item.matches_query(&unit, SearchScope::only(Dimension::Unit), false));
-        let wild = Pattern::new("veh*speed", false);
-        assert!(item.matches_query(&wild, SearchScope::only(Dimension::Channel), false));
-        let none = SearchScope { channel: false, file: false, unit: false };
-        assert!(item.matches_query(&lauf, none, false));
-        assert!(item.matches_query(&unit, none, false));
-        assert!(item.matches_query(&speed, none, false));
+        let found =
+            |text: &str, scope| item.matches_query(&Pattern::new(text, false), scope, false);
+        let by = |dimension| Some(dimension);
+        assert!(found("speed", by(Dimension::Channel)));
+        assert!(!found("lauf", by(Dimension::Channel)));
+        assert!(found("lauf", by(Dimension::File)));
+        assert!(found("km*", by(Dimension::Unit)));
+        assert!(found("veh*speed", by(Dimension::Channel)));
+        assert!(["lauf", "km*", "speed"].into_iter().all(|text| found(text, None)));
+        assert!(!found("torque", None));
     }
 
     #[test]
-    fn a_file_search_finds_the_alias_when_aliases_are_on() {
+    fn a_search_finds_the_alias_when_aliases_are_on() {
         let mut item = record("lauf_a.rsp", "VehicleSpeed", "km/h");
-        item.file_alias = Some("Monday".into());
-        let monday = Pattern::new("monday", false);
-        let file = SearchScope::only(Dimension::File);
-        assert!(item.matches_query(&monday, file, true));
-        assert!(!item.matches_query(&monday, file, false));
-        let lauf = Pattern::new("lauf", false);
-        assert!(item.matches_query(&lauf, file, false));
+        (item.file_alias, item.alias) = (Some("Monday"), Some("v"));
+        let found = |text: &str, scope, by_alias| {
+            item.matches_query(&Pattern::new(text, false), Some(scope), by_alias)
+        };
+        assert!(found("monday", Dimension::File, true));
+        assert!(!found("monday", Dimension::File, false));
+        assert!(found("lauf", Dimension::File, false));
+        // The words of it may be in the alias and in the name.
+        assert!(found("\"v \" vehicle", Dimension::Channel, true));
+        assert!(!found("\"v \" vehicle", Dimension::Channel, false));
     }
 
     #[test]
     fn click_tab_selects_one_or_toggles() {
         let mut spec = ViewSpec::default();
         spec.click_tab("N", false);
-        assert_eq!(spec.tab_selection, vec!["N".to_owned()]);
+        assert_eq!(spec.tab_selection, ["N"]);
         spec.click_tab("Nm", true);
-        assert_eq!(spec.tab_selection, vec!["N".to_owned(), "Nm".to_owned()]);
+        assert_eq!(spec.tab_selection, ["N", "Nm"]);
         spec.click_tab("N", true);
-        assert_eq!(spec.tab_selection, vec!["Nm".to_owned()]);
+        assert_eq!(spec.tab_selection, ["Nm"]);
         spec.click_tab("Nm", true);
-        assert!(spec.tab_selection.is_empty());
-        spec.click_tab("kN", false);
-        spec.click_tab("", false);
         assert!(spec.tab_selection.is_empty());
         spec.click_tab("N", false);
         spec.click_tab("N", false);
@@ -660,11 +654,9 @@ mod tests {
     }
 
     #[test]
-    fn palette_has_twenty_colours() {
+    fn palette_has_twenty_colors() {
         assert_eq!(COLOR_PALETTE.len(), 20);
-        let mut unique = COLOR_PALETTE.to_vec();
-        unique.sort();
-        unique.dedup();
+        let unique: HashSet<u32> = COLOR_PALETTE.into_iter().collect();
         assert_eq!(unique.len(), 20);
         assert_ne!(color_index("lauf_a.rsp"), color_index("lauf_b.mf4"));
         assert_eq!(ink_on(0x002d9c), 0xffffff);
@@ -674,23 +666,44 @@ mod tests {
     #[test]
     fn channel_identity_filter_hides_and_keeps() {
         let mut filter = ValueFilter::default();
-        let fx = key(1, 0);
-        let fy = key(1, 1);
-        let same_name = key(2, 0);
+        let (fx, fy, same_name) = (key(1, 0), key(1, 1), key(2, 0));
         filter.hide_channels(&[fx]);
         assert!(!filter.accepts_channel(fx));
-        assert!(filter.accepts_channel(fy));
-        assert!(filter.accepts_channel(same_name));
+        assert!(filter.accepts_channel(fy) && filter.accepts_channel(same_name));
         filter.allow_only_channels(&[fy, same_name]);
-        assert!(!filter.accepts_channel(fx));
-        assert!(filter.accepts_channel(fy));
-        let chips = filter.chips();
-        assert!(chips.iter().any(|chip| matches!(
-            chip.kind,
-            FilterChipKind::Channels { exclusive: true, count: 2 }
-        )));
+        assert!(!filter.accepts_channel(fx) && filter.accepts_channel(fy));
+        assert!(filter.chips().contains(&FilterChipKind::Channels { exclusive: true, count: 2 }));
         filter.clear();
         assert!(filter.accepts_channel(fx));
+    }
+
+    /// Hiding the last of what is shown alone once had everything else there again.
+    #[test]
+    fn with_the_last_allowed_one_hidden_nothing_is_left() {
+        let mut filter = ValueFilter::default();
+        filter.allow_only_channels(&[key(1, 0)]);
+        filter.hide_channels(&[key(1, 0)]);
+        assert!(!filter.accepts_channel(key(1, 0)) && !filter.accepts_channel(key(1, 1)));
+        filter.clear();
+        filter.allow_only(Dimension::Unit, "N".to_owned());
+        filter.hide(Dimension::Unit, "N".to_owned());
+        assert!(!filter.accepts(Dimension::Unit, "N") && !filter.accepts(Dimension::Unit, "Nm"));
+        // Each has a tag of its own, and is taken off by that.
+        let chips = filter.chips();
+        assert_eq!(chips.len(), 2);
+        filter.remove_chip(&chips[1]);
+        assert!(filter.accepts(Dimension::Unit, "N") && !filter.accepts(Dimension::Unit, "Nm"));
+    }
+
+    #[test]
+    fn the_channels_of_a_closed_file_are_no_filter_any_more() {
+        let mut filter = ValueFilter::default();
+        filter.allow_only_channels(&[key(1, 0), key(2, 0)]);
+        filter.hide_channels(&[key(1, 3)]);
+        filter.forget(&HashSet::from([1]));
+        assert!(filter.accepts_channel(key(2, 0)) && !filter.accepts_channel(key(2, 1)));
+        filter.forget(&HashSet::from([2]));
+        assert!(filter.is_empty() && filter.accepts_channel(key(3, 1)));
     }
 
     #[test]
@@ -698,33 +711,91 @@ mod tests {
         let mut filter = ValueFilter::default();
         filter.allow_only(Dimension::Channel, "time".to_owned());
         assert!(!filter.is_empty());
-        let chip = filter.chips().into_iter().next().expect("one chip");
-        filter.remove_chip_kind(&chip.kind);
-        assert!(filter.is_empty());
-        assert!(filter.chips().is_empty());
+        let chips = filter.chips();
+        filter.remove_chip(&chips[0]);
+        assert!(filter.is_empty() && filter.chips().is_empty());
         assert!(filter.accepts(Dimension::Channel, "value"));
     }
 
     #[test]
-    fn tree_without_group_defaults_to_file() {
-        let spec = ViewSpec::default();
-        assert_eq!(spec.layout, Layout::Tree);
-        assert_eq!(spec.tree_group_by(), vec![Dimension::File]);
-        let mut list = spec;
-        list.layout = Layout::List;
-        assert!(list.tree_group_by().is_empty());
+    fn levels_are_switched_and_put_elsewhere() {
+        use Dimension::{Channel, File, Group, Unit};
+        let mut levels = Levels::NONE;
+        assert!(levels.on().is_empty());
+        levels.toggle(Channel);
+        levels.toggle(File);
+        assert_eq!(levels.on(), [File, Channel]);
+        // To the front, and from there to the end.
+        levels.put(3, 0);
+        assert_eq!(levels.on(), [Channel, File]);
+        assert_eq!(levels.0.map(|(d, _)| d), [Channel, File, Group, Unit]);
+        levels.put(0, 3);
+        assert_eq!(levels.0.map(|(d, _)| d), Dimension::ALL);
+        levels.toggle(Unit);
+        levels.toggle(Group);
+        assert_eq!(levels.on(), Dimension::ALL);
+        levels.put(1, 7);
+        assert_eq!(levels, Levels::ALL);
+        assert_eq!(Levels::of(&[Unit, File]).on(), [Unit, File]);
+        assert_eq!(Levels::of(&[Unit, File]).0[2..], [(Group, false), (Channel, false)]);
     }
 
     #[test]
-    fn a_cascade_keeps_the_dimensions_still_unused() {
-        assert_eq!(ViewSpec::remaining(&[]), Dimension::ALL);
-        assert_eq!(
-            ViewSpec::remaining(&[Dimension::File]),
-            vec![Dimension::Channel, Dimension::Unit]
-        );
-        assert_eq!(
-            ViewSpec::remaining(&[Dimension::File, Dimension::Unit]),
-            vec![Dimension::Channel]
-        );
+    fn what_was_read_has_each_dimension_once() {
+        let twice = Levels([(Dimension::File, true); 4]);
+        let read = Arranged { view_custom: twice, color: twice, ..Arranged::default() };
+        assert_eq!(read.checked(), Arranged::default());
+        let fine = Arranged { color: Levels::of(&[Dimension::Unit]), ..Arranged::default() };
+        assert_eq!(fine.checked(), fine);
+    }
+
+    /// What is set by groups is so only as long as there are some, and is not forgotten meanwhile.
+    #[test]
+    fn without_groups_nothing_is_by_them() {
+        use Dimension::{Channel, File, Group, Unit};
+        let mut spec = ViewSpec { search: Some(Group), ..ViewSpec::default() };
+        spec.by = Arranged {
+            view: By::One(Group),
+            view_custom: Levels::of(&[Group, Unit]),
+            sort: By::Custom,
+            sort_custom: Levels::ALL,
+            descending: true,
+            tabs: Some(Group),
+            color: Levels::of(&[Group]),
+        };
+        spec.tab_selection = vec!["run".into()];
+        let by = spec.arranged();
+        assert_eq!((by.view, by.sorts()), (By::Nothing, vec![File, Unit, Channel]));
+        assert_eq!((by.tabs, by.color.on(), by.descending), (None, vec![], true));
+        assert_eq!((spec.scope(), spec.open_tabs()), (Some(Channel), None));
+        assert!(!spec.is_tree() && spec.accepts_tab(&record("a.rsp", "v", "km/h")));
+        spec.by.view = By::Custom;
+        assert_eq!(spec.arranged().groups(), [Unit]);
+
+        spec.has_groups = true;
+        assert_eq!((spec.arranged(), spec.scope()), (spec.by, Some(Group)));
+        assert_eq!(spec.arranged().groups(), [Group, Unit]);
+        assert!(!spec.accepts_tab(&record("a.rsp", "v", "km/h")));
+        assert_eq!(By::there(true).len(), By::there(false).len() + 1);
+    }
+
+    #[test]
+    fn a_tab_is_a_list_or_a_tree_by_its_dimensions() {
+        use Dimension::{Channel, File, Unit};
+        let mut spec = ViewSpec { has_groups: true, ..ViewSpec::default() };
+        assert!(!spec.is_tree(), "the list is there first");
+        for dimension in Dimension::ALL {
+            spec.open(By::One(dimension));
+            assert_eq!(spec.by.groups(), [dimension]);
+        }
+        spec.open(By::Custom);
+        assert_eq!(spec.by.groups(), [Unit, Channel]);
+        spec.group_by(&[Unit, File]);
+        assert_eq!((spec.by.view, spec.by.groups()), (By::Custom, vec![Unit, File]));
+        // Without any it is the list.
+        spec.by.view_custom = Levels::NONE;
+        assert!(!spec.is_tree());
+        spec.group_by(&[File]);
+        assert_eq!(spec.by.view, By::One(File));
     }
 }

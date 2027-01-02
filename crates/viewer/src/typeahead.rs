@@ -51,9 +51,9 @@ impl Kind {
     pub fn tag(self, t: &Tokens) -> Tag {
         match self {
             Kind::Series => t.tag_blue,
-            Kind::Alias => t.tag_purple,
-            Kind::Group => t.tag_teal,
-            Kind::File => t.tag_gray,
+            Kind::Alias => t.tag_cyan,
+            Kind::Group => t.tag_purple,
+            Kind::File => t.tag_magenta,
             Kind::Unit => t.tag_green,
         }
     }
@@ -126,20 +126,6 @@ impl Keys {
         height: f32,
     ) -> Response {
         let field = carbon::search(ui, query, salt, hint, height);
-        (self.kept.field, self.kept.had) = (Some(field.id), field.has_focus());
-        field
-    }
-
-    /// The field without Carbon's close, for a search that draws its own `×`.
-    pub fn search_plain(
-        &mut self,
-        ui: &mut Ui,
-        query: &mut String,
-        salt: &str,
-        hint: &str,
-        height: f32,
-    ) -> Response {
-        let field = carbon::search_plain(ui, query, salt, hint, height);
         (self.kept.field, self.kept.had) = (Some(field.id), field.has_focus());
         field
     }
