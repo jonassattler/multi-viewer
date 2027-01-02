@@ -1651,7 +1651,7 @@ fn can_section(ui: &mut Ui, app: &mut App, id: FileId) {
             }
         }
         let Some(f) = app.file(id) else { return };
-        for d in &f.dbcs {
+        for (i, d) in f.dbcs.iter().enumerate() {
             ui.separator();
             ui.label(RichText::new(&d.name).font(carbon::semibold(VALUE)));
             table(ui, |ui| {
@@ -1668,7 +1668,8 @@ fn can_section(ui: &mut Ui, app: &mut App, id: FileId) {
             });
             if !d.report.unknown.is_empty() {
                 carbon::accordion(tr!("info-can-unknown", n = d.report.unknown.len()))
-                    .id_salt(("unknown", id, &d.name))
+                    // Two of them can have one name.
+                    .id_salt(("unknown", id, i))
                     .show(ui, |ui| {
                         table(ui, |ui| {
                             for (ident, extended, count) in d.report.unknown.iter().take(100) {

@@ -74,6 +74,8 @@ struct Walk {
     holds_file: bool,
     /// Texts that were painted with a mark for a quote that is not a straight one.
     misquoted: BTreeSet<String>,
+    /// What egui says of things it knows by one id.
+    ids_twice: BTreeSet<String>,
     /// What is spoken in it.
     lang: Lang,
     /// The app's own texts, but for what is told by numbers and names, and those of them that were
@@ -82,6 +84,23 @@ struct Walk {
     cut_off: BTreeSet<&'static str>,
     /// Texts that were written over one another, two and two.
     overlapping: BTreeSet<[String; 2]>,
+}
+
+/// What egui writes over things it knows by one id, which then take each other's clicks. It looks for
+/// them where its options have `warn_on_id_clash`.
+pub fn ids_used_twice(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+    fn of(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| of(s, out)),
+            egui::Shape::Text(t) if t.galley.text().starts_with("🔥") => {
+                out.push(format!("{} at {:?}", t.galley.text(), t.pos));
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    shapes.iter().for_each(|s| of(&s.shape, &mut out));
+    out
 }
 
 /// The texts in a shape that quote with anything but ' and ".
@@ -216,6 +235,7 @@ impl Walk {
         let output = self.ctx.run_ui(input, |ui| app.draw(ui));
         self.cursor = output.platform_output.cursor_icon;
         output.shapes.iter().for_each(|s| misquoted(&s.shape, &mut self.misquoted));
+        self.ids_twice.extend(ids_used_twice(&output.shapes));
         let mut before = Vec::new();
         for s in &output.shapes {
             cut_off(&s.shape, s.clip_rect, &self.own, &mut self.cut_off);
@@ -485,6 +505,7 @@ pub fn run(dir: &Path) -> usize {
 fn run_in(dir: &Path, lang: Lang) -> usize {
     println!("in {}", lang.is().english);
     let ctx = egui::Context::default();
+    ctx.options_mut(|options| options.warn_on_id_clash = true);
     // A character no font can draw would show as a box: fail on it instead.
     ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Panic);
     let mut walk = Walk {
@@ -495,6 +516,7 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
         cursor: Default::default(),
         holds_file: false,
         misquoted: BTreeSet::new(),
+        ids_twice: BTreeSet::new(),
         lang,
         own: i18n::with(Locale { lang, ..Locale::ENGLISH }, i18n::own),
         cut_off: BTreeSet::new(),
@@ -1328,6 +1350,8 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
         misquoted.is_empty(),
         &format!("nothing that was shown quotes with anything but ' and \": {misquoted:?}"),
     );
+    let twice = std::mem::take(&mut walk.ids_twice);
+    walk.check(twice.is_empty(), &format!("no two things egui knows have one id: {twice:?}"));
     println!("{} failed", walk.failed);
     walk.failed
 }

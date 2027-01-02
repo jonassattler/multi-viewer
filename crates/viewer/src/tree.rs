@@ -1918,7 +1918,7 @@ fn dim_row(
                 let close = chrome::close_button(
                     ui,
                     close_rect,
-                    ui.scope_id().with(("close nested", file_id, depth, name)),
+                    ui.scope_id().with(("close nested", id)),
                     tr!("tree-close"),
                 );
                 if close.clicked() {
