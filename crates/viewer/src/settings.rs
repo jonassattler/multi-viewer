@@ -184,6 +184,8 @@ pub struct Settings {
     pub units_in_readout: bool,
     /// What the legends of plots say, over them and in their pictures.
     pub legend: Legend,
+    /// The line of a series that is selected has an outline, and is over the others.
+    pub outline_selected: bool,
     /// How plots are drawn once they are put together.
     pub grouped: Grouped,
     /// Options > Table Settings: what KPIs are relative to is 100 %, and not 1.
@@ -244,6 +246,7 @@ impl Default for Settings {
             multi_cursor: false,
             units_in_readout: true,
             legend: Legend::default(),
+            outline_selected: true,
             grouped: Grouped::default(),
             relative_percent: false,
             recent: Vec::new(),

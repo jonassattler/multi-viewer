@@ -24,6 +24,7 @@ pub struct Draft {
     pub auto_fit_other: bool,
     pub units_in_readout: bool,
     pub legend: Legend,
+    pub outline_selected: bool,
     pub grouped: Grouped,
     pub palette: String,
 }
@@ -38,6 +39,7 @@ impl Draft {
             auto_fit_other: s.auto_fit_other,
             units_in_readout: s.units_in_readout,
             legend: s.legend,
+            outline_selected: s.outline_selected,
             grouped: s.grouped,
             palette: s.palette.clone(),
         }
@@ -53,6 +55,7 @@ impl Draft {
             auto_fit_other,
             units_in_readout,
             legend,
+            outline_selected,
             grouped,
             palette,
         } = self;
@@ -64,6 +67,7 @@ impl Draft {
             auto_fit_other,
             units_in_readout,
             legend,
+            outline_selected,
             grouped,
             palette,
             ..s.clone()
@@ -81,6 +85,7 @@ pub struct Geom {
     /// Up to how many different values a staircase is drawn.
     pub few_values: Rect,
     pub antialias: Rect,
+    pub outline_selected: Rect,
     pub auto_fit_other: Rect,
     pub units_in_readout: Rect,
     /// What legends say, of the file and of the series, and the entries of the list that is open.
@@ -103,6 +108,7 @@ impl Default for Geom {
             modes: [none; LineMode::ALL.len()],
             few_values: none,
             antialias: none,
+            outline_selected: none,
             auto_fit_other: none,
             units_in_readout: none,
             legend: [none; 2],
@@ -229,6 +235,9 @@ fn of_lines(ui: &mut Ui, draft: &mut Draft, dark: bool, geom: &mut Geom) {
     let smooth = carbon::checkbox(ui, &mut draft.antialias, tr!("options-smooth"));
     geom.antialias = smooth.rect;
     smooth.hint(tr!("options-smooth.hint"));
+    let outline = carbon::checkbox(ui, &mut draft.outline_selected, tr!("options-outline"));
+    geom.outline_selected = outline.rect;
+    outline.hint(tr!("options-outline.hint"));
 }
 
 /// A line in the colours of its values, from the first to the last.
@@ -317,6 +326,7 @@ mod tests {
         let draft = Draft {
             lines: LineWidths { one: 3.0, mapped: 4.0 },
             few_values: 16,
+            outline_selected: false,
             grouped: Grouped { over_time: GroupMode::Same, analysis: Arrangement::Beside },
             palette: "tol muted".into(),
             ..Draft::new(&was)
@@ -326,6 +336,7 @@ mod tests {
         let back = Settings {
             lines: was.lines,
             few_values: was.few_values,
+            outline_selected: was.outline_selected,
             grouped: was.grouped,
             palette: was.palette.clone(),
             ..now

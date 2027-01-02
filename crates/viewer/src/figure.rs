@@ -475,7 +475,7 @@ impl Dress {
         let map = app.is_grid(key).then(|| app.value_axis(key).name());
         let scale = app.plot_scale(key);
         let width = app.settings.lines.of(scale.is_some());
-        let lit = app.tree.chosen.contains(&key);
+        let lit = app.settings.outline_selected && app.tree.chosen.contains(&key);
         Dress { colour: app.colour_rgba(key), scale, width, dark: app.dark, map, lit }
     }
 
