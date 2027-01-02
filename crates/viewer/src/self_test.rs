@@ -4891,7 +4891,7 @@ fn counted_time(walk: &mut Walk, path: PathBuf) {
         (0..9).filter_map(|n| walk.series(file, n)).find(|k| walk.app.legend(*k).text() == "slow");
     let Some(key) = key else { return walk.check(false, "the file with an index has a series") };
     // The Issues are below all that is known of a series.
-    let size = std::mem::replace(&mut walk.size, vec2(SIZE.x, 1300.0));
+    let size = std::mem::replace(&mut walk.size, vec2(SIZE.x, 1500.0));
     walk.act(Action::Plot(key));
     walk.act(Action::Select(Selection::Series(key)));
     let ways = walk.app.inspector.time.from;

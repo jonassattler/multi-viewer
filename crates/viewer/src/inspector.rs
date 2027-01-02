@@ -1359,6 +1359,9 @@ fn time_base(
     app.inspector.folds[1] = Some((row.rect, body.is_some()));
 }
 
+/// Between the ways to have a time, and between one and what is to be set for it.
+const WAY_GAP: f32 = 8.0;
+
 fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &TimeBase) {
     let id = ui.scope_id().with(("time editor", key.file, tb.id.0));
     let (candidates, indices) = (app.counted.candidates.clone(), app.counted.indices.clone());
@@ -1386,16 +1389,20 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
         called(id).with(&units::in_brackets(unit))
     };
     carbon::helper(ui, tr!("info-time-applies", n = app.counted.sharing));
+    ui.add_space(WAY_GAP);
     let mut drawn = TimeDrawn::default();
     let even = carbon::radio_value(ui, &mut edit.from, TimeFrom::Start, tr!("info-time-even"));
     drawn.from[0] = Some(even.rect);
     if edit.from == TimeFrom::Start {
+        ui.add_space(WAY_GAP);
         table(ui, |ui| steps(ui, &mut edit));
     }
+    ui.add_space(WAY_GAP);
     let counted =
         carbon::radio_value(ui, &mut edit.from, TimeFrom::Index, tr!("info-time-counted"));
     drawn.from[1] = Some(counted.hint(tr!("info-time-counted.hint")).rect);
     if edit.from == TimeFrom::Index {
+        ui.add_space(WAY_GAP);
         table(ui, |ui| {
             cells(ui, carbon::key(ui, tr!("info-time-index")), FIELD, |ui| {
                 let row = || Name::from(tr!("info-time-row"));
@@ -1415,12 +1422,14 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
         });
         carbon::helper(ui, tr!("info-time-sparse"));
     }
+    ui.add_space(WAY_GAP);
     ui.add_enabled_ui(!candidates.is_empty(), |ui| {
         let series = tr!("info-time-series");
         let series = carbon::radio_value(ui, &mut edit.from, TimeFrom::Series, series);
         drawn.from[2] = Some(series.hint_disabled(tr!("info-time-series.disabled")).rect);
     });
     if edit.from == TimeFrom::Series {
+        ui.add_space(WAY_GAP);
         let label = edit.series.map_or_else(|| "—".into(), called);
         let width = ui.available_width().min(260.0);
         let list = carbon::Dropdown::new(("time series", key), named(&label)).width(width);
@@ -1432,6 +1441,7 @@ fn time_editor(ui: &mut Ui, app: &mut App, ds: &Dataset, key: SeriesKey, tb: &Ti
             });
         });
     }
+    ui.add_space(2.0 * WAY_GAP);
     ui.horizontal(|ui| {
         let (start, step) = (edit.start, edit.step);
         let even = step > 0.0 && step.is_finite() && start.is_finite();
