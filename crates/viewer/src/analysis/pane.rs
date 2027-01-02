@@ -24,16 +24,16 @@ use crate::controls::{self, Axes, Snap};
 use crate::cursor::{Line, Note};
 use crate::export::picture::{Across, LineLook, Plot as Pictured, Row as PicturedRow, Subject};
 use crate::figure::{
-    boxes_in, build_cost, crossed, feet_of, fit_shown, free_axes, hairs, in_time, line_of, make,
-    new_fig, overlay, paint_band_marks, paint_marks, recipe, reset_along, same_window, say,
-    say_why, series_at, show_x, signature, time_in, told_at, view_of, x_between, Dress, Fig,
+    amend, amendable, boxes_in, build_cost, crossed, feet_of, fit_shown, free_axes, hairs, in_time,
+    line_of, make, new_fig, overlay, paint_band_marks, paint_marks, reset_along, same_window, say,
+    say_why, series_at, show_x, shown_told, time_in, told_at, view_of, x_between, Dress, Fig,
     LineRecipe, Look, Makers, Named, OwnX, Paint, RowId, RowRects, Said, Samples, Told,
     BUILD_BUDGET_NS, FEET, GUTTERS, INLINE_NS,
 };
 use crate::files::{FileId, SeriesKey};
 use crate::highlights;
 use crate::i18n;
-use crate::layout::{GroupMode, Item, ItemId};
+use crate::layout::{Dragged, GroupMode, Item, ItemId};
 use crate::names::Name;
 use crate::pane::{
     at_one_height, in_line, settled, shares, Ink, BAR_GAP, BAR_H, GROUP_EDGE, HEADER_H, MARGIN,
@@ -148,6 +148,8 @@ pub struct AnalysisState {
     pub last: Geometry,
     /// Where a button went down for a drag that plotcore is to have.
     pressed: controls::Pressed,
+    /// A drag that began on a y axis, and where the button went down.
+    y_gesture: crate::figure::YGesture,
     /// The x window as that drag began.
     dragged_from: Option<(RowId, [f64; 2])>,
     makers: Makers,
@@ -164,6 +166,25 @@ pub fn rows_of(app: &App, item: &Item) -> Vec<(RowId, Vec<SeriesKey>)> {
     }
     let apart = |key: &SeriesKey| !item.arrangement.in_one() || app.is_grid(*key);
     let (apart, together): (Vec<_>, Vec<_>) = item.members.iter().copied().partition(apart);
+    if !item.arrangement.in_one() && !item.bands.is_empty() {
+        let mut rows = Vec::new();
+        for band in item.bands_of() {
+            if let Some(&first) = band.first() {
+                rows.push((row(Some(first)), band));
+            }
+        }
+        let taken: Vec<SeriesKey> =
+            rows.iter().flat_map(|(_, band)| band.iter().copied()).collect();
+        return rows
+            .into_iter()
+            .chain(
+                apart
+                    .into_iter()
+                    .filter(|k| app.is_grid(*k) && !taken.contains(k))
+                    .map(|key| (row(Some(key)), vec![key])),
+            )
+            .collect();
+    }
     let first = (!together.is_empty()).then(|| (row(None), together));
     first.into_iter().chain(apart.into_iter().map(|key| (row(Some(key)), vec![key]))).collect()
 }
@@ -257,9 +278,11 @@ fn plots_of(app: &App, page: &Page, item: &Item) -> Vec<Plot> {
         };
         Plot {
             row,
-            shared: (members.len() > 1).then_some(match of.common_y() {
-                true => GroupMode::Same,
-                false => GroupMode::Shared,
+            shared: (members.len() > 1).then_some(match (of.in_one(), of.common_y()) {
+                (false, _) if item.band_own_axes(&members) => GroupMode::Shared,
+                (false, _) => GroupMode::Same,
+                (true, true) => GroupMode::Same,
+                (true, false) => GroupMode::Shared,
             }),
             moves,
             over,
@@ -289,6 +312,18 @@ impl AnalysisState {
 
     pub fn scene(&self, row: RowId) -> Option<&plotcore::Scene> {
         self.figs.get(&row).and_then(|f| f.view.last_scene())
+    }
+
+    fn drag_axis(&mut self, ui: &Ui, item: ItemId, row: &RowRects, events: &mut Vec<egui::Event>) {
+        let Some(fig) = self.figs.get(&row.id) else { return };
+        let held = self.hand.drag.is_some();
+        if let Some(key) = crate::figure::drag_axis(ui, row.figure, fig, events, held) {
+            self.hand.take(crate::plot_header::Drag {
+                what: Dragged::Axis(item, key),
+                label: Name::default(),
+                colour: None,
+            });
+        }
     }
 
     /// The row a series is drawn in on the page that is open.
@@ -382,14 +417,25 @@ impl AnalysisState {
 
     fn pictured(&self, app: &App, plot: Plot, offsets: &HashMap<FileId, f64>) -> PicturedRow {
         let Plot { row, members, shared, axes, .. } = plot;
-        let recipe = recipe(app, &members, shared, offsets);
+        let y_axes = self.pages.item(row.item).map(|i| i.axes.clone()).unwrap_or_default();
+        let axis_order =
+            self.pages.item(row.item).map(|i| i.axis_order.clone()).unwrap_or_default();
+        let recipe =
+            crate::figure::recipe_ordered(app, &members, shared, offsets, &y_axes, &axis_order);
         let fig = self.figs.get(&row).filter(|f| !f.lines.is_empty());
         let marked = |key| fig.is_some_and(|f| f.marked.contains_key(&key));
         let look = |l: &LineRecipe| LineLook::of(app, l.key, &l.unit, marked(l.key));
         let view = fig.map(|f| f.view.figure.view());
         PicturedRow {
             id: row,
-            built: signature(app, &members, shared, offsets),
+            built: crate::figure::signature_ordered(
+                app,
+                &members,
+                shared,
+                offsets,
+                &y_axes,
+                &axis_order,
+            ),
             looks: recipe.lines.iter().map(look).collect(),
             recipe,
             y: view.map(|v| [v[2], v[3]]),
@@ -459,7 +505,14 @@ impl AnalysisState {
         self.last = Geometry { items, dividers, cursors, ..std::mem::take(&mut self.last) };
         let (last, pages) = (&self.last, &self.pages);
         let items: Vec<(ItemId, Rect)> = last.items.iter().map(|it| (it.id, it.rect)).collect();
-        let room = Room { pages, area, tabs: &last.bar.tabs, items: &items };
+        let room = Room {
+            pages,
+            area,
+            tabs: &last.bar.tabs,
+            items: &items,
+            drawn: &last.items,
+            figs: Some(&self.figs),
+        };
         self.hand.carry(ui, &room, |_, _| None, acts);
     }
 
@@ -480,7 +533,12 @@ impl AnalysisState {
             fig.lines = made.lines;
             fig.built = Some(made.built);
             fig.paint = Some(made.look.paint);
+            let own = std::mem::take(&mut fig.own);
             fig.made_again();
+            fig.own = own;
+            if !fig.own.is_empty() {
+                crate::figure::put_axes(fig);
+            }
         }
         let mut built_now = 0u64;
         self.waiting = 0;
@@ -504,26 +562,81 @@ impl AnalysisState {
                 paint.apply(&mut fig.view.figure);
                 fig.paint = Some(paint);
             }
-            let sig = signature(app, members, *shared, offsets);
+            let y_axes = self.pages.item(row.item).map(|i| i.axes.clone()).unwrap_or_default();
+            let axis_order =
+                self.pages.item(row.item).map(|i| i.axis_order.clone()).unwrap_or_default();
+            let sig = crate::figure::signature_ordered(
+                app,
+                members,
+                *shared,
+                offsets,
+                &y_axes,
+                &axis_order,
+            );
             if fig.built.as_ref() != Some(&sig) {
-                let cost = build_cost(app, members);
-                if self.makers.running.contains(row) {
-                    self.waiting += 1;
-                } else if cost > INLINE_NS {
-                    let recipe = recipe(app, members, *shared, offsets);
-                    let look = Look { paint, fit: None, x_view: None, size: None };
-                    self.makers.start(ui.ctx(), *row, sig, look, move |f| make(f, &recipe));
-                    self.waiting += 1;
-                } else if built_now > 0 && built_now + cost > BUILD_BUDGET_NS {
-                    // Next frame: this one has made enough lines.
-                    ui.ctx().request_repaint();
-                    self.waiting += 1;
+                let running = self.makers.running.contains(row);
+                let amended = amendable(app, fig, &sig).filter(|_| !running);
+                if let Some((before, cost)) = amended {
+                    if built_now > 0 && built_now + cost > BUILD_BUDGET_NS {
+                        ui.ctx().request_repaint();
+                        self.waiting += 1;
+                    } else {
+                        built_now += cost.max(1);
+                        let recipe = crate::figure::recipe_ordered(
+                            app,
+                            members,
+                            *shared,
+                            offsets,
+                            &y_axes,
+                            &axis_order,
+                        );
+                        fig.lines = amend(&mut fig.view.figure, &recipe, &fig.lines, &before, &sig);
+                        fig.built = Some(sig);
+                        fig.colours.clear();
+                        fig.groups = None;
+                        if !fig.own.is_empty() {
+                            crate::figure::put_axes(fig);
+                        }
+                    }
                 } else {
-                    built_now += cost.max(1);
-                    let recipe = recipe(app, members, *shared, offsets);
-                    fig.lines = make(&mut fig.view.figure, &recipe);
-                    fig.built = Some(sig);
-                    fig.made_again();
+                    let cost = build_cost(app, members);
+                    if self.makers.running.contains(row) {
+                        self.waiting += 1;
+                    } else if cost > INLINE_NS {
+                        let recipe = crate::figure::recipe_ordered(
+                            app,
+                            members,
+                            *shared,
+                            offsets,
+                            &y_axes,
+                            &axis_order,
+                        );
+                        let look = Look { paint, fit: None, x_view: None, size: None };
+                        self.makers.start(ui.ctx(), *row, sig, look, move |f| make(f, &recipe));
+                        self.waiting += 1;
+                    } else if built_now > 0 && built_now + cost > BUILD_BUDGET_NS {
+                        // Next frame: this one has made enough lines.
+                        ui.ctx().request_repaint();
+                        self.waiting += 1;
+                    } else {
+                        built_now += cost.max(1);
+                        let recipe = crate::figure::recipe_ordered(
+                            app,
+                            members,
+                            *shared,
+                            offsets,
+                            &y_axes,
+                            &axis_order,
+                        );
+                        fig.lines = make(&mut fig.view.figure, &recipe);
+                        fig.built = Some(sig);
+                        let own = std::mem::take(&mut fig.own);
+                        fig.made_again();
+                        fig.own = own;
+                        if !fig.own.is_empty() {
+                            crate::figure::put_axes(fig);
+                        }
+                    }
                 }
             }
             if fig.axes.as_ref() != Some(axes) {
@@ -541,14 +654,20 @@ impl AnalysisState {
                 // Only a view that is set has plotcore look at how far the lines go now.
                 let _ = f.set_view(0.0, 1.0, 0.0, 1.0);
                 let _ = f.reset_view();
+                if fig.own.is_empty() {
+                    crate::figure::fit_own_to_drawn(fig);
+                } else {
+                    crate::figure::put_axes(fig);
+                }
+                let f = &mut fig.view.figure;
                 let [x0, x1, y0, y1] = f.view();
                 let real = |w: &[f64; 2]| w[0].is_finite() && w[1] > w[0];
                 fig.whole = Some([x0, x1]).filter(real);
                 let log = f.get_bool("yLog").unwrap_or(false);
                 fig.whole_y = Some([y0, y1]).filter(real).map(|w| bare(w, log));
                 (fig.fit, fig.level) = (None, None);
-                fig.own.clear();
             }
+            crate::figure::apply_axis_order(fig, &item.axes, &item.axis_order, *shared);
             let colours: Vec<Dress> =
                 fig.lines.iter().map(|&(key, _)| Dress::of(app, key)).collect();
             if colours != fig.colours {
@@ -724,7 +843,22 @@ impl AnalysisState {
             let mut held = Held { drag: &mut self.hand.drag, menu: &mut self.last.menu };
             plot_header::header(&mut held, ui, app, item, it, acts);
             for (plot, row) in plots.iter().zip(&mut it.rows) {
+                if ui.input(|i| i.modifiers.alt) {
+                    self.drag_axis(ui, item.id, row, &mut events);
+                }
                 let Some(fig) = self.figs.get_mut(&row.id) else { continue };
+                if !ui.input(|i| i.modifiers.alt)
+                    && crate::figure::y_axis_gesture(
+                        ui,
+                        row.id,
+                        row.figure,
+                        fig,
+                        &mut events,
+                        &mut self.y_gesture,
+                    )
+                {
+                    ui.ctx().request_repaint();
+                }
                 // The pointer, where it is on this figure and on nothing over it.
                 let on = ui.input(|i| i.pointer.latest_pos()).filter(|&p| {
                     row.figure.contains(p)
@@ -809,7 +943,7 @@ impl AnalysisState {
                         _ => local.and_then(|local| series_at(fig, local)),
                     };
                     if let Some(key) = key {
-                        acts.push(Action::Select(Selection::Series(key)));
+                        acts.push(Action::Pick(key));
                     }
                 }
                 if let Some(scene) = fig.view.last_scene() {
@@ -945,7 +1079,14 @@ impl AnalysisState {
         // In the order they are in the plot.
         let order = |key: SeriesKey| plot.members.iter().position(|k| *k == key);
         told.sort_by_key(|(of, ..)| order(*of));
-        let cross = told.iter().position(|(of, ..)| *of == key).unwrap_or(0);
+        if let Some(scene) = fig.view.last_scene() {
+            told = shown_told(scene, row.figure.min, &lines, told);
+        }
+        let Some(cross) =
+            told.iter().position(|(of, ..)| *of == key).or_else(|| (!told.is_empty()).then_some(0))
+        else {
+            return said;
+        };
         if by_time(app, &plot.members) {
             hairs(ui, fig, pane, told[cross].2.at);
         }
@@ -960,7 +1101,8 @@ impl AnalysisState {
             let Some(fig) = self.figs.get_mut(&row.id) else { continue };
             let lines = fig.lines.clone();
             let told: Vec<Told> = lines
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|(k, _)| other.over(app, *k).0 == over)
                 .filter_map(|(k, line)| match app.is_grid(k) {
                     true => {
@@ -971,6 +1113,10 @@ impl AnalysisState {
                 })
                 .filter(|(.., note)| pane.expand(1.0).contains(note.at))
                 .collect();
+            let told = match fig.view.last_scene() {
+                Some(scene) => shown_told(scene, row.figure.min, &lines, told),
+                None => told,
+            };
             let chosen = match app.selection {
                 Selection::Series(key) => Some(key),
                 _ => None,

@@ -32,10 +32,11 @@ pub enum Kind {
     Alias,
     Group,
     File,
+    Unit,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Series, Kind::Alias, Kind::Group, Kind::File];
+    pub const ALL: [Kind; 5] = [Kind::Series, Kind::Alias, Kind::Group, Kind::File, Kind::Unit];
 
     pub fn says(self) -> &'static str {
         match self {
@@ -43,6 +44,7 @@ impl Kind {
             Kind::Alias => tr!("tree-suggest-alias"),
             Kind::Group => tr!("tree-suggest-group"),
             Kind::File => tr!("tree-suggest-file"),
+            Kind::Unit => tr!("tree-suggest-unit"),
         }
     }
 
@@ -52,6 +54,7 @@ impl Kind {
             Kind::Alias => t.tag_purple,
             Kind::Group => t.tag_teal,
             Kind::File => t.tag_gray,
+            Kind::Unit => t.tag_green,
         }
     }
 }
@@ -123,6 +126,20 @@ impl Keys {
         height: f32,
     ) -> Response {
         let field = carbon::search(ui, query, salt, hint, height);
+        (self.kept.field, self.kept.had) = (Some(field.id), field.has_focus());
+        field
+    }
+
+    /// The field without Carbon's close, for a search that draws its own `×`.
+    pub fn search_plain(
+        &mut self,
+        ui: &mut Ui,
+        query: &mut String,
+        salt: &str,
+        hint: &str,
+        height: f32,
+    ) -> Response {
+        let field = carbon::search_plain(ui, query, salt, hint, height);
         (self.kept.field, self.kept.had) = (Some(field.id), field.has_focus());
         field
     }

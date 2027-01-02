@@ -32,8 +32,8 @@ rpc3.workspace = true
 egui.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 # Pinned to a commit, newer than the last tag. For work on both at once, uncomment the [patch] in the workspace Cargo.toml.
-plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "52fbac8" }
-plotcore-egui = { git = "https://github.com/jonassattler/plotcore", rev = "52fbac8" }
+plotcore = { git = "https://github.com/jonassattler/plotcore", rev = "dc03abf" }
+plotcore-egui = { git = "https://github.com/jonassattler/plotcore", rev = "dc03abf" }
 rfd = "0.18"
 serde.workspace = true
 # What is said to and by the Python that runs the post processing scripts.

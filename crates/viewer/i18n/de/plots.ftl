@@ -78,7 +78,7 @@ plots-equalize = Angleichen
 plots-export-all = Alle exportieren
     .hint = Alle Diagramme kopieren oder speichern, als ein Bild oder je eine Datei
 plots-empty-files = Öffnen Sie Dateien mit "Öffnen…" oder ziehen Sie sie in das Fenster
-plots-empty = Haken Sie links eine Zeitreihe an, um sie darzustellen, oder ziehen Sie sie hierher
+plots-empty = Doppelklicken Sie links eine Zeitreihe, um sie darzustellen, oder ziehen Sie sie hierher
 plots-divider =
     .hint = Ziehen, um dem Diagramm darüber oder darunter mehr Platz zu geben
 plots-handle =
@@ -90,6 +90,8 @@ plots-timeline =
         Ziehen Sie das Fenster, um es zu verschieben, und seine Ränder, um es zu vergrößern oder zu verkleinern; Mausrad: Zoom; Doppelklick: alles anzeigen
 plots-no-timeline = Zeitbereich
 plots-drop-group = Mit diesem Diagramm gruppieren
+plots-drop-axis = Auf diese Achse legen
+plots-drop-axis-new = Neue Achse hier
 plots-drop-map = Auf der Karte anzeigen
 plots-maps-many = Viele Farben
 plots-maps-one = Eine Farbe, hell bis dunkel

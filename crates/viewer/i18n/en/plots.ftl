@@ -78,7 +78,7 @@ plots-equalize = Equalize
 plots-export-all = Export All
     .hint = Copy or save every plot, as one picture or a file each
 plots-empty-files = Open files with Open… or drop them onto the window
-plots-empty = Tick a time series on the left to plot it, or drag it here
+plots-empty = Double-click a time series on the left to plot it, or drag it here
 plots-divider =
     .hint = Drag to give the plot above or below more room
 plots-handle =
@@ -90,6 +90,8 @@ plots-timeline =
         Drag the window to move it, its edges to resize it, the wheel to zoom; double click: everything
 plots-no-timeline = time range
 plots-drop-group = Group with this plot
+plots-drop-axis = Put on this axis
+plots-drop-axis-new = New axis here
 plots-drop-map = Show on the map
 plots-maps-many = Many Colors
 plots-maps-one = One Color, Light to Dark

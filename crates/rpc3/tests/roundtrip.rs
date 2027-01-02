@@ -122,6 +122,37 @@ fn stripping_takes_the_shortest_run_over_channels() {
 }
 
 #[test]
+fn a_run_of_nan_at_the_end_is_stripped_as_padding() {
+    // Floats are compared by their bits: NaN is not equal to itself, and still is a run.
+    let mut a: Vec<f64> = (0..100).map(|i| i as f64).collect();
+    a[90..].fill(f64::NAN);
+    for byte_order in [ByteOrder::Little, ByteOrder::Big] {
+        let o = WriteOptions {
+            data_type: DataType::FloatingPoint,
+            byte_order,
+            pts_per_frame: 128,
+            pts_per_group: 128,
+            samples_key: false,
+            ..Default::default()
+        };
+        let bytes = to_bytes(&[ch("a", "", &a)], &o).unwrap();
+        let raw =
+            Rpc3File::from_bytes(bytes.clone(), ReadOptions { strip_padding: false }).unwrap();
+        assert_eq!(raw.len(), 128);
+        assert!(raw.read_all(0).unwrap()[90..].iter().all(|x| x.is_nan()));
+        // As of any constant run, one value is kept: it cannot be told from padding.
+        let f = read(bytes);
+        assert_eq!((f.len(), f.stripped), (91, 37));
+        let got = f.read_all(0).unwrap();
+        assert!(got[90].is_nan() && got[..90].iter().all(|x| !x.is_nan()));
+        // Beside a channel that ends otherwise only the padding goes.
+        let b: Vec<f64> = (0..100).map(|i| -(i as f64)).collect();
+        let f = read(to_bytes(&[ch("a", "", &a), ch("b", "", &b)], &o).unwrap());
+        assert_eq!(f.len(), 100);
+    }
+}
+
+#[test]
 fn channels_of_different_lengths_are_padded_to_the_longest() {
     let long: Vec<f64> = (0..3000).map(|i| i as f64).collect();
     let short: Vec<f64> = (0..10).map(|i| -(i as f64)).collect();

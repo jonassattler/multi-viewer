@@ -21,15 +21,15 @@ of them was sampled at.
 
 - **CAN logs, decoded** with a DBC file, for one log or for all that are open.
 - **Large files.** Series are read when they are looked at, and kept. Lists of hundreds of
-  thousands of series can be searched, with wildcards, and filtered by unit, quantity
-  and file.
+  thousands of series can be searched, with wildcards, and grouped, sorted or coloured
+  by file, channel or unit.
 - **No spike is thinned away.** Plots are drawn by
   [plotcore](https://github.com/jonassattler/plotcore), which keeps every extreme at any zoom.
 - **Time as the file says it, or as you do.** Where it is unclear, choose another series, a start and
   a step, or an index times a step: the number of the row, or a column that counts. So samples that
   were left out still take their time.
-- **Files compared.** The list of series can be turned round: by name first and by file last, so that
-  what several files have in common is together, and is ticked at once.
+- **Files compared.** The channel browser groups, sorts and colours by file, name or unit, and
+  tabs split the list the same way, so that what several files have in common is together.
 - **Plots in groups:** below one another, on one y axis, or with a y axis each in one plot.
   Plots are ordered and grouped by dragging them. How a new group is drawn is set under *Options ▸
   Plot Settings*.
@@ -103,26 +103,30 @@ multi-viewer drive.mf4 rig.rsp
 
 *Recent* lists the files that were opened last. A right click on a file or a series in the
 list on the left sets its alias, as does the field under its name on the right. Aliases are
-not kept when the file is closed. A search finds a file and a series by either, unless *Additional
-Options*, below the search, says otherwise.
+not kept when the file is closed.
 
-As you type, the search suggests what it could be, and a tag says what each of these is: a *Series*, an
-*Alias*, a *Group* or a *File*. The arrow keys go through them and Enter takes one, as a click does;
-Escape closes them, and once more empties the search. A series or an alias completes the search. A
-group or a file limits the list to what is in it, which a tag below the search says, and its cross
-undoes. In quotation marks, `"Vehicle Speed"` is found as a whole. The lists in which a series is
-chosen for a script or for a position have the same tags and keys.
+The open files sit in a bar at the top of the left panel. Below that is the channel browser:
+a search with wildcards, *List* or *Tree*, tabs, and grouping, colour and sort by file, channel
+or unit. The switches for channel, unit and file choose whether the search looks at the channel, the unit or the file;
+`×` clears it. A click selects, Ctrl and Shift extend the selection. A click on a group marks
+that node alone. A double click or Enter plots the selection, or takes it out if it is already plotted.
+Drag a row into the plot pane as before. There is no checkbox on a row. The button between
+*List* or *Tree* and the tabs collapses every node. A list has everything open: there that
+button, and *Expand*, *Collapse* and *Expand All* of the menu, are greyed out, and what was
+closed in the tree is closed again once the tree is shown.
 
-*Select All*, with a right click on a file or a group, ticks every series in it, or with a search those
-that were found.
+As you type, the search suggests what it could be, and a tag says what each of these is: a *Series*
+or an *Alias* when searching channels, a *File* when searching files, a *Unit* when searching units.
+The arrow keys go through them and Enter takes one, as a click does; Escape closes them, and once
+more empties the search. A series or an alias completes the search. A file from the suggestions
+limits the list to that file, which a tag below the search says, and its cross undoes. In quotation
+marks, `"Vehicle Speed"` is found as a whole.
 
-*Invert Tree*, under *Additional Options*, lists the same series the other way round: at the top the
-names that there are in any of the files, below a name the groups it is in, the innermost first, and at
-the bottom the files, which have the checkboxes there. What two files have under the same name in the
-same groups is side by side then, and *Select All* on the name ticks it in all of them. The right panel
-can plot all of a name that is selected as one group. At the bottom a script is added to that one
-series, as ever. Under a name it is added to the file, and to each of them if several have that name;
-under a group to that group. What it makes of these is a name of its own, at the top.
+A right click on a group has *Expand*, *Collapse*, *Expand All* and *Select All*. *Select All*
+on a node selects the channels under it. *Plot* puts what is selected, or what is under the
+node, on the tab that is open, without having to select those channels first: each on its own,
+all on one axis, each unit on one axis, or each name on one axis. *Same name in every file*
+plots that raw name from every open file.
 
 | Mouse | |
 |---|---|
@@ -132,13 +136,23 @@ under a group to that group. What it makes of these is a name of its own, at the
 | Double click | Reset the plot |
 | Alt + drag | Move the plot itself: its shift and offset |
 | Alt + wheel | Change the plot's scale |
+| On a y axis, drag | Move that axis |
+| On a y axis, right drag | Scale that axis: up magnifies, down shows more of it |
+| On a y axis, wheel | Move that axis |
+| On a y axis, Ctrl + wheel | Scale that axis around the pointer |
+| On a y axis, Alt + drag | Take that axis, if the plot has more than one, and drop it on another y axis of the same plot |
 
-Ctrl confines a drag or a zoom to the vertical, Shift to the horizontal; with the wheel,
-Shift zooms both. The keys can be changed, and are all listed, under *Options ▸ Controls*, where
+Ctrl confines a drag or a zoom to the vertical, Shift to the horizontal. The wheel alone zooms
+in time, or both ways if that is set there; with both keys held it always zooms both.
+The keys can be changed, and are all listed, under *Options ▸ Controls*, where
 a flat or a narrow region can be had as it is drawn, too. Brackets on the edges of such a region say
 how far the pointer can go before it becomes a box, and a box has its corners marked.
 
-Drag a plot onto another one to have both in a group. The picker in its header has a drawing of each way
+Drag a plot onto another one to have both in a group. A series, a pill or a whole plot can also
+be dropped on a y axis: the inner three fifths put the curves on that axis, the left or the
+right fifth makes a new axis beside it. All y axes stay to the left of the plot. With Alt held,
+a y axis itself can be dragged onto another of the same plot, with the same fifths. If every
+curve ends on one axis, the group goes back to a common y axis. The picker in its header has a drawing of each way
 the plots of a group can be arranged, over time as in the *Analysis* tab. *Options ▸ Plot Settings* says
 for either tab how a new group is drawn: over time with a *Shared Y Axis* at first, which is one plot
 with a y axis for each.
@@ -298,7 +312,8 @@ Window* makes a *Fixed Range* of it.
 - **Dragging a plot,** by its header or out of the list, onto the edge of another puts it at that side.
   Onto the middle of one it joins it in a group, onto the edge of the whole tab it is beside
   all of them, and onto the name of another tab it moves there. What is between two plots can be
-  dragged, too.
+  dragged, too. A drop on a y axis uses the same fifths as over time, and with Alt held a y axis
+  can be dragged onto another of the same plot.
 - **Groups** have one list for how their plots are arranged, with a drawing of each way. An axis in the
   color of a plot is its own there, and a gray one is common to all.
   - *Stacked*, one below the other: with a common x axis, zoomed and moved together, or an own one each.

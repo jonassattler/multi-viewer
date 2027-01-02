@@ -139,6 +139,8 @@ pub enum Action {
     Unplot(SeriesKey),
     PlotGroup(Vec<SeriesKey>, GroupMode),
     Select(Selection),
+    /// A curve picked in a plot: the channel browser and the highlight follow.
+    Pick(SeriesKey),
     RemoveAll,
     CloseFile(FileId),
     /// Ask for a DBC file for one file's CAN frames.
@@ -973,7 +975,6 @@ impl App {
                 let Some(f) = self.file_mut(file) else { return };
                 match result {
                     Ok(opened) => {
-                        let small = tsio::is_small(&opened.handle, &f.options);
                         f.handle = Some(opened.handle);
                         f.embedded_dbcs = opened
                             .embedded_dbcs
@@ -981,7 +982,7 @@ impl App {
                             .map(|(n, b)| (n, Arc::new(b)))
                             .collect();
                         f.has_can = opened.has_can;
-                        f.status = if small { Status::Loading } else { Status::Ready };
+                        f.status = Status::Ready;
                         f.refresh();
                         let warnings = f.dataset.as_ref().map_or(0, |d| d.warnings.len());
                         let name = f.name();
@@ -1346,6 +1347,14 @@ impl App {
                 }
                 self.selection = s;
             }
+            Action::Pick(key) => {
+                self.tree.chosen.clear();
+                self.tree.chosen.insert(key);
+                self.tree.anchor = Some(key);
+                self.tree.marked_group = None;
+                self.pane.reveal = self.pane.model.item_of(key).or(self.pane.reveal);
+                self.selection = Selection::Series(key);
+            }
             Action::RemoveAll => {
                 self.pane.model.clear();
                 self.geo.take_off(|_| true);
@@ -1430,14 +1439,59 @@ impl App {
                 open_job(&self.jobs, file, path, options, progress);
             }
             Action::Drop(dragged, target) => {
-                if let Dragged::Series(key) = dragged {
-                    if !self.plottable(key) {
-                        return;
+                let keys = match dragged {
+                    Dragged::Series(key)
+                        if self.tree.drag_keys.len() > 1 && self.tree.drag_keys.contains(&key) =>
+                    {
+                        self.tree.drag_keys.clone()
                     }
+                    Dragged::Series(key) => vec![key],
+                    _ => Vec::new(),
+                };
+                if !keys.is_empty() {
+                    let mut at = match target {
+                        Target::Insert(at) => Some(at),
+                        Target::Join(_) | Target::JoinPlot(_) | Target::JoinAxis { .. } => None,
+                    };
+                    let mut revealed = None;
+                    let mut axis_target = target;
+                    for key in keys {
+                        if !self.plottable(key) {
+                            continue;
+                        }
+                        let one = match (axis_target, at) {
+                            (Target::Insert(_), Some(i)) => Target::Insert(i),
+                            _ => axis_target,
+                        };
+                        if self.pane.model.drop(
+                            Dragged::Series(key),
+                            one,
+                            self.settings.grouped.over_time,
+                        ) {
+                            revealed = self.pane.model.item_of(key).or(revealed);
+                            if let Some(i) = at.as_mut() {
+                                *i += 1;
+                            }
+                            if let Target::JoinAxis { item, side, .. } = axis_target {
+                                if side != crate::layout::AxisSide::Middle {
+                                    axis_target = Target::JoinAxis {
+                                        item,
+                                        onto: Some(key),
+                                        side: crate::layout::AxisSide::Middle,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    self.pane.reveal = revealed;
+                    self.tree.drag_keys.clear();
+                    return;
                 }
                 if self.pane.model.drop(dragged, target, self.settings.grouped.over_time) {
                     self.pane.reveal = match dragged {
-                        Dragged::Series(k) | Dragged::Member(_, k) => self.pane.model.item_of(k),
+                        Dragged::Series(k) | Dragged::Member(_, k) | Dragged::Axis(_, k) => {
+                            self.pane.model.item_of(k)
+                        }
                         Dragged::Item(id) => self.pane.model.item(id).map(|i| i.id),
                     };
                 }
@@ -1466,7 +1520,7 @@ impl App {
             }
             Action::SetMode(id, mode) => {
                 if let Some(item) = self.pane.model.item_mut(id) {
-                    item.mode = mode;
+                    item.set_mode(mode);
                 }
             }
             // What has no values has nothing that could be moved, converted or be in a unit.
@@ -1744,7 +1798,7 @@ impl App {
             .exact_size(crate::carbon::header::HEIGHT)
             .show_separator_line(false)
             .show(ui, |ui| crate::chrome::top_bar(ui, self));
-        // They all start at the same height with a line as tall as one another's, HEAD_H.
+        // The plots and the details start at the same height with a line as tall as HEAD_H.
         let (collapsed, chat) = (self.settings.info_collapsed, self.settings.chat_open);
         self.sides.share(ui, collapsed, chat);
         let sides = self.sides;

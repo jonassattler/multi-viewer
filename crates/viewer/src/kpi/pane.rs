@@ -178,7 +178,7 @@ impl KpiState {
     ) -> Result<(), Refused> {
         let from = match what {
             Dragged::Series(key) => self.pages.all.iter().find_map(|page| page.item_of(key)),
-            Dragged::Member(id, _) | Dragged::Item(id) => Some(id),
+            Dragged::Member(id, _) | Dragged::Item(id) | Dragged::Axis(id, _) => Some(id),
         };
         // It is in one table alone, on whichever page.
         let what = match (what, from) {
@@ -317,7 +317,8 @@ impl KpiState {
         self.last = Geometry { tables, dividers, ..std::mem::take(&mut self.last) };
         let (last, pages) = (&self.last, &self.pages);
         let items: Vec<(ItemId, Rect)> = last.tables.iter().map(|it| (it.id, it.rect)).collect();
-        let room = Room { pages, area, tabs: &last.bar.tabs, items: &items };
+        let room =
+            Room { pages, area, tabs: &last.bar.tabs, items: &items, drawn: &[], figs: None };
         self.hand.carry(ui, &room, |what, onto| app.kept_apart(pages, what, onto), acts);
     }
 

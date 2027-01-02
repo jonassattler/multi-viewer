@@ -490,9 +490,25 @@ fn walk(seed: u64, steps: usize, folder: &Path, python: &str) {
     }
 }
 
+/// A short walk with every run of the tests; `WALKS`, `WALK_STEPS` and `WALK_SEED` size it.
 #[test]
 fn nothing_that_is_done_to_the_window_is_a_panic() {
-    let folder = std::env::temp_dir().join(format!("multi-viewer walk {}", std::process::id()));
+    walk_the_window(2, 100);
+}
+
+/// The long walk of some 20 minutes, on request: `cargo test --test random_walk -- --ignored`.
+#[test]
+#[ignore = "takes some 20 minutes: run it before a release, or when the walk itself changes"]
+fn a_long_walk_is_no_panic_either() {
+    walk_the_window(8, 500);
+}
+
+fn walk_the_window(walks: u64, steps: usize) {
+    // One at a time: the walks change the environment and the working directory of the process.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder =
+        std::env::temp_dir().join(format!("multi-viewer walk {} {walks}", std::process::id()));
     let bin = folder.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     // Nothing of the one who runs this is read or written, and no program of theirs is started:
@@ -539,9 +555,9 @@ fn nothing_that_is_done_to_the_window_is_a_panic() {
         PANICS.lock().unwrap_or_else(|e| e.into_inner()).entry(place).or_insert(of);
     }));
     let of = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<usize>().ok());
-    let steps = of("WALK_STEPS").unwrap_or(500);
+    let steps = of("WALK_STEPS").unwrap_or(steps);
     let first = of("WALK_SEED").unwrap_or(1) as u64;
-    let walks = of("WALKS").unwrap_or(8) as u64;
+    let walks = of("WALKS").map_or(walks, |n| n as u64);
     std::thread::scope(|s| {
         for seed in first..first + walks {
             let (folder, python) = (&folder, &python);

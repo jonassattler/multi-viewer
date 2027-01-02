@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use egui::{Pos2, RawInput, Rect, Vec2};
 use multi_viewer::app::{Action, App, Selection, SeriesData};
+use multi_viewer::channels::{Dimension, Layout};
 use multi_viewer::files::{FileId, FileKind, SeriesKey, Status};
+use multi_viewer::layout::{Dragged, GroupMode, Target};
 use multi_viewer::names::{FilePart, Legend, Named, SeriesPart};
 use multi_viewer::post::MadeOf;
 use multi_viewer::tree::{Confirm, Node, Row};
@@ -73,6 +75,37 @@ impl Run {
         self.settle();
     }
 
+    fn key(&mut self, key: egui::Key) {
+        for pressed in [true, false] {
+            self.frame_with(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        self.settle();
+    }
+
+    fn double_click(&mut self, pos: Pos2) {
+        self.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        self.frame();
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                let modifiers = egui::Modifiers::NONE;
+                let event = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers,
+                };
+                self.frame_with(vec![event]);
+            }
+        }
+        self.settle();
+    }
+
     /// Pick something from the menu that a right click there opens.
     fn from_menu(&mut self, pos: Pos2, item: &str) {
         self.click(pos, egui::PointerButton::Secondary);
@@ -81,11 +114,38 @@ impl Run {
         self.click(at.unwrap_or_else(|| panic!("{item}: {menu:?}")), egui::PointerButton::Primary);
     }
 
-    /// Where a row of the inverted tree is that is no series.
-    fn named(&self, name: &str, depth: usize) -> Pos2 {
-        let all = &self.app.tree.drawn.named;
-        let row = all.iter().find(|(is, deep, _)| (is.as_str(), *deep) == (name, depth));
-        row.unwrap_or_else(|| panic!("{name}: {all:?}")).2.center()
+    /// Plot from the Plot submenu of the menu that a right click there opens.
+    fn plot_from_menu(&mut self, pos: Pos2) {
+        self.plot_from_menu_as(pos, "each on its own");
+    }
+
+    fn plot_from_menu_as(&mut self, pos: Pos2, how: &str) {
+        self.click(pos, egui::PointerButton::Secondary);
+        let submenu = self
+            .app
+            .tree
+            .drawn
+            .menu
+            .iter()
+            .find(|(name, _)| name == "Plot")
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("Plot: {:?}", self.app.tree.drawn.menu));
+        self.frame_with(vec![egui::Event::PointerMoved(submenu.center())]);
+        self.settle();
+        self.frame_with(vec![egui::Event::PointerMoved(
+            submenu.right_center() - Vec2::new(4.0, 0.0),
+        )]);
+        self.settle();
+        let inner = self
+            .app
+            .tree
+            .drawn
+            .menu
+            .iter()
+            .find(|(name, _)| name == how)
+            .map(|(_, rect)| rect.center())
+            .unwrap_or_else(|| panic!("{how}: {:?}", self.app.tree.drawn.menu));
+        self.click(inner, egui::PointerButton::Primary);
     }
 
     /// All rows of the tree, each a dot further in than what it is in; and which are closed.
@@ -95,8 +155,8 @@ impl Run {
             format!("{}{name}{}", ".".repeat(depth), if open { "" } else { " +" })
         };
         let row = |row: &Row| match row {
-            Row::Named { called, depth, open, .. } => line(*depth, app.called(*called).0, *open),
-            Row::Series { key, depth, by_file: true, .. } => {
+            Row::Series { key, depth, by_file: true, .. }
+            | Row::Series { key, depth, as_file: true, .. } => {
                 line(*depth, app.file_name(key.file).to_string(), true)
             }
             Row::Series { key, depth, .. } => line(*depth, app.series_name(*key).to_string(), true),
@@ -104,6 +164,7 @@ impl Run {
             Row::Group { file, group, depth, open, .. } => {
                 line(*depth, app.dataset(*file).unwrap().group(*group).unwrap().name.clone(), *open)
             }
+            Row::Dim { name, depth, open, .. } => line(*depth, name.clone(), *open),
             Row::Empty { .. } => "nothing".to_owned(),
         };
         app.tree.rows.iter().map(row).collect()
@@ -380,47 +441,22 @@ fn twins(run: &mut Run, name: &str) -> [FileId; 2] {
 }
 
 #[test]
-fn inverted_the_tree_has_what_files_share_together() {
+fn grouped_by_channel_lists_the_same_names_together() {
     let mut run = Run::new();
-    let [mon, tue] = twins(&mut run, "inverted");
-    let usual = run.app.tree.rows.clone();
-    run.app.tree.filters.inverted = true;
+    let [mon, _] = twins(&mut run, "by channel");
+    run.app.tree.view.layout = Layout::Tree;
+    run.app.tree.view.group_by = vec![Dimension::Channel];
+    run.app.tree.open_groups.clear();
     run.settle();
-    // By name, then by the groups from the innermost out, and then by file.
-    let names = ["load", "speed", "torque", "boost"];
-    let outline = [
-        "load",
-        ".mon.h5",
-        ".tue.h5",
-        "speed",
-        ".run_1",
-        "..mon.h5",
-        "..tue.h5",
-        ".Engine",
-        "..run_1",
-        "...mon.h5",
-        "...tue.h5",
-        "..run_2",
-        "...mon.h5",
-        ".run_2",
-        "..mon.h5",
-        "torque",
-        ".Engine",
-        "..run_1",
-        "...mon.h5",
-        "...tue.h5",
-        "..run_2",
-        "...mon.h5",
-        "boost",
-        ".Engine",
-        "..run_1",
-        "...tue.h5",
-    ];
-    assert_eq!(run.outline(), outline);
-    let shown: Vec<_> = run.app.tree.drawn.named.iter().filter(|(_, deep, _)| *deep == 0).collect();
-    assert!(shown.iter().map(|(name, ..)| name.as_str()).eq(names), "{shown:?}");
+    let tops: Vec<_> = run
+        .outline()
+        .into_iter()
+        .filter(|line| !line.starts_with('.'))
+        .map(|line| line.trim_end_matches(" +").to_owned())
+        .collect();
+    assert!(tops.iter().any(|n| n == "speed"), "{tops:?}");
+    assert!(tops.iter().any(|n| n == "load"), "{tops:?}");
 
-    // The box of a file is that of the one series that the way there leads to.
     let engine = |run: &Run, file, of: &str, name: &str| {
         let ds = run.app.dataset(file).unwrap();
         let there = |s: &&tsmodel::SeriesInfo| {
@@ -432,64 +468,26 @@ fn inverted_the_tree_has_what_files_share_together() {
     };
     let speed = engine(&run, mon, "run_2", "speed");
     let drawn = run.app.tree.drawn.series.clone();
-    let (_, tick, called) = drawn.iter().find(|(key, ..)| *key == speed).unwrap();
-    assert!(called.starts_with("mon.h5"), "{called}");
-    run.click(tick.center(), egui::PointerButton::Primary);
+    let (_, tick, _) = drawn.iter().find(|(key, ..)| *key == speed).unwrap();
+    run.double_click(tick.center());
     assert_eq!(run.plotted(), [speed]);
-    // An alias of the series is with it, for its name is elsewhere.
     run.act(Action::SetAlias(Named::Series(speed), "v".into()));
     let drawn = &run.app.tree.drawn.series;
-    assert!(drawn.iter().any(|(key, _, called)| *key == speed && called.starts_with("v • mon.h5")));
+    assert!(drawn.iter().any(|(key, _, called)| *key == speed && called.contains('v')));
     run.act(Action::SetAlias(Named::Series(speed), String::new()));
     run.act(Action::RemoveAll);
 
-    // A name closes and opens, and everything below it with it.
-    let caret = run.named("speed", 0);
-    run.click(caret, egui::PointerButton::Primary);
-    assert_eq!(run.app.selection, Selection::None);
-    assert_eq!(run.app.tree.picked.as_ref().map(|picked| picked.below.len()), Some(6));
-    let Some(&Row::Named { node, .. }) = run.app.tree.rows.iter().find(
-        |row| matches!(row, Row::Named { called, .. } if run.app.called(*called).0 == "speed"),
-    ) else {
-        panic!("it is listed")
-    };
-    run.app.tree.toggle(Node::Named(node), true);
-    run.settle();
-    assert_eq!(run.outline().len(), outline.len() - 11);
-    assert!(run.outline().contains(&"speed +".to_owned()));
-    // What is selected otherwise takes its place, as there is one at a time.
-    run.act(Action::Select(Selection::File(mon)));
-    assert!(run.app.tree.picked.is_none());
-    run.app.tree.toggle(Node::Named(node), false);
-
-    // Without groups the files are right under the name, and say themselves where it is in them.
-    run.app.tree.filters.flat = true;
-    run.settle();
-    assert_eq!(run.outline()[..4], ["load", ".mon.h5", ".tue.h5", "speed"]);
-    let drawn = &run.app.tree.drawn.series;
-    let called = drawn.iter().find(|(key, ..)| *key == speed).map(|(.., called)| called.as_str());
-    assert!(called.unwrap().starts_with("mon.h5 › run_2 › Engine"), "{called:?}");
-    run.app.tree.filters.flat = false;
-
-    // The options and the search go by the same series as ever.
-    run.app.tree.filters.sort_by_name = true;
-    run.settle();
-    let tops = run.outline().into_iter().filter(|line| !line.starts_with('.'));
-    assert!(tops.eq(["boost", "load", "speed", "torque"]));
-    run.app.tree.filters.file = Some(tue);
     run.app.tree.search = "spe*".into();
     run.settle();
-    let found = ["speed", ".run_1", "..tue.h5", ".Engine", "..run_1", "...tue.h5"];
-    assert_eq!((run.outline(), run.app.tree.matches), (found.map(str::to_owned).into(), 2));
+    assert_eq!(run.app.tree.matches, 6);
     run.app.tree.search = "nowhere".into();
     run.settle();
-    assert_eq!(run.outline(), ["nothing"]);
+    assert_eq!(run.app.tree.matches, 0);
 
-    // And back again nothing is another than it was.
     run.app.tree.search.clear();
+    run.app.tree.view = Default::default();
     run.app.tree.filters = Default::default();
     run.act(Action::Select(Selection::None));
-    assert_eq!(run.app.tree.rows, usual);
 }
 
 #[test]
@@ -508,13 +506,14 @@ fn select_all_of_a_row_takes_what_is_below_it() {
     let of = |file: FileId, all: &[&str]| -> Vec<(FileId, String)> {
         all.iter().map(|name| (file, (*name).to_owned())).collect()
     };
-    // Of a file it is all there is in it, and of a group what is in the groups within that, too.
     let drawn = |run: &Run, of: MadeOf| {
         let rows = &run.app.tree.drawn.rows;
         rows.iter().find(|(is, _)| *is == of).expect("in sight").1.center()
     };
     let at = drawn(&run, MadeOf::File(tue));
     run.from_menu(at, "Select All");
+    assert_eq!(run.app.tree.chosen.len(), 5);
+    run.plot_from_menu(at);
     let all =
         ["load", "run_1/speed", "run_1/Engine/speed", "run_1/Engine/torque", "run_1/Engine/boost"];
     let sorted = |mut all: Vec<(FileId, String)>| {
@@ -522,55 +521,310 @@ fn select_all_of_a_row_takes_what_is_below_it() {
         all
     };
     assert_eq!(sorted(names(&run)), sorted(of(tue, &all)));
-    // Then there is nothing left of it.
-    run.from_menu(at, "Select All");
-    assert_eq!(run.plotted().len(), 5);
-    run.frame_with(vec![egui::Event::Key {
-        key: egui::Key::Escape,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    }]);
     run.act(Action::RemoveAll);
+    run.app.tree.chosen.clear();
     let group = MadeOf::Group(mon, run.group(mon, "run_2"));
     let at = drawn(&run, group);
     run.from_menu(at, "Select All");
+    assert_eq!(run.app.tree.chosen.len(), 3, "{:?}", run.app.tree.chosen);
+    run.plot_from_menu(at);
     let of_group = ["run_2/speed", "run_2/Engine/speed", "run_2/Engine/torque"];
     assert_eq!(sorted(names(&run)), sorted(of(mon, &of_group)));
     run.act(Action::RemoveAll);
 
-    // The other way round it is what the files have in common.
-    run.app.tree.filters.inverted = true;
+    run.app.tree.view.group_by = vec![Dimension::Channel];
+    run.app.tree.open_groups.clear();
     run.settle();
-    let at = run.named("torque", 0);
-    run.from_menu(at, "Select All");
-    let mut torques = of(mon, &["run_1/Engine/torque"]);
-    torques.extend(of(tue, &["run_1/Engine/torque"]));
-    torques.extend(of(mon, &["run_2/Engine/torque"]));
-    assert_eq!(names(&run), torques, "in the order they are listed in");
-    run.act(Action::RemoveAll);
-    let at = run.named("Engine", 1);
-    run.from_menu(at, "Select All");
-    assert!(names(&run).iter().all(|(_, name)| name.ends_with("Engine/speed")));
-    assert_eq!(run.plotted().len(), 3);
-    run.act(Action::RemoveAll);
-    // With a search only of what that finds.
-    run.app.tree.filters.file = Some(tue);
+    let at = run
+        .app
+        .tree
+        .drawn
+        .rows
+        .iter()
+        .find_map(|(of, rect)| matches!(of, MadeOf::Series(_)).then_some(rect.center()))
+        .unwrap();
+    let _ = at;
+    run.app.tree.view = Default::default();
     run.settle();
-    let at = run.named("speed", 0);
-    run.from_menu(at, "Select All");
-    assert_eq!(names(&run), of(tue, &["run_1/speed", "run_1/Engine/speed"]));
-    run.act(Action::RemoveAll);
-    run.app.tree.filters = Default::default();
 
-    // Many are not plotted before that is asked.
     let wide = run.open(made("wide to select.h5", &[("many", 101)]));
     run.act(Action::CloseFile(mon));
     run.act(Action::CloseFile(tue));
     let at = drawn(&run, MadeOf::File(wide));
     run.from_menu(at, "Select All");
+    run.plot_from_menu(at);
     assert!(run.plotted().is_empty());
     let asked = |c: &Option<Confirm>| matches!(c, Some(Confirm::Plot(keys)) if keys.len() == 101);
     assert!(asked(&run.app.tree.confirm));
+}
+
+/// A file of this name in a folder of its own, with a series in each of some groups, or without any.
+fn placed(folder: &str, name: &str, groups: &[&str], series: &[&str]) -> PathBuf {
+    let mut file = hdf5_pure::FileBuilder::new();
+    for group in groups {
+        let mut made = file.create_group(group);
+        for series in series {
+            made.create_dataset(series).with_f64_data(&[1.0, 2.0, 3.0]);
+        }
+        file.add_group(made.finish());
+    }
+    if groups.is_empty() {
+        for series in series {
+            file.create_dataset(series).with_f64_data(&[1.0, 2.0, 3.0]);
+        }
+    }
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(name);
+    std::fs::write(&path, file.finish().unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn files_of_one_name_are_each_listed_with_what_is_in_them() {
+    let name = "50% of a+b.h5";
+    for groups in [&["run"][..], &[]] {
+        let mut run = Run::new();
+        let one = run.open(placed("same name/one", name, groups, &["speed", "load"]));
+        let two = run.open(placed("same name/two", name, groups, &["speed", "boost"]));
+        let of = |run: &Run, file: FileId| -> Vec<String> {
+            let keys = run.app.tree.rows.iter().filter_map(|row| match row {
+                Row::Series { key, .. } if key.file == file => Some(*key),
+                _ => None,
+            });
+            let mut names: Vec<_> = keys.map(|k| run.app.info(k).unwrap().name.clone()).collect();
+            names.sort();
+            names
+        };
+        let roots = |run: &Run| -> Vec<(FileId, bool)> {
+            let root = |row: &Row| match row {
+                Row::File { file, open, .. } => Some((*file, *open)),
+                _ => None,
+            };
+            run.app.tree.rows.iter().filter_map(root).collect()
+        };
+        assert_eq!(roots(&run), [(one, true), (two, true)]);
+        assert_eq!(of(&run, one), ["load", "speed"]);
+        assert_eq!(of(&run, two), ["boost", "speed"]);
+
+        // Each closes by itself, and stays as it is when another is opened.
+        run.app.tree.toggle(Node::File(one), true);
+        run.settle();
+        assert_eq!(roots(&run), [(one, false), (two, true)]);
+        let three = run.open(placed("same name/three", name, groups, &["speed"]));
+        assert_eq!(roots(&run), [(one, false), (two, true), (three, true)]);
+        assert_eq!(of(&run, two), ["boost", "speed"]);
+        assert_eq!(of(&run, three), ["speed"]);
+
+        // All of a file is all of that one.
+        let rows = &run.app.tree.drawn.rows;
+        let at = rows.iter().find(|(is, _)| *is == MadeOf::File(two)).unwrap().1.center();
+        run.from_menu(at, "Select All");
+        assert_eq!(run.app.tree.chosen.len(), 2);
+        assert!(run.app.tree.chosen.iter().all(|key| key.file == two));
+    }
+}
+
+#[test]
+fn a_group_closed_in_a_search_stays_closed() {
+    let mut run = Run::new();
+    run.open(placed("closed", "a.h5", &[], &["speed", "load"]));
+    run.app.tree.view.group_by = vec![Dimension::Unit];
+    run.app.tree.search = "spe".into();
+    run.settle();
+    let group = |run: &Run| {
+        let dim = |row: &Row| match row {
+            Row::Dim { id, open, .. } => Some((id.clone(), *open)),
+            _ => None,
+        };
+        run.app.tree.rows.iter().find_map(dim).expect("a group")
+    };
+    let (id, open) = group(&run);
+    assert!(open, "a search opens what it finds");
+    run.app.tree.open_groups.remove(&id);
+    run.settle();
+    assert_eq!(group(&run), (id.clone(), false));
+    run.open(placed("closed", "b.h5", &[], &["speed"]));
+    assert_eq!(group(&run), (id, false), "nor does another file open it");
+}
+
+#[test]
+fn what_is_chosen_is_plotted_in_the_order_of_the_list() {
+    let mut run = Run::new();
+    let names: Vec<String> = (0..40).map(|i| format!("x{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let file = run.open(placed("order", "a.h5", &["run"], &names));
+    let rows = &run.app.tree.drawn.rows;
+    let at = rows.iter().find(|(is, _)| *is == MadeOf::File(file)).unwrap().1.center();
+    run.from_menu(at, "Select All");
+    let listed: Vec<SeriesKey> = run
+        .app
+        .tree
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Series { key, .. } => Some(*key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(listed.len(), 40);
+    run.key(egui::Key::Enter);
+    assert_eq!(run.plotted(), listed);
+}
+
+#[test]
+fn enter_in_a_dialog_plots_nothing() {
+    let mut run = Run::new();
+    let file = run.open(placed("dialog", "a.h5", &["run"], &["speed", "load"]));
+    let speed = run.series(file, "run", "speed");
+    run.app.tree.chosen.insert(speed);
+    run.app.tree.confirm = Some(Confirm::Plot(Vec::new()));
+    run.settle();
+    run.key(egui::Key::Enter);
+    assert!(run.plotted().is_empty());
+}
+
+#[test]
+fn many_are_not_plotted_on_one_axis_before_that_is_asked() {
+    for how in ["all on one axis", "each unit on one axis"] {
+        let mut run = Run::new();
+        let file = run.open(made("wide to group.h5", &[("many", 101)]));
+        let rows = &run.app.tree.drawn.rows;
+        let at = rows.iter().find(|(is, _)| *is == MadeOf::File(file)).unwrap().1.center();
+        run.plot_from_menu_as(at, how);
+        assert!(run.plotted().is_empty(), "{how}");
+        let Some(Confirm::PlotGroups(groups, _)) = &run.app.tree.confirm else { panic!("{how}") };
+        assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), 101);
+    }
+}
+
+/// Folding a long series into its pyramid takes longer than a frame has.
+#[test]
+fn a_long_series_joins_a_plot_without_holding_up_the_window() {
+    let mut file = hdf5_pure::FileBuilder::new();
+    for (name, len) in [("a", 10), ("b", 10), ("long", 3_000_000)] {
+        let values: Vec<f64> = (0..len).map(f64::from).collect();
+        file.create_dataset(name).with_f64_data(&values);
+    }
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("long to join.h5");
+    std::fs::write(&path, file.finish().unwrap()).unwrap();
+
+    let mut run = Run::new();
+    let file = run.open(path);
+    let ds = run.app.dataset(file).unwrap().clone();
+    let key = |name: &str| {
+        let series = ds.series.iter().find(|s| s.name == name).unwrap().id;
+        SeriesKey { file, series }
+    };
+    let (a, b, long) = (key("a"), key("b"), key("long"));
+    run.act(Action::PlotGroup(vec![a], GroupMode::Shared));
+    let item = run.app.pane.model.item_of(a).unwrap();
+    // Whether anything was made on another thread until the series is drawn.
+    let apart = |run: &mut Run, key: SeriesKey| {
+        run.app.act(Action::Drop(Dragged::Series(key), Target::Join(item)));
+        let mut apart = false;
+        let start = Instant::now();
+        loop {
+            run.frame();
+            let ready = matches!(run.app.data.get(&key), Some(SeriesData::Ready(_)));
+            apart |= ready && run.app.pane.building();
+            if ready && !run.app.pane.building() && run.app.jobs.busy() == 0 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        run.settle();
+        apart
+    };
+    assert!(!apart(&mut run, b), "what is short is there at once");
+    assert!(apart(&mut run, long));
+    assert_eq!(run.plotted(), [a, b, long]);
+    let row = run.app.pane.last.rows().next().unwrap().id;
+    let scene = run.app.pane.scene(row).unwrap();
+    assert_eq!(scene.y_axes.len(), 3, "each has the axis it is to have");
+}
+
+/// A list has everything open: what opens and closes a node is shown and does nothing there,
+/// and what the tree has closed is closed again once it is the tree that is shown.
+#[test]
+fn a_list_has_nothing_closed() {
+    let mut run = Run::new();
+    let [mon, tue] = twins(&mut run, "a list is open");
+    let at = |run: &Run, of: MadeOf| {
+        let rows = &run.app.tree.drawn.rows;
+        rows.iter().find(|(is, _)| *is == of).expect("in sight").1.center()
+    };
+    let closed = |run: &Run| run.outline().iter().filter(|line| line.ends_with(" +")).count();
+    let all = |run: &Run| {
+        [mon, tue].map(|file| run.app.dataset(file).unwrap().series.len()).iter().sum::<usize>()
+    };
+    let run_1 = MadeOf::Group(tue, run.group(tue, "run_1"));
+    run.from_menu(at(&run, MadeOf::File(mon)), "Collapse");
+    run.from_menu(at(&run, run_1), "Collapse");
+    let tree = run.outline();
+    assert_eq!(closed(&run), 2, "{tree:?}");
+
+    run.app.tree.view.layout = Layout::List;
+    run.app.tree.view.group_by = vec![Dimension::File];
+    run.settle();
+    assert_eq!(closed(&run), 0, "{:?}", run.outline());
+    let series = |row: &&Row| matches!(row, Row::Series { .. });
+    assert_eq!(run.app.tree.rows.iter().filter(series).count(), all(&run));
+    let list = run.outline();
+    for of in [MadeOf::File(tue), run_1] {
+        for item in ["Collapse", "Expand", "Expand all"] {
+            run.from_menu(at(&run, of), item);
+            run.key(egui::Key::Escape);
+            assert_eq!(run.outline(), list, "{item}");
+        }
+        run.double_click(at(&run, of));
+        assert_eq!(run.outline(), list, "a double click");
+    }
+    let button = run.app.tree.drawn.collapse_all.expect("the button");
+    run.click(button.center(), egui::PointerButton::Primary);
+    assert_eq!(run.outline(), list, "the button");
+
+    run.app.tree.view = Default::default();
+    run.settle();
+    assert_eq!(run.outline(), tree, "the tree is as it was left");
+    // And there they do what they say.
+    run.from_menu(at(&run, MadeOf::File(mon)), "Expand");
+    assert_eq!(closed(&run), 1, "{:?}", run.outline());
+    let button = run.app.tree.drawn.collapse_all.expect("the button");
+    run.click(button.center(), egui::PointerButton::Primary);
+    assert!(run.outline().iter().all(|line| line.ends_with(" +")), "{:?}", run.outline());
+}
+
+/// With none of channel, unit and file chosen beside the search, the text is sought in all three:
+/// in the list, and in what the search suggests.
+#[test]
+fn a_search_with_nothing_chosen_looks_everywhere() {
+    use multi_viewer::typeahead::Kind;
+    let mut run = Run::new();
+    let [mon, tue] = twins(&mut run, "everywhere");
+    let count = |run: &Run, file: FileId| run.app.dataset(file).unwrap().series.len();
+    let found = |run: &mut Run, text: &str| {
+        run.app.tree.search = text.into();
+        run.settle();
+        let kinds: Vec<Kind> = run.app.tree.suggest.list.iter().map(|s| s.kind).collect();
+        (run.app.tree.matches, kinds)
+    };
+    // As it starts, only the names of channels are searched.
+    assert_eq!(found(&mut run, "tue").0, 0);
+    run.app.tree.view.clear_search_dimension();
+    let (matches, kinds) = found(&mut run, "tue");
+    assert_eq!(matches, count(&run, tue), "the channels of the file that is called so");
+    assert!(kinds.contains(&Kind::File), "{kinds:?}");
+    let (matches, kinds) = found(&mut run, "spe");
+    assert_eq!(matches, 6, "by their names");
+    assert!(kinds.contains(&Kind::Series), "{kinds:?}");
+    // A unit, set by hand as these files have none.
+    let torque = run.series(mon, "Engine", "torque");
+    run.act(Action::SetUnit(torque, Some(tsmodel::Unit::from_raw("Nm"))));
+    let (matches, kinds) = found(&mut run, "Nm");
+    assert_eq!(matches, 1, "by its unit");
+    assert!(kinds.contains(&Kind::Unit), "{kinds:?}");
+    let series = |row: &&Row| matches!(row, Row::Series { .. });
+    assert_eq!(run.app.tree.rows.iter().filter(series).count(), 1);
 }

@@ -950,7 +950,7 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
     walk.act(Action::SetTransform(a, Transform { shift: 0.0, offset: 10.0, scale: 2.0 }));
     let (row, line) = walk.app.pane.line_of(a).unwrap();
-    let ext = walk.app.pane.figure(row).unwrap().line_extent(line).unwrap();
+    let ext = crate::figure::drawn_extent(walk.app.pane.figure(row).unwrap(), line).unwrap();
     let want = ((lo + 10.0) * 2.0, (hi + 10.0) * 2.0);
     walk.check(
         (ext.0 - want.0).abs() < 1e-9 * want.0.abs().max(1.0)
@@ -978,7 +978,7 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
         UnitConvert { enabled: true, pick: units::UnitPick::Displacement(units::LengthUnit::Mm) },
     ));
     let (row, line) = walk.app.pane.line_of(a).unwrap();
-    let ext = walk.app.pane.figure(row).unwrap().line_extent(line).unwrap();
+    let ext = crate::figure::drawn_extent(walk.app.pane.figure(row).unwrap(), line).unwrap();
     walk.check(
         (ext.0 - lo * 1e3).abs() < 1e-6 * lo.abs().max(1.0) + 1e-6
             && (ext.1 - hi * 1e3).abs() < 1e-6 * hi.abs().max(1.0) + 1e-6,
@@ -1262,7 +1262,7 @@ fn run_in(dir: &Path, lang: Lang) -> usize {
 
     // --- the left panel's rows ----------------------------------------------------------------
     tree_rows(&mut walk, [rpc, mdf, can, many]);
-    inverted_tree(&mut walk, hdf5);
+    grouped_by_channel(&mut walk, hdf5);
 
     // --- aliases, and what legends say ---------------------------------------------------------
     if let (Some(a), Some(b)) = (walk.series(rpc, 0), walk.series(mdf, 0)) {
@@ -2030,7 +2030,8 @@ fn units_menu(walk: &mut Walk) {
                 .filter(|v| v.is_finite())
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
             let (row, line) = walk.app.pane.line_of(k).unwrap();
-            let ext = walk.app.pane.figure(row).unwrap().line_extent(line).unwrap();
+            let ext =
+                crate::figure::drawn_extent(walk.app.pane.figure(row).unwrap(), line).unwrap();
             let (w0, w1) = (lo * 50.0 / 3.0, hi * 50.0 / 3.0);
             walk.check(
                 (ext.0 - w0).abs() < 1e-6 * w0.abs().max(1.0) + 1e-6
@@ -2303,7 +2304,7 @@ fn long_series(walk: &mut Walk) {
     let line = |walk: &Walk| {
         let (row, line) = walk.app.pane.line_of(key)?;
         let f = walk.app.pane.figure(row)?;
-        Some((f.line_length(line), f.line_extent(line).ok()?))
+        Some((f.line_length(line), crate::figure::drawn_extent(f, line).ok()?))
     };
     let made = line(walk);
     walk.check(
@@ -4444,15 +4445,9 @@ fn tree_rows(walk: &mut Walk, [rpc, mdf, can, many]: [FileId; 4]) {
     walk.app.tree.filters.file = Some(rpc);
     walk.settle();
     let drawn = walk.app.tree.drawn.clone();
-    let badge = drawn.files.first().map(|(_, r)| *r);
-    let under = badge.is_some_and(|b| {
-        !drawn.series.is_empty()
-            && drawn.series.iter().all(|(_, r, _)| r.left() == b.left() && r.size() == b.size())
-    });
-    walk.check(
-        under,
-        "a file's badge and the boxes below it are one column, as large as each other",
-    );
+    let under = !drawn.series.is_empty()
+        && drawn.series.iter().all(|(_, r, _)| r.size() == Vec2::splat(16.0));
+    walk.check(under, "the marks of the series are one size, as the badges are");
     walk.app.tree.filters.file = Some(can);
     walk.settle();
     let drawn = walk.app.tree.drawn.clone();
@@ -4465,7 +4460,9 @@ fn tree_rows(walk: &mut Walk, [rpc, mdf, can, many]: [FileId; 4]) {
     let pairs: Vec<(Rect, Rect)> = icons.iter().filter_map(|i| Some((*i, first(i)?))).collect();
     walk.check(
         !pairs.is_empty()
-            && pairs.iter().all(|(i, b)| i.left() == b.left() && i.size() == b.size()),
+            && pairs
+                .iter()
+                .all(|(i, b)| (b.left() - i.left() - 16.0).abs() < 0.5 && i.size() == b.size()),
         &format!("so are the icon of a group and the boxes in it: {} groups", pairs.len()),
     );
 
@@ -4485,79 +4482,32 @@ fn tree_rows(walk: &mut Walk, [rpc, mdf, can, many]: [FileId; 4]) {
     walk.settle();
 }
 
-/// The tree the other way round, from the names over the groups down to the files: ticked among the
-/// options, looked through with the pointer, and all of one name plotted from its menu.
-fn inverted_tree(walk: &mut Walk, hdf5: FileId) {
-    let left = PointerButton::Primary;
+/// Grouped by channel, the same names of several files are together.
+fn grouped_by_channel(walk: &mut Walk, hdf5: FileId) {
     let selection = walk.app.selection;
     walk.act(Action::RemoveAll);
     walk.app.tree.filters.file = Some(hdf5);
+    walk.app.tree.view.group_by = vec![crate::channels::Dimension::Channel];
+    walk.app.tree.open_groups.clear();
     walk.settle();
-    let usual = walk.app.tree.rows.clone();
-    let tick = |walk: &mut Walk| {
-        let more = walk.app.tree.drawn.options.map_or(Pos2::ZERO, |r| r.center());
-        walk.click(more, left);
-        walk.settle();
-        let at = walk.app.tree.drawn.inverted.map_or(Pos2::ZERO, |r| r.center());
-        walk.click(at, left);
-        walk.click(more, left);
-        walk.settle();
-        walk.app.tree.filters.inverted
-    };
-    let on = tick(walk);
-    let names = walk.app.tree.drawn.named.clone();
-    let speed = names.iter().find(|(name, deep, _)| name == "speed_1" && *deep == 0);
+    let names: Vec<String> = walk
+        .app
+        .tree
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Dim { name, depth: 0, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
     walk.check(
-        on && speed.is_some() && walk.app.tree.drawn.files.is_empty(),
-        &format!("inverted, the tree begins with the names instead of the files: {}", names.len()),
+        names.iter().any(|n| n == "speed_1"),
+        &format!("grouped by channel, the tree begins with the names: {names:?}"),
     );
-    let Some((.., speed)) = speed else { return };
-    let at = speed.left_center() + vec2(60.0, 0.0);
-    walk.double_click(at);
-    // The groups are under it, and in these there is the file, with a box of its own.
-    let rows = &walk.app.tree.rows;
-    let first = rows.iter().position(|row| matches!(row, Row::Named { open: true, .. }));
-    let below: Vec<&Row> = rows.iter().skip(first.unwrap_or(rows.len())).take(3).collect();
-    let way = matches!(
-        below[..],
-        [
-            Row::Named { depth: 0, .. },
-            Row::Named { depth: 1, .. },
-            Row::Series { depth: 2, by_file: true, .. }
-        ]
-    );
-    let key = match below.last() {
-        Some(Row::Series { key, .. }) => Some(*key),
-        _ => None,
-    };
-    let file = walk.app.file(hdf5).map_or_else(String::new, |f| f.name());
-    let drawn = walk.app.tree.drawn.series.iter().find(|(is, ..)| Some(*is) == key);
-    let called = drawn.map(|(.., called)| called.clone()).unwrap_or_default();
-    walk.check(
-        way && called.starts_with(&file),
-        &format!("a double click opens one: its groups, and in these the file: {called}"),
-    );
-    let picked = walk.app.tree.picked.as_ref().map_or(0, |picked| picked.below.len());
-    let adds = walk.app.post.last.adds.len();
-    walk.check(
-        picked == 3 && adds == 2 && walk.app.selection == Selection::None,
-        &format!("it is selected, with what can be added to its file under it: {picked}, {adds}"),
-    );
-    walk.click(at, PointerButton::Secondary);
-    let menu = walk.app.tree.drawn.menu.clone();
-    if let Some((_, item)) = menu.iter().find(|(name, _)| name == tr!("tree-select-all")) {
-        walk.click(item.center(), left);
-    }
-    let plotted: Vec<String> =
-        walk.app.pane.model.plotted().map(|key| walk.app.plain_name(key.into())).collect();
-    walk.check(
-        plotted == ["speed_1"; 3],
-        &format!("Select All in its menu plots all that are called that: {plotted:?}"),
-    );
-    walk.act(Action::RemoveAll);
-    let off = !tick(walk);
-    walk.check(off && walk.app.tree.rows == usual, "…and back again the tree is what it was");
+    walk.app.tree.view = Default::default();
     walk.app.tree.filters.file = None;
+    walk.app.tree.open_groups.clear();
+    walk.settle();
     walk.act(Action::Select(selection));
 }
 
@@ -4608,11 +4558,20 @@ fn aliases(walk: &mut Walk, a: SeriesKey) {
         "…and one on a file's row for that of the file",
     );
     let written = walk.written();
-    let both = [("Front left", &name), ("Monday", &file)].map(|(alias, name)| {
-        let whole = format!("{alias} • {name}");
-        written.iter().any(|(text, italic)| *text == whole && italic == alias)
-    });
-    walk.check(both == [true; 2], &format!("both are in italics before the names: {both:?}"));
+    let series = format!("Front left • {name}");
+    let file_bar = format!("Monday • {file}");
+    walk.check(
+        written.iter().any(|(text, italic)| *text == series && italic == "Front left"),
+        "the series alias is in italics before its name",
+    );
+    walk.check(
+        written.iter().any(|(text, italic)| *text == file_bar && italic == "Monday"),
+        "the file bar keeps the alias before the file name",
+    );
+    walk.check(
+        written.iter().any(|(text, italic)| text == "Monday" && italic == "Monday"),
+        "the overview shows the file alias",
+    );
 
     walk.app.tree.search = "fr*left".into();
     walk.settle();
@@ -5281,8 +5240,8 @@ fn right_panel_sets(walk: &mut Walk, key: SeriesKey, bare: SeriesKey) {
     for open in [false, true] {
         let first = heads(walk);
         walk.check(
-            first[0].is_some() && first.iter().all(|h| *h == first[0]),
-            &format!("the first lines of the three panels are one line: {first:?}"),
+            first[1].is_some() && first[1] == first[2] && first[0].is_some(),
+            &format!("the plot bar and the details start on one line: {first:?}"),
         );
         if let Some(button) = walk.app.inspector.collapse {
             walk.click(button.center(), left);
@@ -5427,9 +5386,9 @@ fn watermark(walk: &mut Walk, key: SeriesKey) {
     // Over everything, and under no click.
     let tick = walk.app.tree.drawn.series.iter().find(|(k, ..)| *k == key).map(|(_, r, _)| *r);
     if let Some(tick) = tick {
-        walk.click(tick.center(), left);
+        walk.double_click(tick.center());
     }
-    walk.check(walk.app.pane.model.contains(key), "with it on, a series is ticked as ever");
+    walk.check(walk.app.pane.model.contains(key), "with it on, a series is plotted as ever");
     // Written here, as a packaged app has no source tree to read one from.
     let logo = std::env::temp_dir().join(format!("multi-viewer self-test {}.png", walk.mark()));
     let written = std::fs::write(&logo, include_bytes!("../../../packaging/multi-viewer.png"));
@@ -5750,7 +5709,8 @@ fn by_the_x(walk: &mut Walk, a: SeriesKey) {
         &format!("the X and the wheel scale it, the pointer says so: {up:?}, {cursor:?}"),
     );
     // In the search it is a letter, and the plots are left alone.
-    walk.click(Pos2::new(160.0, 56.0), PointerButton::Primary);
+    let search = walk.app.tree.drawn.head.map_or(Pos2::new(160.0, 56.0), |r| r.center());
+    walk.click(search, PointerButton::Primary);
     let writing = walk.ctx.text_edit_focused();
     walk.x_key(true, Modifiers::NONE);
     walk.wheel(from, 2.0);

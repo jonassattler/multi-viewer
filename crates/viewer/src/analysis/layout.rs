@@ -37,8 +37,8 @@ impl Holds {
     /// The number before that of its first item.
     pub(crate) const fn first(self) -> ItemId {
         match self {
-            Holds::Plots => 1 << 40,
-            Holds::Tables => 1 << 41,
+            Holds::Plots => crate::layout::ANALYSIS_ITEMS,
+            Holds::Tables => crate::layout::ANALYSIS_ITEMS << 1,
         }
     }
 
@@ -108,6 +108,10 @@ pub enum Place {
     Beside(ItemId, Side),
     /// On a plot, to be one group with it.
     Join(ItemId),
+    /// On the plot area: the same as joining it.
+    JoinPlot(ItemId),
+    /// On a y axis: join, and put the curves on that axis.
+    JoinAxis { item: ItemId, onto: Option<crate::files::SeriesKey>, side: crate::layout::AxisSide },
     /// Beside everything there is.
     Edge(Side),
     /// Wherever there is the most room.
@@ -507,7 +511,12 @@ impl Page {
     }
 
     fn change(&mut self, mut change: impl FnMut(&mut Item)) {
-        self.root = self.root.take().and_then(|root| root.filtered(&mut change));
+        self.root = self.root.take().and_then(|root| {
+            root.filtered(&mut |item| {
+                change(item);
+                item.tidy();
+            })
+        });
     }
 
     /// Whether a page of that size has room for what is on it, once each has as much as it needs.
@@ -755,7 +764,7 @@ impl Pages {
         self.item(onto).filter(|item| !item.is_group())?;
         let moved = match dragged {
             Dragged::Item(id) => self.item(id).filter(|item| item.is_group()),
-            Dragged::Member(..) | Dragged::Series(_) => None,
+            Dragged::Member(..) | Dragged::Series(_) | Dragged::Axis(..) => None,
         };
         Some(moved.map_or(usual, |item| item.arrangement))
     }
@@ -804,11 +813,27 @@ impl Pages {
             Dragged::Item(id) | Dragged::Member(id, _) => {
                 (self.item(id).ok_or(Refused::Same)?.clone(), Some(id))
             }
+            Dragged::Axis(id, key) => {
+                let item = self.item(id).ok_or(Refused::Same)?;
+                let keys = item.keys_on_axis(key);
+                if keys.is_empty() {
+                    return Err(Refused::Same);
+                }
+                (next.new_item(keys), Some(id))
+            }
         };
+        if matches!(dragged, Dragged::Axis(..))
+            && !matches!(place, Place::JoinAxis { item, .. } if from == Some(item))
+        {
+            return Err(Refused::Same);
+        }
         let source = from.and_then(|id| self.page_of(id)).map(|page| page.id);
         let whole = from == Some(moving.id);
         match place {
-            Place::Join(id) if from == Some(id) => return Err(Refused::Same),
+            Place::Join(id) | Place::JoinPlot(id) if from == Some(id) => return Err(Refused::Same),
+            Place::JoinAxis { item, .. } if from == Some(item) && whole => {
+                return Err(Refused::Same)
+            }
             Place::Beside(id, _) if from == Some(id) && whole => return Err(Refused::Same),
             Place::Anywhere if source == Some(to) && whole => return Err(Refused::Same),
             _ => {}
@@ -817,9 +842,10 @@ impl Pages {
             return Err(Refused::There);
         }
         // It is gone from where it was first: what is left there has its room.
+        let stay = matches!(place, Place::JoinAxis { item, .. } if from == Some(item));
         for page in &mut next.all {
             page.change(|item| {
-                if Some(item.id) == from {
+                if Some(item.id) == from && !stay {
                     item.members.retain(|key| !moving.members.contains(key));
                 }
             });
@@ -828,8 +854,20 @@ impl Pages {
         let mut id = moving.id;
         let page = &mut next.all[at];
         match place {
-            Place::Join(onto) => {
+            Place::Join(onto) | Place::JoinPlot(onto) => {
                 page.item_mut(onto).ok_or(Refused::Same)?.members.extend(moving.members);
+                id = onto;
+            }
+            Place::JoinAxis { item: onto, onto: axis, side } => {
+                if from != Some(onto) {
+                    page.item_mut(onto)
+                        .ok_or(Refused::Same)?
+                        .members
+                        .extend(moving.members.clone());
+                }
+                if let Some(item) = page.item_mut(onto) {
+                    item.put_on_axis_at(&moving.members, axis, side);
+                }
                 id = onto;
             }
             Place::Anywhere => *page = page.put_anywhere(&moving, room)?,
@@ -859,6 +897,9 @@ impl Pages {
                 next.all[at].fits(room)?;
             }
         }
+        for page in &mut next.all {
+            page.change(|item| item.tidy());
+        }
         Ok((next, id))
     }
 
@@ -881,7 +922,7 @@ impl Pages {
 
     pub fn arrange(&mut self, id: ItemId, arrangement: Arrangement) {
         if let Some(item) = self.item_mut(id) {
-            item.arrangement = arrangement;
+            item.set_arrangement(arrangement);
         }
     }
 }
@@ -1175,6 +1216,103 @@ mod tests {
             assert_eq!(now, all, "{turn}: {what:?} {place:?}");
             simple(pages.active().root.as_ref().unwrap(), None);
         }
+    }
+
+    #[test]
+    fn a_drop_on_the_plot_area_joins_and_one_on_an_axis_puts_the_curves_there() {
+        let mut pages = with(3);
+        let page = pages.active().id;
+        let a = at(&pages, 0);
+        pages.drop(Dragged::Series(key(1)), page, Place::JoinPlot(a), ROOM).unwrap();
+        assert_eq!(pages.item(a).unwrap().members, [key(0), key(1)]);
+        pages.arrange(a, Arrangement::TogetherOwnY);
+        pages
+            .drop(
+                Dragged::Series(key(2)),
+                page,
+                Place::JoinAxis {
+                    item: a,
+                    onto: Some(key(0)),
+                    side: crate::layout::AxisSide::Middle,
+                },
+                ROOM,
+            )
+            .unwrap();
+        assert_eq!(pages.item(a).unwrap().axes, [vec![key(0), key(2)]]);
+        pages.arrange(a, Arrangement::Stacked);
+        pages
+            .drop(
+                Dragged::Member(a, key(1)),
+                page,
+                Place::JoinAxis {
+                    item: a,
+                    onto: Some(key(0)),
+                    side: crate::layout::AxisSide::Middle,
+                },
+                ROOM,
+            )
+            .unwrap();
+        assert_eq!(pages.item(a).unwrap().bands_of(), [vec![key(0), key(1)], vec![key(2)]]);
+        pages.arrange(a, Arrangement::Together);
+        pages
+            .drop(
+                Dragged::Member(a, key(2)),
+                page,
+                Place::JoinAxis {
+                    item: a,
+                    onto: Some(key(0)),
+                    side: crate::layout::AxisSide::Left,
+                },
+                ROOM,
+            )
+            .unwrap();
+        assert_eq!(pages.item(a).unwrap().arrangement, Arrangement::TogetherOwnY);
+        pages
+            .drop(
+                Dragged::Member(a, key(2)),
+                page,
+                Place::JoinAxis {
+                    item: a,
+                    onto: Some(key(0)),
+                    side: crate::layout::AxisSide::Middle,
+                },
+                ROOM,
+            )
+            .unwrap();
+        assert_eq!(pages.item(a).unwrap().arrangement, Arrangement::Together);
+
+        pages.arrange(a, Arrangement::TogetherOwnY);
+        pages
+            .drop(
+                Dragged::Member(a, key(2)),
+                page,
+                Place::JoinAxis {
+                    item: a,
+                    onto: Some(key(0)),
+                    side: crate::layout::AxisSide::Middle,
+                },
+                ROOM,
+            )
+            .unwrap();
+        assert!(!pages.item(a).unwrap().axes.is_empty());
+        pages.arrange(a, Arrangement::Together);
+        assert_eq!(pages.item(a).unwrap().arrangement, Arrangement::Together);
+        assert!(pages.item(a).unwrap().axes.is_empty());
+
+        pages.arrange(a, Arrangement::TogetherOwnY);
+        pages
+            .drop(
+                Dragged::Axis(a, key(2)),
+                page,
+                Place::JoinAxis {
+                    item: a,
+                    onto: Some(key(0)),
+                    side: crate::layout::AxisSide::Middle,
+                },
+                ROOM,
+            )
+            .unwrap();
+        assert_eq!(pages.item(a).unwrap().axes, [vec![key(0), key(2)]]);
     }
 
     fn simple(cell: &Cell, over: Option<bool>) {

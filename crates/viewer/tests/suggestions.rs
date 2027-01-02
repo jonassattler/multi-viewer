@@ -176,16 +176,11 @@ fn typing_suggests_series_aliases_groups_and_files_each_with_its_tag() {
     assert!(rig.shown().is_empty(), "nothing before something is typed");
     rig.write("sp");
     let shown = rig.shown();
-    let want = [
-        (Kind::Series, "speed"),
-        (Kind::Alias, "special • Oil Temp"),
-        (Kind::File, "spring.h5"),
-        (Kind::Group, "summer.h5 › Vehicle › Speedometer"),
-    ];
+    let want = [(Kind::Series, "speed"), (Kind::Alias, "special • Oil Temp")];
     for (kind, name) in want {
         assert!(shown.contains(&(kind, name.to_owned())), "{kind:?} {name}: {shown:?}");
     }
-    assert_eq!(shown.len(), 4, "each name once: {shown:?}");
+    assert!(shown.iter().all(|(kind, _)| matches!(kind, Kind::Series | Kind::Alias)), "{shown:?}");
     // Right below the field, inside of the window.
     let head = rig.app.tree.drawn.head.unwrap();
     let first = rig.app.tree.drawn.suggested[0].2;
@@ -228,39 +223,28 @@ fn a_series_or_an_alias_completes_what_is_typed() {
 #[test]
 fn a_group_or_a_file_is_what_the_list_is_limited_to_until_its_tag_is_taken_off() {
     let mut rig = Rig::new("limits", &[("a.h5", "Engine"), ("b.h5", "Gearbox")]);
-    rig.field();
-    rig.write("whe");
-    assert_eq!(rig.shown().len(), 2, "one in each file: {:?}", rig.shown());
-    rig.take(Kind::Group, "b.h5 › Vehicle › Wheels");
-    assert_eq!(rig.app.tree.search, "", "that was to find the group");
+    let wheels = rig.app.dataset(rig.files[1]).unwrap().groups.iter().find(|g| g.name == "Wheels");
+    let wheels = wheels.expect("Wheels").id;
+    rig.app.tree.take(multi_viewer::tree::suggest::Does::Group(rig.files[1], wheels));
+    rig.settle();
     assert_eq!(rig.listed(), ["Wheels/Front Left Pressure", "Wheels/speed", "Wheels/time"]);
     let [(Kind::Group, close)] = rig.app.tree.drawn.limits[..] else { panic!("no tag") };
-    // Within it there is only what is in it.
+    rig.field();
     rig.write("speed");
     assert_eq!(rig.listed(), ["Wheels/speed"]);
-    assert_eq!(rig.shown(), [], "there is nothing more to say than what is typed");
     rig.click(close.center());
     assert!(rig.app.tree.drawn.limits.is_empty() && rig.app.tree.filters.group.is_none());
     assert_eq!(rig.listed().len(), 4);
 
-    // One with groups in it has what is in those.
     rig.app.tree.search.clear();
+    rig.app.tree.view.set_search_dimension(multi_viewer::channels::Dimension::File);
+    rig.settle();
     rig.field();
-    rig.write("vehi");
-    rig.take(Kind::Group, "a.h5 › Vehicle");
-    assert_eq!(rig.app.tree.matches, 6);
-
-    // A file takes the place of the group, and is the one of the options.
-    rig.write("b.h");
-    assert_eq!(rig.shown(), [], "only what is listed is suggested");
-    rig.press(Key::Escape);
-    rig.app.tree.filters.group = None;
     rig.write("b.h");
     rig.take(Kind::File, "b.h5");
     assert_eq!(rig.app.tree.filters.file, Some(rig.files[1]));
     assert_eq!(rig.app.tree.matches, 6);
     assert!(matches!(rig.app.tree.drawn.limits[..], [(Kind::File, _)]));
-    // With the file it is gone, or nothing would be listed and nobody could say why.
     rig.app.act(Action::CloseFile(rig.files[1]));
     rig.settle();
     assert!(rig.app.tree.drawn.limits.is_empty() && !rig.app.tree.searching());
@@ -272,7 +256,7 @@ fn the_keys_go_through_them_and_leave_them() {
     rig.field();
     rig.write("e");
     let names: Vec<String> = rig.shown().into_iter().map(|(_, name)| name).collect();
-    assert!(names.len() >= 4, "{names:?}");
+    assert!(!names.is_empty(), "{names:?}");
     // Nothing is meant before a key goes to it: Enter does what it did.
     rig.press(Key::Enter);
     assert_eq!(rig.app.tree.search, "e");

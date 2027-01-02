@@ -38,6 +38,7 @@ fn keys_of(pages: &Pages, what: Dragged) -> Vec<SeriesKey> {
     match what {
         Dragged::Series(key) | Dragged::Member(_, key) => vec![key],
         Dragged::Item(id) => pages.item(id).map(|item| item.members.clone()).unwrap_or_default(),
+        Dragged::Axis(..) => Vec::new(),
     }
 }
 
@@ -168,6 +169,28 @@ impl App {
             Act::Rename(id, name) => self.kpi.pages.rename(id, &name),
             Act::Move(id, to) => self.kpi.pages.move_page(id, to),
             Act::Put(what, page, place) => {
+                let keys = match what {
+                    Dragged::Series(key)
+                        if self.tree.drag_keys.len() > 1 && self.tree.drag_keys.contains(&key) =>
+                    {
+                        self.tree.drag_keys.clone()
+                    }
+                    _ => Vec::new(),
+                };
+                if !keys.is_empty() {
+                    for key in keys {
+                        let one = Dragged::Series(key);
+                        let done = match self.refuses(one, place) {
+                            Some(why) => Err(why),
+                            None => self.kpi.put(one, page, place, room),
+                        };
+                        if let Err(why) = done {
+                            self.notify(why.says(Holds::Tables), false);
+                        }
+                    }
+                    self.tree.drag_keys.clear();
+                    return;
+                }
                 let done = match self.refuses(what, place) {
                     Some(why) => Err(why),
                     None => self.kpi.put(what, page, place, room),

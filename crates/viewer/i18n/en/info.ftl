@@ -139,7 +139,6 @@ info-format = Format
 info-size = Size
 info-recorded = Recorded
 info-series = Series
-info-files = Files
 info-groups = Groups
 info-time-bases = Time bases
 info-unclear-times = Unclear times
