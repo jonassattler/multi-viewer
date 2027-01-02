@@ -22,14 +22,15 @@ of them was sampled at.
 - **CAN logs, decoded** with a DBC file, for one log or for all that are open.
 - **Large files.** Series are read when they are looked at, and kept. Lists of hundreds of
   thousands of series can be searched, with wildcards, and grouped, sorted or coloured
-  by file, channel or unit.
+  by file, group, unit or channel.
 - **No spike is thinned away.** Plots are drawn by
   [plotcore](https://github.com/jonassattler/plotcore), which keeps every extreme at any zoom.
 - **Time as the file says it, or as you do.** Where it is unclear, choose another series, a start and
   a step, or an index times a step: the number of the row, or a column that counts. So samples that
   were left out still take their time.
-- **Files compared.** The channel browser groups, sorts and colours by file, name or unit, and
-  tabs split the list the same way, so that what several files have in common is together.
+- **Files compared.** The list of channels is a plain one, or is grouped by file, by group, by unit,
+  by name, or by several of these in an order of your own, so that what several files have in common is
+  together. It is sorted and coloured by them, too.
 - **Plots in groups:** below one another, on one y axis, or with a y axis each in one plot.
   Plots are ordered and grouped by dragging them. How a new group is drawn is set under *Options ▸
   Plot Settings*.
@@ -105,28 +106,52 @@ multi-viewer drive.mf4 rig.rsp
 list on the left sets its alias, as does the field under its name on the right. Aliases are
 not kept when the file is closed.
 
-The open files sit in a bar at the top of the left panel. Below that is the channel browser:
-a search with wildcards, *List* or *Tree*, tabs, and grouping, colour and sort by file, channel
-or unit. The switches for channel, unit and file choose whether the search looks at the channel, the unit or the file;
-`×` clears it. A click selects, Ctrl and Shift extend the selection. A click on a group marks
-that node alone. A double click or Enter plots the selection, or takes it out if it is already plotted.
-Drag a row into the plot pane as before. There is no checkbox on a row. The button between
-*List* or *Tree* and the tabs collapses every node. A list has everything open: there that
-button, and *Expand*, *Collapse* and *Expand All* of the menu, are greyed out, and what was
-closed in the tree is closed again once the tree is shown.
+### The left panel
 
-As you type, the search suggests what it could be, and a tag says what each of these is: a *Series*
-or an *Alias* when searching channels, a *File* when searching files, a *Unit* when searching units.
-The arrow keys go through them and Enter takes one, as a click does; Escape closes them, and once
-more empties the search. A series or an alias completes the search. A file from the suggestions
-limits the list to that file, which a tag below the search says, and its cross undoes. In quotation
-marks, `"Vehicle Speed"` is found as a whole.
+*Open Files* are at the top of the left panel, each with a × that closes it; a click on the heading
+folds them away. Below them is the search, and below that the channels.
 
-A right click on a group has *Expand*, *Collapse*, *Expand All* and *Select All*. *Select All*
-on a node selects the channels under it. *Plot* puts what is selected, or what is under the
-node, on the tab that is open, without having to select those channels first: each on its own,
-all on one axis, each unit on one axis, or each name on one axis. *Same name in every file*
-plots that raw name from every open file.
+Files, groups, units and channels each have a colour and an icon of their own, wherever they are:
+magenta, purple, green and blue. Groups are those a file has itself: the groups of an HDF5 file, the
+channel groups of an MDF file, the buses and messages that a DBC decodes, the partitions of an
+RPC III file. They are offered as long as a file that is open has some, and are in the order they have
+in it unless the list is sorted by them.
+
+**Search.** The buttons at its right say what is searched: files, groups, units or channels; with none
+of them on it is all of these. `*` stands for anything, and in quotation marks, `"Vehicle Speed"` is
+found as a whole. As you type, it suggests what it could be, and a tag says what each of these is. The
+arrow keys go through them and Enter takes one, as a click does; Escape closes them, and once more
+empties the search. A file that is suggested limits the list to that file, which a tag below the search
+says, and its × undoes.
+
+**The tabs** above the channels say how these are listed: as a *List*, or as a tree by *Files*, *Groups*,
+*Units* or *Channels*. In *Custom* you put the tree together from blocks: a click switches one on or off,
+and they are dragged into the order in which one is in the other, or moved there with the arrow keys.
+
+| Above the tabs | |
+|---|---|
+| *Sort* | What the channels are sorted by, and which way round; *Custom* is by several, in an order of your own. With *None* they are in the order of the files |
+| *Tabs* | Has all files, groups, units or channels as tags below it, and lists those that are picked; Ctrl picks several |
+| The button beside them | Collapses all of a tree, and expands it again |
+| *Additional Options* | What else is listed or left out: one quantity, only what is plotted, only what has an unclear time, nothing that is empty. *Color* has the channels in a colour for each file, group, unit or name |
+
+How the panel is at every start is set under *Options ▸ Left Panel Settings*.
+
+**Selecting and plotting.** A click on a channel selects it, Ctrl and Shift select several. A double
+click or Enter plots what is selected, or takes it out if all of it is plotted; while the search is used
+Enter is for that alone. What is dragged into the plots takes all that is selected with it. The dot before
+a channel is in the colour it is drawn in, and grey while it is not. In a plot the line that is selected is
+over the others and has an outline, which *Options ▸ Plot Settings* can do without; a click on a line
+selects it in the list.
+
+A right click on a group has *Expand*, *Collapse*, *Expand All* and *Select All*, which selects the
+channels in it. *Plot* puts what is selected, or what is in the group, on the tab that is open: each on
+its own, all on one axis, each unit on one axis, or each name on one axis. *Same Name in Every File* plots
+what is called like that in every open file. From more than 100 series on you are asked first. A channel
+can be hidden, or be the only one that is listed, and so can all of its file, group, unit or name; each
+of these is a tag above the list, whose × undoes it.
+
+### The plots
 
 | Mouse | |
 |---|---|
