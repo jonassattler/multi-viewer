@@ -379,7 +379,8 @@ impl Rpc3File {
 
     /// The reference's padding rule: per channel, how many of the values before the last
     /// (within the last PTS_PER_GROUP - 1) equal it, without a break; the least over all
-    /// channels. Compared as stored (integers before scaling, floats as floats).
+    /// channels. Compared as stored, bit for bit (integers before scaling): a run of the same
+    /// NaN at the end is padding like any other value, which it would not be compared as floats.
     fn padding_tail(&self) -> usize {
         let l = &self.layout;
         let max_tail = l.pts_per_group.saturating_sub(1);
@@ -391,18 +392,55 @@ impl Rpc3File {
         // stripped). Looking at max_tail values gives the same result everywhere else.
         let start = l.stored_samples.saturating_sub(max_tail + 1);
         let mut tail = max_tail;
+        let bytes: &[u8] = &self.storage;
         for c in 0..l.channels {
-            let raw = self.read_raw(c, start..l.stored_samples);
-            let run = match &raw {
-                Raw::I16(v) => trailing_run(v),
-                Raw::F32(v) => trailing_run(v),
-            };
+            let run = self.trailing_run_at(c, start, bytes);
             tail = tail.min(run);
             if tail == 0 {
                 break;
             }
         }
         tail
+    }
+
+    /// Trailing run of channel `c` from `start` to the stored end, read from the map without a copy.
+    fn trailing_run_at(&self, c: usize, start: usize, bytes: &[u8]) -> usize {
+        let l = &self.layout;
+        let end = l.stored_samples;
+        if start >= end {
+            return 0;
+        }
+        let last = self.sample_bits(c, end - 1, bytes);
+        let mut run = 0;
+        for k in (start..end - 1).rev() {
+            if self.sample_bits(c, k, bytes) != last {
+                break;
+            }
+            run += 1;
+        }
+        run
+    }
+
+    fn sample_bits(&self, c: usize, k: usize, bytes: &[u8]) -> u32 {
+        let l = &self.layout;
+        let off = l.offset(c, k);
+        match l.data_type {
+            DataType::ShortInteger => {
+                let b = [bytes[off], bytes[off + 1]];
+                let v = match l.byte_order {
+                    ByteOrder::Little => i16::from_le_bytes(b),
+                    ByteOrder::Big => i16::from_be_bytes(b),
+                };
+                v as u16 as u32
+            }
+            DataType::FloatingPoint => {
+                let b = [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]];
+                match l.byte_order {
+                    ByteOrder::Little => u32::from_le_bytes(b),
+                    ByteOrder::Big => u32::from_be_bytes(b),
+                }
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -519,12 +557,6 @@ fn strip_quotes(s: &str) -> &str {
     t.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(t)
 }
 
-/// How many values directly before the last one equal it.
-fn trailing_run<T: PartialEq>(v: &[T]) -> usize {
-    let Some(last) = v.last() else { return 0 };
-    v[..v.len() - 1].iter().rev().take_while(|x| *x == last).count()
-}
-
 /// RPC dates: "22-Feb-2000 10:20:11", "22-02-2000 10:20:11", "2000-02-22T10:20:11" (the
 /// reference writer), optionally with fractional seconds.
 pub fn parse_date(text: &str) -> Option<i64> {
@@ -609,15 +641,6 @@ mod tests {
         assert_eq!(parse_date("01-01-2299"), None, "later than nanoseconds reach");
         assert_eq!(parse_date("9999-12-31"), None);
         assert_eq!(parse_date("01-01-99999999999999"), None);
-    }
-
-    #[test]
-    fn runs() {
-        assert_eq!(trailing_run(&[1, 2, 3, 3, 3]), 2);
-        assert_eq!(trailing_run(&[3, 3]), 1);
-        assert_eq!(trailing_run(&[1]), 0);
-        assert_eq!(trailing_run::<i16>(&[]), 0);
-        assert_eq!(trailing_run(&[f32::NAN, f32::NAN]), 0);
     }
 
     #[test]

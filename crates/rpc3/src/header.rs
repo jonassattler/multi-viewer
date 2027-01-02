@@ -2,6 +2,8 @@
 //! space-padded Latin-1, four records to a 512-byte block. The first three records are
 //! fixed: FORMAT, NUM_HEADER_BLOCKS, NUM_PARAMS. Data starts right after the last block.
 
+use std::collections::HashMap;
+
 use crate::{Error, Result};
 
 pub const RECORD: usize = 128;
@@ -16,6 +18,9 @@ pub const MAX_HEADER_BLOCKS: usize = 256 * 4;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Header {
     params: Vec<(String, String)>,
+    /// Where each key is in `params`, so a channel lookup is not a scan of the whole header.
+    #[doc(hidden)]
+    index: HashMap<String, usize>,
 }
 
 impl Header {
@@ -36,21 +41,37 @@ impl Header {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.params.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        let i = *self.index.get(key)?;
+        self.params.get(i).map(|(_, v)| v.as_str())
     }
 
     /// Set a key, replacing its value where it already is, else appending.
     pub fn set(&mut self, key: &str, value: impl Into<String>) {
         let value = value.into();
-        match self.params.iter_mut().find(|(k, _)| k == key) {
-            Some(slot) => slot.1 = value,
-            None => self.params.push((key.to_owned(), value)),
+        if let Some(&i) = self.index.get(key) {
+            self.params[i].1 = value;
+        } else {
+            self.index.insert(key.to_owned(), self.params.len());
+            self.params.push((key.to_owned(), value));
         }
     }
 
     pub fn remove(&mut self, key: &str) -> Option<String> {
-        let i = self.params.iter().position(|(k, _)| k == key)?;
-        Some(self.params.remove(i).1)
+        let i = self.index.remove(key)?;
+        let (_, value) = self.params.remove(i);
+        for slot in self.index.values_mut() {
+            if *slot > i {
+                *slot -= 1;
+            }
+        }
+        Some(value)
+    }
+
+    fn reindex(&mut self) {
+        self.index.clear();
+        for (i, (key, _)) in self.params.iter().enumerate() {
+            self.index.insert(key.clone(), i);
+        }
     }
 
     /// A number, accepting Fortran's `D` exponent (`4.882812D-03`).
@@ -142,6 +163,7 @@ impl Header {
                 header.set(&key, value);
             }
         }
+        header.reindex();
         Ok((header, size))
     }
 
