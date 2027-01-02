@@ -1,23 +1,32 @@
-# Änderungen seit dem letzten Commit
+# Änderungen seit Release 0.15.0
 
-Stand: 2027-01-01
+Stand: 2027-01-02
 
-Branch `sandbox`. Letzter Commit in multi-viewer: `cc7fac8` *Release: 0.15.0* (2026-12-29). Alles Folgende ist uncommitted. Der Viewer baut gegen plotcore aus dem Fork `a-ma72/plotcore`, Branch `sandbox` (Merge aus `held-lines` und `summary-bucket`), festgenagelt auf `055728f` (`crates/viewer/Cargo.toml`); der lokale `[patch]` in `Cargo.toml` ist auskommentiert. Die geltenden Anforderungen an den Kanalbrowser stehen in [`kanalbrowser.md`](kanalbrowser.md).
+Branch `channel-browser` (vorher `sandbox`), auf `cc7fac8` *Release: 0.15.0* (2026-12-29). In `a-ma72/multi-viewer`, noch ohne PR upstream; dem steht nichts mehr im Weg, seit plotcore in `main` ist.
 
+| Commit | Inhalt |
+|---|---|
+| `65a20b5` | RPC III: eine Folge von NaN am Ende ist Padding |
+| `09a51ba` | Kanalbrowser, Y-Achsen-Gesten und -Drop, flüssiger Alt+Zug, Liste ohne Klappbefehle |
+| danach | Vorschläge der Suche ohne gewählten Schalter; plotcore wieder aus `jonassattler/plotcore` `main` |
+
+Offen: Mausrad mit Strg/Umschalt auf der Plotfläche, vom Nutzer als fehlerhaft gemeldet, Sollverhalten noch zu klären.
+
+Die geltenden Anforderungen an den Kanalbrowser stehen in [`kanalbrowser.md`](kanalbrowser.md). Der Stand von plotcore steht unten unter **plotcore**.
 ## Kanalbrowser
 
 Die linke Spalte ist ein Kanalbrowser statt der bisherigen Dateibaum-Liste mit Häkchen.
 
 - Oben eine Leiste der offenen Dateien, darunter Suche, Liste oder Baum, Reiter, Gruppe, Farbe und Sortierung.
-- Zwischen Liste/Baum und dem Reiter sitzt ein quadratischer Button mit Carbon `collapse-all`. Ein Klick klappt alle Knoten zu.
+- Zwischen Liste/Baum und dem Reiter sitzt ein quadratischer Button mit Carbon `collapse-all`. Ein Klick klappt alle Knoten zu; in der Liste ist er deaktiviert.
 - Suche mit Wildcards. Die Schalter für Kanal, Einheit und Datei sind SVG-Symbole (Kurve, Lineal, Ordner), 80 % der Höhe des Suchfelds. Das × sitzt im Suchfeld. Klick auf den schon gewählten Schalter sucht in allen drei Feldern. Die Diskette bleibt als `search--file.svg` liegen.
 - Reiter, Gruppe, Farbe und Sortierung nach Datei, Kanal oder Einheit. Filterchips ohne ×. **Filter zurücksetzen** und **Nur dargestellte Zeitreihen**.
 - Auswahl ohne Checkbox: Klick, Strg, Umschalt, Strg+Umschalt. Doppelklick oder Enter stellt dar oder nimmt wieder heraus. Ziehen einer markierten Zeile nimmt die ganze Markierung mit, auch in Analyse und KPI.
 - Klick auf einen Gruppenknoten markiert nur diesen Knoten, auch Datei und Einheit. Gleichnamige Knoten unter einem anderen Elternknoten bleiben unmarkiert.
-- Kontextmenü auf Knoten: **Aufklappen**, **Einklappen**, **Alle aufklappen**, **Alle auswählen**. Auf einem Kanal außerdem **Ausblenden** und **Exklusiv**. Untermenü **Darstellen** (`alles in eigene Achsen`, `alles in eine Achse`, `jede Einheit in eine Achse`, `jeder Kanalname in eine Achse`, `Gleicher Rohname in allen Dateien`). **Darstellen** auf einem Knoten braucht keine vorherige Auswahl. Filtergleichungen liegen in einem Untermenü.
+- Kontextmenü auf Knoten: **Aufklappen**, **Einklappen**, **Alle aufklappen** (in der Liste deaktiviert, dort ist alles offen), **Alle auswählen**. Auf einem Kanal außerdem **Ausblenden** und **Exklusiv**. Untermenü **Darstellen** (`alles in eigene Achsen`, `alles in eine Achse`, `jede Einheit in eine Achse`, `jeder Kanalname in eine Achse`, `Gleicher Rohname in allen Dateien`). **Darstellen** auf einem Knoten braucht keine vorherige Auswahl. Filtergleichungen liegen in einem Untermenü.
 - Baumregeln: Kanal/Datei hat die Datei als Blatt; Einheit/Kanal hat den Kanal als Blatt; Dateiname am Kanal nur, wenn er nicht schon aus dem Kontext folgt; Einheiten in der Schreibweise der Datei. An Knoten steht der Dateialias kursiv, sobald einer gesetzt ist.
 - Die linke Spalte darf bis zwei Drittel der Fensterbreite.
-- Vorschläge der Suche folgen dem Suchfeld: Serie und Alias bei Kanälen, Datei bei Dateien, Einheit bei Einheiten.
+- Vorschläge der Suche folgen dem Suchfeld: Serie und Alias bei Kanälen, Datei bei Dateien, Einheit bei Einheiten; ohne gewählten Schalter alle drei Arten.
 - Neue Module: `crates/viewer/src/channels.rs`, `channels/list.rs`, `tree/browser.rs`. Icons: `collapse-all.svg`, `search--channel.svg`, `search--unit.svg`, `search--folder.svg`. Die Diskette bleibt als `search--file.svg`.
 
 Der leere Plotbereich sagt: Doppelklicken Sie links eine Zeitreihe, um sie darzustellen, oder ziehen Sie sie hierher.
@@ -59,18 +68,15 @@ Drop auf eine Y-Achse, in den Zeitschrieben und in der Analyse:
 
 plotcore gibt die Y-Achsenkästen in der Szene heraus (`plotcore_y_axis`, ABI 7) und ordnet Seitenachsen mit `axisOrder`.
 
-## plotcore (lokaler Stand)
+## plotcore
 
-Uncommitted neben den Viewer-Änderungen:
+Der Viewer baut wieder gegen `jonassattler/plotcore`, `main`, festgenagelt auf `dc03abf` (`crates/viewer/Cargo.toml`). In plotcore ist nichts mehr uncommitted, und der Umweg über den Fork `a-ma72/plotcore` ist vorbei. Der lokale `[patch]` in `Cargo.toml` ist auskommentiert; zum gleichzeitigen Arbeiten an beiden wieder einkommentieren.
 
-- `setLineTransform`: Zeit- und Wertabbildung einer Linie, ohne die Samples zu ändern.
-- `front` und Linienstempel; `lineGeneration` / `lineId`, damit eine Linie ihre Folds behält, wenn eine andere dazukommt oder wegfällt.
-- Szene: Y-Achsen mit Fenster und Kasten; C-API `plotcore_scene_y_axis_count` / `plotcore_scene_y_axis`; Rust `Scene.y_axes`.
-- `axisOrder`: wo eine Seitenachse unter den anderen steht, links nach rechts. 0 behält die Reihenfolge der Linien.
-- Eine gefaltete Linie unter zwei Gerätepixeln nimmt keine Nachbarspalten dazu.
-- `remove_line` und gehaltene Spaltenantworten bleiben bei der richtigen Linie.
-- plotcore-egui malt gehaltene Linienformen nach Stempel, außer bei Karten und Scatter-Bildern.
+`dc03abf` ist der Merge von PR #28 (`sandbox`), mit dem auch #25 (`referenzband`), #26 (`held-lines`) und #27 (`summary-bucket`) in `main` sind. Gegenüber dem bisherigen Pin `52fbac8` bringt das:
 
+- Aus `held-lines`: `setLineTransform` (Zeit- und Wertabbildung einer Linie, ohne die Samples zu ändern); `front` und Linienstempel (`lineGeneration` / `lineId`), damit eine Linie ihre Folds behält, wenn eine andere dazukommt oder wegfällt; Y-Achsen mit Fenster und Kasten in der Szene (C-API `plotcore_scene_y_axis_count` / `plotcore_scene_y_axis`, Rust `Scene.y_axes`); `axisOrder`; plotcore-egui malt gehaltene Linienformen nach Stempel, außer bei Karten und Scatter-Bildern; in einer gefüllten Spalte wird das Sample abgelesen, das deren Kante bildet.
+- Aus `summary-bucket`: eine Linie wird in Buckets gefaltet, die nicht breiter als eine Spalte sind; Spitzen bleiben einzeln stehen.
+- Aus dem Merge der beiden: `golden/expected.txt` mit `test_capi --write` neu erzeugt (87 Zeilen in 18 Szenen weichen von `held-lines` ab; nur die Szenen 48–52 haben eine Ablesung, die keiner der beiden Branches allein hatte), und ein Test, dass die Ablesung ein Sample der Linie ist: dessen eigenes X und exakt dessen Y, höchstens zwei Spalten vom Zeiger. Gerundet wird nur die Darstellung.
 ## Review-Fixes (nach dem Code-Review der obigen Änderungen)
 
 - Dateiknoten gehen nach der Datei-ID statt nach dem Namen (`channels/list.rs::file_root_id`). Zwei gleichnamige Dateien sind zwei Knoten; `%` im Namen stört nicht.
@@ -88,6 +94,7 @@ Uncommitted neben den Viewer-Änderungen:
 - Alt+Linkszug ab einer Y-Achse verschiebt keine Kurve mehr: `drag_axis` schluckt die Events auch bei nur einer Achse, `take_hold` und das Alt-Skalieren per Rad greifen nicht, wenn der Punkt auf einer Y-Achse liegt (`figure::on_y_axis`).
 - Tests dazu in `y_axes.rs`: `alt_on_a_y_axis_never_moves_a_curve`, `a_long_curve_moved_by_hand_is_not_made_again`.
 - In der Liste klappt nichts: `expand_items` zeichnet **Aufklappen**, **Einklappen**, **Alle aufklappen** deaktiviert, der Button „Alle einklappen“ ist deaktiviert, Dateien und MDF-Gruppen sind dort immer offen und ohne Pfeil. Der Zustand des Baums (`expanded`, `open_groups`) bleibt unberührt. Test: `a_list_has_nothing_closed` (`hdf5.rs`).
+- Suche ohne gewählten Schalter: Die Vorschläge zeigten nur Kanäle, obwohl die Liste schon in Kanal, Einheit und Datei suchte. `fill_suggestions` bietet jetzt auch Dateien und Einheiten an. Test: `a_search_with_nothing_chosen_looks_everywhere` (`hdf5.rs`).
 
 ## Tests und Doku
 
@@ -96,11 +103,11 @@ Uncommitted neben den Viewer-Änderungen:
 - Neu: `crates/viewer/tests/y_axes.rs` (gemeinsame Achse, zwei eigene Achsen, Analyse, Schwenk danach, Wechsel auf gemeinsame Achse, Alt-Drop einer Achse).
 - Der Random Walk läuft standardmäßig kurz (2 Walks à 100 Schritte); die lange Variante (8 à 500, ca. 20 Minuten) ist `a_long_walk_is_no_panic_either`, `#[ignore]`, per `cargo test --test random_walk -- --ignored`.
 - Neue Tests: gleichnamige Dateien, geschlossene Gruppen bei Suche, Plotreihenfolge, Enter im Dialog, Rückfrage bei Gruppen-Darstellen, langer Kanal im Hintergrund (`hdf5.rs`); Zug über Achse und Dialog über Achse (`y_axes.rs`); Achsengesten der Analyse (`analysis.rs`).
-- `cargo test -p multi-viewer --offline` ist am 2027-01-01 durchgelaufen.
-- Release-Exe: `target/release/multi-viewer.exe`.
+- `cargo test -p multi-viewer` am 2027-01-02 gegen plotcore `055728f` (derselbe Code wie `main` `dc03abf`): alles grün bis auf `settings::tests::viewers_that_are_closed_at_once_wait_for_one_another`, der unter Last ausfällt (`lock()` in `settings.rs` wartet höchstens 200 ms und schreibt dann ohne Sperre); einzeln ist er grün, `settings.rs` ist unverändert.
+- Release-Exe: `target/release/multi-viewer.exe`, lokal gebaut; das Repository hat keine CI.
 
 ## Dateien in multi-viewer
 
-Geändert: `Cargo.toml`, `Cargo.lock`, `README.md`, `crates/rpc3/src/header.rs`, `crates/rpc3/src/lib.rs`, Viewer-i18n (`tree.ftl`, `plots.ftl`), `analysis/carry.rs`, `analysis/layout.rs`, `analysis/mod.rs`, `analysis/pane.rs`, `app.rs`, `carbon.rs`, `export/picture.rs`, `figure.rs`, `inspector.rs`, `kpi/mod.rs`, `kpi/pane.rs`, `layout.rs`, `lib.rs`, `pane.rs`, `plot_header.rs`, `post/adds.rs`, `self_test.rs`, `sides.rs`, `tree.rs`, `tree/suggest.rs`, `typeahead.rs`, Tests `analysis.rs`, `hdf5.rs`, `postprocessing.rs`, `random_walk.rs`, `suggestions.rs`.
+Gegenüber `cc7fac8` geändert: `Cargo.toml`, `Cargo.lock`, `README.md`, `crates/rpc3/src/header.rs`, `crates/rpc3/src/lib.rs`, Viewer-i18n (`tree.ftl`, `plots.ftl`), `analysis/carry.rs`, `analysis/layout.rs`, `analysis/mod.rs`, `analysis/pane.rs`, `app.rs`, `carbon.rs`, `export/picture.rs`, `figure.rs`, `inspector.rs`, `kpi/mod.rs`, `kpi/pane.rs`, `layout.rs`, `lib.rs`, `pane.rs`, `plot_header.rs`, `post/adds.rs`, `self_test.rs`, `sides.rs`, `tree.rs`, `tree/suggest.rs`, `typeahead.rs`, Tests `analysis.rs`, `hdf5.rs`, `postprocessing.rs`, `random_walk.rs`, `suggestions.rs`.
 
 Neu: die Kanalbrowser-Module und Icons oben, `tests/y_axes.rs`, `docs/second_brain/`. Gelöscht: `tree/inverted.rs`.
