@@ -2,13 +2,15 @@
 
 Stand: 2027-01-02
 
-Branch `channel-browser` (vorher `sandbox`), auf `cc7fac8` *Release: 0.15.0* (2026-12-29). In `a-ma72/multi-viewer`, noch ohne PR upstream; dem steht nichts mehr im Weg, seit plotcore in `main` ist.
+Branch `channel-browser` (vorher `sandbox`), auf `cc7fac8` *Release: 0.15.0* (2026-12-29). In `a-ma72/multi-viewer`; upstream als PR `jonassattler/multi-viewer#1` gegen `master`.
 
 | Commit | Inhalt |
 |---|---|
 | `65a20b5` | RPC III: eine Folge von NaN am Ende ist Padding |
 | `09a51ba` | Kanalbrowser, Y-Achsen-Gesten und -Drop, flüssiger Alt+Zug, Liste ohne Klappbefehle |
-| danach | Vorschläge der Suche ohne gewählten Schalter; plotcore wieder aus `jonassattler/plotcore` `main` |
+| `69d8cf2` | Vorschläge der Suche ohne gewählten Schalter |
+| `14727b9` | plotcore wieder aus `jonassattler/plotcore` `main` |
+| `c9369e4` | Mausrad: eine Taste ist ihre Achse, beide Tasten sind beide Achsen |
 
 Die geltenden Anforderungen an den Kanalbrowser stehen in [`kanalbrowser.md`](kanalbrowser.md). Der Stand von plotcore steht unten unter **plotcore**.
 ## Kanalbrowser
@@ -93,7 +95,7 @@ Der Viewer baut wieder gegen `jonassattler/plotcore`, `main`, festgenagelt auf `
 - Tests dazu in `y_axes.rs`: `alt_on_a_y_axis_never_moves_a_curve`, `a_long_curve_moved_by_hand_is_not_made_again`.
 - In der Liste klappt nichts: `expand_items` zeichnet **Aufklappen**, **Einklappen**, **Alle aufklappen** deaktiviert, der Button „Alle einklappen“ ist deaktiviert, Dateien und MDF-Gruppen sind dort immer offen und ohne Pfeil. Der Zustand des Baums (`expanded`, `open_groups`) bleibt unberührt. Test: `a_list_has_nothing_closed` (`hdf5.rs`).
 - Suche ohne gewählten Schalter: Die Vorschläge zeigten nur Kanäle, obwohl die Liste schon in Kanal, Einheit und Datei suchte. `fill_suggestions` bietet jetzt auch Dateien und Einheiten an. Test: `a_search_with_nothing_chosen_looks_everywhere` (`hdf5.rs`).
-- Mausrad auf der Plotfläche (`Controls::wheel_axes`): ohne Taste zoomt es X, mit „Mausrad zoomt auch vertikal“ X und Y. Eine gehaltene Taste überschreibt das: nur die Taste für vertikal zoomt Y, nur die für horizontal zoomt X, beide zusammen immer X und Y. Vorher zoomte die horizontale Taste allein je nach Option beide Achsen. Uncommitted.
+- Mausrad auf der Plotfläche (`Controls::wheel_axes`): ohne Taste zoomt es X, mit „Mausrad zoomt auch vertikal“ X und Y. Eine gehaltene Taste überschreibt das: nur die Taste für vertikal zoomt Y, nur die für horizontal zoomt X, beide zusammen immer X und Y. Vorher zoomte die horizontale Taste allein je nach Option beide Achsen.
 
 ## Tests und Doku
 
