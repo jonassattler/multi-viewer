@@ -1245,13 +1245,16 @@ pub fn paint_warning(painter: &Painter, rect: Rect, t: &Tokens) {
     paint_filled(painter, rect, Icon::WarningAltFilled, t.support_warning, Color32::BLACK);
 }
 
-/// A warning icon and a label after it.
+/// A warning icon and a label after it, which has more than one line where there is not the room: the icon
+/// is beside the first.
 pub fn warning_label(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-        paint_warning(ui.painter(), rect, of(ui));
-        ui.label(text)
+        let line = ui.text_style_height(&TextStyle::Body).max(16.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(16.0, line), Sense::hover());
+        let icon = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+        paint_warning(ui.painter(), icon, of(ui));
+        ui.add(egui::Label::new(text).wrap())
     })
     .inner
 }
@@ -2911,7 +2914,8 @@ pub trait Hint: Sized {
     fn hint(self, text: impl Into<Name>) -> Self;
     /// Said under the pointer while it is disabled: why.
     fn hint_disabled(self, text: impl Into<String>) -> Self;
-    /// Carbon's popover: what `add` puts in it, on a layer.
+    /// The same with more in it than a text: what `add` puts there. It is drawn in the other theme, as
+    /// the ground of all that is said under the pointer is the inverse of this one's.
     fn hint_ui(self, add: impl FnOnce(&mut Ui)) -> Self;
 }
 
@@ -2934,15 +2938,25 @@ fn placed(mut tip: egui::Tooltip<'_>) -> egui::Tooltip<'_> {
     tip
 }
 
-fn tooltip(ctx: &Context, tip: egui::Tooltip<'_>, text: &Name) {
+/// The ground that is under what is said in [`Hint::hint_ui`], in which `ui` is.
+pub fn hint_ground(ui: &Ui) -> Color32 {
+    tokens(!ui.visuals().dark_mode).background_inverse
+}
+
+/// `tip` as Carbon has a tooltip, in the place where it is to be.
+fn inverse<'a>(t: &Tokens, tip: egui::Tooltip<'a>) -> egui::Tooltip<'a> {
     let mut tip = placed(tip);
-    let t = if ctx.theme() == Theme::Dark { &G100 } else { &WHITE };
     let frame = egui::Frame::new()
         .fill(t.background_inverse)
         .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin::symmetric(16, 8));
     tip.popup = tip.popup.frame(frame);
-    tip.show(|ui| {
+    tip
+}
+
+fn tooltip(ctx: &Context, tip: egui::Tooltip<'_>, text: &Name) {
+    let t = tokens(ctx.theme() == Theme::Dark);
+    inverse(t, tip).show(|ui| {
         ui.set_max_width(ui.spacing().tooltip_width - 32.0);
         let font = TextStyle::Body.resolve(ui.style());
         ui.label(text.job_on(&font, t.text_inverse, t.background_inverse));
@@ -3052,7 +3066,12 @@ impl Hint for Response {
     }
 
     fn hint_ui(self, add: impl FnOnce(&mut Ui)) -> Response {
-        placed(egui::Tooltip::for_enabled(&self)).show(add);
+        let dark = self.ctx.theme() == Theme::Dark;
+        inverse(tokens(dark), egui::Tooltip::for_enabled(&self)).show(|ui| {
+            ui.set_style(ui.ctx().style_of(if dark { Theme::Light } else { Theme::Dark }));
+            ui.set_max_width(ui.spacing().tooltip_width - 32.0);
+            add(ui);
+        });
         self
     }
 }

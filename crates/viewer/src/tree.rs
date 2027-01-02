@@ -2714,9 +2714,9 @@ fn series_row(
     if !response.dragged() {
         let unit = units::shown(app.unit_of(key).label());
         let failure = made.and_then(|(_, _, _, failure)| failure);
-        let name = app.series_name(key);
+        let (name, from) = (app.series_name(key), app.where_from(key.into()));
         response.clone().hint_ui(|ui| {
-            series_tooltip(ui, &ds, s, &name, unclear, &unit, failure.as_ref());
+            series_tooltip(ui, &ds, s, (&name, from), unclear, &unit, failure.as_ref());
         });
     }
 }
@@ -3064,24 +3064,15 @@ fn series_tooltip(
     ui: &mut Ui,
     ds: &Dataset,
     s: &SeriesInfo,
-    name: &Name,
+    (name, from): (&Name, String),
     unclear: bool,
     unit: &str,
     failure: Option<&post::Failure>,
 ) {
     let t = carbon::of(ui);
-    ui.label(name.job_on(&carbon::semibold(carbon::BODY), t.text_primary, t.layer_01));
-    let mut path = Vec::new();
-    let mut g = s.group;
-    while let Some(id) = g {
-        let Some(group) = ds.group(id) else { break };
-        path.push(group.name.clone());
-        g = group.parent;
-    }
-    path.reverse();
-    if !path.is_empty() {
-        ui.label(carbon::key(ui, path.join(" › ")));
-    }
+    let ground = carbon::hint_ground(ui);
+    ui.label(name.job_on(&carbon::semibold(carbon::BODY), t.text_primary, ground));
+    ui.label(carbon::key(ui, from));
     let unit = if unit.is_empty() { String::new() } else { format!(" · {unit}") };
     let facts = tr!("tree-facts", type = s.dtype.to_string(), n = s.len, unit = unit);
     ui.label(carbon::numbers_in(&facts, carbon::BODY, t.text_primary));

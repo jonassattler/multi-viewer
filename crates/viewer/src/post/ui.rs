@@ -631,7 +631,7 @@ pub fn queue_popover(over: egui::Response, app: &App) {
     over.hint_ui(|ui| {
         ui.label(carbon::key(ui, tr!("chrome-post")));
         for d in queue.iter().take(QUEUE_MOST) {
-            let ink = d.kind.colour(carbon::of(ui));
+            let ink = d.kind.ink_on(carbon::hint_ground(ui));
             let source = app.plain_name(d.source);
             let doing = app.post.doing().filter(|_| d.runs()).map(|d| d.says());
             let doing = doing.unwrap_or_else(|| tr!("post-queue-waits").to_owned());
